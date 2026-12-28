@@ -207,6 +207,58 @@ static void handle_embedded_cursor_control(tr_host_t *host, tailhttp_conn_t *con
     free(json);
 }
 
+static pthread_mutex_t g_scroll_direction_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void handle_scroll_direction_control(tr_host_t *host, tailhttp_conn_t *conn,
+                                            const tailhttp_req_t *req) {
+    tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
+    if (!tr_jv_is_obj(body)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400,
+                            "Expected JSON body {\"direction\":\"natural\"|\"traditional\"}.",
+                            NULL, false);
+        return;
+    }
+    const char *raw = tr_jv_str(tr_jv_get(body, "direction"), NULL);
+    tr_scroll_direction_t direction;
+    if (!tr_settings_scroll_direction_parse(raw, &direction)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400,
+                            "Expected JSON body {\"direction\":\"natural\"|\"traditional\"}.",
+                            NULL, false);
+        return;
+    }
+    tr_json_free(body);
+
+    pthread_mutex_lock(&g_scroll_direction_ctrl_mu);
+    bool saved = tr_settings_save_scroll_direction(direction);
+    if (saved) {
+        pthread_mutex_lock(&host->mu);
+        host->scroll_direction = direction;
+        pthread_mutex_unlock(&host->mu);
+    }
+    pthread_mutex_unlock(&g_scroll_direction_ctrl_mu);
+    if (!saved) {
+        tailhttp_send_error(conn, 500, "Failed to persist the scroll direction setting.", NULL, false);
+        return;
+    }
+
+    tr_jb_t jb;
+    tr_jb_init(&jb, 96);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_bool(&jb, "ok", true);
+    tr_jb_kv_str(&jb, "direction", tr_settings_scroll_direction_name(direction));
+    tr_jb_obj_end(&jb);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    if (!json) {
+        tailhttp_send_error(conn, 500, "Out of memory", NULL, false);
+        return;
+    }
+    tailhttp_send_json(conn, 200, json, jlen, NULL);
+    free(json);
+}
+
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port) {
     tailhttp_config_t dcfg;
     memset(&dcfg, 0, sizeof(dcfg));
@@ -637,6 +689,15 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             return;
         }
         handle_embedded_cursor_control(host, conn, req);
+        return;
+    }
+
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/scroll-direction") == 0) {
+        if (!local || is_direct_req) {
+            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
+            return;
+        }
+        handle_scroll_direction_control(host, conn, req);
         return;
     }
 

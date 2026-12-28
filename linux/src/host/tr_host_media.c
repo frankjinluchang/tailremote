@@ -24,6 +24,20 @@ static float read_le_f32(const uint8_t *p) {
     return f;
 }
 
+/* BIN_WHEEL flags: 0x02 carries an optional pointer position, 0x04 marks a
+ * custom touch gesture / inertia event (web task). The host scroll-direction
+ * preference applies only to mouse/trackpad wheel events, so touch gestures
+ * stay natural regardless of the setting. The host preference is snapshotted
+ * under host->mu and released before any input is injected. */
+static bool wheel_inverts_direction(tr_session_t *s, uint8_t flags) {
+    if (flags & 0x04u) return false;
+    if (!s || !s->host) return true;
+    pthread_mutex_lock(&s->host->mu);
+    bool natural = (s->host->scroll_direction == TR_SCROLL_DIRECTION_NATURAL);
+    pthread_mutex_unlock(&s->host->mu);
+    return natural;
+}
+
 static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !s->rtc || !pkt || !pkt->data || pkt->size == 0) return;
@@ -324,6 +338,7 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
     }
     if (op == 0x04 && len == 15 && in) {
         uint8_t flags = data[2];
+        bool invert = wheel_inverts_direction(s, flags);
         tr_stylus_uinput_leave_proximity(&s->stylus, in, false);
         if (flags & 0x02) {
             double nx = (double)read_le16(data + 3) / 65535.0;
@@ -332,7 +347,13 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
         }
         float dx = read_le_f32(data + 7);
         float dy = read_le_f32(data + 11);
-        tr_input_mouse_wheel(in, (double)dx, (double)dy);
+        double wheel_dx = (double)dx;
+        double wheel_dy = (double)dy;
+        if (invert) {
+            wheel_dx = -wheel_dx;
+            wheel_dy = -wheel_dy;
+        }
+        tr_input_mouse_wheel(in, wheel_dx, wheel_dy);
         return;
     }
     if ((op == 0x05 || op == 0x06) && len >= 5 && in) {

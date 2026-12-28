@@ -51,6 +51,19 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct);
 bool tr_settings_load_embedded_cursor(void);
 bool tr_settings_save_embedded_cursor(bool enabled);
 
+/* Host mouse/trackpad wheel direction. "natural" inverts the wheel axes
+ * before injection; "traditional" passes them through unchanged. Missing or
+ * malformed values default to natural. */
+typedef enum {
+    TR_SCROLL_DIRECTION_NATURAL = 0,
+    TR_SCROLL_DIRECTION_TRADITIONAL = 1,
+} tr_scroll_direction_t;
+
+const char *tr_settings_scroll_direction_name(tr_scroll_direction_t direction);
+bool tr_settings_scroll_direction_parse(const char *value, tr_scroll_direction_t *out);
+tr_scroll_direction_t tr_settings_load_scroll_direction(void);
+bool tr_settings_save_scroll_direction(tr_scroll_direction_t direction);
+
 bool tr_settings_is_valid_device_id(const char *s);
 bool tr_settings_load_or_create_device_id(char *out, size_t cap);
 

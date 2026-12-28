@@ -103,6 +103,7 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_bool(&jb, "virtualDisplays", cap_vdisp);
     tr_jb_kv_bool(&jb, "virtualDisplayDriverInstalled", cap_vdisp);
     tr_jb_kv_bool(&jb, "embeddedCursor", host->embedded_cursor);
+    tr_jb_kv_str(&jb, "scrollDirection", tr_settings_scroll_direction_name(host->scroll_direction));
 
     tr_jb_kv_arr_begin(&jb, "sessions");
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {

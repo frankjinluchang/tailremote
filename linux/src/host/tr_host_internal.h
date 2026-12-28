@@ -14,6 +14,7 @@
 #include "input/tr_stylus_uinput.h"
 #include "tr_json.h"
 #include "tr_omarchy.h"
+#include "tr_settings.h"
 #include "tr_tailscale.h"
 #include "mdns/tr_mdns.h"
 #include "transfer/tr_transfer.h"
@@ -134,6 +135,9 @@ struct tr_host {
     /* Host-global embedded-cursor preference loaded from settings.json at
      * startup and guarded by mu. Sessions snapshot it for their captures. */
     bool embedded_cursor;
+    /* Host mouse/trackpad wheel direction, loaded at startup and guarded by
+     * mu. Applied live per BIN_WHEEL event in tr_host_media.c. */
+    tr_scroll_direction_t scroll_direction;
 
     tailhttp_server_t *http;
     tailhttp_server_t *direct_http;

@@ -310,6 +310,7 @@ int main(void) {
              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     snprintf(host->direct_token, sizeof(host->direct_token), "A3K9M7");
     host->embedded_cursor = true;
+    host->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
     host->ts.running = true;
     snprintf(host->ts.url, sizeof(host->ts.url), "https://linux.ts.net:7443");
     host->ts.peers = calloc(601, sizeof(*host->ts.peers));
@@ -438,6 +439,7 @@ int main(void) {
         const tr_jv_t *status_cursor = tr_jv_get(st_jv, "embeddedCursor");
         assert(status_cursor && tr_jv_is_bool(status_cursor) &&
                tr_jv_bool(status_cursor, false) == true);
+        assert(strcmp(tr_jv_str(tr_jv_get(st_jv, "scrollDirection"), ""), "natural") == 0);
         tr_json_free(dev_jv);
         tr_json_free(st_jv);
 
@@ -572,6 +574,112 @@ int main(void) {
                tr_jv_bool(on_enabled, false));
         tr_json_free(on_jv);
         assert(host->embedded_cursor);
+    }
+
+    /* 1d. scroll direction preference: status field + local-only POST */
+    {
+        char local_origin[64];
+        snprintf(local_origin, sizeof(local_origin), "http://127.0.0.1:%u",
+                 (unsigned)main_port);
+        const char *body_traditional = "{\"direction\":\"traditional\"}";
+        const char *body_natural = "{\"direction\":\"natural\"}";
+
+        /* Malformed, missing, wrong-type, and unsupported values are rejected. */
+        assert(send_local_post(main_port, "/api/scroll-direction", host->local_key,
+                               local_origin, "{").status == 400);
+        assert(send_local_post(main_port, "/api/scroll-direction", host->local_key,
+                               local_origin, "{}").status == 400);
+        assert(send_local_post(main_port, "/api/scroll-direction", host->local_key,
+                               local_origin, "{\"direction\":\"sideways\"}").status == 400);
+        assert(send_local_post(main_port, "/api/scroll-direction", host->local_key,
+                               local_origin, "{\"direction\":\"Natural\"}").status == 400);
+        assert(send_local_post(main_port, "/api/scroll-direction", host->local_key,
+                               local_origin, "{\"direction\":true}").status == 400);
+
+        http_reply_t trad_rep = send_local_post(main_port, "/api/scroll-direction",
+                                                host->local_key, local_origin, body_traditional);
+        assert(trad_rep.status == 200);
+        tr_jv_t *trad_jv = tr_json_parse(trad_rep.body, strlen(trad_rep.body));
+        assert(trad_jv && tr_jv_is_obj(trad_jv));
+        const tr_jv_t *trad_ok = tr_jv_get(trad_jv, "ok");
+        assert(trad_ok && tr_jv_is_bool(trad_ok) && tr_jv_bool(trad_ok, false));
+        assert(strcmp(tr_jv_str(tr_jv_get(trad_jv, "direction"), ""), "traditional") == 0);
+        tr_json_free(trad_jv);
+        assert(host->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
+
+        char st_req[512];
+        snprintf(st_req, sizeof(st_req),
+                 "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\nConnection: close\r\n\r\n",
+                 (unsigned)main_port, host->local_key);
+        http_reply_t st_rep = send_http(main_port, st_req);
+        assert(st_rep.status == 200);
+        tr_jv_t *st_jv = tr_json_parse(st_rep.body, strlen(st_rep.body));
+        assert(st_jv && tr_jv_is_obj(st_jv));
+        assert(strcmp(tr_jv_str(tr_jv_get(st_jv, "scrollDirection"), ""), "traditional") == 0);
+        tr_json_free(st_jv);
+
+        /* The POST persisted scrollDirection and preserved embeddedCursor. */
+        FILE *fp = fopen(settings_path, "rb");
+        assert(fp != NULL);
+        char raw[4096] = {0};
+        size_t raw_n = fread(raw, 1, sizeof(raw) - 1, fp);
+        fclose(fp);
+        tr_jv_t *disk = tr_json_parse(raw, raw_n);
+        assert(disk && tr_jv_is_obj(disk));
+        assert(strcmp(tr_jv_str(tr_jv_get(disk, "scrollDirection"), ""), "traditional") == 0);
+        const tr_jv_t *disk_cursor = tr_jv_get(disk, "embeddedCursor");
+        assert(disk_cursor && tr_jv_is_bool(disk_cursor) && tr_jv_bool(disk_cursor, false));
+        tr_json_free(disk);
+
+        /* Local POST without a matching Origin is rejected. */
+        assert(send_local_post(main_port, "/api/scroll-direction", host->local_key,
+                               "http://evil.example", body_natural).status == 403);
+        /* Localhost without the local key is not a local panel caller. */
+        snprintf(req, sizeof(req),
+                 "POST /api/scroll-direction HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Origin: http://127.0.0.1:%u\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 (unsigned)main_port, (unsigned)main_port,
+                 strlen(body_natural), body_natural);
+        assert(send_http(main_port, req).status == 403);
+
+        /* Remote Tailscale and Direct Network callers are refused. */
+        snprintf(req, sizeof(req),
+                 "POST /api/scroll-direction HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Origin: https://linux.ts.net:7443\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 strlen(body_traditional), body_traditional);
+        assert(send_http(main_port, req).status == 403);
+        snprintf(req, sizeof(req),
+                 "POST /api/scroll-direction HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Origin: http://127.0.0.1:%u\r\n"
+                 "Cookie: tr_auth=%s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 (unsigned)direct_port, (unsigned)direct_port, host->direct_token,
+                 strlen(body_traditional), body_traditional);
+        assert(send_http(direct_port, req).status == 403);
+
+        http_reply_t nat_rep = send_local_post(main_port, "/api/scroll-direction",
+                                               host->local_key, local_origin, body_natural);
+        assert(nat_rep.status == 200);
+        tr_jv_t *nat_jv = tr_json_parse(nat_rep.body, strlen(nat_rep.body));
+        assert(nat_jv && tr_jv_is_obj(nat_jv));
+        const tr_jv_t *nat_ok = tr_jv_get(nat_jv, "ok");
+        assert(nat_ok && tr_jv_is_bool(nat_ok) && tr_jv_bool(nat_ok, false));
+        assert(strcmp(tr_jv_str(tr_jv_get(nat_jv, "direction"), ""), "natural") == 0);
+        tr_json_free(nat_jv);
+        assert(host->scroll_direction == TR_SCROLL_DIRECTION_NATURAL);
     }
 
     /* 2. Tailscale-authenticated remote request -> 200 */

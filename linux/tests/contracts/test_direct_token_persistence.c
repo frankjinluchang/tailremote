@@ -101,6 +101,7 @@ static void test_fresh_normal_mode_persists_token_across_restarts(void) {
     tr_host_t *h1 = tr_host_create(&cfg);
     assert(h1 != NULL);
     assert(h1->embedded_cursor);
+    assert(h1->scroll_direction == TR_SCROLL_DIRECTION_NATURAL);
     char tok1[65];
     snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
     assert(tr_host_is_short_direct_token(tok1));
@@ -149,7 +150,8 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
     assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
 
     const char *seed = "{\"directNetwork\":{\"enabled\":true,\"port\":7455},"
-                       "\"shareTab\":\"direct\",\"embeddedCursor\":false}";
+                       "\"shareTab\":\"direct\",\"embeddedCursor\":false,"
+                       "\"scrollDirection\":\"traditional\"}";
     assert(tr_settings_write_atomic_0600(settings_path, seed, strlen(seed)));
 
     g_tailscale_installed = true;
@@ -162,6 +164,7 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
     tr_host_t *h1 = tr_host_create(&cfg);
     assert(h1 != NULL);
     assert(!h1->embedded_cursor);
+    assert(h1->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
     char tok1[65];
     snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
     assert(tr_host_is_short_direct_token(tok1));
@@ -175,10 +178,12 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
     assert(tr_settings_load_share_tab_is_direct());
     /* Saving direct-network settings must preserve the cursor preference. */
     assert(!tr_settings_load_embedded_cursor());
+    assert(tr_settings_load_scroll_direction() == TR_SCROLL_DIRECTION_TRADITIONAL);
 
     tr_host_t *h2 = tr_host_create(&cfg);
     assert(h2 != NULL);
     assert(!h2->embedded_cursor);
+    assert(h2->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
     assert(strcmp(tr_host_direct_token(h2), tok1) == 0);
     tr_host_destroy(h2);
 

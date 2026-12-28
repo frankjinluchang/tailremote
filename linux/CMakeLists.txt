@@ -399,6 +399,23 @@ if(BUILD_TESTING)
   target_link_libraries(test_embedded_cursor_settings PRIVATE pthread)
   add_test(NAME test_embedded_cursor_settings COMMAND test_embedded_cursor_settings)
 
+  add_executable(test_scroll_direction_settings
+    tests/test_scroll_direction_settings.c
+    src/tr_settings.c
+    src/tr_json.c
+  )
+  target_include_directories(test_scroll_direction_settings PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_scroll_direction_settings PRIVATE _GNU_SOURCE)
+  target_compile_options(test_scroll_direction_settings PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_scroll_direction_settings PRIVATE pthread)
+  add_test(NAME test_scroll_direction_settings COMMAND test_scroll_direction_settings)
+
   add_executable(test_direct_token_persistence
     tests/contracts/test_direct_token_persistence.c
     src/host/tr_host.c

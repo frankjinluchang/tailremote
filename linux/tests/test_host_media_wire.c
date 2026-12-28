@@ -228,9 +228,20 @@ static void write_le_f32(uint8_t *p, float v) {
     p[3] = (uint8_t)((u >> 24) & 0xffu);
 }
 
+static void make_wheel_frame(uint8_t frame[15], uint8_t flags, float dx, float dy) {
+    memset(frame, 0, 15);
+    frame[0] = 0x04u;
+    frame[2] = flags;
+    write_le16(frame + 3, 32768u);
+    write_le16(frame + 5, 16384u);
+    write_le_f32(frame + 7, dx);
+    write_le_f32(frame + 11, dy);
+}
+
 int main(void) {
     tr_host_t host = {0};
     pthread_mutex_init(&host.mu, NULL);
+    host.scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
     tr_session_t s;
     memset(&s, 0, sizeof(s));
     s.host = &host;
@@ -333,6 +344,84 @@ int main(void) {
     mag[1] = 3u;
     tr_host_media_on_datachannel_message(&s, mag, sizeof(mag));
     CHECK(g_rec.magnify_calls == 0);
+
+    /* BIN_WHEEL: natural (default) negates both axes live; traditional passes
+     * through; bit 0x04 marks custom touch gestures and bypasses inversion in
+     * either mode. Bit 0x02 position handling is preserved and unknown bits are
+     * ignored. */
+    uint8_t wheel[15];
+    make_wheel_frame(wheel, 0x00u, 10.5f, -20.25f);
+    reset_rec();
+    host.scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - (-10.5)) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - 20.25) < 1e-6);
+    CHECK(g_rec.mouse_move_calls == 0);
+
+    make_wheel_frame(wheel, 0x02u, 10.5f, -20.25f);
+    reset_rec();
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - (-10.5)) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - 20.25) < 1e-6);
+    CHECK(g_rec.mouse_move_calls == 1);
+    CHECK(fabs(g_rec.mouse_x - (32768.0 / 65535.0)) < 1e-6);
+    CHECK(fabs(g_rec.mouse_y - (16384.0 / 65535.0)) < 1e-6);
+
+    make_wheel_frame(wheel, 0x04u, 10.5f, -20.25f);
+    reset_rec();
+    host.scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - 10.5) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - (-20.25)) < 1e-6);
+    CHECK(g_rec.mouse_move_calls == 0);
+
+    make_wheel_frame(wheel, 0x06u, 10.5f, -20.25f);
+    reset_rec();
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - 10.5) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - (-20.25)) < 1e-6);
+    CHECK(g_rec.mouse_move_calls == 1);
+
+    make_wheel_frame(wheel, 0x08u, 10.5f, -20.25f);
+    reset_rec();
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - (-10.5)) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - 20.25) < 1e-6);
+
+    make_wheel_frame(wheel, 0x00u, 10.5f, -20.25f);
+    reset_rec();
+    host.scroll_direction = TR_SCROLL_DIRECTION_TRADITIONAL;
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - 10.5) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - (-20.25)) < 1e-6);
+
+    make_wheel_frame(wheel, 0x04u, 10.5f, -20.25f);
+    reset_rec();
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - 10.5) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - (-20.25)) < 1e-6);
+
+    /* Live toggle between wheel frames (no reconnect/offer). */
+    make_wheel_frame(wheel, 0x00u, 1.25f, 2.5f);
+    reset_rec();
+    host.scroll_direction = TR_SCROLL_DIRECTION_TRADITIONAL;
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - 1.25) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - 2.5) < 1e-6);
+    reset_rec();
+    host.scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+    tr_host_media_on_datachannel_message(&s, wheel, sizeof(wheel));
+    CHECK(g_rec.mouse_wheel_calls == 1);
+    CHECK(fabs(g_rec.wheel_dx - (-1.25)) < 1e-6);
+    CHECK(fabs(g_rec.wheel_dy - (-2.5)) < 1e-6);
 
     reset_rec();
     const char *legacy_json[] = {

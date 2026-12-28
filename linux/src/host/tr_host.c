@@ -464,6 +464,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
         }
     }
     host->embedded_cursor = tr_settings_load_embedded_cursor();
+    host->scroll_direction = tr_settings_load_scroll_direction();
 
     pthread_mutex_init(&host->mu, NULL);
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
