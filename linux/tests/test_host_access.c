@@ -452,6 +452,62 @@ static bool is_hex_len(const char *s, size_t len) {
     return true;
 }
 
+static bool is_pairing_code(const char *s) {
+    if (!s || strlen(s) != TR_HOST_ACCESS_PAIRING_CODE_LEN) return false;
+    for (size_t i = 0; i < TR_HOST_ACCESS_PAIRING_CODE_LEN; ++i) {
+        char c = s[i];
+        if (c < 'A' || c > 'Z' || c == 'I' || c == 'O') return false;
+    }
+    return true;
+}
+
+static void extract_wait_pairing_code(const http_resp_t *r, char *out, size_t cap) {
+    out[0] = '\0';
+    const char *prefix = "Pairing code: ";
+    const char *p = strstr(r->body, prefix);
+    if (!p) return;
+    p += strlen(prefix);
+    while (*p == '<') {
+        const char *close = strchr(p, '>');
+        if (!close) return;
+        p = close + 1;
+    }
+    size_t n = 0;
+    while (n + 1 < cap && p[n] >= 'A' && p[n] <= 'Z') {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
+static void check_device_cookie_cleared(const http_resp_t *r) {
+    char needle[192];
+    snprintf(needle, sizeof(needle),
+             "Set-Cookie: %s=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+             TR_HOST_ACCESS_DEVICE_COOKIE);
+    CHECK(strstr(r->headers, needle) != NULL);
+}
+
+static void first_pairing(const test_env_t *e, const char *xff, const char *ua,
+                          const char *login, const char *name, char *token,
+                          size_t token_cap, char *code, size_t code_cap,
+                          http_resp_t *r) {
+    do_remote(e, "GET", "/", xff, ua, login, name, NULL, true, NULL, r);
+    CHECK(r->status == 200);
+    check_no_store(r);
+    extract_cookie(r, TR_HOST_ACCESS_DEVICE_COOKIE, token, token_cap);
+    CHECK(is_hex_len(token, 64));
+    extract_wait_pairing_code(r, code, code_cap);
+    CHECK(is_pairing_code(code));
+    char expect[320];
+    snprintf(expect, sizeof(expect),
+             "Set-Cookie: %s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token, TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
+    CHECK(strstr(r->headers, expect) != NULL);
+    CHECK(strstr(r->headers, "Domain=") == NULL);
+    CHECK(strstr(r->body, token) == NULL);
+}
+
 static size_t read_file(const char *path, char *buf, size_t cap) {
     FILE *fp = fopen(path, "rb");
     CHECK(fp != NULL);
@@ -493,147 +549,13 @@ static void check_sha256_vectors(void) {
 
 #if TAILREMOTE_DEVICE_APPROVAL
 
-/* Regression for the pending-approval hijack: a second browser/process that
- * shares the tailnet IP and User-Agent must never obtain another caller's
- * pending secret, and thus can never claim that caller's approved device
- * token. Pending requests are reused only when the matching tr_pending
- * cookie (secret + caller IP) is presented. */
-static void test_pending_cookie_binding_regression(void) {
-    test_env_t e;
-    env_start(&e);
-    http_resp_t r;
-    tr_jv_t *root = NULL;
-    char path[160];
-
-    /* Original browser stores pending secret A. */
-    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    char secret_a[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_a, sizeof(secret_a));
-    CHECK(is_hex_len(secret_a, 64));
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
-    const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
-    char id_a[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(id_a, sizeof(id_a), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
-    tr_json_free(root);
-
-    /* Second caller with the same IP+UA but no pending cookie before
-     * approval gets a distinct new pending request, never secret A. */
-    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    char secret_b[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_b, sizeof(secret_b));
-    CHECK(is_hex_len(secret_b, 64));
-    CHECK(strcmp(secret_b, secret_a) != 0);
-    CHECK(strstr(r.headers, secret_a) == NULL);
-    CHECK(strstr(r.body, secret_a) == NULL);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 2);
-    tr_json_free(root);
-
-    /* A bogus/stale pending cookie also creates a new pending request. */
-    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", "tr_pending=deadbeef", true, NULL, &r);
-    CHECK(r.status == 200);
-    char secret_c[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_c, sizeof(secret_c));
-    CHECK(is_hex_len(secret_c, 64));
-    CHECK(strcmp(secret_c, secret_a) != 0);
-    CHECK(strcmp(secret_c, secret_b) != 0);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 3);
-    tr_json_free(root);
-
-    /* Approve the original request. */
-    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", id_a);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    tr_jv_t *ok = parse_json(&r);
-    CHECK(tr_jv_bool(tr_jv_get(ok, "ok"), false));
-    tr_json_free(ok);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 2);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
-    tr_json_free(root);
-
-    /* A no-cookie claim from the same IP+UA cannot claim the approved device
-     * token. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 404);
-    check_no_store(&r);
-    tr_jv_t *claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
-    tr_json_free(claim);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
-
-    /* Same IP+UA no-cookie caller after approval still gets a fresh pending
-     * request (secret D), not the already-approved request's secret A. */
-    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    char secret_d[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_d, sizeof(secret_d));
-    CHECK(is_hex_len(secret_d, 64));
-    CHECK(strcmp(secret_d, secret_a) != 0);
-    CHECK(strcmp(secret_d, secret_b) != 0);
-    CHECK(strcmp(secret_d, secret_c) != 0);
-    CHECK(strstr(r.headers, secret_a) == NULL);
-    CHECK(strstr(r.body, secret_a) == NULL);
-
-    /* That caller can only poll its own pending request and never obtains a
-     * device cookie. */
-    char cookie_d[320];
-    snprintf(cookie_d, sizeof(cookie_d), "%s=%s",
-             TR_HOST_ACCESS_PENDING_COOKIE, secret_d);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", cookie_d, false, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
-    tr_json_free(claim);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
-
-    /* The original pending-cookie holder succeeds exactly once. */
-    char cookie_a[320];
-    snprintf(cookie_a, sizeof(cookie_a), "%s=%s",
-             TR_HOST_ACCESS_PENDING_COOKIE, secret_a);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "approved") == 0);
-    tr_json_free(claim);
-    char devtok[129];
-    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, devtok, sizeof(devtok));
-    CHECK(is_hex_len(devtok, 64));
-
-    /* The attacker's own pending request still cannot claim that token. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
-              "alice@example.com", "Alice", cookie_d, false, NULL, &r);
-    CHECK(r.status == 200);
-    claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
-    tr_json_free(claim);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
-
-    env_stop(&e);
-}
-
-static void test_basic_approval_flow(void) {
+static void test_preissued_pairing_flow(void) {
     test_env_t e;
     env_start(&e);
     tr_host_t *host = e.host;
     http_resp_t r;
+    tr_jv_t *root = NULL;
+    char path[192];
 
     CHECK(tr_host_access_gate_applies(host, false, false));
     CHECK(!tr_host_access_gate_applies(host, true, false));
@@ -644,120 +566,224 @@ static void test_basic_approval_flow(void) {
     CHECK(r.status == 200);
     CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
 
-    /* Remote navigation creates a pending request and sets the pending cookie. */
-    do_remote(&e, "GET", "/", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
+    /* First visit sets the durable tr_device cookie, creates a pending request
+     * and renders the pairing code on the waiting page. */
+    char code_a[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    char token_a[129] = {0};
+    first_pairing(&e, "100.64.0.5", "BrowserAgent/1.0", "alice@example.com", "Alice",
+                  token_a, sizeof(token_a), code_a, sizeof(code_a), &r);
     CHECK(strstr(r.body, "/api/access/claim") != NULL);
     CHECK(strstr(r.body, "tailremote-index") == NULL);
-    CHECK(strstr(r.headers, "Domain=") == NULL);
-    char pending_secret[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, pending_secret, sizeof(pending_secret));
-    CHECK(is_hex_len(pending_secret, 64));
-    char expect_cookie[256];
-    snprintf(expect_cookie, sizeof(expect_cookie),
-             "Set-Cookie: %s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
-             TR_HOST_ACCESS_PENDING_COOKIE, pending_secret,
-             TR_HOST_ACCESS_PENDING_COOKIE_MAX_AGE);
-    CHECK(strstr(r.headers, expect_cookie) != NULL);
+    CHECK(strstr(r.body, "Pairing code:") != NULL);
+    CHECK(strstr(r.body, "tr_pending") == NULL);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_pending=") == NULL);
+    char cookie_a[256];
+    snprintf(cookie_a, sizeof(cookie_a), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token_a);
 
-    /* Poll before approval reports pending. */
-    char cookie_hdr[320];
-    snprintf(cookie_hdr, sizeof(cookie_hdr), "%s=%s",
-             TR_HOST_ACCESS_PENDING_COOKIE, pending_secret);
+    /* Pre-approval token is inactive: API, offer and session routes return 401
+     * authRequired and keep the pre-issued cookie. */
+    do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+    check_no_secret_fields(&r);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+
+    g_offer_seen = false;
+    do_remote(&e, "POST", "/api/offer", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false,
+              "{\"sdp\":\"x\",\"displayId\":\"D1\",\"clientId\":\"c1\"}", &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(!g_offer_seen);
+
+    do_remote(&e, "GET", "/api/sessions/abc", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+
+    /* Remote admin routes stay local-key-only even with the pre-issued token. */
+    do_remote(&e, "GET", "/api/access", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "Local access required") != NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+
+    /* Claim identifies the pending state by the tr_device token hash. */
     do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_hdr, false, NULL, &r);
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
     CHECK(r.status == 200);
     check_no_store(&r);
     tr_jv_t *claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
     CHECK(tr_jv_i64(tr_jv_get(claim, "expiresAt"), 0) > 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_a) == 0);
+    CHECK(is_pairing_code(tr_jv_str(tr_jv_get(claim, "code"), "")));
+    CHECK(tr_jv_get(claim, "token") == NULL);
+    CHECK(tr_jv_get(claim, "tokenHash") == NULL);
+    CHECK(strstr(r.body, token_a) == NULL);
+    check_no_secret_fields(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
     tr_json_free(claim);
 
-    /* Admin view lists the pending request with identity labels. */
-    tr_jv_t *root = NULL;
-    CHECK(access_json_fresh(&e, &r, &root));
-    const tr_jv_t *pending = tr_jv_get(root, "pending");
-    const tr_jv_t *devices = tr_jv_get(root, "devices");
-    CHECK(tr_jv_len(pending) == 1);
-    CHECK(tr_jv_len(devices) == 0);
-    const tr_jv_t *p = tr_jv_at(pending, 0);
-    const char *pending_id = tr_jv_str(tr_jv_get(p, "id"), "");
-    CHECK(is_hex_len(pending_id, 32));
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "login"), ""), "alice@example.com") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "name"), ""), "Alice") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "peer"), ""), "browser.tailnet.ts.net") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "ip"), ""), "100.64.0.5") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "userAgent"), ""), "BrowserAgent/1.0") == 0);
-    int64_t created = tr_jv_i64(tr_jv_get(p, "createdAt"), 0);
-    int64_t expires = tr_jv_i64(tr_jv_get(p, "expiresAt"), 0);
-    CHECK(created > 0);
-    CHECK(expires - created == TR_HOST_ACCESS_PENDING_TTL_SEC);
-    CHECK(tr_jv_get(p, "token") == NULL);
-    CHECK(tr_jv_get(p, "tokenHash") == NULL);
-    CHECK(tr_jv_get(p, "secret") == NULL);
-    check_no_secret_fields(&r);
-    char pending_id_copy[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(pending_id_copy, sizeof(pending_id_copy), "%s", pending_id);
-    tr_json_free(root);
-
-    /* Remote API without a device cookie is rejected with authRequired. */
-    do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 401);
-    check_no_store(&r);
-    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
-
-    /* Reload with the same pending cookie reuses the pending request. */
-    do_remote(&e, "GET", "/", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_hdr, true, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    char pending_secret2[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, pending_secret2, sizeof(pending_secret2));
-    CHECK(strcmp(pending_secret2, pending_secret) == 0);
+    /* Admin GET exposes the pairing code on pending requests, with no secret. */
     CHECK(access_json_fresh(&e, &r, &root));
     CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(tr_jv_at(tr_jv_get(root, "pending"), 0), "id"), ""),
-                 pending_id_copy) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    const tr_jv_t *pend = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    const tr_jv_t *devices = tr_jv_get(root, "devices");
+    const char *pending_id_a = tr_jv_str(tr_jv_get(pend, "id"), "");
+    CHECK(is_hex_len(pending_id_a, 32));
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "code"), ""), code_a) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "login"), ""), "alice@example.com") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "name"), ""), "Alice") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "peer"), ""), "browser.tailnet.ts.net") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "ip"), ""), "100.64.0.5") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "userAgent"), ""), "BrowserAgent/1.0") == 0);
+    int64_t pending_created = tr_jv_i64(tr_jv_get(pend, "createdAt"), 0);
+    int64_t pending_expires = tr_jv_i64(tr_jv_get(pend, "expiresAt"), 0);
+    CHECK(pending_created > 0);
+    CHECK(pending_expires - pending_created == TR_HOST_ACCESS_PENDING_TTL_SEC);
+    CHECK(tr_jv_get(pend, "token") == NULL);
+    CHECK(tr_jv_get(pend, "tokenHash") == NULL);
+    CHECK(tr_jv_get(pend, "secret") == NULL);
+    check_no_secret_fields(&r);
+    CHECK(strstr(r.body, token_a) == NULL);
+    char pending_id_a_copy[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(pending_id_a_copy, sizeof(pending_id_a_copy), "%s", pending_id_a);
     tr_json_free(root);
 
-    /* Admin routes reject remote callers even with trusted tailnet identity. */
-    do_remote(&e, "GET", "/api/access", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Local access required") != NULL);
+    /* Reload with the same token reuses its pending/code and does not reset
+     * the durable cookie. */
+    do_remote(&e, "GET", "/", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    char code_a_reload[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1];
+    extract_wait_pairing_code(&r, code_a_reload, sizeof(code_a_reload));
+    CHECK(is_pairing_code(code_a_reload));
+    CHECK(strcmp(code_a_reload, code_a) == 0);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+    CHECK(strstr(r.body, token_a) == NULL);
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    pend = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "id"), ""), pending_id_a_copy) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(pend, "code"), ""), code_a) == 0);
+    tr_json_free(root);
 
-    /* Unknown/expired admin actions return 404/409 without side effects. */
-    char path[160];
-    snprintf(path, sizeof(path), "/api/access/pending/%032d/approve", 0);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 404);
-    snprintf(path, sizeof(path), "/api/access/pending/%032d/deny", 0);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 404);
-    snprintf(path, sizeof(path), "/api/access/devices/%032d/revoke", 0);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 404);
+    /* A distinct browser with the same IP and User-Agent gets a separate
+     * durable cookie, pending request and pairing code. */
+    char token_b[129] = {0};
+    char code_b[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, "100.64.0.5", "BrowserAgent/1.0", "alice@example.com", "Alice",
+                  token_b, sizeof(token_b), code_b, sizeof(code_b), &r);
+    CHECK(strcmp(token_b, token_a) != 0);
+    CHECK(strcmp(code_b, code_a) != 0);
+    CHECK(strstr(r.body, code_a) == NULL);
+    char cookie_b[256];
+    snprintf(cookie_b, sizeof(cookie_b), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token_b);
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 2);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
 
-    /* Approve. */
-    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_copy);
+    /* Each browser sees only its own code. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_a) == 0);
+    CHECK(strstr(r.body, code_b) == NULL);
+    tr_json_free(claim);
+    do_remote(&e, "GET", "/", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    extract_wait_pairing_code(&r, code_a_reload, sizeof(code_a_reload));
+    CHECK(strcmp(code_a_reload, code_a) == 0);
+    CHECK(strstr(r.body, code_b) == NULL);
+    CHECK(strstr(r.body, token_b) == NULL);
+
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_b, false, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_b) == 0);
+    CHECK(strstr(r.body, code_a) == NULL);
+    tr_json_free(claim);
+
+    /* The pairing code is visual only: it is not a device cookie, pending
+     * cookie, or admin identifier. */
+    char code_cookie[128];
+    snprintf(code_cookie, sizeof(code_cookie), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, code_b);
+    do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", code_cookie, false, NULL, &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
+    check_device_cookie_cleared(&r);
+
+    char code_pending_cookie[128];
+    snprintf(code_pending_cookie, sizeof(code_pending_cookie), "tr_pending=%s", code_b);
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", code_pending_cookie, false, NULL, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    CHECK(strstr(r.body, code_b) == NULL);
+    tr_json_free(claim);
+
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", code_b);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+    snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", code_b);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+
+    /* Approve A: the same token hash is activated in access.json, the pending
+     * request disappears and the device appears immediately. */
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_a_copy);
     admin_post(&e, path, &r);
     CHECK(r.status == 200);
     check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
     tr_jv_t *ok = parse_json(&r);
     CHECK(tr_jv_bool(tr_jv_get(ok, "ok"), false));
     tr_json_free(ok);
 
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_a_copy);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+
     CHECK(access_json_fresh(&e, &r, &root));
-    pending = tr_jv_get(root, "pending");
+    const tr_jv_t *pending = tr_jv_get(root, "pending");
     devices = tr_jv_get(root, "devices");
-    CHECK(tr_jv_len(pending) == 0);
+    CHECK(tr_jv_len(pending) == 1);
     CHECK(tr_jv_len(devices) == 1);
+    const tr_jv_t *remaining = tr_jv_at(pending, 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(remaining, "code"), ""), code_b) == 0);
     const tr_jv_t *d = tr_jv_at(devices, 0);
     const char *device_id = tr_jv_str(tr_jv_get(d, "id"), "");
     CHECK(is_hex_len(device_id, 32));
+    char device_id_copy[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(device_id_copy, sizeof(device_id_copy), "%s", device_id);
     CHECK(strcmp(tr_jv_str(tr_jv_get(d, "login"), ""), "alice@example.com") == 0);
     CHECK(strcmp(tr_jv_str(tr_jv_get(d, "name"), ""), "Alice") == 0);
     CHECK(strcmp(tr_jv_str(tr_jv_get(d, "peer"), ""), "browser.tailnet.ts.net") == 0);
@@ -768,336 +794,252 @@ static void test_basic_approval_flow(void) {
     CHECK(tr_jv_i64(tr_jv_get(d, "activeSessions"), -1) == 0);
     CHECK(tr_jv_get(d, "token") == NULL);
     CHECK(tr_jv_get(d, "tokenHash") == NULL);
+    CHECK(tr_jv_get(d, "code") == NULL);
     check_no_secret_fields(&r);
-    char device_id_copy[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(device_id_copy, sizeof(device_id_copy), "%s", device_id);
+    CHECK(strstr(r.body, token_a) == NULL);
     tr_json_free(root);
+    CHECK(tr_host_access_device_valid(host, device_id_copy));
 
-    /* Registry file: atomic 0600 with only a SHA-256 token hash. */
-    char access_path[PATH_MAX];
-    CHECK(tr_settings_access_path(access_path, sizeof(access_path)));
-    char cfg_dir[PATH_MAX];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/tailremote", e.root);
-    struct stat st;
-    CHECK(lstat(access_path, &st) == 0);
-    CHECK(S_ISREG(st.st_mode));
-    CHECK(st.st_uid == geteuid());
-    CHECK((st.st_mode & 0777) == 0600);
-    CHECK(lstat(cfg_dir, &st) == 0);
-    CHECK((st.st_mode & 0777) == 0700);
-    char lock_path[PATH_MAX];
-    snprintf(lock_path, sizeof(lock_path), "%s.lock", access_path);
-    CHECK(lstat(lock_path, &st) == 0);
-    CHECK((st.st_mode & 0777) == 0600);
-    char raw[65536];
-    size_t raw_len = read_file(access_path, raw, sizeof(raw));
-    CHECK(raw_len > 0);
-    CHECK(strstr(raw, pending_secret) == NULL);
-    CHECK(strstr(raw, pending_id_copy) == NULL);
-    tr_jv_t *disk = tr_json_parse(raw, raw_len);
-    CHECK(tr_jv_is_obj(disk));
-    CHECK(tr_jv_len(tr_jv_get(disk, "devices")) == 1);
-    const tr_jv_t *dd = tr_jv_at(tr_jv_get(disk, "devices"), 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(dd, "id"), ""), device_id_copy) == 0);
-    CHECK(is_hex_len(tr_jv_str(tr_jv_get(dd, "tokenHash"), ""), 64));
-    CHECK(tr_jv_get(dd, "token") == NULL);
-    CHECK(tr_jv_get(dd, "secret") == NULL);
-    char stored_hash[65];
-    snprintf(stored_hash, sizeof(stored_hash), "%s", tr_jv_str(tr_jv_get(dd, "tokenHash"), ""));
-    tr_json_free(disk);
-
-    /* Claim delivers the device cookie exactly once. */
+    /* Claim reports approved for the pre-issued token without Set-Cookie or
+     * any new token delivery. */
     do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_hdr, false, NULL, &r);
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
     CHECK(r.status == 200);
     check_no_store(&r);
     claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "approved") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    CHECK(tr_jv_get(claim, "token") == NULL);
+    CHECK(tr_jv_get(claim, "tokenHash") == NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, token_a) == NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+    check_no_secret_fields(&r);
     tr_json_free(claim);
-    char device_token[129];
-    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, device_token, sizeof(device_token));
-    CHECK(is_hex_len(device_token, 64));
-    CHECK(strcmp(device_token, pending_secret) != 0);
-    snprintf(expect_cookie, sizeof(expect_cookie),
-             "Set-Cookie: %s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
-             TR_HOST_ACCESS_DEVICE_COOKIE, device_token,
-             TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
-    CHECK(strstr(r.headers, expect_cookie) != NULL);
-    CHECK(strstr(r.headers, "Domain=") == NULL);
-    char clear_cookie[192];
-    snprintf(clear_cookie, sizeof(clear_cookie),
-             "Set-Cookie: %s=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
-             TR_HOST_ACCESS_PENDING_COOKIE);
-    CHECK(strstr(r.headers, clear_cookie) != NULL);
 
-    /* Only the hash is on disk; the plaintext token never appears. */
-    raw_len = read_file(access_path, raw, sizeof(raw));
-    CHECK(strstr(raw, device_token) == NULL);
-    CHECK(strstr(raw, "tokenHash") != NULL);
-    char computed_hash[65];
-    CHECK(tr_host_access_sha256_hex(device_token, strlen(device_token), computed_hash));
-    CHECK(strcmp(computed_hash, stored_hash) == 0);
-
-    /* A claimed pending cookie cannot deliver again. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_hdr, false, NULL, &r);
-    CHECK(r.status == 404);
-    check_no_store(&r);
-    claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
-    tr_json_free(claim);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
-
-    /* Device cookie authenticates API and offer, with association passed in. */
-    char device_cookie[320];
-    snprintf(device_cookie, sizeof(device_cookie), "%s=%s",
-             TR_HOST_ACCESS_DEVICE_COOKIE, device_token);
+    /* The same token now authorizes API, offer and session access. */
     do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", device_cookie, false, NULL, &r);
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
     CHECK(r.status == 200);
     CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
     g_offer_seen = false;
     g_offer_device_id[0] = '\0';
     do_remote(&e, "POST", "/api/offer", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", device_cookie, false,
+              "alice@example.com", "Alice", cookie_a, false,
               "{\"sdp\":\"x\",\"displayId\":\"D1\",\"clientId\":\"c1\"}", &r);
     CHECK(r.status == 200);
     CHECK(g_offer_seen);
     CHECK(strcmp(g_offer_device_id, device_id_copy) == 0);
+    do_remote(&e, "GET", "/api/sessions/abc", "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
 
-    /* Remote admin remains forbidden even with a valid device cookie. */
-    do_remote(&e, "GET", "/api/access", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", device_cookie, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Local access required") != NULL);
+    /* Reopening the browser after approval with the same token works. */
+    do_remote(&e, "GET", "/api/device", "100.64.0.5", "ReopenedBrowser/2.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
 
-    /* A bad device cookie is rejected and cleared. */
-    do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0", NULL, NULL,
-              "tr_device=deadbeef", false, NULL, &r);
-    CHECK(r.status == 401);
-    check_no_store(&r);
-    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
-    char clear_device[192];
-    snprintf(clear_device, sizeof(clear_device),
-             "Set-Cookie: %s=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
-             TR_HOST_ACCESS_DEVICE_COOKIE);
-    CHECK(strstr(r.headers, clear_device) != NULL);
-
-    /* Registry reloads across an access-module restart. */
-    tr_host_access_destroy(host);
-    CHECK(tr_host_access_init(host));
+    /* B is still only a pending request and remains inactive. */
     do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", device_cookie, false, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "id"), ""),
-                 device_id_copy) == 0);
-    tr_json_free(root);
-    CHECK(tr_host_access_device_valid(host, device_id_copy));
-
-    /* lastSeen advances on authenticated requests. */
-    int64_t before_seen = 0;
-    CHECK(access_json_fresh(&e, &r, &root));
-    before_seen = tr_jv_i64(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "lastSeen"), 0);
-    tr_json_free(root);
-    sleep(1);
-    do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0", NULL, NULL,
-              device_cookie, false, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(access_json_fresh(&e, &r, &root));
-    int64_t after_seen =
-        tr_jv_i64(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "lastSeen"), 0);
-    CHECK(after_seen > before_seen);
-    tr_json_free(root);
-
-    /* Sessions carry the approved device id; revoke closes only matching ones. */
-    tr_session_t *sA = (tr_session_t *)calloc(1, sizeof(*sA));
-    tr_session_t *sB = (tr_session_t *)calloc(1, sizeof(*sB));
-    tr_session_t *sC = (tr_session_t *)calloc(1, sizeof(*sC));
-    CHECK(sA && sB && sC);
-    snprintf(sA->device_id, sizeof(sA->device_id), "%s", device_id_copy);
-    snprintf(sB->device_id, sizeof(sB->device_id), "other-device-id");
-    snprintf(sC->device_id, sizeof(sC->device_id), "%s", device_id_copy);
-    sA->in_use = sB->in_use = sC->in_use = true;
-    host->sessions[0] = sA;
-    host->sessions[1] = sB;
-    host->sessions[2] = sC;
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_i64(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "activeSessions"), -1) == 2);
-    tr_json_free(root);
-    g_teardown_count = 0;
-    memset(g_teardown_sessions, 0, sizeof(g_teardown_sessions));
-    snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", device_id_copy);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    tr_jv_t *rev = parse_json(&r);
-    CHECK(tr_jv_bool(tr_jv_get(rev, "ok"), false));
-    CHECK(tr_jv_i64(tr_jv_get(rev, "sessionsClosed"), -1) == 2);
-    tr_json_free(rev);
-    CHECK(host->sessions[0] == NULL);
-    CHECK(host->sessions[1] == sB);
-    CHECK(host->sessions[2] == NULL);
-    CHECK(g_teardown_count == 2);
-    CHECK(g_teardown_sessions[0] == sA);
-    CHECK(g_teardown_sessions[1] == sC);
-    free(sA);
-    free(sB);
-    free(sC);
-    host->sessions[1] = NULL;
-    CHECK(!tr_host_access_device_valid(host, device_id_copy));
-
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    raw_len = read_file(access_path, raw, sizeof(raw));
-    CHECK(strstr(raw, device_token) == NULL);
-    CHECK(strstr(raw, stored_hash) == NULL);
-    tr_jv_t *disk_empty = tr_json_parse(raw, raw_len);
-    CHECK(tr_jv_is_obj(disk_empty));
-    CHECK(tr_jv_len(tr_jv_get(disk_empty, "devices")) == 0);
-    tr_json_free(disk_empty);
-
-    /* The revoked device cookie is cleared and rejected. */
-    do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0", NULL, NULL,
-              device_cookie, false, NULL, &r);
+              "alice@example.com", "Alice", cookie_b, false, NULL, &r);
     CHECK(r.status == 401);
     check_no_store(&r);
     CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
-    CHECK(strstr(r.headers, clear_device) != NULL);
-
-    /* Approve/deny/revoke on unknown IDs after revocation. */
-    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_copy);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 404);
-    snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", device_id_copy);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 404);
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_b, false, NULL, &r);
+    CHECK(r.status == 200);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_b) == 0);
+    tr_json_free(claim);
+    CHECK(pending_created > 0);
 
     env_stop(&e);
 }
 
-static void test_deny_expired_and_fallbacks(void) {
+static void test_deny_expiry_and_recovery(void) {
     test_env_t e;
     env_start(&e);
-    tr_host_t *host = e.host;
     http_resp_t r;
-
-    /* Tagged device: no identity headers, fallback peer/ip/UA. */
-    do_remote(&e, "GET", "/", "100.64.0.7", "TaggedAgent/2.0", NULL, NULL, NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    char secret[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret, sizeof(secret));
-    CHECK(is_hex_len(secret, 64));
     tr_jv_t *root = NULL;
+    char path[192];
+
+    char code_deny[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    char token_deny[129] = {0};
+    first_pairing(&e, "100.64.0.7", "DenyAgent/1.0", "bob@example.com", "Bob",
+                  token_deny, sizeof(token_deny), code_deny, sizeof(code_deny), &r);
+    CHECK(strstr(r.body, "/api/access/claim") != NULL);
+    char cookie_deny[256];
+    snprintf(cookie_deny, sizeof(cookie_deny), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token_deny);
     CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
     const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "login"), "x"), "") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "name"), "x"), "") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "peer"), ""), "100.64.0.7") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "ip"), ""), "100.64.0.7") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "userAgent"), ""), "TaggedAgent/2.0") == 0);
-    char id2[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(id2, sizeof(id2), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_deny) == 0);
+    char deny_id[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(deny_id, sizeof(deny_id), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    CHECK(is_hex_len(deny_id, 32));
     tr_json_free(root);
 
-    /* Deny. */
-    char path[160];
-    snprintf(path, sizeof(path), "/api/access/pending/%s/deny", id2);
+    /* Deny keeps a tombstone for the browser poll, never adds a device, and
+     * rejects a second decision with 409. */
+    snprintf(path, sizeof(path), "/api/access/pending/%s/deny", deny_id);
     admin_post(&e, path, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     tr_jv_t *ok = parse_json(&r);
     CHECK(tr_jv_bool(tr_jv_get(ok, "ok"), false));
     tr_json_free(ok);
+
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", deny_id);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 409);
+    check_no_store(&r);
+
     CHECK(access_json_fresh(&e, &r, &root));
     CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
     CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
     tr_json_free(root);
 
-    char cookie_hdr[320];
-    snprintf(cookie_hdr, sizeof(cookie_hdr), "%s=%s", TR_HOST_ACCESS_PENDING_COOKIE, secret);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.7", "TaggedAgent/2.0",
-              NULL, NULL, cookie_hdr, false, NULL, &r);
+    /* Claim returns denied, clears the durable cookie, and never exposes the
+     * code or any token. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_deny, false, NULL, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     tr_jv_t *claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "denied") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    CHECK(strstr(r.body, code_deny) == NULL);
+    CHECK(strstr(r.body, token_deny) == NULL);
+    check_no_secret_fields(&r);
     tr_json_free(claim);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_pending=;") != NULL);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.7", "TaggedAgent/2.0",
-              NULL, NULL, cookie_hdr, false, NULL, &r);
+    check_device_cookie_cleared(&r);
+
+    /* The tombstone is consumed by the poll; further polls are missing. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_deny, false, NULL, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    tr_json_free(claim);
+    check_device_cookie_cleared(&r);
+
+    /* A denied token cannot authorize API access and gets cleared. */
+    do_remote(&e, "GET", "/api/device", "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_deny, false, NULL, &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+    check_device_cookie_cleared(&r);
+
+    /* Navigation with the stale/denied token starts a fresh pairing and shows
+     * only the new code. */
+    do_remote(&e, "GET", "/", "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_deny, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    char token_exp[129] = {0};
+    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, token_exp, sizeof(token_exp));
+    CHECK(is_hex_len(token_exp, 64));
+    CHECK(strcmp(token_exp, token_deny) != 0);
+    char code_exp[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    extract_wait_pairing_code(&r, code_exp, sizeof(code_exp));
+    CHECK(is_pairing_code(code_exp));
+    CHECK(strcmp(code_exp, code_deny) != 0);
+    CHECK(strstr(r.body, code_deny) == NULL);
+    CHECK(strstr(r.body, token_exp) == NULL);
+    char cookie_exp[256];
+    snprintf(cookie_exp, sizeof(cookie_exp), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token_exp);
+
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    p = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_exp) == 0);
+    char expire_id[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(expire_id, sizeof(expire_id), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    CHECK(is_hex_len(expire_id, 32));
+    tr_json_free(root);
+
+    /* Expiry invalidates the pending request; admin actions return 409 and
+     * claim reports expired while clearing the cookie. */
+    tr_host_access_test_expire_all_pending(e.host);
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", expire_id);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 409);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "expired") != NULL);
+
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_exp, false, NULL, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "expired") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    CHECK(strstr(r.body, code_exp) == NULL);
+    check_no_secret_fields(&r);
+    tr_json_free(claim);
+    check_device_cookie_cleared(&r);
+
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_exp, false, NULL, &r);
     CHECK(r.status == 404);
     claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
     tr_json_free(claim);
+    check_device_cookie_cleared(&r);
 
-    /* Expired pending: approve/deny report 409, claim reports expired. */
-    do_remote(&e, "GET", "/", "100.64.0.8", "ExpireAgent/1.0", NULL, NULL, NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    char secret2[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret2, sizeof(secret2));
-    CHECK(access_json_fresh(&e, &r, &root));
-    p = tr_jv_at(tr_jv_get(root, "pending"), 0);
-    char id3[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(id3, sizeof(id3), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
-    tr_json_free(root);
-    tr_host_access_test_expire_all_pending(host);
-    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", id3);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 409);
-    snprintf(path, sizeof(path), "/api/access/pending/%s/deny", id3);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 409);
-    snprintf(cookie_hdr, sizeof(cookie_hdr), "%s=%s", TR_HOST_ACCESS_PENDING_COOKIE, secret2);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.8", "ExpireAgent/1.0",
-              NULL, NULL, cookie_hdr, false, NULL, &r);
-    CHECK(r.status == 404);
-    claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "expired") == 0);
-    tr_json_free(claim);
     CHECK(access_json_fresh(&e, &r, &root));
     CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
     CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
     tr_json_free(root);
 
-    /* Approved but never claimed before expiry: device remains revocable, no token leaks. */
-    do_remote(&e, "GET", "/", "100.64.0.9", "OrphanAgent/1.0", NULL, NULL, NULL, true, NULL, &r);
+    /* Navigation with the expired token also starts a fresh pairing. */
+    do_remote(&e, "GET", "/", "100.64.0.7", "DenyAgent/1.0",
+              "bob@example.com", "Bob", cookie_exp, true, NULL, &r);
     CHECK(r.status == 200);
-    char secret3[129];
-    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret3, sizeof(secret3));
-    CHECK(access_json_fresh(&e, &r, &root));
-    p = tr_jv_at(tr_jv_get(root, "pending"), 0);
-    char id4[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(id4, sizeof(id4), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
-    tr_json_free(root);
-    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", id4);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 200);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
-    const tr_jv_t *d = tr_jv_at(tr_jv_get(root, "devices"), 0);
-    char orphan_device[TR_HOST_ACCESS_ID_MAX + 1];
-    snprintf(orphan_device, sizeof(orphan_device), "%s", tr_jv_str(tr_jv_get(d, "id"), ""));
-    tr_json_free(root);
-    tr_host_access_test_expire_all_pending(host);
-    snprintf(cookie_hdr, sizeof(cookie_hdr), "%s=%s", TR_HOST_ACCESS_PENDING_COOKIE, secret3);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.9", "OrphanAgent/1.0",
-              NULL, NULL, cookie_hdr, false, NULL, &r);
+    check_no_store(&r);
+    char token_exp2[129] = {0};
+    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, token_exp2, sizeof(token_exp2));
+    CHECK(is_hex_len(token_exp2, 64));
+    CHECK(strcmp(token_exp2, token_exp) != 0);
+    char code_exp2[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    extract_wait_pairing_code(&r, code_exp2, sizeof(code_exp2));
+    CHECK(is_pairing_code(code_exp2));
+    CHECK(strcmp(code_exp2, code_exp) != 0);
+    CHECK(strstr(r.body, code_exp) == NULL);
+
+    /* Unknown token: claim reports missing, clears the cookie and yields no
+     * state code. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
+              NULL, NULL, "tr_device=deadbeef", false, NULL, &r);
     CHECK(r.status == 404);
+    check_no_store(&r);
     claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "expired") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    CHECK(strstr(r.body, "code") == NULL);
+    check_no_secret_fields(&r);
     tr_json_free(claim);
-    snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", orphan_device);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 200);
-    tr_jv_t *rev = parse_json(&r);
-    CHECK(tr_jv_bool(tr_jv_get(rev, "ok"), false));
-    CHECK(tr_jv_i64(tr_jv_get(rev, "sessionsClosed"), -1) == 0);
-    tr_json_free(rev);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
+    check_device_cookie_cleared(&r);
+
+    /* Claim with no cookie at all is missing and sets no cookie. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
+              NULL, NULL, NULL, false, NULL, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
+    CHECK(tr_jv_get(claim, "code") == NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    tr_json_free(claim);
 
     env_stop(&e);
 }
@@ -1108,43 +1050,53 @@ static void test_pending_caps_and_creation_rate(void) {
         test_env_t e;
         env_start(&e);
         http_resp_t r;
-        char first_secret[129] = {0};
+        char tokens[TR_HOST_ACCESS_MAX_PENDING_PER_IP][129];
+        char codes[TR_HOST_ACCESS_MAX_PENDING_PER_IP][TR_HOST_ACCESS_PAIRING_CODE_LEN + 1];
+        memset(tokens, 0, sizeof(tokens));
+        memset(codes, 0, sizeof(codes));
         for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING_PER_IP; ++i) {
             char ua[64];
             snprintf(ua, sizeof(ua), "CapAgent/%d", i);
-            do_remote(&e, "GET", "/", "100.64.4.1", ua, NULL, NULL, NULL, true, NULL, &r);
-            CHECK(r.status == 200);
-            check_no_store(&r);
-            char secret[129];
-            extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret, sizeof(secret));
-            CHECK(is_hex_len(secret, 64));
-            if (i == 0) snprintf(first_secret, sizeof(first_secret), "%s", secret);
+            first_pairing(&e, "100.64.4.1", ua, NULL, NULL,
+                          tokens[i], sizeof(tokens[i]), codes[i], sizeof(codes[i]), &r);
+            for (int j = 0; j < i; ++j) {
+                CHECK(strcmp(tokens[i], tokens[j]) != 0);
+                CHECK(strcmp(codes[i], codes[j]) != 0);
+            }
         }
-        /* Another no-cookie request from the same IP cannot exceed the cap. */
-        do_remote(&e, "GET", "/", "100.64.4.1", "CapAgent/over", NULL, NULL, NULL, true,
-                  NULL, &r);
+        /* No-cookie creation beyond the per-IP active-pending cap is limited. */
+        do_remote(&e, "GET", "/", "100.64.4.1", "CapAgent/over", NULL, NULL,
+                  NULL, true, NULL, &r);
         CHECK(r.status == 429);
         CHECK(strstr(r.body, "Too many approval requests") != NULL);
         CHECK(strstr(r.headers, "Retry-After: 60") != NULL);
+        CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
         tr_jv_t *root = NULL;
         CHECK(access_json_fresh(&e, &r, &root));
         CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING_PER_IP);
         tr_json_free(root);
 
-        /* Reloading with the matching pending cookie reuses its own slot even
-         * when this IP is at the active-pending cap. */
-        char cookie[320];
-        snprintf(cookie, sizeof(cookie), "%s=%s",
-                 TR_HOST_ACCESS_PENDING_COOKIE, first_secret);
-        do_remote(&e, "GET", "/", "100.64.4.1", "CapAgent/0", NULL, NULL, cookie, true,
-                  NULL, &r);
+        /* Reloading with one of the existing tokens reuses its pending/code even
+         * while the IP is at the cap. */
+        char cookie_first[256];
+        snprintf(cookie_first, sizeof(cookie_first), "%s=%s",
+                 TR_HOST_ACCESS_DEVICE_COOKIE, tokens[0]);
+        do_remote(&e, "GET", "/", "100.64.4.1", "CapAgent/0", NULL, NULL,
+                  cookie_first, true, NULL, &r);
         CHECK(r.status == 200);
         check_no_store(&r);
-        char reused[129];
-        extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, reused, sizeof(reused));
-        CHECK(is_hex_len(reused, 64));
-        CHECK(strcmp(reused, first_secret) == 0);
-        root = NULL;
+        char reused_code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1];
+        extract_wait_pairing_code(&r, reused_code, sizeof(reused_code));
+        CHECK(strcmp(reused_code, codes[0]) == 0);
+        CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+        do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.4.1", "CapAgent/0",
+                  NULL, NULL, cookie_first, false, NULL, &r);
+        CHECK(r.status == 200);
+        check_no_store(&r);
+        tr_jv_t *claim = parse_json(&r);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), codes[0]) == 0);
+        tr_json_free(claim);
         CHECK(access_json_fresh(&e, &r, &root));
         CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING_PER_IP);
         tr_json_free(root);
@@ -1156,15 +1108,20 @@ static void test_pending_caps_and_creation_rate(void) {
         test_env_t e;
         env_start(&e);
         http_resp_t r;
+        char codes[TR_HOST_ACCESS_MAX_PENDING][TR_HOST_ACCESS_PAIRING_CODE_LEN + 1];
+        memset(codes, 0, sizeof(codes));
         for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
             char xff[64];
+            char token[129];
             snprintf(xff, sizeof(xff), "100.64.5.%d", i + 1);
-            do_remote(&e, "GET", "/", xff, "FillAgent/1.0", NULL, NULL, NULL, true, NULL, &r);
-            CHECK(r.status == 200);
-            check_no_store(&r);
+            first_pairing(&e, xff, "FillAgent/1.0", NULL, NULL,
+                          token, sizeof(token), codes[i], sizeof(codes[i]), &r);
+            for (int j = 0; j < i; ++j) {
+                CHECK(strcmp(codes[i], codes[j]) != 0);
+            }
         }
-        do_remote(&e, "GET", "/", "100.64.5.99", "FillAgent/1.0", NULL, NULL, NULL, true,
-                  NULL, &r);
+        do_remote(&e, "GET", "/", "100.64.5.99", "FillAgent/1.0", NULL, NULL,
+                  NULL, true, NULL, &r);
         CHECK(r.status == 429);
         CHECK(strstr(r.body, "Too many approval requests") != NULL);
         tr_jv_t *root = NULL;
@@ -1187,21 +1144,19 @@ static void test_pending_caps_and_creation_rate(void) {
             }
             for (int i = 0; i < batch; ++i) {
                 char ua[64];
+                char token[129];
+                char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1];
                 snprintf(ua, sizeof(ua), "RateAgent/%d", created + i);
-                do_remote(&e, "GET", "/", "100.64.6.1", ua, NULL, NULL, NULL, true, NULL, &r);
-                CHECK(r.status == 200);
-                check_no_store(&r);
-                char secret[129];
-                extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret, sizeof(secret));
-                CHECK(is_hex_len(secret, 64));
+                first_pairing(&e, "100.64.6.1", ua, NULL, NULL,
+                              token, sizeof(token), code, sizeof(code), &r);
             }
             created += batch;
             /* Expire pending requests so the per-IP active-pending slots are
              * free; only the per-IP creation rate budget remains consumed. */
             tr_host_access_test_expire_all_pending(e.host);
         }
-        do_remote(&e, "GET", "/", "100.64.6.1", "RateAgent/over", NULL, NULL, NULL, true,
-                  NULL, &r);
+        do_remote(&e, "GET", "/", "100.64.6.1", "RateAgent/over", NULL, NULL,
+                  NULL, true, NULL, &r);
         CHECK(r.status == 429);
         CHECK(strstr(r.body, "Too many approval requests") != NULL);
         CHECK(strstr(r.headers, "Retry-After: 60") != NULL);
@@ -1217,6 +1172,7 @@ static void test_persistence_load_and_permissions(void) {
     test_env_t e;
     env_start(&e);
     http_resp_t r;
+    tr_jv_t *root = NULL;
 
     char path[PATH_MAX];
     CHECK(tr_settings_access_path(path, sizeof(path)));
@@ -1229,42 +1185,125 @@ static void test_persistence_load_and_permissions(void) {
     CHECK(strcmp(overridden, "/tmp/ignored-access.json") == 0);
     unsetenv("TAILREMOTE_ACCESS_PATH");
 
-    const char *token = "known-device-token-0123456789abcdef";
-    char token_hash[65];
-    CHECK(tr_host_access_sha256_hex(token, strlen(token), token_hash));
-    char json[1024];
-    snprintf(json, sizeof(json),
-             "{\"version\":1,\"devices\":[{\"id\":\"0123456789abcdef0123456789abcdef\","
-             "\"tokenHash\":\"%s\",\"login\":\"bob@example.com\",\"name\":\"Bob\","
-             "\"peer\":\"bob.tailnet.ts.net\",\"ip\":\"100.64.0.20\","
-             "\"userAgent\":\"PersistAgent/1.0\",\"createdAt\":1700000000,"
-             "\"lastSeen\":1700000100}]}",
-             token_hash);
-    CHECK(tr_settings_write_atomic_0600(path, json, strlen(json)));
-
-    tr_host_t *host = e.host;
-    tr_host_access_destroy(host);
-    CHECK(tr_host_access_init(host));
-    tr_jv_t *root = NULL;
+    /* Pair and approve once; approval must persist the pre-issued token hash. */
+    char token[129] = {0};
+    char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, "100.64.0.20", "PersistAgent/1.0", "bob@example.com", "Bob",
+                  token, sizeof(token), code, sizeof(code), &r);
+    char cookie[256];
+    snprintf(cookie, sizeof(cookie), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token);
     CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "login"), ""),
-                 "bob@example.com") == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code) == 0);
+    char pending_id[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(pending_id, sizeof(pending_id), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    CHECK(is_hex_len(pending_id, 32));
     tr_json_free(root);
-    do_remote(&e, "GET", "/api/device", "100.64.0.20", "PersistAgent/1.0", "bob@example.com",
-              "Bob", "tr_device=known-device-token-0123456789abcdef", false, NULL, &r);
-    CHECK(r.status == 200);
 
-    /* Group/world-readable registry is rejected (fail closed, re-approval needed). */
-    tr_host_access_destroy(host);
+    char action[192];
+    snprintf(action, sizeof(action), "/api/access/pending/%s/approve", pending_id);
+    admin_post(&e, action, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+
+    /* No approved-but-unclaimed orphan: the pending entry is gone immediately. */
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
+    const tr_jv_t *d = tr_jv_at(tr_jv_get(root, "devices"), 0);
+    const char *device_id = tr_jv_str(tr_jv_get(d, "id"), "");
+    CHECK(is_hex_len(device_id, 32));
+    char device_id_copy[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(device_id_copy, sizeof(device_id_copy), "%s", device_id);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(d, "login"), ""), "bob@example.com") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(d, "name"), ""), "Bob") == 0);
+    CHECK(tr_jv_get(d, "token") == NULL);
+    CHECK(tr_jv_get(d, "tokenHash") == NULL);
+    tr_json_free(root);
+
+    /* Registry file: atomic 0600, only a SHA-256 token hash, no code/pending. */
+    char cfg_dir[PATH_MAX];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/tailremote", e.root);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    CHECK(S_ISREG(st.st_mode));
+    CHECK(st.st_uid == geteuid());
+    CHECK((st.st_mode & 0777) == 0600);
+    CHECK(lstat(cfg_dir, &st) == 0);
+    CHECK((st.st_mode & 0777) == 0700);
+    char lock_path[PATH_MAX];
+    snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+    CHECK(lstat(lock_path, &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+
+    char raw[65536];
+    size_t raw_len = read_file(path, raw, sizeof(raw));
+    CHECK(raw_len > 0);
+    CHECK(strstr(raw, token) == NULL);
+    CHECK(strstr(raw, code) == NULL);
+    CHECK(strstr(raw, pending_id) == NULL);
+    CHECK(strstr(raw, "tokenHash") != NULL);
+    tr_jv_t *disk = tr_json_parse(raw, raw_len);
+    CHECK(tr_jv_is_obj(disk));
+    CHECK(tr_jv_len(tr_jv_get(disk, "devices")) == 1);
+    const tr_jv_t *dd = tr_jv_at(tr_jv_get(disk, "devices"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(dd, "id"), ""), device_id_copy) == 0);
+    CHECK(is_hex_len(tr_jv_str(tr_jv_get(dd, "tokenHash"), ""), 64));
+    CHECK(tr_jv_get(dd, "token") == NULL);
+    CHECK(tr_jv_get(dd, "secret") == NULL);
+    CHECK(tr_jv_get(dd, "code") == NULL);
+    char stored_hash[65];
+    snprintf(stored_hash, sizeof(stored_hash), "%s", tr_jv_str(tr_jv_get(dd, "tokenHash"), ""));
+    char computed_hash[65];
+    CHECK(tr_host_access_sha256_hex(token, strlen(token), computed_hash));
+    CHECK(strcmp(computed_hash, stored_hash) == 0);
+    tr_json_free(disk);
+
+    /* Restart after approval reloads the registry and accepts the same token. */
+    tr_host_access_destroy(e.host);
+    CHECK(tr_host_access_init(e.host));
+    do_remote(&e, "GET", "/api/device", "100.64.0.20", "PersistAgent/1.0",
+              "bob@example.com", "Bob", cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
+    CHECK(tr_host_access_device_valid(e.host, device_id_copy));
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
+    tr_json_free(root);
+
+    /* lastSeen advances on authenticated use. */
+    int64_t before_seen = 0;
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    before_seen = tr_jv_i64(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "lastSeen"), 0);
+    tr_json_free(root);
+    sleep(1);
+    do_remote(&e, "GET", "/api/device", "100.64.0.20", "PersistAgent/1.0",
+              "bob@example.com", "Bob", cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    int64_t after_seen =
+        tr_jv_i64(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "lastSeen"), 0);
+    CHECK(after_seen > before_seen);
+    tr_json_free(root);
+
+    /* Group/world-readable registry is rejected (fail closed, re-approval
+     * needed). */
+    tr_host_access_destroy(e.host);
     CHECK(chmod(path, 0644) == 0);
-    CHECK(tr_host_access_init(host));
+    CHECK(tr_host_access_init(e.host));
     CHECK(access_json_fresh(&e, &r, &root));
     CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
     tr_json_free(root);
-    do_remote(&e, "GET", "/api/device", "100.64.0.20", "PersistAgent/1.0", "bob@example.com",
-              "Bob", "tr_device=known-device-token-0123456789abcdef", false, NULL, &r);
+    do_remote(&e, "GET", "/api/device", "100.64.0.20", "PersistAgent/1.0",
+              "bob@example.com", "Bob", cookie, false, NULL, &r);
     CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
     CHECK(chmod(path, 0600) == 0);
 
     env_stop(&e);
@@ -1341,9 +1380,8 @@ static void test_compiled_off(void) {
 int main(void) {
     check_sha256_vectors();
 #if TAILREMOTE_DEVICE_APPROVAL
-    test_pending_cookie_binding_regression();
-    test_basic_approval_flow();
-    test_deny_expired_and_fallbacks();
+    test_preissued_pairing_flow();
+    test_deny_expiry_and_recovery();
     test_pending_caps_and_creation_rate();
     test_persistence_load_and_permissions();
     printf("test_host_access: PASS\n");

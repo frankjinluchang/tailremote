@@ -18,17 +18,22 @@ struct tr_host;
 
 /* Device approval gate (host-internal).
  *
- * Tailscale Serve browser traffic must present an approved device cookie
- * (tr_device). Unknown browsers are given an inline waiting page which owns
- * a short-lived pending cookie (tr_pending) and polls the narrow claim
- * endpoint. A pending request is reused only when the caller presents the
- * matching tr_pending cookie (bound to its caller IP); callers without the
- * cookie always get a new pending request. Administrators approve/deny/revoke
- * through local-key-only /api/access routes. Direct Network and local-key
- * Hub/CLI traffic bypass this gate. */
+ * Tailscale Serve browser traffic needs an approved device cookie (tr_device)
+ * to reach the host. A first browser visit immediately receives a durable
+ * tr_device token and an in-memory pending request; the token is inactive
+ * until an administrator approves it, showing a waiting page on navigation and
+ * 401 authRequired on API calls. Pending records store only the token hash and
+ * are looked up exclusively by that hash (there is no IP+UA fallback and no
+ * separate pairing secret). The browser polls the narrow claim endpoint using
+ * the same pre-issued token. Approval activates the same token hash in
+ * access.json; deny/expiry invalidates it and clears the cookie. Each pending
+ * request carries a random six-letter visual pairing code shown on the waiting
+ * page and in the Hub pending list; it is display-only and never accepted as
+ * authentication. Administrators approve/deny/revoke through local-key-only
+ * /api/access routes. Direct Network and local-key Hub/CLI traffic bypass this
+ * gate. */
 
 #define TR_HOST_ACCESS_PENDING_TTL_SEC          600
-#define TR_HOST_ACCESS_PENDING_COOKIE_MAX_AGE   600
 #define TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE    31536000
 #define TR_HOST_ACCESS_MAX_PENDING              16
 #define TR_HOST_ACCESS_MAX_PENDING_PER_IP       4
@@ -37,9 +42,9 @@ struct tr_host;
 #define TR_HOST_ACCESS_PENDING_RATE_WINDOW_SEC  60
 #define TR_HOST_ACCESS_RATE_TRACK               64
 #define TR_HOST_ACCESS_ID_MAX                   64
+#define TR_HOST_ACCESS_PAIRING_CODE_LEN         6
 
 #define TR_HOST_ACCESS_DEVICE_COOKIE            "tr_device"
-#define TR_HOST_ACCESS_PENDING_COOKIE           "tr_pending"
 #define TR_HOST_ACCESS_CLAIM_PATH               "/api/access/claim"
 #define TR_HOST_ACCESS_ADMIN_PREFIX             "/api/access"
 
@@ -48,9 +53,10 @@ void tr_host_access_destroy(struct tr_host *host);
 bool tr_host_access_enabled(const struct tr_host *host);
 bool tr_host_access_gate_applies(const struct tr_host *host, bool is_direct_req, bool local);
 
-/* True when the request carries a valid approved device cookie.
- * Updates lastSeen. stale_cookie_out is set when a cookie was present but did
- * not authenticate (so it should be cleared in the response). */
+/* True when the request carries a valid approved device cookie. Updates
+ * lastSeen. stale_cookie_out is set when a device cookie was present but did
+ * not authenticate as an approved device (a pre-issued pending token is not
+ * approved; handle_gate recognizes it and keeps the cookie). */
 bool tr_host_access_device_for_request(struct tr_host *host, const tailhttp_req_t *req,
                                        char *device_id, size_t device_id_cap,
                                        bool *stale_cookie_out);

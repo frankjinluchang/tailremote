@@ -28,8 +28,14 @@
 
 typedef struct {
     bool active;
+    bool denied;
     char id[TR_HOST_ACCESS_ID_MAX + 1];
-    char secret[TR_ACCESS_TOKEN_HEX + 1];
+    /* Pre-issued device credential: only its SHA-256 hash is kept here. The
+     * browser holds the token in tr_device from the first pairing response;
+     * approval activates this same hash in the device registry. */
+    char token_hash[TR_ACCESS_HASH_LEN + 1];
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1];
+    char pairing_code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1];
     char login[TR_ACCESS_LOGIN_MAX];
     char name[TR_ACCESS_NAME_MAX];
     char peer[TR_ACCESS_PEER_MAX];
@@ -37,10 +43,6 @@ typedef struct {
     char user_agent[TR_ACCESS_UA_MAX];
     int64_t created_at;
     int64_t expires_at;
-    bool approved;
-    bool denied;
-    char device_id[TR_HOST_ACCESS_ID_MAX + 1];
-    char token_plain[TR_ACCESS_TOKEN_HEX + 1];
 } access_pending_t;
 
 typedef struct {
@@ -85,7 +87,7 @@ static void access_secure_wipe(void *ptr, size_t len) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* SHA-256 (self-contained; used for token and pending-secret hashes)        */
+/* SHA-256 (self-contained; used for device token hashes)                    */
 /* ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -280,6 +282,32 @@ static bool access_random_hex(char *out, size_t cap, size_t nbytes) {
     return true;
 }
 
+/* Six uppercase letters from a CSPRNG, excluding I and O for legibility.
+ * Rejection sampling keeps the alphabet uniform. This is a visual pairing
+ * code only and is never used for authentication or lookup. */
+static bool access_random_pairing_code(char *out, size_t cap) {
+    static const char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const size_t alphabet_len = sizeof(alphabet) - 1;
+    const size_t accept_limit = (256 / alphabet_len) * alphabet_len;
+    if (!out || cap < TR_HOST_ACCESS_PAIRING_CODE_LEN + 1) return false;
+    size_t got = 0;
+    while (got < TR_HOST_ACCESS_PAIRING_CODE_LEN) {
+        uint8_t raw[16];
+        if (!access_fill_random(raw, sizeof(raw))) {
+            access_secure_wipe(raw, sizeof(raw));
+            out[0] = '\0';
+            return false;
+        }
+        for (size_t i = 0; i < sizeof(raw) && got < TR_HOST_ACCESS_PAIRING_CODE_LEN; ++i) {
+            if (raw[i] >= accept_limit) continue;
+            out[got++] = alphabet[raw[i] % alphabet_len];
+        }
+        access_secure_wipe(raw, sizeof(raw));
+    }
+    out[TR_HOST_ACCESS_PAIRING_CODE_LEN] = '\0';
+    return true;
+}
+
 static void access_copy_label(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0) return;
     dst[0] = '\0';
@@ -392,6 +420,25 @@ static void access_build_identity(const tr_host_t *host, const tailhttp_req_t *r
                       tailhttp_header(req, "User-Agent"));
 }
 
+/* Pulls the pre-issued durable tr_device token from the request and hashes it.
+ * The plaintext token is wiped as soon as the caller-supplied hash is built. */
+static bool access_request_token_hash(const tailhttp_req_t *req, char hash[65],
+                                      bool *has_cookie) {
+    if (has_cookie) *has_cookie = false;
+    if (hash) hash[0] = '\0';
+    if (!req || !hash) return false;
+    char token[TR_ACCESS_TOKEN_HEX + 1] = {0};
+    bool present = tailhttp_cookie(req, TR_HOST_ACCESS_DEVICE_COOKIE, token, sizeof(token));
+    if (!present || !token[0]) {
+        access_secure_wipe(token, sizeof(token));
+        return false;
+    }
+    if (has_cookie) *has_cookie = true;
+    bool ok = tr_host_access_sha256_hex(token, strlen(token), hash);
+    access_secure_wipe(token, sizeof(token));
+    return ok;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Registry persistence                                                      */
 /* ------------------------------------------------------------------------- */
@@ -410,6 +457,18 @@ static access_device_t *access_find_device_by_id_locked(struct tr_host_access *a
         if (a->devices[i].active && strcmp(a->devices[i].id, id) == 0) return &a->devices[i];
     }
     return NULL;
+}
+
+static access_device_t *access_find_device_by_token_hash_locked(struct tr_host_access *a,
+                                                                const char *hash) {
+    if (!a || !hash || !hash[0]) return NULL;
+    access_device_t *found = NULL;
+    for (int i = 0; i < TR_HOST_ACCESS_MAX_DEVICES; ++i) {
+        access_device_t *d = &a->devices[i];
+        if (!d->active) continue;
+        if (tailhttp_const_time_eq(d->token_hash, hash)) found = d;
+    }
+    return found;
 }
 
 static int access_count_devices_locked(const struct tr_host_access *a) {
@@ -435,8 +494,7 @@ static void access_drop_device_locked(access_device_t *d) {
 
 static void access_drop_pending_locked(access_pending_t *p) {
     if (!p) return;
-    access_secure_wipe(p->secret, sizeof(p->secret));
-    access_secure_wipe(p->token_plain, sizeof(p->token_plain));
+    access_secure_wipe(p->token_hash, sizeof(p->token_hash));
     memset(p, 0, sizeof(*p));
 }
 
@@ -567,16 +625,50 @@ static void access_prune_locked(struct tr_host_access *a, int64_t now) {
 /* Pending request bookkeeping                                               */
 /* ------------------------------------------------------------------------- */
 
-static int access_find_pending_by_secret_locked(struct tr_host_access *a, const char *secret,
-                                                const char *ip) {
-    if (!secret || !secret[0] || !ip) return -1;
+static int access_find_pending_by_token_hash_locked(struct tr_host_access *a, const char *hash) {
+    if (!a || !hash || !hash[0]) return -1;
+    int found = -1;
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         access_pending_t *p = &a->pending[i];
         if (!p->active) continue;
-        if (strcmp(p->ip, ip) != 0) continue;
-        if (tailhttp_const_time_eq(p->secret, secret)) return i;
+        if (tailhttp_const_time_eq(p->token_hash, hash)) found = i;
     }
-    return -1;
+    return found;
+}
+
+static bool access_device_id_in_use_locked(const struct tr_host_access *a, const char *id) {
+    if (!id || !id[0]) return true;
+    for (int i = 0; i < TR_HOST_ACCESS_MAX_DEVICES; ++i) {
+        if (a->devices[i].active && strcmp(a->devices[i].id, id) == 0) return true;
+    }
+    for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
+        if (a->pending[i].active && strcmp(a->pending[i].device_id, id) == 0) return true;
+    }
+    return false;
+}
+
+static bool access_pairing_code_in_use_locked(const struct tr_host_access *a, const char *code) {
+    if (!code || !code[0]) return true;
+    for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
+        if (a->pending[i].active && strcmp(a->pending[i].pairing_code, code) == 0) return true;
+    }
+    return false;
+}
+
+/* Retry code generation on collision with any active pending request (including
+ * a denied tombstone still awaiting its browser poll). */
+static bool access_generate_unique_pairing_code_locked(const struct tr_host_access *a,
+                                                       char *out, size_t cap) {
+    if (!out || cap < TR_HOST_ACCESS_PAIRING_CODE_LEN + 1) return false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        if (!access_random_pairing_code(out, cap)) {
+            out[0] = '\0';
+            return false;
+        }
+        if (!access_pairing_code_in_use_locked(a, out)) return true;
+    }
+    out[0] = '\0';
+    return false;
 }
 
 static int access_alloc_pending_slot_locked(struct tr_host_access *a) {
@@ -597,6 +689,67 @@ static int access_alloc_pending_slot_locked(struct tr_host_access *a) {
         return oldest_denied;
     }
     return -1;
+}
+
+/* Create a pending request for a first-time browser. Caller holds a->mu and
+ * has already checked the global/per-IP/rate limits. The pre-issued durable
+ * device token is written to out_token so the caller can set it as a cookie;
+ * only its SHA-256 hash is retained in memory. Returns 0 on success, -1 when
+ * no pending slot is available, -2 on CSPRNG failure. */
+static int access_create_pending_locked(struct tr_host_access *a, const access_identity_t *id,
+                                        int64_t now, char *out_token, size_t token_cap,
+                                        char *out_code, size_t code_cap) {
+    if (!a || !id || !out_token || !out_code || token_cap < TR_ACCESS_TOKEN_HEX + 1 ||
+        code_cap < TR_HOST_ACCESS_PAIRING_CODE_LEN + 1) {
+        return -2;
+    }
+    int slot = access_alloc_pending_slot_locked(a);
+    if (slot < 0) return -1;
+
+    char new_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    char new_device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    char new_hash[TR_ACCESS_HASH_LEN + 1] = {0};
+    char new_code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    bool device_id_ok = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!access_random_hex(new_device_id, sizeof(new_device_id),
+                               TR_ACCESS_DEVICE_ID_BYTES)) {
+            break;
+        }
+        if (!access_device_id_in_use_locked(a, new_device_id)) {
+            device_id_ok = true;
+            break;
+        }
+    }
+    bool ok = device_id_ok &&
+              access_random_hex(new_id, sizeof(new_id), TR_ACCESS_PENDING_ID_BYTES) &&
+              access_random_hex(out_token, token_cap, TR_LOCAL_KEY_BYTES) &&
+              tr_host_access_sha256_hex(out_token, strlen(out_token), new_hash) &&
+              access_generate_unique_pairing_code_locked(a, new_code, sizeof(new_code));
+    if (!ok) {
+        access_secure_wipe(out_token, token_cap);
+        access_secure_wipe(new_hash, sizeof(new_hash));
+        return -2;
+    }
+
+    access_pending_t *p = &a->pending[slot];
+    memset(p, 0, sizeof(*p));
+    p->active = true;
+    snprintf(p->id, sizeof(p->id), "%s", new_id);
+    snprintf(p->token_hash, sizeof(p->token_hash), "%s", new_hash);
+    snprintf(p->device_id, sizeof(p->device_id), "%s", new_device_id);
+    snprintf(p->pairing_code, sizeof(p->pairing_code), "%s", new_code);
+    snprintf(p->login, sizeof(p->login), "%s", id->login);
+    snprintf(p->name, sizeof(p->name), "%s", id->name);
+    snprintf(p->peer, sizeof(p->peer), "%s", id->peer);
+    snprintf(p->ip, sizeof(p->ip), "%s", id->ip);
+    snprintf(p->user_agent, sizeof(p->user_agent), "%s", id->user_agent);
+    p->created_at = now;
+    p->expires_at = now + TR_HOST_ACCESS_PENDING_TTL_SEC;
+    snprintf(out_code, code_cap, "%s", p->pairing_code);
+    access_secure_wipe(new_hash, sizeof(new_hash));
+    access_secure_wipe(new_code, sizeof(new_code));
+    return 0;
 }
 
 static int access_count_pending_locked(const struct tr_host_access *a) {
@@ -671,16 +824,20 @@ static const char access_wait_page[] =
     "<body><main>\n"
     "<h1>Device approval required</h1>\n"
     "<p id=\"msg\">Waiting for this device to be approved on the host...</p>\n"
+    "<p>Pairing code: <strong id=\"pairing-code\">__PAIRING_CODE__</strong></p>\n"
+    "<p>Compare this code with the request shown in TailRemote Hub.</p>\n"
     "<p>Open TailRemote Hub on the host and approve this request from the Access tab.</p>\n"
     "</main>\n"
     "<script>\n"
     "(function(){\n"
     "  var msg=document.getElementById('msg');\n"
+    "  var pairingCode=document.getElementById('pairing-code');\n"
     "  function poll(){\n"
     "    fetch('/api/access/claim',{credentials:'same-origin',cache:'no-store'})\n"
     "      .then(function(r){return r.json().catch(function(){return {};});})\n"
     "      .then(function(j){\n"
     "        var s=j&&j.state;\n"
+    "        if(j&&j.code&&pairingCode){pairingCode.textContent=j.code;}\n"
     "        if(s==='approved'){window.location.reload();return;}\n"
     "        if(s==='denied'){msg.textContent='Access denied. This request was rejected on the host.';return;}\n"
     "        if(s==='expired'){window.location.reload();return;}\n"
@@ -693,6 +850,25 @@ static const char access_wait_page[] =
     "})();\n"
     "</script>\n"
     "</body></html>\n";
+
+#define TR_ACCESS_PAIRING_PLACEHOLDER "__PAIRING_CODE__"
+
+static bool access_render_wait_page(char *out, size_t cap, const char *code) {
+    if (!out || cap == 0 || !code) return false;
+    const char *placeholder = strstr(access_wait_page, TR_ACCESS_PAIRING_PLACEHOLDER);
+    if (!placeholder) return false;
+    size_t prefix_len = (size_t)(placeholder - access_wait_page);
+    size_t suffix_offset = prefix_len + strlen(TR_ACCESS_PAIRING_PLACEHOLDER);
+    size_t code_len = strlen(code);
+    size_t suffix_len = strlen(access_wait_page + suffix_offset);
+    size_t total = prefix_len + code_len + suffix_len;
+    if (total + 1 > cap) return false;
+    memcpy(out, access_wait_page, prefix_len);
+    memcpy(out + prefix_len, code, code_len);
+    memcpy(out + prefix_len + code_len, access_wait_page + suffix_offset, suffix_len);
+    out[total] = '\0';
+    return true;
+}
 
 static const char access_rate_page[] =
     "<!doctype html>\n"
@@ -795,14 +971,10 @@ bool tr_host_access_device_for_request(tr_host_t *host, const tailhttp_req_t *re
     if (stale_cookie_out) *stale_cookie_out = false;
     if (device_id && device_id_cap > 0) device_id[0] = '\0';
     if (!tr_host_access_enabled(host) || !host->access || !req) return false;
-    char cookie[128];
-    if (!tailhttp_cookie(req, TR_HOST_ACCESS_DEVICE_COOKIE, cookie, sizeof(cookie)) || !cookie[0]) {
-        return false;
-    }
-    char hash[65];
-    if (!tr_host_access_sha256_hex(cookie, strlen(cookie), hash)) {
-        if (stale_cookie_out) *stale_cookie_out = true;
-        access_secure_wipe(cookie, sizeof(cookie));
+    char hash[TR_ACCESS_HASH_LEN + 1] = {0};
+    bool has_cookie = false;
+    if (!access_request_token_hash(req, hash, &has_cookie) || !has_cookie) {
+        if (has_cookie && stale_cookie_out) *stale_cookie_out = true;
         return false;
     }
     struct tr_host_access *a = host->access;
@@ -810,21 +982,16 @@ bool tr_host_access_device_for_request(tr_host_t *host, const tailhttp_req_t *re
     bool found = false;
     int64_t now = access_now_sec();
     pthread_mutex_lock(&a->mu);
-    for (int i = 0; i < TR_HOST_ACCESS_MAX_DEVICES; ++i) {
-        access_device_t *d = &a->devices[i];
-        if (!d->active) continue;
-        if (tailhttp_const_time_eq(d->token_hash, hash)) {
-            found = true;
-            snprintf(found_id, sizeof(found_id), "%s", d->id);
-            d->last_seen = now;
-            if (now - d->last_seen_persisted >= TR_ACCESS_LAST_SEEN_PERSIST_SEC) {
-                if (access_save_locked(a)) d->last_seen_persisted = now;
-            }
-            break;
+    access_device_t *d = access_find_device_by_token_hash_locked(a, hash);
+    if (d) {
+        found = true;
+        snprintf(found_id, sizeof(found_id), "%s", d->id);
+        d->last_seen = now;
+        if (now - d->last_seen_persisted >= TR_ACCESS_LAST_SEEN_PERSIST_SEC) {
+            if (access_save_locked(a)) d->last_seen_persisted = now;
         }
     }
     pthread_mutex_unlock(&a->mu);
-    access_secure_wipe(cookie, sizeof(cookie));
     access_secure_wipe(hash, sizeof(hash));
     if (found) {
         if (device_id && device_id_cap > 0) {
@@ -874,7 +1041,8 @@ static bool access_is_navigation(const tailhttp_req_t *req) {
 }
 
 static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
-                                     const tailhttp_req_t *req, bool stale_device_cookie) {
+                                     const tailhttp_req_t *req, bool stale_device_cookie,
+                                     const char *token_hash) {
     struct tr_host_access *a = host->access;
     if (!a) {
         access_send_auth_required(conn, stale_device_cookie);
@@ -882,20 +1050,24 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
     }
     access_identity_t id;
     access_build_identity(host, req, &id);
-    char cookie_secret[TR_ACCESS_TOKEN_HEX + 1] = {0};
-    bool has_cookie = tailhttp_cookie(req, TR_HOST_ACCESS_PENDING_COOKIE,
-                                      cookie_secret, sizeof(cookie_secret)) &&
-                      cookie_secret[0];
-    char out_secret[TR_ACCESS_TOKEN_HEX + 1] = {0};
+    char out_token[TR_ACCESS_TOKEN_HEX + 1] = {0};
+    char out_code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
     int status = 200;
 
     int64_t now = access_now_sec();
     pthread_mutex_lock(&a->mu);
     access_prune_locked(a, now);
     int idx = -1;
-    if (has_cookie) idx = access_find_pending_by_secret_locked(a, cookie_secret, id.ip);
+    if (token_hash && token_hash[0]) {
+        idx = access_find_pending_by_token_hash_locked(a, token_hash);
+    }
+    if (idx >= 0 && a->pending[idx].denied) {
+        /* A denied request cannot be reused; the browser must pair again. */
+        access_drop_pending_locked(&a->pending[idx]);
+        idx = -1;
+    }
     if (idx >= 0) {
-        snprintf(out_secret, sizeof(out_secret), "%s", a->pending[idx].secret);
+        snprintf(out_code, sizeof(out_code), "%s", a->pending[idx].pairing_code);
     } else if (access_count_pending_locked(a) >= TR_HOST_ACCESS_MAX_PENDING) {
         status = 429;
     } else if (access_count_pending_for_ip_locked(a, id.ip) >=
@@ -904,34 +1076,15 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
     } else if (!access_rate_allow_locked(a, id.ip, now)) {
         status = 429;
     } else {
-        int slot = access_alloc_pending_slot_locked(a);
-        if (slot < 0) {
-            status = 429;
-        } else {
-            access_pending_t *p = &a->pending[slot];
-            memset(p, 0, sizeof(*p));
-            p->active = true;
-            bool ok = access_random_hex(p->id, sizeof(p->id), TR_ACCESS_PENDING_ID_BYTES) &&
-                      access_random_hex(p->secret, sizeof(p->secret), TR_LOCAL_KEY_BYTES);
-            if (!ok) {
-                access_drop_pending_locked(p);
-                status = 500;
-            } else {
-                snprintf(p->login, sizeof(p->login), "%s", id.login);
-                snprintf(p->name, sizeof(p->name), "%s", id.name);
-                snprintf(p->peer, sizeof(p->peer), "%s", id.peer);
-                snprintf(p->ip, sizeof(p->ip), "%s", id.ip);
-                snprintf(p->user_agent, sizeof(p->user_agent), "%s", id.user_agent);
-                p->created_at = now;
-                p->expires_at = now + TR_HOST_ACCESS_PENDING_TTL_SEC;
-                snprintf(out_secret, sizeof(out_secret), "%s", p->secret);
-            }
-        }
+        int rc = access_create_pending_locked(a, &id, now, out_token, sizeof(out_token),
+                                              out_code, sizeof(out_code));
+        if (rc == -1) status = 429;
+        else if (rc != 0) status = 500;
     }
     pthread_mutex_unlock(&a->mu);
-    access_secure_wipe(cookie_secret, sizeof(cookie_secret));
 
     if (status == 429) {
+        access_secure_wipe(out_token, sizeof(out_token));
         char hdr[512];
         snprintf(hdr, sizeof(hdr),
                  "Cache-Control: no-store\r\n"
@@ -948,27 +1101,37 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
     if (status != 200) {
+        access_secure_wipe(out_token, sizeof(out_token));
         tailhttp_send_error(conn, 500, "Could not create device approval request.", NULL, false);
         return;
     }
-    char hdr[640];
+    char page[4096];
+    if (!access_render_wait_page(page, sizeof(page), out_code)) {
+        access_secure_wipe(out_token, sizeof(out_token));
+        tailhttp_send_error(conn, 500, "Could not render device approval request.", NULL, false);
+        return;
+    }
+    /* The durable device cookie is set once, at pairing. Reloads with the same
+     * token reuse the pending request and do not need to resend it. */
+    char cookie_hdr[256] = "";
+    if (out_token[0]) {
+        snprintf(cookie_hdr, sizeof(cookie_hdr),
+                 "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s" TR_ACCESS_COOKIE_ATTRS
+                 "; Max-Age=%d\r\n",
+                 out_token, TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
+    }
+    char hdr[768];
     snprintf(hdr, sizeof(hdr),
              "Cache-Control: no-store\r\n"
              "Referrer-Policy: no-referrer\r\n"
              "X-Frame-Options: DENY\r\n"
              "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
              "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'\r\n"
-             "Set-Cookie: " TR_HOST_ACCESS_PENDING_COOKIE "=%s" TR_ACCESS_COOKIE_ATTRS
-             "; Max-Age=%d\r\n"
              "%s",
-             out_secret, TR_HOST_ACCESS_PENDING_COOKIE_MAX_AGE,
-             stale_device_cookie
-                 ? "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=" TR_ACCESS_COOKIE_ATTRS
-                   "; Max-Age=0\r\n"
-                 : "");
-    access_secure_wipe(out_secret, sizeof(out_secret));
+             cookie_hdr);
+    access_secure_wipe(out_token, sizeof(out_token));
     tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8",
-                        access_wait_page, sizeof(access_wait_page) - 1, hdr);
+                        page, strlen(page), hdr);
 }
 
 void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
@@ -978,11 +1141,28 @@ void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
         access_send_auth_required(conn, stale_device_cookie);
         return;
     }
+    char hash[TR_ACCESS_HASH_LEN + 1] = {0};
+    bool has_hash = access_request_token_hash(req, hash, NULL);
+    const char *token_hash = (has_hash && hash[0]) ? hash : NULL;
     if (access_is_navigation(req)) {
-        access_send_waiting_page(host, conn, req, stale_device_cookie);
+        access_send_waiting_page(host, conn, req, stale_device_cookie, token_hash);
+        access_secure_wipe(hash, sizeof(hash));
         return;
     }
-    access_send_auth_required(conn, stale_device_cookie);
+    bool stale = stale_device_cookie;
+    if (token_hash) {
+        struct tr_host_access *a = host->access;
+        int64_t now = access_now_sec();
+        pthread_mutex_lock(&a->mu);
+        access_prune_locked(a, now);
+        int idx = access_find_pending_by_token_hash_locked(a, hash);
+        if (idx >= 0 && !a->pending[idx].denied && now <= a->pending[idx].expires_at) {
+            stale = false;
+        }
+        pthread_mutex_unlock(&a->mu);
+    }
+    access_secure_wipe(hash, sizeof(hash));
+    access_send_auth_required(conn, stale);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -996,90 +1176,77 @@ void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
     struct tr_host_access *a = host->access;
-    char ip[TR_ACCESS_IP_MAX];
-    access_caller_ip(host, req, ip, sizeof(ip));
-    char secret[128] = {0};
-    bool has_cookie = tailhttp_cookie(req, TR_HOST_ACCESS_PENDING_COOKIE,
-                                      secret, sizeof(secret)) && secret[0];
+    char hash[TR_ACCESS_HASH_LEN + 1] = {0};
+    bool has_cookie = false;
+    bool hash_ok = access_request_token_hash(req, hash, &has_cookie);
+    const char *token_hash = (hash_ok && hash[0]) ? hash : NULL;
 
     enum { CLAIM_MISSING, CLAIM_PENDING, CLAIM_EXPIRED, CLAIM_DENIED, CLAIM_APPROVED } result;
     result = CLAIM_MISSING;
-    char token[TR_ACCESS_TOKEN_HEX + 1] = {0};
+    char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
     int64_t expires_at = 0;
     int64_t now = access_now_sec();
 
-    pthread_mutex_lock(&a->mu);
-    int idx = -1;
-    if (has_cookie) {
-        idx = access_find_pending_by_secret_locked(a, secret, ip);
-        if (idx < 0) {
-            /* A pending cookie from another caller is not usable. */
-            result = CLAIM_MISSING;
-        }
-    }
-    if (idx >= 0) {
-        access_pending_t *p = &a->pending[idx];
-        if (now > p->expires_at) {
-            access_drop_pending_locked(p);
-            result = CLAIM_EXPIRED;
-        } else if (p->denied) {
-            access_drop_pending_locked(p);
-            result = CLAIM_DENIED;
-        } else if (!p->approved) {
-            expires_at = p->expires_at;
-            result = CLAIM_PENDING;
-        } else if (!access_find_device_by_id_locked(a, p->device_id) ||
-                   !p->token_plain[0]) {
-            access_drop_pending_locked(p);
-            result = CLAIM_EXPIRED;
-        } else {
-            snprintf(token, sizeof(token), "%s", p->token_plain);
-            access_drop_pending_locked(p);
+    if (token_hash) {
+        pthread_mutex_lock(&a->mu);
+        /* Approval activates the same token hash in the device registry, so
+         * the registry lookup reports the approved state without minting or
+         * delivering any new credential. */
+        if (access_find_device_by_token_hash_locked(a, token_hash)) {
             result = CLAIM_APPROVED;
+        } else {
+            int idx = access_find_pending_by_token_hash_locked(a, token_hash);
+            if (idx >= 0) {
+                access_pending_t *p = &a->pending[idx];
+                if (now > p->expires_at) {
+                    access_drop_pending_locked(p);
+                    result = CLAIM_EXPIRED;
+                } else if (p->denied) {
+                    access_drop_pending_locked(p);
+                    result = CLAIM_DENIED;
+                } else {
+                    expires_at = p->expires_at;
+                    snprintf(code, sizeof(code), "%s", p->pairing_code);
+                    result = CLAIM_PENDING;
+                }
+            }
         }
+        pthread_mutex_unlock(&a->mu);
     }
-    pthread_mutex_unlock(&a->mu);
-    access_secure_wipe(secret, sizeof(secret));
-    access_secure_wipe(ip, sizeof(ip));
+    access_secure_wipe(hash, sizeof(hash));
 
-    static const char clear_pending[] =
+    static const char clear_device[] =
         "Referrer-Policy: no-referrer\r\n"
-        "Set-Cookie: " TR_HOST_ACCESS_PENDING_COOKIE "=" TR_ACCESS_COOKIE_ATTRS "; Max-Age=0\r\n";
+        "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=" TR_ACCESS_COOKIE_ATTRS "; Max-Age=0\r\n";
 
     switch (result) {
-    case CLAIM_APPROVED: {
-        char hdr[512];
-        snprintf(hdr, sizeof(hdr),
-                 "Referrer-Policy: no-referrer\r\n"
-                 "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s" TR_ACCESS_COOKIE_ATTRS
-                 "; Max-Age=%d\r\n"
-                 "Set-Cookie: " TR_HOST_ACCESS_PENDING_COOKIE "=" TR_ACCESS_COOKIE_ATTRS
-                 "; Max-Age=0\r\n",
-                 token, TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
-        access_send_claim_state(conn, 200, "approved", hdr);
+    case CLAIM_APPROVED:
+        /* The browser already holds the pre-issued durable token; approval
+         * only makes it active, so no Set-Cookie or token delivery is needed. */
+        access_send_claim_state(conn, 200, "approved", NULL);
         break;
-    }
     case CLAIM_PENDING: {
-        char body[96];
-        int n = snprintf(body, sizeof(body), "{\"state\":\"pending\",\"expiresAt\":%lld}",
-                         (long long)expires_at);
+        char body[160];
+        int n = snprintf(body, sizeof(body),
+                         "{\"state\":\"pending\",\"expiresAt\":%lld,\"code\":\"%s\"}",
+                         (long long)expires_at, code);
         if (n > 0 && (size_t)n < sizeof(body)) {
             access_send_json_no_store(conn, 200, body, (size_t)n, NULL);
         }
         break;
     }
     case CLAIM_DENIED:
-        access_send_claim_state(conn, 200, "denied", clear_pending);
+        access_send_claim_state(conn, 200, "denied", clear_device);
         break;
     case CLAIM_EXPIRED:
-        access_send_claim_state(conn, 404, "expired", clear_pending);
+        access_send_claim_state(conn, 404, "expired", clear_device);
         break;
     case CLAIM_MISSING:
     default:
-        access_send_claim_state(conn, 404, "missing", clear_pending);
+        access_send_claim_state(conn, 404, "missing", has_cookie ? clear_device : NULL);
         break;
     }
-    access_secure_wipe(token, sizeof(token));
+    access_secure_wipe(code, sizeof(code));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1104,8 +1271,6 @@ static void access_handle_approve(tr_host_t *host, tailhttp_conn_t *conn, const 
     int64_t now = access_now_sec();
     int err_status = 0;
     const char *err_msg = NULL;
-    char token[TR_ACCESS_TOKEN_HEX + 1] = {0};
-    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
 
     pthread_mutex_lock(&a->mu);
     access_pending_t *p = access_find_pending_by_id_locked(a, id);
@@ -1115,71 +1280,51 @@ static void access_handle_approve(tr_host_t *host, tailhttp_conn_t *conn, const 
     } else if (now > p->expires_at) {
         err_status = 409;
         err_msg = "Pending request expired.";
-    } else if (p->approved || p->denied) {
+    } else if (p->denied) {
         err_status = 409;
         err_msg = "Pending request already handled.";
     } else if (access_count_devices_locked(a) >= TR_HOST_ACCESS_MAX_DEVICES) {
         err_status = 409;
         err_msg = "Device limit reached.";
+    } else if (!access_is_valid_id(p->device_id) ||
+               !access_is_hex_string(p->token_hash, TR_ACCESS_HASH_LEN) ||
+               access_find_device_by_id_locked(a, p->device_id) ||
+               access_find_device_by_token_hash_locked(a, p->token_hash)) {
+        err_status = 500;
+        err_msg = "Failed to persist device approval.";
     } else {
-        char hash[TR_ACCESS_HASH_LEN + 1];
-        bool id_ok = false;
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            if (!access_random_hex(device_id, sizeof(device_id), TR_ACCESS_DEVICE_ID_BYTES)) {
-                break;
-            }
-            if (!access_find_device_by_id_locked(a, device_id)) {
-                id_ok = true;
-                break;
-            }
-        }
-        bool token_ok = access_random_hex(token, sizeof(token), TR_LOCAL_KEY_BYTES) &&
-                        tr_host_access_sha256_hex(token, strlen(token), hash);
-        if (!id_ok || !token_ok) {
-            err_status = 500;
-            err_msg = "Failed to generate device credential.";
+        int slot = access_alloc_device_slot_locked(a);
+        if (slot < 0) {
+            err_status = 409;
+            err_msg = "Device limit reached.";
         } else {
-            int slot = access_alloc_device_slot_locked(a);
-            if (slot < 0) {
-                err_status = 409;
-                err_msg = "Device limit reached.";
+            access_device_t *d = &a->devices[slot];
+            memset(d, 0, sizeof(*d));
+            d->active = true;
+            snprintf(d->id, sizeof(d->id), "%s", p->device_id);
+            snprintf(d->token_hash, sizeof(d->token_hash), "%s", p->token_hash);
+            snprintf(d->login, sizeof(d->login), "%s", p->login);
+            snprintf(d->name, sizeof(d->name), "%s", p->name);
+            snprintf(d->peer, sizeof(d->peer), "%s", p->peer);
+            snprintf(d->ip, sizeof(d->ip), "%s", p->ip);
+            snprintf(d->user_agent, sizeof(d->user_agent), "%s", p->user_agent);
+            d->created_at = p->created_at > 0 ? p->created_at : now;
+            d->last_seen = now;
+            d->last_seen_persisted = now;
+
+            /* Activate the exact token hash that was pre-issued at pairing.
+             * Only drop the pending request after the registry write succeeds,
+             * so a failed save leaves no approved-but-unclaimed orphan. */
+            if (!access_save_locked(a)) {
+                access_drop_device_locked(d);
+                err_status = 500;
+                err_msg = "Failed to persist device approval.";
             } else {
-                int64_t prev_expires = p->expires_at;
-                access_device_t *d = &a->devices[slot];
-                memset(d, 0, sizeof(*d));
-                d->active = true;
-                snprintf(d->id, sizeof(d->id), "%s", device_id);
-                snprintf(d->token_hash, sizeof(d->token_hash), "%s", hash);
-                snprintf(d->login, sizeof(d->login), "%s", p->login);
-                snprintf(d->name, sizeof(d->name), "%s", p->name);
-                snprintf(d->peer, sizeof(d->peer), "%s", p->peer);
-                snprintf(d->ip, sizeof(d->ip), "%s", p->ip);
-                snprintf(d->user_agent, sizeof(d->user_agent), "%s", p->user_agent);
-                d->created_at = now;
-                d->last_seen = now;
-                d->last_seen_persisted = now;
-
-                p->approved = true;
-                snprintf(p->device_id, sizeof(p->device_id), "%s", device_id);
-                snprintf(p->token_plain, sizeof(p->token_plain), "%s", token);
-                p->expires_at = now + TR_HOST_ACCESS_PENDING_TTL_SEC;
-
-                if (!access_save_locked(a)) {
-                    access_drop_device_locked(d);
-                    p->approved = false;
-                    p->device_id[0] = '\0';
-                    access_secure_wipe(p->token_plain, sizeof(p->token_plain));
-                    p->expires_at = prev_expires;
-                    err_status = 500;
-                    err_msg = "Failed to persist device approval.";
-                }
-                access_secure_wipe(hash, sizeof(hash));
+                access_drop_pending_locked(p);
             }
         }
     }
     pthread_mutex_unlock(&a->mu);
-    access_secure_wipe(token, sizeof(token));
-    access_secure_wipe(device_id, sizeof(device_id));
 
     if (err_status != 0) {
         tailhttp_send_error(conn, err_status, err_msg ? err_msg : "Error", NULL, false);
@@ -1205,12 +1350,11 @@ static void access_handle_deny(tr_host_t *host, tailhttp_conn_t *conn, const cha
     } else if (now > p->expires_at) {
         err_status = 409;
         err_msg = "Pending request expired.";
-    } else if (p->approved || p->denied) {
+    } else if (p->denied) {
         err_status = 409;
         err_msg = "Pending request already handled.";
     } else {
         p->denied = true;
-        access_secure_wipe(p->token_plain, sizeof(p->token_plain));
     }
     pthread_mutex_unlock(&a->mu);
     if (err_status != 0) {
@@ -1352,7 +1496,7 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
     access_prune_locked(a, now);
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         access_pending_t *p = &a->pending[i];
-        if (!p->active || p->approved || p->denied) continue;
+        if (!p->active || p->denied) continue;
         pends[pending_count++] = *p;
     }
     for (int i = 0; i < TR_HOST_ACCESS_MAX_DEVICES; ++i) {
@@ -1386,6 +1530,7 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
         access_pending_t *p = &pends[i];
         tr_jb_obj_begin(&jb);
         tr_jb_kv_str(&jb, "id", p->id);
+        tr_jb_kv_str(&jb, "code", p->pairing_code);
         tr_jb_kv_str(&jb, "login", p->login);
         tr_jb_kv_str(&jb, "name", p->name);
         tr_jb_kv_str(&jb, "peer", p->peer);
@@ -1417,8 +1562,7 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
     char *json = tr_jb_take(&jb, &len);
 
     for (int i = 0; i < pending_count; ++i) {
-        access_secure_wipe(pends[i].secret, sizeof(pends[i].secret));
-        access_secure_wipe(pends[i].token_plain, sizeof(pends[i].token_plain));
+        access_secure_wipe(pends[i].token_hash, sizeof(pends[i].token_hash));
     }
     for (int i = 0; i < device_count; ++i) {
         access_secure_wipe(devs[i].token_hash, sizeof(devs[i].token_hash));
