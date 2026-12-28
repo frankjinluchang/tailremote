@@ -113,6 +113,78 @@ test('inputSender flushes coalesced wheel before discrete keydown under backpres
   assert.equal(wheelView.getFloat32(11, true), 100);
 });
 
+test('inputSender ORs touch-gesture bit into wheel flags without changing pixel/coordinate bits', () => {
+  const frames = [];
+  const channel = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send(data) {
+      frames.push(new Uint8Array(data.slice ? data.slice(0) : data));
+    },
+  };
+  const send = inputSender(channel);
+  const expectedFlags = [];
+
+  for (const touchGesture of [true, false, undefined]) {
+    for (const pixel of [true, false]) {
+      for (const withCoords of [false, true]) {
+        const event = { type: 'wheel', dx: 1.5, dy: -2.25, modifiers: 3, pixel };
+        if (withCoords) Object.assign(event, { x: 0.25, y: 0.75 });
+        if (touchGesture !== undefined) event.touchGesture = touchGesture;
+        send(event);
+        expectedFlags.push(
+          (pixel === false ? 0 : 1) | (withCoords ? 2 : 0) | (touchGesture === true ? 0x04 : 0),
+        );
+      }
+    }
+  }
+
+  assert.equal(frames.length, expectedFlags.length);
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    assert.equal(frame.length, 15);
+    assert.equal(frame[0], 0x04);
+    assert.equal(frame[1], 3);
+    assert.equal(frame[2], expectedFlags[i]);
+    assert.equal(view.getFloat32(7, true), 1.5);
+    assert.equal(view.getFloat32(11, true), -2.25);
+  }
+});
+
+test('inputSender keeps touch-gesture and unflagged wheel frames separate while coalescing same-kind frames', () => {
+  const frames = [];
+  const channel = {
+    readyState: 'open',
+    bufferedAmount: 256,
+    send(data) {
+      frames.push(new Uint8Array(data.slice ? data.slice(0) : data));
+    },
+  };
+  const send = inputSender(channel);
+  const wheels = () => frames.filter((frame) => frame[0] === 0x04);
+  const dyOf = (frame) =>
+    new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getFloat32(11, true);
+
+  // Unflagged wheel followed by flagged wheels: the first frame flushes separately,
+  // then same-kind flagged frames still coalesce into one frame with bit 2 set.
+  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 40, modifiers: 0 });
+  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 60, modifiers: 0, touchGesture: true });
+  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 10, modifiers: 0, touchGesture: true });
+  send({ type: 'key', action: 'down', code: 'ControlLeft', modifiers: 0, repeat: false });
+  assert.deepEqual(wheels().map((frame) => frame[2]), [0x03, 0x07]);
+  assert.deepEqual(wheels().map(dyOf), [40, 70]);
+
+  // Flagged wheel followed by an unflagged wheel: the unflagged frame must not
+  // inherit the touch-gesture bit from the pending flagged frame.
+  frames.length = 0;
+  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 20, modifiers: 0, touchGesture: true });
+  send({ type: 'wheel', x: 0.5, y: 0.5, dx: 0, dy: 30, modifiers: 0 });
+  send({ type: 'key', action: 'down', code: 'ControlLeft', modifiers: 0, repeat: false });
+  assert.deepEqual(wheels().map((frame) => frame[2]), [0x07, 0x03]);
+  assert.deepEqual(wheels().map(dyOf), [20, 30]);
+});
+
 test('inputSender cancels hover tail-settle schedule on wheel event', async () => {
   const relFrames = [];
   const unrelFrames = [];

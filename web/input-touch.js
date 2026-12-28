@@ -338,7 +338,16 @@ export function installTouchInput({
       const stepY = inertiaVy * scale;
       if (inertiaKind === 'scroll') {
         if (Math.hypot(stepX, stepY) >= 0.05) {
-          send({ type: 'wheel', x: inertiaScrollX, y: inertiaScrollY, dx: -stepX, dy: -stepY, modifiers: modifiers() });
+          // Custom touch scrolling stays natural on the host; mark it as a touch gesture.
+          send({
+            type: 'wheel',
+            x: inertiaScrollX,
+            y: inertiaScrollY,
+            dx: -stepX,
+            dy: -stepY,
+            modifiers: modifiers(),
+            touchGesture: true,
+          });
         }
       } else {
         const prevLeft = beforeFrame.left;
@@ -603,7 +612,15 @@ export function installTouchInput({
             clampCursorToViewport();
           }
         } else {
-          send({ type: 'wheel', ...state.pos, dx: -dx, dy: -dy, modifiers: modifiers() });
+          // Custom two-finger scroll: touch gestures stay natural on the host.
+          send({
+            type: 'wheel',
+            ...state.pos,
+            dx: -dx,
+            dy: -dy,
+            modifiers: modifiers(),
+            touchGesture: true,
+          });
           trackVelocity(g, dx, dy);
         }
         g.span = distance;

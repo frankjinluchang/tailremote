@@ -301,7 +301,9 @@ DIRECT_TOUCH_INIT_SCRIPT = """(() => {
                 ? new Uint8Array(data)
                 : null;
           if (u8 && u8.length >= 1 && u8[0] >= 1 && u8[0] <= 7) {
-            window.__directInputEvents.push({ op: u8[0], button: u8.length >= 3 ? u8[2] : 0 });
+            const captured = { op: u8[0], button: u8.length >= 3 ? u8[2] : 0 };
+            if (u8[0] === 4 && u8.length >= 3) captured.flags = u8[2];
+            window.__directInputEvents.push(captured);
           }
         },
       });
@@ -320,6 +322,14 @@ def run_direct_touch_thumb_zoom_and_bounce_check(
     """Verify one-handed tap+drag zoom and rubber-band overscroll spring-back in Direct touch mode."""
     def touch(kind: str, pts: list[dict[str, int]]) -> None:
         cdp.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts}, session_id=sid)
+
+    def require_wheel_flags(events: list[dict[str, Any]], expected: int, context: str) -> None:
+        wheels = [e for e in events if e["op"] == 4]
+        if not wheels:
+            raise RuntimeError(f"{context}: no op=4 wheel frames captured")
+        bad = [e for e in wheels if (e.get("flags", 0) & 0x07) != expected]
+        if bad:
+            raise RuntimeError(f"{context}: expected wheel flags low 3 bits {expected:#04x}, got {bad!r}")
 
     # 1) Rubber-band pull past left edge stretches beyond bound and springs back after touchEnd
     for _ in range(3):
@@ -527,6 +537,88 @@ def run_direct_touch_thumb_zoom_and_bounce_check(
     if abs(drag_after["width"] - drag_before["width"]) >= 1.5 or 1 not in drag_ops:
         raise RuntimeError(f"2nd-touch long-press entered thumb zoom instead of drag: before={drag_before!r} after={drag_after!r} ops={drag_ops!r}")
 
+    # 3b) DOM mouse wheel and virtual mouse-wheel drag stay unflagged for host scroll direction
+    cdp.evaluate("window.__directInputEvents = []", sid)
+    wheel_probe = cdp.evaluate(
+        """(() => {
+          const stage = document.getElementById('stage');
+          const rect = document.getElementById('screen').getBoundingClientRect();
+          const view = stage.getBoundingClientRect();
+          const left = Math.max(rect.left, view.left);
+          const right = Math.min(rect.right, view.right);
+          const top = Math.max(rect.top, view.top);
+          const bottom = Math.min(rect.bottom, view.bottom);
+          const x = (left + right) / 2;
+          const y = (top + bottom) / 2;
+          const event = new WheelEvent('wheel', {
+            deltaY: -40,
+            clientX: x,
+            clientY: y,
+            bubbles: true,
+            cancelable: true,
+          });
+          const notCancelled = stage.dispatchEvent(event);
+          return {
+            x,
+            y,
+            overlapW: right - left,
+            overlapH: bottom - top,
+            screen: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+            view: { left: view.left, top: view.top, width: view.width, height: view.height },
+            notCancelled,
+            prevented: event.defaultPrevented,
+            clientX: event.clientX,
+            clientY: event.clientY,
+          };
+        })()""",
+        sid,
+    )
+    if wheel_probe["overlapW"] <= 1 or wheel_probe["overlapH"] <= 1:
+        raise RuntimeError(f"Direct touch screen has no visible overlap for DOM wheel test: {wheel_probe!r}")
+    wait_until(
+        lambda: any(e["op"] == 4 for e in cdp.evaluate("window.__directInputEvents", sid)),
+        lambda: (
+            f"DOM mouse wheel event did not emit op=4 frame: probe={wheel_probe!r} "
+            f"events={cdp.evaluate('window.__directInputEvents', sid)!r}"
+        ),
+        timeout=0.8,
+    )
+    require_wheel_flags(cdp.evaluate("window.__directInputEvents", sid), 0x03, "DOM mouse wheel")
+
+    cdp.evaluate("window.__directInputEvents = []", sid)
+    cdp.evaluate(
+        """(() => {
+          const wheel = document.getElementById('mouseWheel');
+          if (!wheel) throw new Error('Missing #mouseWheel control');
+          const fire = (type, y) => wheel.dispatchEvent(new PointerEvent(type, {
+            pointerId: 7,
+            pointerType: 'touch',
+            isPrimary: true,
+            clientX: 100,
+            clientY: y,
+            bubbles: true,
+            cancelable: true,
+          }));
+          fire('pointerdown', 100);
+          fire('pointermove', 120);
+          fire('pointerup', 120);
+        })()""",
+        sid,
+    )
+    wait_until(
+        lambda: any(e["op"] == 4 for e in cdp.evaluate("window.__directInputEvents", sid)),
+        lambda: (
+            "Virtual mouse-wheel drag did not emit op=4 frame: "
+            f"events={cdp.evaluate('window.__directInputEvents', sid)!r}"
+        ),
+        timeout=0.8,
+    )
+    require_wheel_flags(
+        cdp.evaluate("window.__directInputEvents", sid),
+        0x03,
+        "Virtual mouse-wheel drag",
+    )
+
     # 4) 2-finger scroll flick emits decaying op=4 wheel frames after touchEnd, and catch-tap brakes it
     cdp.evaluate("window.__directInputEvents = []", sid)
     touch("touchStart", [{"x": 180, "y": 500, "id": 1}, {"x": 230, "y": 500, "id": 2}])
@@ -534,12 +626,30 @@ def run_direct_touch_thumb_zoom_and_bounce_check(
         y = 500 - step * 28
         touch("touchMove", [{"x": 180, "y": y, "id": 1}, {"x": 230, "y": y, "id": 2}])
         time.sleep(0.01)
+    wait_until(
+        lambda: any(e["op"] == 4 for e in cdp.evaluate("window.__directInputEvents", sid)),
+        lambda: (
+            "2-finger scroll gesture did not emit op=4 wheel frames: "
+            f"events={cdp.evaluate('window.__directInputEvents', sid)!r}"
+        ),
+        timeout=0.4,
+    )
+    require_wheel_flags(
+        cdp.evaluate("window.__directInputEvents", sid),
+        0x07,
+        "2-finger touch scroll gesture",
+    )
     touch("touchEnd", [])
     cdp.evaluate("window.__directInputEvents = []", sid)
     wait_until(
         lambda: sum(1 for e in cdp.evaluate("window.__directInputEvents", sid) if e["op"] == 4) >= 3,
         "2-finger scroll flick did not emit post-release inertia wheel frames",
         timeout=0.6,
+    )
+    require_wheel_flags(
+        cdp.evaluate("window.__directInputEvents", sid),
+        0x07,
+        "2-finger touch scroll inertia",
     )
     touch("touchStart", [{"x": 200, "y": 400, "id": 1}])
     time.sleep(0.02)

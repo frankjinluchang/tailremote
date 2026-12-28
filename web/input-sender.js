@@ -15,6 +15,10 @@ const BIN_SAS_RESULT = 0x14;
 const BIN_CLIPBOARD_RICH = 0x15;
 const BIN_HOST_UPDATE = 0x16;
 
+// BIN_WHEEL flags byte: bit 0 = pixel mode, bit 1 = coordinates present,
+// bit 2 = custom touch gesture (host mouse scroll direction does not apply).
+const WHEEL_FLAG_TOUCH_GESTURE = 0x04;
+
 const HOST_UPDATE_STATES = ['idle', 'checking', 'available', 'downloading', 'verifying', 'installing', 'error'];
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
@@ -311,7 +315,10 @@ export function inputSender(channel, mouseChannel) {
   }
   function sendWheel(event) {
     const hasCoords = Number.isFinite(event.x) && Number.isFinite(event.y);
-    const flags = (event.pixel === false ? 0 : 1) | (hasCoords ? 2 : 0);
+    const flags =
+      (event.pixel === false ? 0 : 1) |
+      (hasCoords ? 2 : 0) |
+      (event.touchGesture === true ? WHEEL_FLAG_TOUCH_GESTURE : 0);
     wheelView.setUint8(0, BIN_WHEEL);
     wheelView.setUint8(1, (event.modifiers || 0) & 0xff);
     wheelView.setUint8(2, flags);
@@ -517,7 +524,8 @@ export function inputSender(channel, mouseChannel) {
       if (
         pendingWheel &&
         pendingWheel.modifiers === event.modifiers &&
-        (pendingWheel.pixel !== false) === (event.pixel !== false)
+        (pendingWheel.pixel !== false) === (event.pixel !== false) &&
+        (pendingWheel.touchGesture === true) === (event.touchGesture === true)
       ) {
         pendingWheel = { ...event, dx: pendingWheel.dx + event.dx, dy: pendingWheel.dy + event.dy };
       } else {
