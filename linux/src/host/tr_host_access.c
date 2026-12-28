@@ -579,19 +579,6 @@ static int access_find_pending_by_secret_locked(struct tr_host_access *a, const 
     return -1;
 }
 
-static int access_find_pending_by_identity_locked(struct tr_host_access *a,
-                                                  const access_identity_t *id) {
-    for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
-        access_pending_t *p = &a->pending[i];
-        if (!p->active || p->denied) continue;
-        if (strcmp(p->ip, id->ip) == 0 &&
-            strcmp(p->user_agent, id->user_agent) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 static int access_alloc_pending_slot_locked(struct tr_host_access *a) {
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         if (!a->pending[i].active) return i;
@@ -616,6 +603,16 @@ static int access_count_pending_locked(const struct tr_host_access *a) {
     int count = 0;
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         if (a->pending[i].active && !a->pending[i].denied) count++;
+    }
+    return count;
+}
+
+static int access_count_pending_for_ip_locked(const struct tr_host_access *a, const char *ip) {
+    int count = 0;
+    if (!ip || !ip[0]) return 0;
+    for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
+        const access_pending_t *p = &a->pending[i];
+        if (p->active && !p->denied && strcmp(p->ip, ip) == 0) count++;
     }
     return count;
 }
@@ -705,6 +702,16 @@ static const char access_rate_page[] =
     "<body><main><h1>Too many approval requests</h1>\n"
     "<p>Try again in a minute.</p></main></body></html>\n";
 
+static int access_send_json_no_store(tailhttp_conn_t *conn, int status, const char *json,
+                                     size_t len, const char *extra_headers) {
+    char combined[2048];
+    int n = snprintf(combined, sizeof(combined), "Cache-Control: no-store\r\n%s",
+                     extra_headers ? extra_headers : "");
+    if (n <= 0 || (size_t)n >= sizeof(combined)) return -1;
+    return tailhttp_send_bytes(conn, status, "application/json; charset=utf-8",
+                               json ? json : "{}", json ? len : 2, combined);
+}
+
 static void access_send_auth_required(tailhttp_conn_t *conn, bool stale_cookie) {
     static const char body[] =
         "{\"error\":\"Device approval required.\",\"authRequired\":true}";
@@ -712,7 +719,7 @@ static void access_send_auth_required(tailhttp_conn_t *conn, bool stale_cookie) 
         ? "Referrer-Policy: no-referrer\r\n"
           "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=" TR_ACCESS_COOKIE_ATTRS "; Max-Age=0\r\n"
         : "Referrer-Policy: no-referrer\r\n";
-    tailhttp_send_json(conn, 401, body, sizeof(body) - 1, extra);
+    access_send_json_no_store(conn, 401, body, sizeof(body) - 1, extra);
 }
 
 static void access_send_claim_state(tailhttp_conn_t *conn, int status,
@@ -720,7 +727,7 @@ static void access_send_claim_state(tailhttp_conn_t *conn, int status,
     char body[64];
     int n = snprintf(body, sizeof(body), "{\"state\":\"%s\"}", state);
     if (n <= 0 || (size_t)n >= sizeof(body)) return;
-    tailhttp_send_json(conn, status, body, (size_t)n, extra);
+    access_send_json_no_store(conn, status, body, (size_t)n, extra);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -887,10 +894,12 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
     access_prune_locked(a, now);
     int idx = -1;
     if (has_cookie) idx = access_find_pending_by_secret_locked(a, cookie_secret, id.ip);
-    if (idx < 0) idx = access_find_pending_by_identity_locked(a, &id);
     if (idx >= 0) {
         snprintf(out_secret, sizeof(out_secret), "%s", a->pending[idx].secret);
     } else if (access_count_pending_locked(a) >= TR_HOST_ACCESS_MAX_PENDING) {
+        status = 429;
+    } else if (access_count_pending_for_ip_locked(a, id.ip) >=
+               TR_HOST_ACCESS_MAX_PENDING_PER_IP) {
         status = 429;
     } else if (!access_rate_allow_locked(a, id.ip, now)) {
         status = 429;
@@ -1055,7 +1064,7 @@ void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
         int n = snprintf(body, sizeof(body), "{\"state\":\"pending\",\"expiresAt\":%lld}",
                          (long long)expires_at);
         if (n > 0 && (size_t)n < sizeof(body)) {
-            tailhttp_send_json(conn, 200, body, (size_t)n, NULL);
+            access_send_json_no_store(conn, 200, body, (size_t)n, NULL);
         }
         break;
     }
@@ -1079,7 +1088,7 @@ void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
 
 static void access_send_json_ok(tailhttp_conn_t *conn) {
     static const char ok[] = "{\"ok\":true}";
-    tailhttp_send_json(conn, 200, ok, sizeof(ok) - 1, NULL);
+    access_send_json_no_store(conn, 200, ok, sizeof(ok) - 1, NULL);
 }
 
 static void access_send_disabled(tailhttp_conn_t *conn) {
@@ -1280,7 +1289,7 @@ static void access_handle_revoke(tr_host_t *host, tailhttp_conn_t *conn, const c
         tailhttp_send_error(conn, 500, "Error", NULL, false);
         return;
     }
-    tailhttp_send_json(conn, 200, body, (size_t)n, NULL);
+    access_send_json_no_store(conn, 200, body, (size_t)n, NULL);
 }
 
 static bool access_parse_pending_action(const char *path, const char *suffix,
@@ -1324,7 +1333,8 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
         "{\"enabled\":false,\"pending\":[],\"devices\":[]}";
     struct tr_host_access *a = host->access;
     if (!tr_host_access_enabled(host) || !a) {
-        tailhttp_send_json(conn, 200, disabled_state, sizeof(disabled_state) - 1, NULL);
+        access_send_json_no_store(conn, 200, disabled_state,
+                                  sizeof(disabled_state) - 1, NULL);
         return;
     }
     access_pending_t *pends = (access_pending_t *)calloc(TR_HOST_ACCESS_MAX_PENDING, sizeof(*pends));
@@ -1420,7 +1430,7 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
         tailhttp_send_error(conn, 500, "Out of memory", NULL, false);
         return;
     }
-    tailhttp_send_json(conn, 200, json, len, NULL);
+    access_send_json_no_store(conn, 200, json, len, NULL);
     free(json);
 }
 

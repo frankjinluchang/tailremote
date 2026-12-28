@@ -21,14 +21,17 @@ struct tr_host;
  * Tailscale Serve browser traffic must present an approved device cookie
  * (tr_device). Unknown browsers are given an inline waiting page which owns
  * a short-lived pending cookie (tr_pending) and polls the narrow claim
- * endpoint. Administrators approve/deny/revoke through local-key-only
- * /api/access routes. Direct Network and local-key Hub/CLI traffic bypass
- * this gate. */
+ * endpoint. A pending request is reused only when the caller presents the
+ * matching tr_pending cookie (bound to its caller IP); callers without the
+ * cookie always get a new pending request. Administrators approve/deny/revoke
+ * through local-key-only /api/access routes. Direct Network and local-key
+ * Hub/CLI traffic bypass this gate. */
 
 #define TR_HOST_ACCESS_PENDING_TTL_SEC          600
 #define TR_HOST_ACCESS_PENDING_COOKIE_MAX_AGE   600
 #define TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE    31536000
 #define TR_HOST_ACCESS_MAX_PENDING              16
+#define TR_HOST_ACCESS_MAX_PENDING_PER_IP       4
 #define TR_HOST_ACCESS_MAX_DEVICES              64
 #define TR_HOST_ACCESS_PENDING_RATE_MAX         10
 #define TR_HOST_ACCESS_PENDING_RATE_WINDOW_SEC  60

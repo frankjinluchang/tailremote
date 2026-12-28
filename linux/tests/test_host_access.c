@@ -422,6 +422,10 @@ static void admin_post(const test_env_t *e, const char *path, http_resp_t *r) {
     do_local(e, "POST", path, NULL, NULL, r);
 }
 
+static void check_no_store(const http_resp_t *r) {
+    CHECK(strstr(r->headers, "Cache-Control: no-store") != NULL);
+}
+
 #if TAILREMOTE_DEVICE_APPROVAL
 
 static void extract_cookie(const http_resp_t *r, const char *name, char *out, size_t cap) {
@@ -459,6 +463,7 @@ static size_t read_file(const char *path, char *buf, size_t cap) {
 
 static bool access_json_fresh(const test_env_t *e, http_resp_t *r, tr_jv_t **out) {
     admin_get(e, r);
+    check_no_store(r);
     *out = parse_json(r);
     CHECK(tr_jv_bool(tr_jv_get(*out, "enabled"), false));
     CHECK(tr_jv_is_arr(tr_jv_get(*out, "pending")));
@@ -488,6 +493,142 @@ static void check_sha256_vectors(void) {
 
 #if TAILREMOTE_DEVICE_APPROVAL
 
+/* Regression for the pending-approval hijack: a second browser/process that
+ * shares the tailnet IP and User-Agent must never obtain another caller's
+ * pending secret, and thus can never claim that caller's approved device
+ * token. Pending requests are reused only when the matching tr_pending
+ * cookie (secret + caller IP) is presented. */
+static void test_pending_cookie_binding_regression(void) {
+    test_env_t e;
+    env_start(&e);
+    http_resp_t r;
+    tr_jv_t *root = NULL;
+    char path[160];
+
+    /* Original browser stores pending secret A. */
+    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", NULL, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    char secret_a[129];
+    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_a, sizeof(secret_a));
+    CHECK(is_hex_len(secret_a, 64));
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    char id_a[TR_HOST_ACCESS_ID_MAX + 1];
+    snprintf(id_a, sizeof(id_a), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    tr_json_free(root);
+
+    /* Second caller with the same IP+UA but no pending cookie before
+     * approval gets a distinct new pending request, never secret A. */
+    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", NULL, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    char secret_b[129];
+    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_b, sizeof(secret_b));
+    CHECK(is_hex_len(secret_b, 64));
+    CHECK(strcmp(secret_b, secret_a) != 0);
+    CHECK(strstr(r.headers, secret_a) == NULL);
+    CHECK(strstr(r.body, secret_a) == NULL);
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 2);
+    tr_json_free(root);
+
+    /* A bogus/stale pending cookie also creates a new pending request. */
+    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", "tr_pending=deadbeef", true, NULL, &r);
+    CHECK(r.status == 200);
+    char secret_c[129];
+    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_c, sizeof(secret_c));
+    CHECK(is_hex_len(secret_c, 64));
+    CHECK(strcmp(secret_c, secret_a) != 0);
+    CHECK(strcmp(secret_c, secret_b) != 0);
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 3);
+    tr_json_free(root);
+
+    /* Approve the original request. */
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", id_a);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    tr_jv_t *ok = parse_json(&r);
+    CHECK(tr_jv_bool(tr_jv_get(ok, "ok"), false));
+    tr_json_free(ok);
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 2);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
+    tr_json_free(root);
+
+    /* A no-cookie claim from the same IP+UA cannot claim the approved device
+     * token. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 404);
+    check_no_store(&r);
+    tr_jv_t *claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
+    tr_json_free(claim);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+
+    /* Same IP+UA no-cookie caller after approval still gets a fresh pending
+     * request (secret D), not the already-approved request's secret A. */
+    do_remote(&e, "GET", "/", "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", NULL, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    char secret_d[129];
+    extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret_d, sizeof(secret_d));
+    CHECK(is_hex_len(secret_d, 64));
+    CHECK(strcmp(secret_d, secret_a) != 0);
+    CHECK(strcmp(secret_d, secret_b) != 0);
+    CHECK(strcmp(secret_d, secret_c) != 0);
+    CHECK(strstr(r.headers, secret_a) == NULL);
+    CHECK(strstr(r.body, secret_a) == NULL);
+
+    /* That caller can only poll its own pending request and never obtains a
+     * device cookie. */
+    char cookie_d[320];
+    snprintf(cookie_d, sizeof(cookie_d), "%s=%s",
+             TR_HOST_ACCESS_PENDING_COOKIE, secret_d);
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", cookie_d, false, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    tr_json_free(claim);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+
+    /* The original pending-cookie holder succeeds exactly once. */
+    char cookie_a[320];
+    snprintf(cookie_a, sizeof(cookie_a), "%s=%s",
+             TR_HOST_ACCESS_PENDING_COOKIE, secret_a);
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "approved") == 0);
+    tr_json_free(claim);
+    char devtok[129];
+    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, devtok, sizeof(devtok));
+    CHECK(is_hex_len(devtok, 64));
+
+    /* The attacker's own pending request still cannot claim that token. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "SharedUA/1.0",
+              "alice@example.com", "Alice", cookie_d, false, NULL, &r);
+    CHECK(r.status == 200);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    tr_json_free(claim);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+
+    env_stop(&e);
+}
+
 static void test_basic_approval_flow(void) {
     test_env_t e;
     env_start(&e);
@@ -507,6 +648,7 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", "/", "100.64.0.5", "BrowserAgent/1.0",
               "alice@example.com", "Alice", NULL, true, NULL, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     CHECK(strstr(r.body, "/api/access/claim") != NULL);
     CHECK(strstr(r.body, "tailremote-index") == NULL);
     CHECK(strstr(r.headers, "Domain=") == NULL);
@@ -527,6 +669,7 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
               "alice@example.com", "Alice", cookie_hdr, false, NULL, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     tr_jv_t *claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
     CHECK(tr_jv_i64(tr_jv_get(claim, "expiresAt"), 0) > 0);
@@ -563,12 +706,14 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0",
               "alice@example.com", "Alice", NULL, false, NULL, &r);
     CHECK(r.status == 401);
+    check_no_store(&r);
     CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
 
-    /* Repeated navigation reuses the pending request (dedupe by identity). */
+    /* Reload with the same pending cookie reuses the pending request. */
     do_remote(&e, "GET", "/", "100.64.0.5", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", NULL, true, NULL, &r);
+              "alice@example.com", "Alice", cookie_hdr, true, NULL, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     char pending_secret2[129];
     extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, pending_secret2, sizeof(pending_secret2));
     CHECK(strcmp(pending_secret2, pending_secret) == 0);
@@ -600,6 +745,7 @@ static void test_basic_approval_flow(void) {
     snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_copy);
     admin_post(&e, path, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     tr_jv_t *ok = parse_json(&r);
     CHECK(tr_jv_bool(tr_jv_get(ok, "ok"), false));
     tr_json_free(ok);
@@ -664,6 +810,7 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
               "alice@example.com", "Alice", cookie_hdr, false, NULL, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "approved") == 0);
     tr_json_free(claim);
@@ -695,6 +842,7 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
               "alice@example.com", "Alice", cookie_hdr, false, NULL, &r);
     CHECK(r.status == 404);
+    check_no_store(&r);
     claim = parse_json(&r);
     CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "missing") == 0);
     tr_json_free(claim);
@@ -727,6 +875,7 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0", NULL, NULL,
               "tr_device=deadbeef", false, NULL, &r);
     CHECK(r.status == 401);
+    check_no_store(&r);
     CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
     char clear_device[192];
     snprintf(clear_device, sizeof(clear_device),
@@ -782,6 +931,7 @@ static void test_basic_approval_flow(void) {
     snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", device_id_copy);
     admin_post(&e, path, &r);
     CHECK(r.status == 200);
+    check_no_store(&r);
     tr_jv_t *rev = parse_json(&r);
     CHECK(tr_jv_bool(tr_jv_get(rev, "ok"), false));
     CHECK(tr_jv_i64(tr_jv_get(rev, "sessionsClosed"), -1) == 2);
@@ -813,6 +963,7 @@ static void test_basic_approval_flow(void) {
     do_remote(&e, "GET", "/api/device", "100.64.0.5", "BrowserAgent/1.0", NULL, NULL,
               device_cookie, false, NULL, &r);
     CHECK(r.status == 401);
+    check_no_store(&r);
     CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
     CHECK(strstr(r.headers, clear_device) != NULL);
 
@@ -951,53 +1102,115 @@ static void test_deny_expired_and_fallbacks(void) {
     env_stop(&e);
 }
 
-static void test_rate_limit_and_pending_cap(void) {
-    test_env_t e;
-    env_start(&e);
-    http_resp_t r;
+static void test_pending_caps_and_creation_rate(void) {
+    /* Per-IP active-pending cap. */
+    {
+        test_env_t e;
+        env_start(&e);
+        http_resp_t r;
+        char first_secret[129] = {0};
+        for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING_PER_IP; ++i) {
+            char ua[64];
+            snprintf(ua, sizeof(ua), "CapAgent/%d", i);
+            do_remote(&e, "GET", "/", "100.64.4.1", ua, NULL, NULL, NULL, true, NULL, &r);
+            CHECK(r.status == 200);
+            check_no_store(&r);
+            char secret[129];
+            extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret, sizeof(secret));
+            CHECK(is_hex_len(secret, 64));
+            if (i == 0) snprintf(first_secret, sizeof(first_secret), "%s", secret);
+        }
+        /* Another no-cookie request from the same IP cannot exceed the cap. */
+        do_remote(&e, "GET", "/", "100.64.4.1", "CapAgent/over", NULL, NULL, NULL, true,
+                  NULL, &r);
+        CHECK(r.status == 429);
+        CHECK(strstr(r.body, "Too many approval requests") != NULL);
+        CHECK(strstr(r.headers, "Retry-After: 60") != NULL);
+        tr_jv_t *root = NULL;
+        CHECK(access_json_fresh(&e, &r, &root));
+        CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING_PER_IP);
+        tr_json_free(root);
 
-    /* Per-IP creation rate limit (10) with unique UAs to avoid dedupe. */
-    for (int i = 0; i < TR_HOST_ACCESS_PENDING_RATE_MAX; ++i) {
-        char ua[64];
-        snprintf(ua, sizeof(ua), "RateAgent/%d", i);
-        do_remote(&e, "GET", "/", "100.64.4.1", ua, NULL, NULL, NULL, true, NULL, &r);
+        /* Reloading with the matching pending cookie reuses its own slot even
+         * when this IP is at the active-pending cap. */
+        char cookie[320];
+        snprintf(cookie, sizeof(cookie), "%s=%s",
+                 TR_HOST_ACCESS_PENDING_COOKIE, first_secret);
+        do_remote(&e, "GET", "/", "100.64.4.1", "CapAgent/0", NULL, NULL, cookie, true,
+                  NULL, &r);
         CHECK(r.status == 200);
-        char secret[129];
-        extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret, sizeof(secret));
-        CHECK(is_hex_len(secret, 64));
+        check_no_store(&r);
+        char reused[129];
+        extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, reused, sizeof(reused));
+        CHECK(is_hex_len(reused, 64));
+        CHECK(strcmp(reused, first_secret) == 0);
+        root = NULL;
+        CHECK(access_json_fresh(&e, &r, &root));
+        CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING_PER_IP);
+        tr_json_free(root);
+        env_stop(&e);
     }
-    do_remote(&e, "GET", "/", "100.64.4.1", "RateAgent/last", NULL, NULL, NULL, true, NULL, &r);
-    CHECK(r.status == 429);
-    CHECK(strstr(r.body, "Too many approval requests") != NULL);
-    CHECK(strstr(r.headers, "Retry-After: 60") != NULL);
-    tr_jv_t *root = NULL;
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_PENDING_RATE_MAX);
-    tr_json_free(root);
 
-    /* Global pending cap (16). */
-    int remaining = TR_HOST_ACCESS_MAX_PENDING - TR_HOST_ACCESS_PENDING_RATE_MAX;
-    for (int i = 0; i < remaining; ++i) {
-        char xff[64];
-        snprintf(xff, sizeof(xff), "100.64.5.%d", i + 1);
-        do_remote(&e, "GET", "/", xff, "FillAgent/1.0", NULL, NULL, NULL, true, NULL, &r);
-        CHECK(r.status == 200);
+    /* Global pending cap (16), one request per distinct IP. */
+    {
+        test_env_t e;
+        env_start(&e);
+        http_resp_t r;
+        for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
+            char xff[64];
+            snprintf(xff, sizeof(xff), "100.64.5.%d", i + 1);
+            do_remote(&e, "GET", "/", xff, "FillAgent/1.0", NULL, NULL, NULL, true, NULL, &r);
+            CHECK(r.status == 200);
+            check_no_store(&r);
+        }
+        do_remote(&e, "GET", "/", "100.64.5.99", "FillAgent/1.0", NULL, NULL, NULL, true,
+                  NULL, &r);
+        CHECK(r.status == 429);
+        CHECK(strstr(r.body, "Too many approval requests") != NULL);
+        tr_jv_t *root = NULL;
+        CHECK(access_json_fresh(&e, &r, &root));
+        CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING);
+        tr_json_free(root);
+        env_stop(&e);
     }
-    do_remote(&e, "GET", "/", "100.64.5.99", "FillAgent/1.0", NULL, NULL, NULL, true, NULL, &r);
-    CHECK(r.status == 429);
-    CHECK(strstr(r.body, "Too many approval requests") != NULL);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING);
-    tr_json_free(root);
 
-    /* Existing identity still dedupes/reuses a pending slot at the cap. */
-    do_remote(&e, "GET", "/", "100.64.4.1", "RateAgent/0", NULL, NULL, NULL, true, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == TR_HOST_ACCESS_MAX_PENDING);
-    tr_json_free(root);
-
-    env_stop(&e);
+    /* Per-IP creation rate limit across expiring pending slots. */
+    {
+        test_env_t e;
+        env_start(&e);
+        http_resp_t r;
+        int created = 0;
+        while (created < TR_HOST_ACCESS_PENDING_RATE_MAX) {
+            int batch = TR_HOST_ACCESS_PENDING_RATE_MAX - created;
+            if (batch > TR_HOST_ACCESS_MAX_PENDING_PER_IP) {
+                batch = TR_HOST_ACCESS_MAX_PENDING_PER_IP;
+            }
+            for (int i = 0; i < batch; ++i) {
+                char ua[64];
+                snprintf(ua, sizeof(ua), "RateAgent/%d", created + i);
+                do_remote(&e, "GET", "/", "100.64.6.1", ua, NULL, NULL, NULL, true, NULL, &r);
+                CHECK(r.status == 200);
+                check_no_store(&r);
+                char secret[129];
+                extract_cookie(&r, TR_HOST_ACCESS_PENDING_COOKIE, secret, sizeof(secret));
+                CHECK(is_hex_len(secret, 64));
+            }
+            created += batch;
+            /* Expire pending requests so the per-IP active-pending slots are
+             * free; only the per-IP creation rate budget remains consumed. */
+            tr_host_access_test_expire_all_pending(e.host);
+        }
+        do_remote(&e, "GET", "/", "100.64.6.1", "RateAgent/over", NULL, NULL, NULL, true,
+                  NULL, &r);
+        CHECK(r.status == 429);
+        CHECK(strstr(r.body, "Too many approval requests") != NULL);
+        CHECK(strstr(r.headers, "Retry-After: 60") != NULL);
+        tr_jv_t *root = NULL;
+        CHECK(access_json_fresh(&e, &r, &root));
+        CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+        tr_json_free(root);
+        env_stop(&e);
+    }
 }
 
 static void test_persistence_load_and_permissions(void) {
@@ -1090,6 +1303,7 @@ static void test_compiled_off(void) {
     /* GET /api/access still works locally and reports enabled:false. */
     tr_jv_t *root = NULL;
     admin_get(&e, &r);
+    check_no_store(&r);
     root = parse_json(&r);
     CHECK(tr_jv_bool(tr_jv_get(root, "enabled"), true) == false);
     CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
@@ -1100,6 +1314,7 @@ static void test_compiled_off(void) {
     do_remote(&e, "GET", "/api/access", "100.64.0.5", "BrowserAgent/1.0", NULL, NULL, NULL,
               false, NULL, &r);
     CHECK(r.status == 403);
+    check_no_store(&r);
     CHECK(strstr(r.body, "Local access required") != NULL);
 
     /* State-changing admin routes report disabled, and claim does not exist. */
@@ -1107,13 +1322,16 @@ static void test_compiled_off(void) {
     snprintf(path, sizeof(path), "/api/access/pending/%032d/approve", 0);
     admin_post(&e, path, &r);
     CHECK(r.status == 409);
+    check_no_store(&r);
     CHECK(strstr(r.body, "disabled") != NULL);
     snprintf(path, sizeof(path), "/api/access/devices/%032d/revoke", 0);
     admin_post(&e, path, &r);
     CHECK(r.status == 409);
+    check_no_store(&r);
     do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "BrowserAgent/1.0",
               NULL, NULL, NULL, false, NULL, &r);
     CHECK(r.status == 404);
+    check_no_store(&r);
 
     env_stop(&e);
 }
@@ -1123,9 +1341,10 @@ static void test_compiled_off(void) {
 int main(void) {
     check_sha256_vectors();
 #if TAILREMOTE_DEVICE_APPROVAL
+    test_pending_cookie_binding_regression();
     test_basic_approval_flow();
     test_deny_expired_and_fallbacks();
-    test_rate_limit_and_pending_cap();
+    test_pending_caps_and_creation_rate();
     test_persistence_load_and_permissions();
     printf("test_host_access: PASS\n");
 #else
