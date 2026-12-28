@@ -64,28 +64,33 @@ static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port
 }
 
 static void release_pending_offer_locked(tr_host_t *host, uint64_t offer_id,
-                                         bool *out_invalidated, bool *out_replaced) {
+                                         bool *out_invalidated, bool *out_replaced,
+                                         bool *out_revoked) {
     bool invalidated = false;
     bool replaced = false;
+    bool revoked = false;
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         if (host->pending_offers_list[i].active && host->pending_offers_list[i].id == offer_id) {
             invalidated = host->pending_offers_list[i].invalidated;
             replaced = host->pending_offers_list[i].replaced;
+            revoked = host->pending_offers_list[i].revoked;
             memset(&host->pending_offers_list[i], 0, sizeof(host->pending_offers_list[i]));
             if (host->pending_offers > 0) host->pending_offers--;
             if (out_invalidated) *out_invalidated = invalidated;
             if (out_replaced) *out_replaced = replaced;
+            if (out_revoked) *out_revoked = revoked;
             return;
         }
     }
     if (out_invalidated) *out_invalidated = true;
     if (out_replaced) *out_replaced = false;
+    if (out_revoked) *out_revoked = false;
 }
 
 static void release_pending_offer(tr_host_t *host, uint64_t offer_id) {
     if (!host) return;
     pthread_mutex_lock(&host->mu);
-    release_pending_offer_locked(host, offer_id, NULL, NULL);
+    release_pending_offer_locked(host, offer_id, NULL, NULL, NULL);
     bool need_wake = tr_host_update_idle_state_locked(host);
     pthread_mutex_unlock(&host->mu);
     if (need_wake) tr_host_wake_reaper(host);
@@ -99,7 +104,8 @@ static bool is_desktop_peer_os(const char *os) {
 }
 
 void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
-                          bool is_direct_req, uint64_t offer_direct_gen) {
+                          bool is_direct_req, uint64_t offer_direct_gen,
+                          const char *device_id) {
     if (!is_direct_req && !host->cfg.allow_local_offer && tr_host_is_local_request(host, req, is_direct_req)) {
         tailhttp_send_error(conn, 403, "Open TailRemote from another tailnet device", NULL, false);
         return;
@@ -219,8 +225,12 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
                      sizeof(host->pending_offers_list[pend_slot].owner), "%s", owner);
             snprintf(host->pending_offers_list[pend_slot].client_id,
                      sizeof(host->pending_offers_list[pend_slot].client_id), "%s", client_id);
+            snprintf(host->pending_offers_list[pend_slot].device_id,
+                     sizeof(host->pending_offers_list[pend_slot].device_id), "%s",
+                     device_id ? device_id : "");
             host->pending_offers_list[pend_slot].invalidated = false;
             host->pending_offers_list[pend_slot].replaced = false;
+            host->pending_offers_list[pend_slot].revoked = false;
             host->pending_offers++;
             host->vdisp.idle_since_ms = 0;
         }
@@ -337,6 +347,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
     snprintf(s->owner, sizeof(s->owner), "%s", owner);
     snprintf(s->client_id, sizeof(s->client_id), "%s", client_id);
+    snprintf(s->device_id, sizeof(s->device_id), "%s", device_id ? device_id : "");
     snprintf(s->display_id, sizeof(s->display_id), "%s", display_id);
     s->host_ip_count = ip_count;
     for (size_t i = 0; i < ip_count; ++i) {
@@ -420,20 +431,27 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     bool stopping_now = false;
     bool offer_invalidated = false;
     bool offer_replaced = false;
+    bool offer_revoked = false;
     direct_revoked = false;
+    bool device_revoked = false;
     bool need_wake = false;
     tr_session_t *displaced[TR_MAX_SESSIONS];
     int displaced_count = 0;
     pthread_mutex_lock(&host->mu);
     stopping_now = host->stopping;
     session_locked = host->session_locked;
-    release_pending_offer_locked(host, offer_id, &offer_invalidated, &offer_replaced);
+    release_pending_offer_locked(host, offer_id, &offer_invalidated, &offer_replaced,
+                                 &offer_revoked);
     if (is_direct_req &&
         ((!host->cfg.direct_mode && !host->direct_http) ||
          host->direct_auth_gen != offer_direct_gen)) {
         direct_revoked = true;
     }
-    if (!stopping_now && !session_locked && !direct_revoked && !offer_invalidated && !offer_replaced) {
+    if (device_id && device_id[0] && !tr_host_access_device_valid(host, device_id)) {
+        device_revoked = true;
+    }
+    if (!stopping_now && !session_locked && !direct_revoked && !device_revoked &&
+        !offer_invalidated && !offer_revoked && !offer_replaced) {
         if (s->client_id[0]) {
             for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
                 tr_session_t *existing = host->sessions[i];
@@ -482,6 +500,8 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tr_host_teardown_session_resources(s);
         if (direct_revoked) {
             tailhttp_send_error(conn, 401, "Direct Network token revoked", NULL, false);
+        } else if (device_revoked || offer_revoked) {
+            tailhttp_send_error(conn, 401, "Device access revoked", NULL, false);
         } else if (session_locked) {
             tailhttp_send_error(conn, 409, "The host is locked. Unlock it on the host, then reconnect.",
                                 "session-locked", false);

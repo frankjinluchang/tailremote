@@ -133,6 +133,19 @@ typedef struct {
     uint64_t refresh_start_gen;
     tr_panel_state_t *refresh_result;
 
+    /* Async device-approval action worker (approve / deny / revoke) */
+    pthread_t access_thread;
+    pthread_mutex_t access_mu;
+    bool access_mu_init;
+    bool access_thread_active;
+    bool access_done;
+    tr_access_action_t access_result_kind;
+    int access_result_status;
+    int access_result_sessions;
+    char access_result_id[128];
+    char access_result_label[96];
+    char access_result_error[160];
+
     /* Async update launcher worker */
     pthread_t update_thread;
     pthread_mutex_t update_mu;
@@ -192,6 +205,8 @@ void tr_panel_poll_update_result(tr_wl_panel_t *p);
 void tr_panel_cleanup_update(tr_wl_panel_t *p);
 void tr_panel_poll_autostart_result(tr_wl_panel_t *p);
 void tr_panel_cleanup_autostart(tr_wl_panel_t *p);
+void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now);
+void tr_panel_cleanup_access(tr_wl_panel_t *p);
 void tr_panel_action_copy_url(tr_wl_panel_t *p);
 void tr_panel_action_copy_direct_url(tr_wl_panel_t *p);
 void tr_panel_relayout(tr_wl_panel_t *p);

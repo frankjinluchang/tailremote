@@ -209,6 +209,22 @@ int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, 
 
 void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h) {
     int w = TR_PANEL_DEFAULT_W;
+    if (st && st->share_tab == TR_TAB_ACCESS && st->access_enabled) {
+        size_t pending = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                             ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+        size_t devices = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                             ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+        int pending_h = pending > 0
+            ? (int)pending * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
+        int devices_h = devices > 0
+            ? (int)devices * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
+        int h = 80 + pending_h + 18 + 24 + devices_h + 14 + TR_FOOTER_H;
+        if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
+        if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = h;
+        return;
+    }
     int share_h = TR_QR_SIZE + 2 * TR_CARD_PAD;
     if (st && st->share_tab == TR_TAB_DIRECT) {
         share_h = st->direct_enabled ? (67 + TR_CARD_PAD + TR_QR_SIZE + TR_CARD_PAD) : 72;
@@ -250,13 +266,55 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
 
     /* 1. Fixed Header (46px): Left status pill | Center segmented tabs | Right close button */
     l->header = (tr_rect_t){ ox, oy, content_w, (double)TR_HEADER_H };
+    bool show_access = (st && st->access_enabled);
     double seg_w = 184.0;
+    double tab_ts_w = 89.0;
+    double tab_dn_w = 89.0;
+    double tab_acc_w = 0.0;
+    if (show_access) {
+        /* Fit three labels (Tailscale / LAN / VPN / Access) without truncation.
+         * The selected tab uses the semibold style, so measure with that. */
+        tab_ts_w = 64.0;
+        tab_dn_w = 73.0;
+        tab_acc_w = 53.0;
+        const tr_text_style_t f_tab_measure = {
+            "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END
+        };
+        if (g && g->image_surface_create && g->create) {
+            cairo_surface_t *surf = g->image_surface_create(TR_CAIRO_FORMAT_ARGB32, 1, 1);
+            if (surf) {
+                cairo_t *cr = g->create(surf);
+                if (cr) {
+                    double tw = 0.0, th = 0.0;
+                    tr_panel_measure_text(g, cr, "Tailscale", &f_tab_measure, 160.0, &tw, &th);
+                    if (tw > 0.0) tab_ts_w = tw + 8.0;
+                    tr_panel_measure_text(g, cr, "LAN / VPN", &f_tab_measure, 160.0, &tw, &th);
+                    if (tw > 0.0) tab_dn_w = tw + 8.0;
+                    tr_panel_measure_text(g, cr, "Access", &f_tab_measure, 160.0, &tw, &th);
+                    if (tw > 0.0) tab_acc_w = tw + 8.0;
+                    g->destroy(cr);
+                }
+                g->surface_destroy(surf);
+            }
+        }
+        seg_w = tab_ts_w + 2.0 + tab_dn_w + 2.0 + tab_acc_w + 4.0;
+    }
     double seg_h = 26.0;
     double seg_x = ox + floor((content_w - seg_w) * 0.5);
     double seg_y = oy + 10.0;
     l->seg_track = (tr_rect_t){ seg_x, seg_y, seg_w, seg_h };
-    l->tab_tailscale = (tr_rect_t){ seg_x + 2.0, seg_y + 2.0, 89.0, seg_h - 4.0 };
-    l->tab_direct = (tr_rect_t){ seg_x + 93.0, seg_y + 2.0, 89.0, seg_h - 4.0 };
+    if (show_access) {
+        double x_ts = seg_x + 2.0;
+        double x_dn = x_ts + tab_ts_w + 2.0;
+        double x_acc = x_dn + tab_dn_w + 2.0;
+        l->tab_tailscale = (tr_rect_t){ x_ts, seg_y + 2.0, tab_ts_w, seg_h - 4.0 };
+        l->tab_direct = (tr_rect_t){ x_dn, seg_y + 2.0, tab_dn_w, seg_h - 4.0 };
+        l->tab_access = (tr_rect_t){ x_acc, seg_y + 2.0, tab_acc_w, seg_h - 4.0 };
+    } else {
+        l->tab_tailscale = (tr_rect_t){ seg_x + 2.0, seg_y + 2.0, tab_ts_w, seg_h - 4.0 };
+        l->tab_direct = (tr_rect_t){ seg_x + 93.0, seg_y + 2.0, tab_dn_w, seg_h - 4.0 };
+        l->tab_access = (tr_rect_t){ 0.0, 0.0, 0.0, 0.0 };
+    }
 
     if (st && st->server_decorations) {
         l->close_btn = (tr_rect_t){ 0.0, 0.0, 0.0, 0.0 };
@@ -376,6 +434,26 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         ? (double)st->peer_count * TR_PEER_ROW_H + 2.0 * TR_PEERS_PAD_Y : 72.0;
 
     l->peers_card = (tr_rect_t){ ox + m, peers_y, cw, peers_h };
+    l->body_content_bottom = l->peers_card.y + l->peers_card.h;
+
+    /* Access tab content: pending approval requests + approved devices */
+    if (st && st->share_tab == TR_TAB_ACCESS && st->access_enabled) {
+        double access_y = oy + 80.0;
+        size_t pending = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                             ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+        size_t devices = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                             ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+        double pending_h = pending > 0
+            ? (double)pending * TR_ACCESS_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
+        l->access_pending_title_y = oy + 54.0;
+        l->access_pending_card = (tr_rect_t){ ox + m, access_y, cw, pending_h };
+        l->access_devices_title_y = access_y + pending_h + 18.0;
+        double devices_y = l->access_devices_title_y + 24.0;
+        double devices_h = devices > 0
+            ? (double)devices * TR_ACCESS_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
+        l->access_devices_card = (tr_rect_t){ ox + m, devices_y, cw, devices_h };
+        l->body_content_bottom = devices_y + devices_h;
+    }
 
     /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
     bool has_update = (st && st->update_available && st->update_latest[0]);
@@ -446,8 +524,59 @@ tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn
     return r;
 }
 
+static tr_rect_t access_row_rect(const tr_rect_t *card, size_t idx, double scroll_y) {
+    tr_rect_t r = {
+        card->x + 1.0,
+        card->y + (double)TR_ACCESS_PAD_Y + (double)idx * (double)TR_ACCESS_ROW_H - scroll_y,
+        card->w - 2.0,
+        (double)TR_ACCESS_ROW_H
+    };
+    return r;
+}
+
+tr_rect_t tr_panel_access_pending_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
+    return access_row_rect(&l->access_pending_card, idx, scroll_y);
+}
+
+tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
+    return access_row_rect(&l->access_devices_card, idx, scroll_y);
+}
+
+tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row) {
+    double bw = (double)TR_ACCESS_DENY_W;
+    double bh = (double)TR_ACCESS_BTN_H;
+    tr_rect_t r = {
+        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - bw,
+        row->y + (row->h - bh) * 0.5,
+        bw, bh
+    };
+    return r;
+}
+
+tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row) {
+    tr_rect_t deny = tr_panel_access_deny_btn_rect(row);
+    tr_rect_t r = {
+        deny.x - 6.0 - (double)TR_ACCESS_APPROVE_W,
+        deny.y,
+        (double)TR_ACCESS_APPROVE_W,
+        (double)TR_ACCESS_BTN_H
+    };
+    return r;
+}
+
+tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row) {
+    double bw = (double)TR_ACCESS_REVOKE_W;
+    double bh = (double)TR_ACCESS_BTN_H;
+    tr_rect_t r = {
+        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - bw,
+        row->y + (row->h - bh) * 0.5,
+        bw, bh
+    };
+    return r;
+}
+
 double tr_panel_max_content_scroll(const tr_layout_t *l) {
-    double bottom = l->peers_card.y + l->peers_card.h + 14.0;
+    double bottom = l->body_content_bottom + 14.0;
     double overflow = bottom - (l->body_viewport.y + l->body_viewport.h);
     return overflow > 0.0 ? overflow : 0.0;
 }
@@ -499,6 +628,10 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         h.kind = TR_HIT_TAB_DIRECT;
         return h;
     }
+    if (l->tab_access.w > 0.0 && rect_contains(l->tab_access, x, y)) {
+        h.kind = TR_HIT_TAB_ACCESS;
+        return h;
+    }
     if (rect_contains(l->header, x, y)) {
         h.kind = TR_HIT_HEADER_DRAG;
         return h;
@@ -527,7 +660,7 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
             h.kind = TR_HIT_QR_BADGE;
             return h;
         }
-    } else {
+    } else if (st->share_tab == TR_TAB_DIRECT) {
         if (rect_contains(l->direct_toggle, x, y)) {
             h.kind = TR_HIT_DIRECT_TOGGLE;
             return h;
@@ -555,9 +688,44 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 return h;
             }
         }
+    } else if (st->share_tab == TR_TAB_ACCESS) {
+        bool ready = st->access_enabled && st->host_running && !st->access_busy_id[0];
+        if (rect_contains(l->access_pending_card, x, y) &&
+            y >= l->access_pending_card.y + (double)TR_ACCESS_PAD_Y &&
+            y <= l->access_pending_card.y + l->access_pending_card.h - (double)TR_ACCESS_PAD_Y) {
+            size_t n = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                           ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+            for (size_t i = 0; i < n; ++i) {
+                tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
+                if (!rect_contains(row, x, y)) continue;
+                h.peer_index = (int)i;
+                if (ready && rect_contains(tr_panel_access_approve_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_APPROVE;
+                } else if (ready && rect_contains(tr_panel_access_deny_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_DENY;
+                }
+                return h;
+            }
+        }
+        if (rect_contains(l->access_devices_card, x, y) &&
+            y >= l->access_devices_card.y + (double)TR_ACCESS_PAD_Y &&
+            y <= l->access_devices_card.y + l->access_devices_card.h - (double)TR_ACCESS_PAD_Y) {
+            size_t n = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                           ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+            for (size_t i = 0; i < n; ++i) {
+                tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
+                if (!rect_contains(row, x, y)) continue;
+                h.peer_index = (int)i;
+                if (ready && rect_contains(tr_panel_access_revoke_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_REVOKE;
+                }
+                return h;
+            }
+        }
+        return h;
     }
 
-    if (rect_contains(l->peers_card, x, y) &&
+    if (st->share_tab != TR_TAB_ACCESS && rect_contains(l->peers_card, x, y) &&
         y >= l->peers_card.y + (double)TR_PEERS_PAD_Y &&
         y <= l->peers_card.y + l->peers_card.h - (double)TR_PEERS_PAD_Y) {
         for (size_t i = 0; i < st->peer_count; ++i) {
@@ -606,10 +774,11 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
     }
     TARGET(TR_HIT_TAB_TAILSCALE, l->tab_tailscale, false, -1);
     TARGET(TR_HIT_TAB_DIRECT, l->tab_direct, false, -1);
+    if (l->tab_access.w > 0.0) TARGET(TR_HIT_TAB_ACCESS, l->tab_access, false, -1);
     if (st->share_tab == TR_TAB_TAILSCALE) {
         TARGET(tr_panel_tailscale_action(st), l->copy_btn, true, -1);
         if (st->qr_valid) TARGET(TR_HIT_QR_BADGE, l->qr_badge, true, -1);
-    } else {
+    } else if (st->share_tab == TR_TAB_DIRECT) {
         TARGET(TR_HIT_DIRECT_TOGGLE, l->direct_toggle, true, -1);
         TARGET(TR_HIT_DIRECT_PORT, l->direct_port_pill, true, -1);
         if (st->direct_enabled) {
@@ -619,8 +788,25 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
             TARGET(TR_HIT_DIRECT_ROTATE, l->direct_rotate, true, -1);
             if (st->direct_qr_valid) TARGET(TR_HIT_DIRECT_QR, l->direct_qr, true, -1);
         }
+    } else if (st->share_tab == TR_TAB_ACCESS) {
+        bool ready = st->access_enabled && st->host_running && !st->access_busy_id[0];
+        if (ready) {
+            size_t pn = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                            ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+            for (size_t i = 0; i < pn; ++i) {
+                tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
+                TARGET(TR_HIT_ACCESS_APPROVE, tr_panel_access_approve_btn_rect(&row), true, (int)i);
+                TARGET(TR_HIT_ACCESS_DENY, tr_panel_access_deny_btn_rect(&row), true, (int)i);
+            }
+            size_t dn = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                            ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+            for (size_t i = 0; i < dn; ++i) {
+                tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
+                TARGET(TR_HIT_ACCESS_REVOKE, tr_panel_access_revoke_btn_rect(&row), true, (int)i);
+            }
+        }
     }
-    for (size_t i = 0; i < st->peer_count; ++i) {
+    for (size_t i = 0; st->share_tab != TR_TAB_ACCESS && i < st->peer_count; ++i) {
         tr_rect_t row = tr_panel_peer_row_rect(l, i, 0.0);
         tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
         if (st->peers[i].url[0])

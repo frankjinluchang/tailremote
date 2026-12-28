@@ -17,6 +17,386 @@ static const char *friendly_ts_subtitle(const tr_panel_state_t *st) {
     return st->url[0] ? "Scan QR or copy link to connect" : "Tailscale isn't connected";
 }
 
+enum {
+    TR_ACCESS_BTN_PRIMARY = 0,
+    TR_ACCESS_BTN_SECONDARY = 1,
+    TR_ACCESS_BTN_DANGER = 2,
+};
+
+static void access_format_ago(int64_t now_epoch, int64_t then_epoch, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (then_epoch <= 0) return;
+    int64_t elapsed = now_epoch > then_epoch ? now_epoch - then_epoch : 0;
+    if (elapsed < 60) {
+        snprintf(out, cap, "just now");
+    } else if (elapsed < 3600) {
+        snprintf(out, cap, "%lldm ago", (long long)(elapsed / 60));
+    } else if (elapsed < 86400) {
+        snprintf(out, cap, "%lldh ago", (long long)(elapsed / 3600));
+    } else {
+        snprintf(out, cap, "%lldd ago", (long long)(elapsed / 86400));
+    }
+}
+
+static void access_format_expires(int64_t now_epoch, int64_t expires_epoch, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (expires_epoch <= 0) return;
+    int64_t remaining = expires_epoch - now_epoch;
+    if (remaining <= 0) {
+        snprintf(out, cap, "Expired");
+    } else if (remaining < 60) {
+        snprintf(out, cap, "Expires in %llds", (long long)remaining);
+    } else if (remaining < 3600) {
+        snprintf(out, cap, "Expires in %lldm", (long long)((remaining + 59) / 60));
+    } else if (remaining < 86400) {
+        snprintf(out, cap, "Expires in %lldh", (long long)((remaining + 3599) / 3600));
+    } else {
+        snprintf(out, cap, "Expires in %lldd", (long long)(remaining / 86400));
+    }
+}
+
+static void access_meta_append(char *buf, size_t cap, const char *piece) {
+    if (!buf || cap == 0 || !piece || !piece[0]) return;
+    size_t len = strlen(buf);
+    if (len + 4 >= cap) return;
+    snprintf(buf + len, cap - len, "%s%s", len > 0 ? " · " : "", piece);
+}
+
+static void access_draw_btn(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r, const char *label,
+                            int style, bool disabled, bool hot, bool pressed,
+                            const tr_text_style_t *f_btn, const tr_palette_t *pal) {
+    if (style == TR_ACCESS_BTN_SECONDARY) {
+        tr_panel_draw_secondary_btn(g, cr, r, label, disabled, hot, pressed, f_btn, pal);
+        return;
+    }
+    tr_rgba_t bg, bd, fg;
+    if (disabled) {
+        bg = pal->surface_alt;
+        bd = pal->border;
+        fg = pal->fg_secondary;
+    } else if (style == TR_ACCESS_BTN_PRIMARY) {
+        bg = pressed ? pal->accent_press : (hot ? pal->accent_hover : pal->accent);
+        bd = tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0);
+        fg = pal->accent_fg;
+    } else {
+        tr_rgba_t dcol = pal->destructive;
+        double a = pressed ? (pal->is_light ? 0.26 : 0.30)
+                   : hot   ? (pal->is_light ? 0.20 : 0.24)
+                           : (pal->is_light ? 0.12 : 0.14);
+        bg = tr_panel_rgba_with_alpha(dcol, a);
+        bd = tr_panel_rgba_with_alpha(dcol, 0.30);
+        fg = dcol;
+    }
+    tr_panel_fill_stroke_rounded_rect(g, cr, r.x, r.y, r.w, r.h, 8.0, bg, bd, 1.0);
+    tr_panel_draw_text_box(g, cr, label, r.x, r.y, r.w, r.h, f_btn, fg);
+}
+
+static double access_draw_section_title(const tr_gfx_t *g, cairo_t *cr, double x, double y,
+                                        const char *title, const char *badge, bool alert,
+                                        const tr_palette_t *pal) {
+    const tr_text_style_t f_section = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_badge = { "Inter, Sans", 10.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+    double tw = 0.0, th = 0.0;
+    tr_panel_measure_text(g, cr, title, &f_section, 200.0, &tw, &th);
+    tr_panel_draw_text_box(g, cr, title, x, y, tw + 4.0, 20.0, &f_section, pal->fg_secondary);
+    double end = x + tw;
+    if (badge && badge[0]) {
+        double bw = 0.0, bh = 0.0;
+        tr_panel_measure_text(g, cr, badge, &f_badge, 140.0, &bw, &bh);
+        double pill_w = bw + 14.0;
+        if (pill_w < 26.0) pill_w = 26.0;
+        double pill_h = 18.0;
+        double px = x + tw + 8.0;
+        double py = y + 1.0;
+        tr_panel_fill_stroke_rounded_rect(g, cr, px, py, pill_w, pill_h, 9.0,
+                                          alert ? pal->warning_bg : pal->surface_alt,
+                                          alert ? pal->warning_border : pal->border, 1.0);
+        tr_panel_draw_text_box(g, cr, badge, px, py, pill_w, pill_h, &f_badge,
+                               alert ? pal->warning : pal->fg_secondary);
+        end = px + pill_w;
+    }
+    return end;
+}
+
+static void access_draw_status_text(const tr_gfx_t *g, cairo_t *cr, double x, double y,
+                                    double max_x, const char *text, tr_rgba_t col) {
+    if (!text || !text[0] || max_x - x < 30.0) return;
+    const tr_text_style_t f_status = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    tr_panel_draw_text_box(g, cr, text, x, y, max_x - x, 20.0, &f_status, col);
+}
+
+static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                     const tr_palette_t *pal, const tr_panel_state_t *st,
+                                     double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
+                                     int64_t now_epoch) {
+    const tr_text_style_t f_peer = { "Inter, Sans", 13.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_sub = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_pbtn = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+    size_t n = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                   ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+    bool any_busy = st->access_busy_id[0] != '\0';
+    bool ready = st->host_running && st->access_enabled && !any_busy;
+
+    for (size_t i = 0; i < n; ++i) {
+        const tr_panel_access_pending_t *rec = &st->access_pending[i];
+        tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
+        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->footer.y) continue;
+
+        bool row_hot = ((hovered.kind == TR_HIT_ACCESS_APPROVE || hovered.kind == TR_HIT_ACCESS_DENY) &&
+                        hovered.peer_index == (int)i);
+        if (row_hot) {
+            tr_panel_set_color(g, cr, pal->hover);
+            g->rectangle(cr, row.x, row.y, row.w, row.h);
+            g->fill(cr);
+        }
+        if (i > 0) {
+            tr_panel_draw_hline(g, cr, row.x + 60.0, row.x + row.w - ((double)TR_CARD_PAD - 1.0),
+                                row.y + 0.5, pal->divider);
+        }
+
+        double tile_x = row.x + ((double)TR_CARD_PAD - 1.0);
+        double tile_y = row.y + (row.h - 34.0) * 0.5;
+        tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
+                                          pal->warning_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
+        tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->warning);
+
+        tr_rect_t ap = tr_panel_access_approve_btn_rect(&row);
+        tr_rect_t dn = tr_panel_access_deny_btn_rect(&row);
+        double text_x = row.x + 60.0;
+        double text_w = ap.x - text_x - 12.0;
+        if (text_w < 40.0) text_w = 40.0;
+
+        const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip);
+        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 9.0, text_w, 21.0, &f_peer, pal->fg);
+
+        char line2[320];
+        bool peer_shown = false;
+        bool ip_shown = false;
+        if (rec->user_agent[0]) {
+            snprintf(line2, sizeof(line2), "%s", rec->user_agent);
+        } else if (rec->peer[0] && strcmp(label, rec->peer) != 0) {
+            snprintf(line2, sizeof(line2), "%s", rec->peer);
+            peer_shown = true;
+        } else if (rec->ip[0] && strcmp(label, rec->ip) != 0) {
+            snprintf(line2, sizeof(line2), "%s", rec->ip);
+            ip_shown = true;
+        } else {
+            snprintf(line2, sizeof(line2), "Awaiting approval");
+        }
+        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 27.0, text_w, 16.0, &f_sub, pal->fg_secondary);
+
+        char meta[512];
+        meta[0] = '\0';
+        char ago[48];
+        access_format_ago(now_epoch, rec->created_at, ago, sizeof(ago));
+        if (ago[0]) {
+            char requested[80];
+            snprintf(requested, sizeof(requested), "Requested %s", ago);
+            access_meta_append(meta, sizeof(meta), requested);
+        }
+        char exp[48];
+        access_format_expires(now_epoch, rec->expires_at, exp, sizeof(exp));
+        if (exp[0]) access_meta_append(meta, sizeof(meta), exp);
+        if (!peer_shown && rec->peer[0] && strcmp(label, rec->peer) != 0)
+            access_meta_append(meta, sizeof(meta), rec->peer);
+        if (!ip_shown && rec->ip[0] && strcmp(label, rec->ip) != 0)
+            access_meta_append(meta, sizeof(meta), rec->ip);
+        tr_panel_draw_text_box(g, cr, meta, text_x, row.y + 43.0, text_w, 16.0, &f_sub, pal->fg_muted);
+
+        bool busy_here = any_busy && strcmp(st->access_busy_id, rec->id) == 0;
+        bool approving = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE;
+        bool denying = busy_here && st->access_busy_kind == TR_ACCESS_ACT_DENY;
+        bool ap_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE && hovered.peer_index == (int)i;
+        bool ap_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE && pressed.peer_index == (int)i;
+        bool dn_hot = ready && hovered.kind == TR_HIT_ACCESS_DENY && hovered.peer_index == (int)i;
+        bool dn_prs = ready && pressed.kind == TR_HIT_ACCESS_DENY && pressed.peer_index == (int)i;
+        access_draw_btn(g, cr, ap, approving ? "Approving" : "Approve", TR_ACCESS_BTN_PRIMARY,
+                        !ready, ap_hot, ap_prs, &f_pbtn, pal);
+        access_draw_btn(g, cr, dn, denying ? "Denying" : "Deny", TR_ACCESS_BTN_SECONDARY,
+                        !ready, dn_hot, dn_prs, &f_pbtn, pal);
+    }
+}
+
+static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                    const tr_palette_t *pal, const tr_panel_state_t *st,
+                                    double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
+                                    int64_t now_epoch) {
+    const tr_text_style_t f_peer = { "Inter, Sans", 13.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_sub = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_pbtn = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+    size_t n = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                   ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+    bool any_busy = st->access_busy_id[0] != '\0';
+    bool ready = st->host_running && st->access_enabled && !any_busy;
+
+    for (size_t i = 0; i < n; ++i) {
+        const tr_panel_access_device_t *rec = &st->access_devices[i];
+        tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
+        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->footer.y) continue;
+
+        bool row_hot = (hovered.kind == TR_HIT_ACCESS_REVOKE && hovered.peer_index == (int)i);
+        if (row_hot) {
+            tr_panel_set_color(g, cr, pal->hover);
+            g->rectangle(cr, row.x, row.y, row.w, row.h);
+            g->fill(cr);
+        }
+        if (i > 0) {
+            tr_panel_draw_hline(g, cr, row.x + 60.0, row.x + row.w - ((double)TR_CARD_PAD - 1.0),
+                                row.y + 0.5, pal->divider);
+        }
+
+        double tile_x = row.x + ((double)TR_CARD_PAD - 1.0);
+        double tile_y = row.y + (row.h - 34.0) * 0.5;
+        tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
+                                          pal->accent_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
+        tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->accent_icon);
+
+        tr_rect_t rv = tr_panel_access_revoke_btn_rect(&row);
+        double text_x = row.x + 60.0;
+        double text_w = rv.x - text_x - 12.0;
+        if (text_w < 40.0) text_w = 40.0;
+
+        const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip);
+        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 9.0, text_w, 21.0, &f_peer, pal->fg);
+
+        char line2[320];
+        bool peer_shown = false;
+        bool ip_shown = false;
+        if (rec->user_agent[0]) {
+            snprintf(line2, sizeof(line2), "%s", rec->user_agent);
+        } else if (rec->peer[0] && strcmp(label, rec->peer) != 0) {
+            snprintf(line2, sizeof(line2), "%s", rec->peer);
+            peer_shown = true;
+        } else if (rec->ip[0] && strcmp(label, rec->ip) != 0) {
+            snprintf(line2, sizeof(line2), "%s", rec->ip);
+            ip_shown = true;
+        } else {
+            snprintf(line2, sizeof(line2), "Approved device");
+        }
+        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 27.0, text_w, 16.0, &f_sub, pal->fg_secondary);
+
+        char meta[512];
+        meta[0] = '\0';
+        char sessions[64];
+        if (rec->active_sessions <= 0) {
+            snprintf(sessions, sizeof(sessions), "No active sessions");
+        } else if (rec->active_sessions == 1) {
+            snprintf(sessions, sizeof(sessions), "1 active session");
+        } else {
+            snprintf(sessions, sizeof(sessions), "%d active sessions", rec->active_sessions);
+        }
+        access_meta_append(meta, sizeof(meta), sessions);
+        if (rec->last_seen > 0) {
+            char ago[48];
+            access_format_ago(now_epoch, rec->last_seen, ago, sizeof(ago));
+            char seen[80];
+            snprintf(seen, sizeof(seen), "Last seen %s", ago);
+            access_meta_append(meta, sizeof(meta), seen);
+        }
+        if (!peer_shown && rec->peer[0] && strcmp(label, rec->peer) != 0)
+            access_meta_append(meta, sizeof(meta), rec->peer);
+        if (!ip_shown && rec->ip[0] && strcmp(label, rec->ip) != 0)
+            access_meta_append(meta, sizeof(meta), rec->ip);
+        tr_panel_draw_text_box(g, cr, meta, text_x, row.y + 43.0, text_w, 16.0, &f_sub, pal->fg_muted);
+
+        bool busy_here = any_busy && strcmp(st->access_busy_id, rec->id) == 0;
+        bool revoking = busy_here && st->access_busy_kind == TR_ACCESS_ACT_REVOKE;
+        bool rv_hot = ready && hovered.kind == TR_HIT_ACCESS_REVOKE && hovered.peer_index == (int)i;
+        bool rv_prs = ready && pressed.kind == TR_HIT_ACCESS_REVOKE && pressed.peer_index == (int)i;
+        access_draw_btn(g, cr, rv, revoking ? "Revoking" : "Revoke", TR_ACCESS_BTN_DANGER,
+                        !ready, rv_hot, rv_prs, &f_pbtn, pal);
+    }
+}
+
+static void access_draw_pending_card(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                     const tr_palette_t *pal, const tr_panel_state_t *st,
+                                     double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
+                                     int64_t now_epoch) {
+    tr_rect_t card = l->access_pending_card;
+    tr_panel_draw_card(g, cr, card, pal);
+    g->save(cr);
+    tr_panel_path_rounded_rect(g, cr, card.x + 1.0, card.y + (double)TR_ACCESS_PAD_Y,
+                               card.w - 2.0, card.h - 2.0 * (double)TR_ACCESS_PAD_Y,
+                               (double)TR_CARD_RADIUS - 3.0);
+    g->clip(cr);
+    size_t n = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                   ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+    if (n == 0) {
+        const tr_text_style_t f_empty = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+        const char *msg = st->access_error[0] ? st->access_error : "No pending requests";
+        tr_panel_draw_text_box(g, cr, msg, card.x + 16.0, card.y + card.h * 0.5 - 12.0,
+                               card.w - 32.0, 24.0, &f_empty,
+                               st->access_error[0] ? pal->warning : pal->fg_muted);
+    } else {
+        access_draw_pending_rows(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+    }
+    g->restore(cr);
+}
+
+static void access_draw_devices_card(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                     const tr_palette_t *pal, const tr_panel_state_t *st,
+                                     double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
+                                     int64_t now_epoch) {
+    tr_rect_t card = l->access_devices_card;
+    tr_panel_draw_card(g, cr, card, pal);
+    g->save(cr);
+    tr_panel_path_rounded_rect(g, cr, card.x + 1.0, card.y + (double)TR_ACCESS_PAD_Y,
+                               card.w - 2.0, card.h - 2.0 * (double)TR_ACCESS_PAD_Y,
+                               (double)TR_CARD_RADIUS - 3.0);
+    g->clip(cr);
+    size_t n = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                   ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+    if (n == 0) {
+        const tr_text_style_t f_empty = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+        tr_panel_draw_text_box(g, cr, "No approved devices yet",
+                               card.x + 16.0, card.y + card.h * 0.5 - 12.0,
+                               card.w - 32.0, 24.0, &f_empty, pal->fg_muted);
+    } else {
+        access_draw_device_rows(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+    }
+    g->restore(cr);
+}
+
+static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                               const tr_palette_t *pal, const tr_panel_state_t *st,
+                               double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
+                               int64_t now_epoch) {
+    size_t pn = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
+                    ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
+    size_t dn = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
+                    ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+    double title_x = l->content_x + (double)TR_OUTER_MARGIN + 2.0;
+    double right_x = l->content_x + l->content_w - (double)TR_OUTER_MARGIN;
+
+    char pending_badge[32];
+    if (pn == 1) snprintf(pending_badge, sizeof(pending_badge), "1 pending");
+    else snprintf(pending_badge, sizeof(pending_badge), "%zu pending", pn);
+    double end = access_draw_section_title(g, cr, title_x, l->access_pending_title_y,
+                                            "Access Requests", pending_badge, pn > 0, pal);
+    char status[192];
+    status[0] = '\0';
+    tr_rgba_t status_col = pal->warning;
+    if (!st->host_running) {
+        snprintf(status, sizeof(status), "Host not running");
+    } else if (st->access_error[0]) {
+        snprintf(status, sizeof(status), "%s", st->access_error);
+    } else if (st->access_busy_id[0]) {
+        snprintf(status, sizeof(status), "Updating...");
+        status_col = pal->fg_secondary;
+    }
+    access_draw_status_text(g, cr, end + 10.0, l->access_pending_title_y, right_x, status, status_col);
+    access_draw_pending_card(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+
+    char devices_badge[32];
+    if (dn == 1) snprintf(devices_badge, sizeof(devices_badge), "1 device");
+    else snprintf(devices_badge, sizeof(devices_badge), "%zu devices", dn);
+    (void)access_draw_section_title(g, cr, title_x, l->access_devices_title_y,
+                                    "Approved Devices", devices_badge, false, pal);
+    access_draw_devices_card(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+}
+
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
                      tr_layout_t *l, const tr_palette_t *pal,
                      const tr_panel_state_t *st, double scroll_y,
@@ -96,15 +476,19 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
     tr_panel_draw_text_box(g, cr, status_txt, pill_x + 19.0, pill_y, pill_w - 24.0, pill_h,
                            &f_pill, pill_fg);
 
-    /* Centered Segmented Tab Control: Tailscale | LAN / VPN */
+    /* Centered Segmented Tab Control: Tailscale | LAN / VPN | Access */
     tr_panel_draw_seg_control_bg(g, cr, l->seg_track, pal);
-    for (int t = 0; t < 2; ++t) {
+    int tab_count = (l->tab_access.w > 0.0) ? 3 : 2;
+    for (int t = 0; t < tab_count; ++t) {
         bool is_ts = (t == 0);
-        bool selected = (is_ts ? (st->share_tab == TR_TAB_TAILSCALE)
-                               : (st->share_tab == TR_TAB_DIRECT));
-        bool active = is_ts ? ts_active : dn_active;
-        tr_rect_t tr = is_ts ? l->tab_tailscale : l->tab_direct;
-        tr_hit_kind_t hk = is_ts ? TR_HIT_TAB_TAILSCALE : TR_HIT_TAB_DIRECT;
+        bool is_dn = (t == 1);
+        bool is_acc = (t == 2);
+        bool selected = is_ts ? (st->share_tab == TR_TAB_TAILSCALE)
+                      : is_dn ? (st->share_tab == TR_TAB_DIRECT)
+                              : (st->share_tab == TR_TAB_ACCESS);
+        bool active = is_ts ? ts_active : is_dn ? dn_active : (st->access_enabled && st->host_running);
+        tr_rect_t tr = is_ts ? l->tab_tailscale : is_dn ? l->tab_direct : l->tab_access;
+        tr_hit_kind_t hk = is_ts ? TR_HIT_TAB_TAILSCALE : is_dn ? TR_HIT_TAB_DIRECT : TR_HIT_TAB_ACCESS;
         bool hot = (hovered.kind == hk);
 
         if (selected) {
@@ -114,21 +498,39 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
                                               tr_panel_rgba_with_alpha(pal->fg, 0.05), tr_panel_rgba_make(0, 0, 0, 0), 0.0);
         }
 
-        const char *tlabel = is_ts ? "Tailscale" : "LAN / VPN";
+        const char *tlabel = is_ts ? "Tailscale" : is_dn ? "LAN / VPN" : "Access";
         const tr_text_style_t *tf = selected ? &f_tab_sel : &f_tab;
         double ltw = 0.0, lth = 0.0;
-        tr_panel_measure_text(g, cr, tlabel, tf, tr.w - 16.0, &ltw, &lth);
-        double dot_d = 6.0;
-        double gap = 5.0;
-        double content_w = dot_d + gap + ltw;
-        double sx = tr.x + (tr.w - content_w) * 0.5;
-        if (sx < tr.x + 5.0) sx = tr.x + 5.0;
-
-        tr_panel_draw_circle_dot(g, cr, sx + dot_d * 0.5, tr.y + tr.h * 0.5, dot_d * 0.5,
-                                 active ? pal->emerald : tr_panel_rgba_with_alpha(pal->fg, 0.28));
-
-        tr_panel_draw_text_box(g, cr, tlabel, sx + dot_d + gap, tr.y, tr.w - (sx - tr.x) - dot_d - gap, tr.h,
-                               tf, selected ? pal->fg : pal->fg_secondary);
+        tr_rgba_t dot_col = (is_acc && st->access_pending_count > 0) ? pal->warning
+                          : active ? pal->emerald
+                                   : tr_panel_rgba_with_alpha(pal->fg, 0.28);
+        if (l->tab_access.w > 0.0) {
+            /* Compact 3-tab header: labels are measured to fit; a short bar below the
+             * label carries the per-tab active state without consuming label width. */
+            tr_panel_measure_text(g, cr, tlabel, tf, tr.w - 6.0, &ltw, &lth);
+            double sx = tr.x + (tr.w - ltw) * 0.5;
+            tr_rgba_t lbl_col = selected ? pal->fg
+                              : (is_acc && st->access_pending_count > 0) ? pal->warning
+                                                                        : pal->fg_secondary;
+            tr_panel_draw_text_box(g, cr, tlabel, sx, tr.y - 1.0, ltw + 2.0, tr.h, tf, lbl_col);
+            double bar_w = 10.0;
+            double bar_h = 2.0;
+            double bx = tr.x + (tr.w - bar_w) * 0.5;
+            double by = tr.y + tr.h - bar_h - 1.0;
+            tr_panel_fill_stroke_rounded_rect(g, cr, bx, by, bar_w, bar_h, 1.0,
+                                              dot_col, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
+        } else {
+            double dot_d = 6.0;
+            double gap = 5.0;
+            tr_panel_measure_text(g, cr, tlabel, tf, tr.w - 16.0, &ltw, &lth);
+            double content_w = dot_d + gap + ltw;
+            double sx = tr.x + (tr.w - content_w) * 0.5;
+            if (sx < tr.x + 5.0) sx = tr.x + 5.0;
+            tr_panel_draw_circle_dot(g, cr, sx + dot_d * 0.5, tr.y + tr.h * 0.5, dot_d * 0.5,
+                                     dot_col);
+            tr_panel_draw_text_box(g, cr, tlabel, sx + dot_d + gap, tr.y, ltw + 2.0, tr.h,
+                                   tf, selected ? pal->fg : pal->fg_secondary);
+        }
     }
 
     /* Header right: Close button */
@@ -152,6 +554,9 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
     g->clip(cr);
     g->translate(cr, 0.0, -scroll_y);
 
+    if (st->share_tab == TR_TAB_ACCESS) {
+        render_access_body(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+    } else {
     /* 3. Share section header */
     tr_panel_draw_text_box(g, cr, "Share This Device", l->content_x + (double)TR_OUTER_MARGIN + 2.0, l->share_title_y,
                            220.0, 20.0, &f_section, pal->fg_secondary);
@@ -470,6 +875,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
 
     }
     g->restore(cr);
+    }
     g->restore(cr);
 
     tr_rect_t track, thumb;

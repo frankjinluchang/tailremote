@@ -238,6 +238,9 @@ static void fuzz_check_body_scroll(tr_wl_panel_t *p) {
         SCROLL_CHECK(p->scroll_y == max_sc);
         p->focused = (tr_hit_t){ TR_HIT_TAB_DIRECT, -1 };
         tr_panel_inject_keyboard_key(p, TR_KEY_TAB);
+        if (p->focused.kind == TR_HIT_TAB_ACCESS) {
+            tr_panel_inject_keyboard_key(p, TR_KEY_TAB);
+        }
         SCROLL_CHECK(p->scroll_y < max_sc);
         for (int i = 0; i < 2 * (int)p->state.peer_count + 10; ++i) {
             if (p->focused.kind == TR_HIT_PEER_ACTION && p->focused.peer_index == 15) break;
@@ -374,7 +377,14 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
         tr_panel_inject_pointer_motion(p, 0.0, 0.0);
         tr_panel_inject_pointer_button(p, false);
         break;
-    case 2: fuzz_click_rect(p, (r & 16U) ? p->layout.tab_direct : p->layout.tab_tailscale); break;
+    case 2: {
+        uint64_t tabs = p->layout.tab_access.w > 0.0 ? 3U : 2U;
+        uint64_t pick = fuzz_next(rng) % tabs;
+        fuzz_click_rect(p, pick == 0 ? p->layout.tab_tailscale
+                          : pick == 1 ? p->layout.tab_direct
+                                      : p->layout.tab_access);
+        break;
+    }
     case 3:
         if (p->state.share_tab != TR_TAB_DIRECT) fuzz_click_rect(p, p->layout.tab_direct);
         fuzz_click_body_rect(p, p->layout.direct_toggle);
@@ -407,7 +417,23 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
             p, ((r & 16U) ? 1.0 : -1.0) * (double)(12 + (fuzz_next(rng) % 48U)));
         break;
     case 7:
-        if (p->state.peer_count > 0) {
+        if (p->state.share_tab == TR_TAB_ACCESS && p->state.access_enabled) {
+            uint64_t pn = p->state.access_pending_count;
+            uint64_t dn = p->state.access_device_count;
+            uint64_t pick = fuzz_next(rng) % (pn * 2U + dn + 1U);
+            p->scroll_y = 0.0;
+            if (pn > 0 && pick < pn * 2U) {
+                size_t idx = (size_t)(pick / 2U);
+                tr_rect_t row = tr_panel_access_pending_row_rect(&p->layout, idx, 0.0);
+                tr_rect_t btn = (pick & 1U) ? tr_panel_access_deny_btn_rect(&row)
+                                            : tr_panel_access_approve_btn_rect(&row);
+                fuzz_click_rect(p, btn);
+            } else if (dn > 0 && pick >= pn * 2U && pick < pn * 2U + dn) {
+                size_t idx = (size_t)(pick - pn * 2U);
+                tr_rect_t row = tr_panel_access_device_row_rect(&p->layout, idx, 0.0);
+                fuzz_click_rect(p, tr_panel_access_revoke_btn_rect(&row));
+            }
+        } else if (p->state.peer_count > 0) {
             tr_rect_t row = tr_panel_peer_row_rect(&p->layout, (size_t)(fuzz_next(rng) % p->state.peer_count), p->scroll_y);
             if (row.y >= p->layout.body_viewport.y && row.y + row.h <= p->layout.footer.y) {
                 tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);

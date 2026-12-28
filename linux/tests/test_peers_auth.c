@@ -77,8 +77,38 @@ void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhtt
     tailhttp_send_json(conn, 200, "{}", 2, NULL);
 }
 
-void tr_host_handle_offer(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r, bool d, uint64_t g) {
-    (void)h; (void)r; (void)d; (void)g;
+/* Device approval is disabled in this auth-focused test. */
+bool tr_host_access_is_claim_path(const tailhttp_req_t *req) { (void)req; return false; }
+bool tr_host_access_is_admin_path(const char *path) { (void)path; return false; }
+bool tr_host_access_gate_applies(const tr_host_t *host, bool is_direct_req, bool local) {
+    (void)host; (void)is_direct_req; (void)local; return false;
+}
+bool tr_host_access_device_for_request(tr_host_t *host, const tailhttp_req_t *req,
+                                       char *device_id, size_t device_id_cap,
+                                       bool *stale_cookie_out) {
+    (void)host; (void)req;
+    if (device_id && device_id_cap > 0) device_id[0] = '\0';
+    if (stale_cookie_out) *stale_cookie_out = false;
+    return false;
+}
+void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
+                                const tailhttp_req_t *req, bool stale_device_cookie) {
+    (void)host; (void)req; (void)stale_device_cookie;
+    tailhttp_send_error(conn, 401, "Device approval required.", NULL, true);
+}
+void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
+                                 const tailhttp_req_t *req) {
+    (void)host; (void)req;
+    tailhttp_send_error(conn, 404, "Not found", NULL, false);
+}
+void tr_host_access_handle_admin(tr_host_t *host, tailhttp_conn_t *conn,
+                                 const tailhttp_req_t *req) {
+    (void)host; (void)req;
+    tailhttp_send_error(conn, 404, "Not found", NULL, false);
+}
+
+void tr_host_handle_offer(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r, bool d, uint64_t g, const char *device_id) {
+    (void)h; (void)r; (void)d; (void)g; (void)device_id;
     tailhttp_send_error(c, 400, "stub", NULL, false);
 }
 void tr_host_handle_control_state(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r, bool d) {

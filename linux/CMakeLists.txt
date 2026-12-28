@@ -5,6 +5,14 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
+option(TAILREMOTE_DEVICE_APPROVAL
+  "Require approved device cookies for Tailscale Serve browser access" ON)
+if(TAILREMOTE_DEVICE_APPROVAL)
+  set(TR_DEVICE_APPROVAL_VALUE 1)
+else()
+  set(TR_DEVICE_APPROVAL_VALUE 0)
+endif()
+
 include(CheckCCompilerFlag)
 include(CheckLinkerFlag)
 
@@ -138,6 +146,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_lock.c
   src/host/tr_host_tailscale.c
   src/host/tr_host_http.c
+  src/host/tr_host_access.c
   src/host/tr_tailscale_proxy_peer.c
   src/host/tr_host_status.c
   src/host/tr_host_display.c
@@ -231,6 +240,7 @@ endif()
 target_compile_definitions(tailremote PRIVATE
   TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
   TAILREMOTE_HAS_VAAPI=1
+  TAILREMOTE_DEVICE_APPROVAL=${TR_DEVICE_APPROVAL_VALUE}
   _GNU_SOURCE
 )
 target_compile_options(tailremote PRIVATE
@@ -375,6 +385,7 @@ if(BUILD_TESTING)
   add_executable(test_direct_token_persistence
     tests/contracts/test_direct_token_persistence.c
     src/host/tr_host.c
+    src/host/tr_host_access.c
     src/tr_settings.c
     src/tr_json.c
   )
@@ -385,6 +396,7 @@ if(BUILD_TESTING)
   )
   target_compile_definitions(test_direct_token_persistence PRIVATE
     TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
+    TAILREMOTE_DEVICE_APPROVAL=${TR_DEVICE_APPROVAL_VALUE}
     _GNU_SOURCE
   )
   target_compile_options(test_direct_token_persistence PRIVATE
@@ -770,4 +782,56 @@ if(BUILD_TESTING)
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>)
   target_link_libraries(test_vaapi_dmabuf_import PRIVATE dl pthread)
   add_test(NAME test_vaapi_dmabuf_import COMMAND test_vaapi_dmabuf_import)
+
+  function(tr_add_host_access_test TARGET SOURCE APPROVAL_VALUE)
+    add_executable(${TARGET}
+      ${SOURCE}
+      src/host/tr_host_access.c
+      src/host/tr_host_http.c
+      src/tr_settings.c
+      src/tr_json.c
+    )
+    target_include_directories(${TARGET} PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${TR_SHARED_DIR}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+    )
+    target_compile_definitions(${TARGET} PRIVATE
+      _GNU_SOURCE
+      TAILREMOTE_DEVICE_APPROVAL=${APPROVAL_VALUE}
+      TAILREMOTE_ACCESS_TEST_HOOKS=1
+    )
+    target_compile_options(${TARGET} PRIVATE
+      -Wall -Wextra -Werror
+      $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+    )
+    target_link_libraries(${TARGET} PRIVATE tailhttp pthread m)
+    add_test(NAME ${TARGET} COMMAND ${TARGET})
+  endfunction()
+
+  tr_add_host_access_test(test_host_access tests/test_host_access.c 1)
+  tr_add_host_access_test(test_host_access_off tests/test_host_access.c 0)
+
+  add_executable(test_host_access_offer
+    tests/test_host_access_offer.c
+    src/host/tr_host_offer.c
+    src/tr_json.c
+  )
+  target_include_directories(test_host_access_offer PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+  )
+  target_compile_definitions(test_host_access_offer PRIVATE
+    _GNU_SOURCE
+    TAILREMOTE_DEVICE_APPROVAL=1
+  )
+  target_compile_options(test_host_access_offer PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_host_access_offer PRIVATE tailhttp pthread m)
+  add_test(NAME test_host_access_offer COMMAND test_host_access_offer)
 endif()

@@ -72,6 +72,19 @@ bool tr_settings_path(char *out, size_t cap) {
     return n > 0 && (size_t)n < cap;
 }
 
+bool tr_settings_access_path(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    const char *override = getenv("TAILREMOTE_ACCESS_PATH");
+    if (override && override[0]) {
+        int n = snprintf(out, cap, "%s", override);
+        return n > 0 && (size_t)n < cap;
+    }
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
+    int n = snprintf(out, cap, "%s/access.json", dir);
+    return n > 0 && (size_t)n < cap;
+}
+
 int tr_settings_lock_acquire(const char *path) {
     if (!path || !path[0]) return -1;
     if (!verify_or_repair_parent_dir(path, true)) return -1;

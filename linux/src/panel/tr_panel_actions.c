@@ -582,6 +582,294 @@ static void action_run_update(tr_wl_panel_t *p, bool show_sheet) {
     }
 }
 
+typedef struct {
+    tr_wl_panel_t *panel;
+    uint16_t host_port;
+    tr_access_action_t kind;
+    char id[128];
+    char label[96];
+} tr_access_job_t;
+
+static void access_url_encode(const char *in, char *out, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+    if (!out || cap == 0) return;
+    for (const unsigned char *s = (const unsigned char *)(in ? in : ""); *s && o + 4 < cap; ++s) {
+        unsigned char c = *s;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[c >> 4];
+            out[o++] = hex[c & 15];
+        }
+    }
+    out[o] = '\0';
+}
+
+static void *access_worker_main(void *arg) {
+    tr_access_job_t *job = (tr_access_job_t *)arg;
+    tr_wl_panel_t *p = job->panel;
+
+    char enc[512];
+    access_url_encode(job->id, enc, sizeof(enc));
+    const char *prefix = job->kind == TR_ACCESS_ACT_REVOKE
+                             ? "/api/access/devices/" : "/api/access/pending/";
+    const char *action = job->kind == TR_ACCESS_ACT_APPROVE ? "approve"
+                       : job->kind == TR_ACCESS_ACT_DENY    ? "deny"
+                                                            : "revoke";
+    char path[640];
+    snprintf(path, sizeof(path), "%s%s/%s", prefix, enc, action);
+
+    char resp_buf[4096];
+    const char *rbody = NULL;
+    size_t rlen = 0;
+    int rstatus = 0;
+    bool ok = tr_panel_local_http_request(job->host_port, "POST", path, "{}", 3000,
+                                          resp_buf, sizeof(resp_buf), &rbody, &rlen, &rstatus);
+    tr_jv_t *root = (ok && rbody && rlen > 0) ? tr_json_parse(rbody, rlen) : NULL;
+    int sessions = 0;
+    char err[160] = {0};
+    if (ok && rstatus == 200) {
+        if (tr_jv_is_obj(root)) {
+            sessions = (int)tr_jv_i64(tr_jv_get(root, "sessionsClosed"), 0);
+            if (sessions < 0) sessions = 0;
+        }
+    } else {
+        const char *e = tr_jv_is_obj(root) ? tr_jv_str(tr_jv_get(root, "error"), NULL) : NULL;
+        if (e && e[0]) {
+            snprintf(err, sizeof(err), "%s", e);
+        } else if (!ok) {
+            snprintf(err, sizeof(err), "%s", "Could not reach TailRemote host");
+        } else if (rstatus == 404) {
+            snprintf(err, sizeof(err), "%s", "Request is no longer available");
+        } else if (rstatus == 409) {
+            snprintf(err, sizeof(err), "%s", "Request was already handled");
+        } else if (rstatus == 403) {
+            snprintf(err, sizeof(err), "%s", "Host rejected the action");
+        } else if (rstatus == 401) {
+            snprintf(err, sizeof(err), "%s", "Host rejected the local key");
+        } else {
+            snprintf(err, sizeof(err), "%s", "Device request failed");
+        }
+        rstatus = ok ? rstatus : 0;
+    }
+    tr_json_free(root);
+
+    if (p->access_mu_init) {
+        pthread_mutex_lock(&p->access_mu);
+        p->access_result_kind = job->kind;
+        p->access_result_status = rstatus;
+        p->access_result_sessions = sessions;
+        snprintf(p->access_result_id, sizeof(p->access_result_id), "%s", job->id);
+        snprintf(p->access_result_label, sizeof(p->access_result_label), "%s", job->label);
+        snprintf(p->access_result_error, sizeof(p->access_result_error), "%s", err);
+        p->access_done = true;
+        pthread_mutex_unlock(&p->access_mu);
+    }
+    if (p->wake_evfd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
+        (void)wr;
+    }
+    free(job);
+    return NULL;
+}
+
+void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now) {
+    (void)now;
+    if (!p || !p->access_thread_active || !p->access_mu_init) return;
+
+    bool done = false;
+    tr_access_action_t kind = TR_ACCESS_ACT_NONE;
+    int status = 0;
+    int sessions = 0;
+    char id[128] = {0};
+    char label[96] = {0};
+    char err[160] = {0};
+    pthread_mutex_lock(&p->access_mu);
+    if (p->access_done) {
+        done = true;
+        kind = p->access_result_kind;
+        status = p->access_result_status;
+        sessions = p->access_result_sessions;
+        snprintf(id, sizeof(id), "%s", p->access_result_id);
+        snprintf(label, sizeof(label), "%s", p->access_result_label);
+        snprintf(err, sizeof(err), "%s", p->access_result_error);
+        p->access_done = false;
+    }
+    pthread_mutex_unlock(&p->access_mu);
+    if (!done) return;
+
+    pthread_join(p->access_thread, NULL);
+    p->access_thread_active = false;
+    if (p->state.access_busy_id[0] && strcmp(p->state.access_busy_id, id) == 0) {
+        p->state.access_busy_id[0] = '\0';
+        p->state.access_busy_kind = TR_ACCESS_ACT_NONE;
+        p->state.access_busy_until_ms = 0;
+    }
+
+    char toast[160];
+    toast[0] = '\0';
+    if (status == 200) {
+        const char *who = label[0] ? label : "device";
+        if (kind == TR_ACCESS_ACT_APPROVE) {
+            snprintf(toast, sizeof(toast), "Approved %s", who);
+        } else if (kind == TR_ACCESS_ACT_DENY) {
+            snprintf(toast, sizeof(toast), "Denied %s", who);
+        } else if (kind == TR_ACCESS_ACT_REVOKE) {
+            if (sessions == 1) snprintf(toast, sizeof(toast), "Revoked %s (1 session closed)", who);
+            else if (sessions > 1) snprintf(toast, sizeof(toast), "Revoked %s (%d sessions closed)", who, sessions);
+            else snprintf(toast, sizeof(toast), "Revoked %s", who);
+        } else {
+            snprintf(toast, sizeof(toast), "Device updated");
+        }
+        tr_panel_show_toast(p, toast, 2200);
+    } else {
+        tr_panel_show_toast(p, err[0] ? err : "Device request failed", 2400);
+    }
+    tr_panel_invalidate_refresh(p);
+    if (p->cfg.fuzz_steps == 0 && !p->refresh_thread_active) {
+        tr_panel_start_refresh_async(p);
+    }
+    p->dirty = true;
+}
+
+void tr_panel_cleanup_access(tr_wl_panel_t *p) {
+    if (!p) return;
+    if (p->access_thread_active) {
+        pthread_join(p->access_thread, NULL);
+        p->access_thread_active = false;
+    }
+    if (p->access_mu_init) {
+        pthread_mutex_destroy(&p->access_mu);
+        p->access_mu_init = false;
+    }
+    p->access_done = false;
+}
+
+static void access_remove_pending_at(tr_panel_state_t *st, size_t idx) {
+    if (!st || idx >= st->access_pending_count) return;
+    if (idx + 1 < st->access_pending_count) {
+        memmove(&st->access_pending[idx], &st->access_pending[idx + 1],
+                (st->access_pending_count - idx - 1) * sizeof(st->access_pending[0]));
+    }
+    memset(&st->access_pending[st->access_pending_count - 1], 0,
+           sizeof(st->access_pending[0]));
+    st->access_pending_count--;
+}
+
+static void access_remove_device_at(tr_panel_state_t *st, size_t idx) {
+    if (!st || idx >= st->access_device_count) return;
+    if (idx + 1 < st->access_device_count) {
+        memmove(&st->access_devices[idx], &st->access_devices[idx + 1],
+                (st->access_device_count - idx - 1) * sizeof(st->access_devices[0]));
+    }
+    memset(&st->access_devices[st->access_device_count - 1], 0,
+           sizeof(st->access_devices[0]));
+    st->access_device_count--;
+}
+
+static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int index) {
+    if (!p || !p->state.access_enabled) return;
+    if (p->state.access_busy_id[0]) return;
+    if (index < 0) return;
+
+    char id[128] = {0};
+    char label[96] = {0};
+    int sessions = 0;
+    if (kind == TR_ACCESS_ACT_APPROVE || kind == TR_ACCESS_ACT_DENY) {
+        if ((size_t)index >= p->state.access_pending_count) return;
+        const tr_panel_access_pending_t *rec = &p->state.access_pending[index];
+        snprintf(id, sizeof(id), "%s", rec->id);
+        snprintf(label, sizeof(label), "%s",
+                 tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip));
+    } else if (kind == TR_ACCESS_ACT_REVOKE) {
+        if ((size_t)index >= p->state.access_device_count) return;
+        const tr_panel_access_device_t *rec = &p->state.access_devices[index];
+        snprintf(id, sizeof(id), "%s", rec->id);
+        snprintf(label, sizeof(label), "%s",
+                 tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip));
+        sessions = rec->active_sessions;
+    } else {
+        return;
+    }
+    if (!id[0]) return;
+
+    if (!p->state.host_running) {
+        tr_panel_show_toast(p, "TailRemote host is not running", 2000);
+        return;
+    }
+
+    if (p->cfg.fuzz_steps > 0) {
+        char toast[160];
+        toast[0] = '\0';
+        if (kind == TR_ACCESS_ACT_APPROVE) {
+            tr_panel_access_pending_t rec = p->state.access_pending[index];
+            access_remove_pending_at(&p->state, (size_t)index);
+            if (p->state.access_device_count < TR_PANEL_ACCESS_MAX_DEVICES) {
+                tr_panel_access_device_t dev;
+                memset(&dev, 0, sizeof(dev));
+                snprintf(dev.id, sizeof(dev.id), "%s", rec.id);
+                snprintf(dev.login, sizeof(dev.login), "%s", rec.login);
+                snprintf(dev.name, sizeof(dev.name), "%s", rec.name);
+                snprintf(dev.peer, sizeof(dev.peer), "%s", rec.peer);
+                snprintf(dev.ip, sizeof(dev.ip), "%s", rec.ip);
+                snprintf(dev.user_agent, sizeof(dev.user_agent), "%s", rec.user_agent);
+                dev.created_at = rec.created_at;
+                dev.last_seen = (int64_t)time(NULL);
+                dev.active_sessions = 0;
+                p->state.access_devices[p->state.access_device_count++] = dev;
+            }
+            snprintf(toast, sizeof(toast), "Approved %s", label[0] ? label : "device");
+        } else if (kind == TR_ACCESS_ACT_DENY) {
+            access_remove_pending_at(&p->state, (size_t)index);
+            snprintf(toast, sizeof(toast), "Denied %s", label[0] ? label : "device");
+        } else {
+            access_remove_device_at(&p->state, (size_t)index);
+            if (sessions == 1) snprintf(toast, sizeof(toast), "Revoked %s (1 session closed)", label[0] ? label : "device");
+            else if (sessions > 1) snprintf(toast, sizeof(toast), "Revoked %s (%d sessions closed)", label[0] ? label : "device", sessions);
+            else snprintf(toast, sizeof(toast), "Revoked %s", label[0] ? label : "device");
+        }
+        tr_panel_show_toast(p, toast, 2000);
+        tr_panel_relayout(p);
+        p->dirty = true;
+        return;
+    }
+
+    if (!p->access_mu_init || p->access_thread_active) return;
+    tr_access_job_t *job = (tr_access_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        tr_panel_show_toast(p, "Out of memory", 2000);
+        return;
+    }
+    job->panel = p;
+    job->host_port = p->state.host_port;
+    job->kind = kind;
+    snprintf(job->id, sizeof(job->id), "%s", id);
+    snprintf(job->label, sizeof(job->label), "%s", label);
+
+    snprintf(p->state.access_busy_id, sizeof(p->state.access_busy_id), "%s", id);
+    p->state.access_busy_kind = kind;
+    p->state.access_busy_until_ms = tr_panel_monotonic_ms() + 6000;
+    pthread_mutex_lock(&p->access_mu);
+    p->access_done = false;
+    pthread_mutex_unlock(&p->access_mu);
+
+    if (pthread_create(&p->access_thread, NULL, access_worker_main, job) == 0) {
+        p->access_thread_active = true;
+        p->dirty = true;
+    } else {
+        free(job);
+        p->state.access_busy_id[0] = '\0';
+        p->state.access_busy_kind = TR_ACCESS_ACT_NONE;
+        p->state.access_busy_until_ms = 0;
+        p->dirty = true;
+        tr_panel_show_toast(p, "Could not start device request", 2000);
+    }
+}
+
 static void action_peer_copy_url(tr_wl_panel_t *p, int idx) {
     if (idx < 0 || (size_t)idx >= p->state.peer_count) return;
     tr_panel_peer_t *peer = &p->state.peers[idx];
@@ -615,6 +903,17 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         if (p->state.share_tab != TR_TAB_DIRECT) {
             p->state.share_tab = TR_TAB_DIRECT;
             if (p->cfg.fuzz_steps == 0) (void)tr_settings_save_share_tab_is_direct(true);
+            tr_panel_relayout(p);
+        }
+        break;
+    case TR_HIT_TAB_ACCESS:
+        if (p->state.access_enabled && p->state.share_tab != TR_TAB_ACCESS) {
+            /* Access tab selection is intentionally not persisted (shareTab is Tailscale/Direct only). */
+            p->state.share_tab = TR_TAB_ACCESS;
+            if (p->cfg.fuzz_steps == 0) {
+                tr_panel_invalidate_refresh(p);
+                if (!p->refresh_thread_active) tr_panel_start_refresh_async(p);
+            }
             tr_panel_relayout(p);
         }
         break;
@@ -677,6 +976,15 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     case TR_HIT_PEER_ACTION:
     case TR_HIT_PEER_ROW:
         tr_panel_action_peer_click(p, hit.peer_index);
+        break;
+    case TR_HIT_ACCESS_APPROVE:
+        action_access_click(p, TR_ACCESS_ACT_APPROVE, hit.peer_index);
+        break;
+    case TR_HIT_ACCESS_DENY:
+        action_access_click(p, TR_ACCESS_ACT_DENY, hit.peer_index);
+        break;
+    case TR_HIT_ACCESS_REVOKE:
+        action_access_click(p, TR_ACCESS_ACT_REVOKE, hit.peer_index);
         break;
     default:
         break;

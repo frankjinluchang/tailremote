@@ -24,6 +24,7 @@ typedef struct {
 
 bool tr_settings_config_dir(char *out, size_t cap);
 bool tr_settings_path(char *out, size_t cap);
+bool tr_settings_access_path(char *out, size_t cap);
 bool tr_settings_local_key_path(char *out, size_t cap);
 bool tr_settings_is_valid_local_key(const char *key);
 bool tr_settings_write_local_key(const char *key);

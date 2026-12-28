@@ -13,7 +13,41 @@
 typedef enum {
     TR_TAB_TAILSCALE = 0,
     TR_TAB_DIRECT = 1,
+    TR_TAB_ACCESS = 2,
 } tr_share_tab_t;
+
+#define TR_PANEL_ACCESS_MAX_PENDING 32
+#define TR_PANEL_ACCESS_MAX_DEVICES 64
+
+typedef enum {
+    TR_ACCESS_ACT_NONE = 0,
+    TR_ACCESS_ACT_APPROVE = 1,
+    TR_ACCESS_ACT_DENY = 2,
+    TR_ACCESS_ACT_REVOKE = 3,
+} tr_access_action_t;
+
+typedef struct {
+    char id[128];
+    char login[128];
+    char name[128];
+    char peer[128];
+    char ip[64];
+    char user_agent[256];
+    int64_t created_at;
+    int64_t expires_at;
+} tr_panel_access_pending_t;
+
+typedef struct {
+    char id[128];
+    char login[128];
+    char name[128];
+    char peer[128];
+    char ip[64];
+    char user_agent[256];
+    int64_t created_at;
+    int64_t last_seen;
+    int active_sessions;
+} tr_panel_access_device_t;
 
 typedef struct {
     char id[128];
@@ -78,6 +112,18 @@ typedef struct {
     char port_buf[8];
     bool port_err;
 
+    /* Device approval (Access tab) */
+    bool access_enabled;
+    bool access_loaded;
+    char access_error[160];
+    tr_panel_access_pending_t access_pending[TR_PANEL_ACCESS_MAX_PENDING];
+    size_t access_pending_count;
+    tr_panel_access_device_t access_devices[TR_PANEL_ACCESS_MAX_DEVICES];
+    size_t access_device_count;
+    char access_busy_id[128];
+    tr_access_action_t access_busy_kind;
+    int64_t access_busy_until_ms;
+
     /* Cached AI CLI detection for One-Click Fix with AI */
     bool has_ai_cli;
     char ai_cli_name[32];
@@ -118,6 +164,8 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
                                  int *http_status_out);
 bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_state_t *st,
                                 char *err_out, size_t err_cap);
+const char *tr_panel_access_display_label(const char *name, const char *login,
+                                          const char *peer, const char *ip);
 void tr_panel_init_state_defaults(tr_panel_state_t *st);
 void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode);
 bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *src);

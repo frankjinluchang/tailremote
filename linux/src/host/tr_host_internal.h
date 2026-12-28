@@ -9,6 +9,7 @@
 #include "capture/tr_portal_session.h"
 #include "tr_encoder.h"
 #include "tailhttp/tailhttp.h"
+#include "tr_host_access.h"
 #include "tr_input.h"
 #include "input/tr_stylus_uinput.h"
 #include "tr_json.h"
@@ -31,8 +32,10 @@ typedef struct {
     uint64_t id;
     char owner[64];
     char client_id[65];
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1];
     bool invalidated;
     bool replaced;
+    bool revoked;
 } pending_offer_t;
 
 typedef struct {
@@ -47,6 +50,7 @@ typedef struct tr_session {
     char id[40];
     char owner[64];
     char client_id[65];
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1];
     char display_id[64];
     char host_ips[8][64];
     size_t host_ip_count;
@@ -129,6 +133,7 @@ struct tr_host {
 
     tailhttp_server_t *http;
     tailhttp_server_t *direct_http;
+    struct tr_host_access *access;
     tr_mdns_t *direct_mdns;
     uint16_t direct_port;
     bool direct_want_enabled;
@@ -221,7 +226,8 @@ void tr_host_teardown_session_resources(tr_session_t *s);
 
 /* tr_host_offer.c */
 void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
-                          bool is_direct_req, uint64_t offer_direct_gen);
+                          bool is_direct_req, uint64_t offer_direct_gen,
+                          const char *device_id);
 
 /* tr_host_sessions.c */
 bool tr_host_parse_valid_fps(const tr_jv_t *v, int *out);

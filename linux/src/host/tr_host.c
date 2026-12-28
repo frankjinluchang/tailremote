@@ -474,6 +474,16 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
     pthread_cond_init(&host->reaper_cv, &cv_attr);
     pthread_condattr_destroy(&cv_attr);
+    if (!tr_host_access_init(host)) {
+        pthread_cond_destroy(&host->reaper_cv);
+        pthread_mutex_destroy(&host->reaper_mu);
+        pthread_mutex_destroy(&host->sleep_inhibit_mu);
+        pthread_mutex_destroy(&host->vdisp_mu);
+        pthread_mutex_destroy(&host->direct_ctrl_mu);
+        pthread_mutex_destroy(&host->mu);
+        free(host);
+        return NULL;
+    }
     tr_sleep_inhibit_init(&host->sleep_inhibit);
     host->transfer = tr_transfer_create();
     host->input = tr_input_create();
@@ -655,6 +665,7 @@ void tr_host_stop(tr_host_t *host) {
 void tr_host_destroy(tr_host_t *host) {
     if (!host) return;
     tr_host_stop(host);
+    tr_host_access_destroy(host);
     if (host->input) tr_input_destroy(host->input);
     if (host->transfer) tr_transfer_destroy(host->transfer);
     pthread_cond_destroy(&host->reaper_cv);

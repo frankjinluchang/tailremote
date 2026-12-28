@@ -1,0 +1,75 @@
+#pragma once
+
+#ifndef TAILREMOTE_DEVICE_APPROVAL
+#define TAILREMOTE_DEVICE_APPROVAL 0
+#endif
+
+#include "tailhttp/tailhttp.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct tr_host;
+
+/* Device approval gate (host-internal).
+ *
+ * Tailscale Serve browser traffic must present an approved device cookie
+ * (tr_device). Unknown browsers are given an inline waiting page which owns
+ * a short-lived pending cookie (tr_pending) and polls the narrow claim
+ * endpoint. Administrators approve/deny/revoke through local-key-only
+ * /api/access routes. Direct Network and local-key Hub/CLI traffic bypass
+ * this gate. */
+
+#define TR_HOST_ACCESS_PENDING_TTL_SEC          600
+#define TR_HOST_ACCESS_PENDING_COOKIE_MAX_AGE   600
+#define TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE    31536000
+#define TR_HOST_ACCESS_MAX_PENDING              16
+#define TR_HOST_ACCESS_MAX_DEVICES              64
+#define TR_HOST_ACCESS_PENDING_RATE_MAX         10
+#define TR_HOST_ACCESS_PENDING_RATE_WINDOW_SEC  60
+#define TR_HOST_ACCESS_RATE_TRACK               64
+#define TR_HOST_ACCESS_ID_MAX                   64
+
+#define TR_HOST_ACCESS_DEVICE_COOKIE            "tr_device"
+#define TR_HOST_ACCESS_PENDING_COOKIE           "tr_pending"
+#define TR_HOST_ACCESS_CLAIM_PATH               "/api/access/claim"
+#define TR_HOST_ACCESS_ADMIN_PREFIX             "/api/access"
+
+bool tr_host_access_init(struct tr_host *host);
+void tr_host_access_destroy(struct tr_host *host);
+bool tr_host_access_enabled(const struct tr_host *host);
+bool tr_host_access_gate_applies(const struct tr_host *host, bool is_direct_req, bool local);
+
+/* True when the request carries a valid approved device cookie.
+ * Updates lastSeen. stale_cookie_out is set when a cookie was present but did
+ * not authenticate (so it should be cleared in the response). */
+bool tr_host_access_device_for_request(struct tr_host *host, const tailhttp_req_t *req,
+                                       char *device_id, size_t device_id_cap,
+                                       bool *stale_cookie_out);
+bool tr_host_access_device_valid(struct tr_host *host, const char *device_id);
+
+bool tr_host_access_is_claim_path(const tailhttp_req_t *req);
+bool tr_host_access_is_admin_path(const char *path);
+
+/* Gate action for a non-local, non-Direct request that has no valid cookie. */
+void tr_host_access_handle_gate(struct tr_host *host, tailhttp_conn_t *conn,
+                                const tailhttp_req_t *req, bool stale_device_cookie);
+void tr_host_access_handle_admin(struct tr_host *host, tailhttp_conn_t *conn,
+                                 const tailhttp_req_t *req);
+void tr_host_access_handle_claim(struct tr_host *host, tailhttp_conn_t *conn,
+                                 const tailhttp_req_t *req);
+
+bool tr_host_access_sha256_hex(const void *data, size_t len, char out[65]);
+
+#ifdef TAILREMOTE_ACCESS_TEST_HOOKS
+void tr_host_access_test_expire_all_pending(struct tr_host *host);
+#endif
+
+#ifdef __cplusplus
+}
+#endif

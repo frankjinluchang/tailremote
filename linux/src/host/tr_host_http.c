@@ -509,6 +509,34 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
     }
 
+    /* Device approval browser endpoints. The claim endpoint is deliberately
+     * narrow and only accepts a short-lived pending cookie. Admin routes are
+     * local-key only and reject remote callers even with a device cookie. */
+    if (tr_host_access_is_claim_path(req)) {
+        tr_host_access_handle_claim(host, conn, req);
+        return;
+    }
+    if (tr_host_access_is_admin_path(req->path)) {
+        if (!local || is_direct_req) {
+            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
+            return;
+        }
+        tr_host_access_handle_admin(host, conn, req);
+        return;
+    }
+
+    /* Tailscale Serve browser gate: local-key and Direct requests bypass it. */
+    char access_device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    if (tr_host_access_gate_applies(host, is_direct_req, local)) {
+        bool stale_device_cookie = false;
+        if (!tr_host_access_device_for_request(host, req, access_device_id,
+                                               sizeof(access_device_id),
+                                               &stale_device_cookie)) {
+            tr_host_access_handle_gate(host, conn, req, stale_device_cookie);
+            return;
+        }
+    }
+
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/unlock") == 0) {
         tr_host_handle_unlock(host, conn, req);
         return;
@@ -560,7 +588,8 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/offer") == 0) {
-        tr_host_handle_offer(host, conn, req, is_direct_req, direct_auth_gen);
+        tr_host_handle_offer(host, conn, req, is_direct_req, direct_auth_gen,
+                             access_device_id);
         return;
     }
 

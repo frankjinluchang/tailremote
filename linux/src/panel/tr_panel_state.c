@@ -23,6 +23,15 @@ int64_t tr_panel_monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
+const char *tr_panel_access_display_label(const char *name, const char *login,
+                                          const char *peer, const char *ip) {
+    if (name && name[0]) return name;
+    if (login && login[0]) return login;
+    if (peer && peer[0]) return peer;
+    if (ip && ip[0]) return ip;
+    return "Unknown device";
+}
+
 static void update_qr_cache(tr_panel_state_t *st) {
     if (!st->url[0]) {
         st->qr_valid = false;
@@ -495,6 +504,93 @@ bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_s
     return true;
 }
 
+static void access_copy_field(const tr_jv_t *obj, const char *key, char *dst, size_t cap) {
+    const char *s = tr_jv_str(tr_jv_get(obj, key), NULL);
+    if (s && s[0]) {
+        snprintf(dst, cap, "%s", s);
+    } else if (cap > 0) {
+        dst[0] = '\0';
+    }
+}
+
+/* Local-key admin endpoint for device approval: GET /api/access */
+static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
+    if (!st || port == 0) return false;
+
+    char buf[163840];
+    const char *body = NULL;
+    size_t blen = 0;
+    int status = 0;
+    if (!tr_panel_local_http_request(port, "GET", "/api/access", NULL, 500,
+                                     buf, sizeof(buf), &body, &blen, &status) ||
+        status != 200 || !body || blen == 0) {
+        snprintf(st->access_error, sizeof(st->access_error), "%s",
+                 status == 401 ? "Host rejected the local key"
+                               : "Could not load device approval");
+        return false;
+    }
+
+    tr_jv_t *root = tr_json_parse(body, blen);
+    if (!root || !tr_jv_is_obj(root)) {
+        tr_json_free(root);
+        snprintf(st->access_error, sizeof(st->access_error), "%s",
+                 "Invalid device approval response");
+        return false;
+    }
+
+    st->access_enabled = tr_jv_bool(tr_jv_get(root, "enabled"), false);
+    st->access_error[0] = '\0';
+    st->access_pending_count = 0;
+    st->access_device_count = 0;
+    if (st->access_enabled) {
+        const tr_jv_t *pending = tr_jv_get(root, "pending");
+        if (tr_jv_is_arr(pending)) {
+            size_t n = tr_jv_len(pending);
+            for (size_t i = 0; i < n && st->access_pending_count < TR_PANEL_ACCESS_MAX_PENDING; ++i) {
+                const tr_jv_t *item = tr_jv_at(pending, i);
+                if (!tr_jv_is_obj(item)) continue;
+                tr_panel_access_pending_t rec;
+                memset(&rec, 0, sizeof(rec));
+                access_copy_field(item, "id", rec.id, sizeof(rec.id));
+                if (!rec.id[0]) continue;
+                access_copy_field(item, "login", rec.login, sizeof(rec.login));
+                access_copy_field(item, "name", rec.name, sizeof(rec.name));
+                access_copy_field(item, "peer", rec.peer, sizeof(rec.peer));
+                access_copy_field(item, "ip", rec.ip, sizeof(rec.ip));
+                access_copy_field(item, "userAgent", rec.user_agent, sizeof(rec.user_agent));
+                rec.created_at = tr_jv_i64(tr_jv_get(item, "createdAt"), 0);
+                rec.expires_at = tr_jv_i64(tr_jv_get(item, "expiresAt"), 0);
+                st->access_pending[st->access_pending_count++] = rec;
+            }
+        }
+        const tr_jv_t *devices = tr_jv_get(root, "devices");
+        if (tr_jv_is_arr(devices)) {
+            size_t n = tr_jv_len(devices);
+            for (size_t i = 0; i < n && st->access_device_count < TR_PANEL_ACCESS_MAX_DEVICES; ++i) {
+                const tr_jv_t *item = tr_jv_at(devices, i);
+                if (!tr_jv_is_obj(item)) continue;
+                tr_panel_access_device_t rec;
+                memset(&rec, 0, sizeof(rec));
+                access_copy_field(item, "id", rec.id, sizeof(rec.id));
+                if (!rec.id[0]) continue;
+                access_copy_field(item, "login", rec.login, sizeof(rec.login));
+                access_copy_field(item, "name", rec.name, sizeof(rec.name));
+                access_copy_field(item, "peer", rec.peer, sizeof(rec.peer));
+                access_copy_field(item, "ip", rec.ip, sizeof(rec.ip));
+                access_copy_field(item, "userAgent", rec.user_agent, sizeof(rec.user_agent));
+                rec.created_at = tr_jv_i64(tr_jv_get(item, "createdAt"), 0);
+                rec.last_seen = tr_jv_i64(tr_jv_get(item, "lastSeen"), 0);
+                int64_t sessions = tr_jv_i64(tr_jv_get(item, "activeSessions"), 0);
+                rec.active_sessions = sessions > 0 ? (int)sessions : 0;
+                st->access_devices[st->access_device_count++] = rec;
+            }
+        }
+    }
+    st->access_loaded = true;
+    tr_json_free(root);
+    return true;
+}
+
 static void populate_mock_peers(tr_panel_state_t *st) {
     st->peer_count = 3;
     memset(st->peers, 0, 3 * sizeof(tr_panel_peer_t));
@@ -522,6 +618,58 @@ static void populate_mock_peers(tr_panel_state_t *st) {
     st->peers[2].can_wake = true;
     st->peers[2].latency_ms = -1;
     st->peers[2].last_seen_epoch = (int64_t)time(NULL) - 7200;
+}
+
+static void populate_sample_access(tr_panel_state_t *st) {
+    if (!st) return;
+    int64_t now = (int64_t)time(NULL);
+    memset(st->access_pending, 0, sizeof(st->access_pending));
+    memset(st->access_devices, 0, sizeof(st->access_devices));
+    st->access_pending_count = 2;
+    st->access_device_count = 2;
+    st->access_enabled = true;
+    st->access_loaded = true;
+    st->access_error[0] = '\0';
+
+    tr_panel_access_pending_t *p0 = &st->access_pending[0];
+    snprintf(p0->id, sizeof(p0->id), "req-7f3a9c21");
+    snprintf(p0->login, sizeof(p0->login), "frank@example.com");
+    snprintf(p0->name, sizeof(p0->name), "Frank's Laptop");
+    snprintf(p0->peer, sizeof(p0->peer), "laptop.tail9a2f.ts.net");
+    snprintf(p0->ip, sizeof(p0->ip), "100.64.0.12");
+    snprintf(p0->user_agent, sizeof(p0->user_agent),
+             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+             "Chrome/131.0.0.0 Safari/537.36");
+    p0->created_at = now - 120;
+    p0->expires_at = now + 480;
+
+    tr_panel_access_pending_t *p1 = &st->access_pending[1];
+    snprintf(p1->id, sizeof(p1->id), "req-2b8e4d10");
+    snprintf(p1->peer, sizeof(p1->peer), "iphone.tail9a2f.ts.net");
+    snprintf(p1->ip, sizeof(p1->ip), "100.64.0.23");
+    p1->created_at = now - 35;
+    p1->expires_at = now + 565;
+
+    tr_panel_access_device_t *d0 = &st->access_devices[0];
+    snprintf(d0->id, sizeof(d0->id), "dev-91c4e7aa");
+    snprintf(d0->login, sizeof(d0->login), "frank@example.com");
+    snprintf(d0->name, sizeof(d0->name), "Frank's Laptop");
+    snprintf(d0->peer, sizeof(d0->peer), "laptop.tail9a2f.ts.net");
+    snprintf(d0->ip, sizeof(d0->ip), "100.64.0.12");
+    snprintf(d0->user_agent, sizeof(d0->user_agent),
+             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+             "Chrome/131.0.0.0 Safari/537.36");
+    d0->created_at = now - 3 * 86400;
+    d0->last_seen = now - 45;
+    d0->active_sessions = 1;
+
+    tr_panel_access_device_t *d1 = &st->access_devices[1];
+    snprintf(d1->id, sizeof(d1->id), "dev-3af8c620");
+    snprintf(d1->ip, sizeof(d1->ip), "100.64.0.44");
+    snprintf(d1->user_agent, sizeof(d1->user_agent), "TailRemote/2.5.1");
+    d1->created_at = now - 10 * 86400;
+    d1->last_seen = now - 7200;
+    d1->active_sessions = 0;
 }
 
 void tr_panel_init_state_defaults(tr_panel_state_t *st) {
@@ -560,6 +708,10 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
         (void)fetch_local_status_port(TR_TS_DEFAULT_HTTPS_PORT, st);
     }
 
+    if (!fuzz_mode && st->host_running) {
+        (void)fetch_local_access_port(st->host_port, st);
+    }
+
     /* Refresh displays directly if host HTTP wasn't reachable */
     if (!st->host_running) {
         st->network_error[0] = '\0';
@@ -575,6 +727,9 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
     }
 
     if (fuzz_mode) {
+        if (!st->access_loaded) {
+            populate_sample_access(st);
+        }
         if (st->peer_count == 0) populate_mock_peers(st);
     } else if (!st->host_running || !st->hostname[0] || !st->url[0]) {
         /* Query live Tailscale status for fallback URL/hostname */
@@ -648,6 +803,55 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
             changed |= copy_str_changed(dst->update_pkg_url, sizeof(dst->update_pkg_url), src->update_pkg_url);
             changed |= copy_str_changed(dst->update_sha256, sizeof(dst->update_sha256), src->update_sha256);
         }
+    }
+
+    /* Device approval state: only replace lists when the refresh actually fetched them */
+    if (src->access_loaded) {
+        if (dst->access_enabled != src->access_enabled) {
+            dst->access_enabled = src->access_enabled;
+            changed = true;
+        }
+        if (dst->access_pending_count != src->access_pending_count) {
+            dst->access_pending_count = src->access_pending_count;
+            changed = true;
+        }
+        if (src->access_pending_count > 0 &&
+            memcmp(dst->access_pending, src->access_pending,
+                   src->access_pending_count * sizeof(dst->access_pending[0])) != 0) {
+            memcpy(dst->access_pending, src->access_pending,
+                   src->access_pending_count * sizeof(dst->access_pending[0]));
+            changed = true;
+        }
+        if (dst->access_device_count != src->access_device_count) {
+            dst->access_device_count = src->access_device_count;
+            changed = true;
+        }
+        if (src->access_device_count > 0 &&
+            memcmp(dst->access_devices, src->access_devices,
+                   src->access_device_count * sizeof(dst->access_devices[0])) != 0) {
+            memcpy(dst->access_devices, src->access_devices,
+                   src->access_device_count * sizeof(dst->access_devices[0]));
+            changed = true;
+        }
+        if (!src->access_enabled) {
+            if (dst->access_pending_count != 0) {
+                dst->access_pending_count = 0;
+                changed = true;
+            }
+            if (dst->access_device_count != 0) {
+                dst->access_device_count = 0;
+                changed = true;
+            }
+        }
+        if (!dst->access_loaded) {
+            dst->access_loaded = true;
+            changed = true;
+        }
+    }
+    changed |= copy_str_changed(dst->access_error, sizeof(dst->access_error), src->access_error);
+    if (dst->share_tab == TR_TAB_ACCESS && !dst->access_enabled) {
+        dst->share_tab = TR_TAB_TAILSCALE;
+        changed = true;
     }
 
     if (dst->direct_addr_count != src->direct_addr_count) {
@@ -735,6 +939,22 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     st->peers[2].can_wake = true;
     st->peers[2].latency_ms = -1;
     st->peers[2].last_seen_epoch = (int64_t)time(NULL) - 7200;
+
+    populate_sample_access(st);
+    const char *preview_access = getenv("TAILREMOTE_PREVIEW_ACCESS");
+    if (preview_access && preview_access[0] == '0') {
+        st->access_enabled = false;
+        st->access_pending_count = 0;
+        st->access_device_count = 0;
+    }
+    const char *preview_tab = getenv("TAILREMOTE_PREVIEW_TAB");
+    if (preview_tab && preview_tab[0]) {
+        if (strcmp(preview_tab, "access") == 0 && st->access_enabled) {
+            st->share_tab = TR_TAB_ACCESS;
+        } else if (strcmp(preview_tab, "direct") == 0) {
+            st->share_tab = TR_TAB_DIRECT;
+        }
+    }
 
     update_qr_cache(st);
     tr_panel_update_direct_url_and_qr(st);

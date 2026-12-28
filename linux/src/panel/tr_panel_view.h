@@ -200,6 +200,13 @@ enum {
     TR_PEER_ROW_H      = 56,
     TR_PEER_ACTION_W   = TR_QR_SIZE,
     TR_PEER_ACTION_H   = 28,
+    TR_ACCESS_ROW_H    = 68,
+    TR_ACCESS_PAD_Y    = 4,
+    TR_ACCESS_EMPTY_H  = 64,
+    TR_ACCESS_BTN_H    = 28,
+    TR_ACCESS_APPROVE_W = 66,
+    TR_ACCESS_DENY_W   = 50,
+    TR_ACCESS_REVOKE_W = 62,
 };
 
 typedef struct {
@@ -214,6 +221,7 @@ typedef enum {
     TR_HIT_HEADER_DRAG,
     TR_HIT_TAB_TAILSCALE,
     TR_HIT_TAB_DIRECT,
+    TR_HIT_TAB_ACCESS,
     TR_HIT_CLOSE_BTN,
     TR_HIT_COPY_BTN,
     TR_HIT_GET_TAILSCALE,
@@ -231,6 +239,9 @@ typedef enum {
     TR_HIT_PEER_ACTION, /* peer_index >= 0 */
     TR_HIT_PEER_NAME,   /* peer_index >= 0 */
     TR_HIT_PEER_ROW,    /* peer_index >= 0 */
+    TR_HIT_ACCESS_APPROVE, /* peer_index = pending index */
+    TR_HIT_ACCESS_DENY,    /* peer_index = pending index */
+    TR_HIT_ACCESS_REVOKE,  /* peer_index = device index */
     TR_HIT_UPDATE_SHEET_BACKDROP,
     TR_HIT_UPDATE_SHEET_CARD,
     TR_HIT_UPDATE_SHEET_NOW,
@@ -254,6 +265,7 @@ typedef struct {
     tr_rect_t seg_track;
     tr_rect_t tab_tailscale;
     tr_rect_t tab_direct;
+    tr_rect_t tab_access;
     tr_rect_t close_btn;
 
     double share_title_y;
@@ -273,6 +285,13 @@ typedef struct {
 
     double peers_title_y;
     tr_rect_t peers_card;
+
+    /* Access tab (device approval) content */
+    double access_pending_title_y;
+    tr_rect_t access_pending_card;
+    double access_devices_title_y;
+    tr_rect_t access_devices_card;
+    double body_content_bottom;
 
     tr_rect_t footer;
     tr_rect_t footer_version;
@@ -302,6 +321,11 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
 tr_rect_t tr_panel_peer_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_peer_action_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn);
+tr_rect_t tr_panel_access_pending_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
+tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
+tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row);
+tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row);
+tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row);
 double tr_panel_max_content_scroll(const tr_layout_t *l);
 bool tr_panel_scrollbar(const tr_layout_t *l, double scroll_y, tr_rect_t *track, tr_rect_t *thumb);
 tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
