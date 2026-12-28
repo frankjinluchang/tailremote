@@ -164,6 +164,9 @@ tr_capture_t *tr_capture_create(const char *display_id, int fps, tr_frame_cb cb,
 int tr_capture_list_displays_cached(tr_display_t *out, int max_out) { (void)out; (void)max_out; return 0; }
 void tr_capture_set_hdr(tr_capture_t *cap, bool hdr) { (void)cap; (void)hdr; }
 void tr_capture_set_show_cursor(tr_capture_t *cap, bool show_cursor) { (void)cap; (void)show_cursor; }
+void tr_capture_set_embedded_cursor(tr_capture_t *cap, bool prefer_embedded) {
+    (void)cap; (void)prefer_embedded;
+}
 void tr_capture_stop(tr_capture_t *cap) { (void)cap; }
 void tr_capture_destroy(tr_capture_t *cap) { (void)cap; }
 void tr_capture_disable_dmabuf(tr_capture_t *cap) { (void)cap; }

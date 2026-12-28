@@ -58,6 +58,7 @@ typedef struct tr_session {
     int fps;
     uint32_t max_bitrate_bps;
     bool show_cursor;
+    bool embedded_cursor;
     bool clipboard_ready;
     uint64_t clipboard_revision;
     bool cursor_shape_sent;
@@ -130,6 +131,9 @@ struct tr_host {
     tr_vdisp_state_t vdisp;
     bool serve_started;
     bool serve_owned;
+    /* Host-global embedded-cursor preference loaded from settings.json at
+     * startup and guarded by mu. Sessions snapshot it for their captures. */
+    bool embedded_cursor;
 
     tailhttp_server_t *http;
     tailhttp_server_t *direct_http;

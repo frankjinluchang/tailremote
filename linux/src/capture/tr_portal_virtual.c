@@ -341,7 +341,8 @@ bool tr_portal_virtual_matches_output(const char *id) {
 }
 
 int tr_portal_virtual_ensure(int width, int height, int fps, float scale,
-                             char *out_name, size_t out_cap, bool *out_created) {
+                             char *out_name, size_t out_cap, bool *out_created,
+                             bool prefer_embedded) {
     if (out_created) *out_created = false;
     if (width <= 0) width = 1920;
     if (height <= 0) height = 1080;
@@ -364,7 +365,7 @@ int tr_portal_virtual_ensure(int width, int height, int fps, float scale,
         pthread_mutex_unlock(&g_vdisp_mu);
         release_evicted(stale_ps, stale_pws, stale_n);
 
-        tr_portal_session_t *ps = tr_portal_session_open_virtual(false);
+        tr_portal_session_t *ps = tr_portal_session_open_virtual(false, prefer_embedded);
         if (!ps) {
             return -1;
         }

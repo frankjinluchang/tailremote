@@ -422,6 +422,7 @@ tr_capture_t *tr_host_create_capture(tr_session_t *s) {
     tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, s);
     if (new_cap) {
         tr_capture_set_show_cursor(new_cap, s->show_cursor);
+        tr_capture_set_embedded_cursor(new_cap, s->embedded_cursor);
         tr_capture_set_hdr(new_cap, s->hdr_requested);
     }
     return new_cap;

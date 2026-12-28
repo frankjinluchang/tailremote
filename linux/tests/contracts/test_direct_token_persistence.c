@@ -39,8 +39,10 @@ void tr_transfer_destroy(tr_transfer_t *t) { (void)t; }
 
 bool tr_capture_is_active(const tr_capture_t *cap) { (void)cap; return false; }
 int tr_capture_list_displays(tr_display_t *out, int max_out) { (void)out; (void)max_out; return 0; }
-int tr_capture_ensure_headless(int w, int h, int fps, float sc, char *n, size_t cap, bool *cr) {
-    (void)w; (void)h; (void)fps; (void)sc; (void)n; (void)cap; (void)cr; return -1;
+int tr_capture_ensure_headless(int w, int h, int fps, float sc, char *n, size_t cap,
+                               bool *cr, bool prefer_embedded) {
+    (void)w; (void)h; (void)fps; (void)sc; (void)n; (void)cap; (void)cr;
+    (void)prefer_embedded; return -1;
 }
 int tr_capture_remove_headless(const char *name) { (void)name; return 0; }
 
@@ -98,6 +100,7 @@ static void test_fresh_normal_mode_persists_token_across_restarts(void) {
 
     tr_host_t *h1 = tr_host_create(&cfg);
     assert(h1 != NULL);
+    assert(h1->embedded_cursor);
     char tok1[65];
     snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
     assert(tr_host_is_short_direct_token(tok1));
@@ -145,7 +148,8 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
     assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
 
-    const char *seed = "{\"directNetwork\":{\"enabled\":true,\"port\":7455},\"shareTab\":\"direct\"}";
+    const char *seed = "{\"directNetwork\":{\"enabled\":true,\"port\":7455},"
+                       "\"shareTab\":\"direct\",\"embeddedCursor\":false}";
     assert(tr_settings_write_atomic_0600(settings_path, seed, strlen(seed)));
 
     g_tailscale_installed = true;
@@ -157,6 +161,7 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
 
     tr_host_t *h1 = tr_host_create(&cfg);
     assert(h1 != NULL);
+    assert(!h1->embedded_cursor);
     char tok1[65];
     snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
     assert(tr_host_is_short_direct_token(tok1));
@@ -168,9 +173,12 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
     assert(ds.port == 7455);
     assert(strcmp(ds.token, tok1) == 0);
     assert(tr_settings_load_share_tab_is_direct());
+    /* Saving direct-network settings must preserve the cursor preference. */
+    assert(!tr_settings_load_embedded_cursor());
 
     tr_host_t *h2 = tr_host_create(&cfg);
     assert(h2 != NULL);
+    assert(!h2->embedded_cursor);
     assert(strcmp(tr_host_direct_token(h2), tok1) == 0);
     tr_host_destroy(h2);
 

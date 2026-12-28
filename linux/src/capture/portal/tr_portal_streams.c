@@ -46,7 +46,7 @@ void tr_portal_match_streams(const tr_portal_stream_t *streams, size_t stream_co
     }
 }
 
-tr_portal_session_t *tr_portal_physical_acquire(bool show_cursor,
+tr_portal_session_t *tr_portal_physical_acquire(bool show_cursor, bool prefer_embedded,
                                                const tr_display_t *outputs, int count, tr_portal_startup_t *startup) {
     while (pthread_mutex_trylock(&physical_mu) != 0) {
         if (startup && startup->cancel && atomic_load(startup->cancel)) return NULL;
@@ -63,7 +63,7 @@ tr_portal_session_t *tr_portal_physical_acquire(bool show_cursor,
         physical_users = 0;
     }
     if (!physical) {
-        physical = tr_portal_session_open(show_cursor, startup);
+        physical = tr_portal_session_open(show_cursor, prefer_embedded, startup);
         if (physical) {
             tr_portal_output_info_t infos[count > 0 ? count : 1];
             for (int j = 0; j < count; ++j) {

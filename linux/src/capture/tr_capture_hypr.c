@@ -432,6 +432,7 @@ tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
     atomic_init(&cap->stop_req, false);
     atomic_init(&cap->settle_req, false);
     atomic_init(&cap->show_cursor, false);
+    atomic_init(&cap->embedded_cursor, false);
     atomic_init(&cap->cursor_dirty, false);
     atomic_init(&cap->dmabuf_disabled, false);
     atomic_init(&cap->selected_render_idx, 0);
@@ -479,7 +480,9 @@ int tr_capture_start_cancellable(tr_capture_t *cap, const atomic_bool *cancel) {
         tr_portal_startup_t startup = {.cancel = cancel};
         tr_portal_session_t *ps = want_virtual
             ? tr_portal_virtual_acquire(&req_w, &req_h)
-            : tr_portal_physical_acquire(atomic_load(&cap->show_cursor), outputs, output_count, &startup);
+            : tr_portal_physical_acquire(atomic_load(&cap->show_cursor),
+                                         atomic_load(&cap->embedded_cursor),
+                                         outputs, output_count, &startup);
         if (!ps) {
             snprintf(cap->startup_error, sizeof(cap->startup_error), "%s",
                      startup.error[0] ? startup.error : "Wayland Portal session unavailable");
@@ -562,6 +565,15 @@ void tr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
         atomic_store(&cap->cursor_dirty, true);
         wake_capture_thread(cap);
     }
+}
+
+void tr_capture_set_embedded_cursor(tr_capture_t *cap, bool prefer_embedded) {
+    if (!cap) {
+        return;
+    }
+    /* Captured by the portal SelectSources handshake at capture start; live
+     * sessions keep the mode they negotiated until a new capture opens. */
+    atomic_store(&cap->embedded_cursor, prefer_embedded);
 }
 
 void tr_capture_set_fps(tr_capture_t *cap, int fps) {

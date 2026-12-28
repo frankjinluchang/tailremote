@@ -185,6 +185,21 @@ static http_reply_t send_http(uint16_t port, const char *raw_req) {
     return rep;
 }
 
+static http_reply_t send_local_post(uint16_t port, const char *path, const char *local_key,
+                                    const char *origin, const char *body) {
+    char req[1024];
+    snprintf(req, sizeof(req),
+             "POST %s HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: %s\r\n"
+             "Origin: %s\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             path, (unsigned)port, local_key, origin, strlen(body), body);
+    return send_http(port, req);
+}
+
 static void assert_peer_row_json(const char *body) {
     tr_jv_t *arr = tr_json_parse(body, strlen(body));
     assert(tr_jv_is_arr(arr));
@@ -294,6 +309,7 @@ int main(void) {
     snprintf(host->local_key, sizeof(host->local_key),
              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     snprintf(host->direct_token, sizeof(host->direct_token), "A3K9M7");
+    host->embedded_cursor = true;
     host->ts.running = true;
     snprintf(host->ts.url, sizeof(host->ts.url), "https://linux.ts.net:7443");
     host->ts.peers = calloc(601, sizeof(*host->ts.peers));
@@ -419,6 +435,9 @@ int main(void) {
         const char *did_st = tr_jv_str(tr_jv_get(st_jv, "deviceId"), "");
         assert(tr_settings_is_valid_device_id(did_dev));
         assert(strcmp(did_dev, did_st) == 0);
+        const tr_jv_t *status_cursor = tr_jv_get(st_jv, "embeddedCursor");
+        assert(status_cursor && tr_jv_is_bool(status_cursor) &&
+               tr_jv_bool(status_cursor, false) == true);
         tr_json_free(dev_jv);
         tr_json_free(st_jv);
 
@@ -446,6 +465,113 @@ int main(void) {
         assert(access(ephem_settings, F_OK) != 0);
         tr_json_free(dev_jv);
         tr_json_free(st_jv);
+    }
+
+    /* 1c. embedded cursor preference: status field + local-only POST */
+    {
+        char local_origin[64];
+        snprintf(local_origin, sizeof(local_origin), "http://127.0.0.1:%u",
+                 (unsigned)main_port);
+        const char *body_false = "{\"enabled\":false}";
+        const char *body_true = "{\"enabled\":true}";
+
+        /* Malformed, missing, and non-boolean bodies are rejected. */
+        assert(send_local_post(main_port, "/api/embedded-cursor", host->local_key,
+                               local_origin, "{").status == 400);
+        assert(send_local_post(main_port, "/api/embedded-cursor", host->local_key,
+                               local_origin, "{}").status == 400);
+        assert(send_local_post(main_port, "/api/embedded-cursor", host->local_key,
+                               local_origin, "{\"enabled\":\"yes\"}").status == 400);
+
+        http_reply_t off_rep = send_local_post(main_port, "/api/embedded-cursor",
+                                               host->local_key, local_origin, body_false);
+        assert(off_rep.status == 200);
+        tr_jv_t *off_jv = tr_json_parse(off_rep.body, strlen(off_rep.body));
+        assert(off_jv && tr_jv_is_obj(off_jv));
+        const tr_jv_t *off_ok = tr_jv_get(off_jv, "ok");
+        const tr_jv_t *off_enabled = tr_jv_get(off_jv, "enabled");
+        assert(off_ok && tr_jv_is_bool(off_ok) && tr_jv_bool(off_ok, false));
+        assert(off_enabled && tr_jv_is_bool(off_enabled) &&
+               !tr_jv_bool(off_enabled, true));
+        tr_json_free(off_jv);
+
+        /* GET /api/status reflects the persisted preference. */
+        char st_req[512];
+        snprintf(st_req, sizeof(st_req),
+                 "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\nConnection: close\r\n\r\n",
+                 (unsigned)main_port, host->local_key);
+        http_reply_t st_rep = send_http(main_port, st_req);
+        assert(st_rep.status == 200);
+        tr_jv_t *st_jv = tr_json_parse(st_rep.body, strlen(st_rep.body));
+        assert(st_jv && tr_jv_is_obj(st_jv));
+        const tr_jv_t *st_cursor = tr_jv_get(st_jv, "embeddedCursor");
+        assert(st_cursor && tr_jv_is_bool(st_cursor) && !tr_jv_bool(st_cursor, true));
+        tr_json_free(st_jv);
+
+        /* The POST persisted embeddedCursor into settings.json. */
+        FILE *fp = fopen(settings_path, "rb");
+        assert(fp != NULL);
+        char raw[4096] = {0};
+        size_t raw_n = fread(raw, 1, sizeof(raw) - 1, fp);
+        fclose(fp);
+        tr_jv_t *disk = tr_json_parse(raw, raw_n);
+        assert(disk && tr_jv_is_obj(disk));
+        const tr_jv_t *disk_cursor = tr_jv_get(disk, "embeddedCursor");
+        assert(disk_cursor && tr_jv_is_bool(disk_cursor) &&
+               !tr_jv_bool(disk_cursor, true));
+        tr_json_free(disk);
+
+        /* Local POST without a matching Origin is rejected. */
+        assert(send_local_post(main_port, "/api/embedded-cursor", host->local_key,
+                               "http://evil.example", body_true).status == 403);
+        /* Localhost without the local key is not a local panel caller. */
+        snprintf(req, sizeof(req),
+                 "POST /api/embedded-cursor HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Origin: http://127.0.0.1:%u\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 (unsigned)main_port, (unsigned)main_port, strlen(body_true), body_true);
+        assert(send_http(main_port, req).status == 403);
+
+        /* Remote Tailscale and Direct Network callers are refused even with
+         * valid credentials; this is a local-key-only admin route. */
+        snprintf(req, sizeof(req),
+                 "POST /api/embedded-cursor HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Origin: https://linux.ts.net:7443\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 strlen(body_false), body_false);
+        assert(send_http(main_port, req).status == 403);
+        snprintf(req, sizeof(req),
+                 "POST /api/embedded-cursor HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Origin: http://127.0.0.1:%u\r\n"
+                 "Cookie: tr_auth=%s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 (unsigned)direct_port, (unsigned)direct_port, host->direct_token,
+                 strlen(body_false), body_false);
+        assert(send_http(direct_port, req).status == 403);
+
+        http_reply_t on_rep = send_local_post(main_port, "/api/embedded-cursor",
+                                              host->local_key, local_origin, body_true);
+        assert(on_rep.status == 200);
+        tr_jv_t *on_jv = tr_json_parse(on_rep.body, strlen(on_rep.body));
+        assert(on_jv && tr_jv_is_obj(on_jv));
+        const tr_jv_t *on_ok = tr_jv_get(on_jv, "ok");
+        const tr_jv_t *on_enabled = tr_jv_get(on_jv, "enabled");
+        assert(on_ok && tr_jv_is_bool(on_ok) && tr_jv_bool(on_ok, false));
+        assert(on_enabled && tr_jv_is_bool(on_enabled) &&
+               tr_jv_bool(on_enabled, false));
+        tr_json_free(on_jv);
+        assert(host->embedded_cursor);
     }
 
     /* 2. Tailscale-authenticated remote request -> 200 */

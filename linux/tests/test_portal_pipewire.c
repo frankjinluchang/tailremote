@@ -356,6 +356,7 @@ static void test_cursor_metadata(void) {
 #endif
 
 void test_portal_streams(void);
+void test_portal_cursor(void);
 
 int main(int argc, char **argv) {
 #ifdef TAILREMOTE_HAS_SDBUS
@@ -369,6 +370,7 @@ int main(int argc, char **argv) {
     (void)argv;
 #endif
     test_portal_streams();
+    test_portal_cursor();
 #ifdef TAILREMOTE_HAS_PIPEWIRE
     test_cursor_metadata();
     test_hdr_negotiation();

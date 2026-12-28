@@ -157,6 +157,56 @@ static bool host_is_streaming(const tailhttp_req_t *req, void *userdata) {
 
 static void host_on_direct_request(tailhttp_conn_t *conn, const tailhttp_req_t *req, void *userdata);
 
+/* Serializes persisted host-global preference toggles so the in-memory value
+ * and settings.json cannot diverge between concurrent POSTs. */
+static pthread_mutex_t g_embedded_cursor_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void handle_embedded_cursor_control(tr_host_t *host, tailhttp_conn_t *conn,
+                                           const tailhttp_req_t *req) {
+    tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
+    if (!tr_jv_is_obj(body)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Expected JSON body {\"enabled\": true|false}.", NULL, false);
+        return;
+    }
+    const tr_jv_t *enabled_val = tr_jv_get(body, "enabled");
+    if (!tr_jv_is_bool(enabled_val)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Expected JSON body {\"enabled\": true|false}.", NULL, false);
+        return;
+    }
+    bool enabled = tr_jv_bool(enabled_val, false);
+    tr_json_free(body);
+
+    pthread_mutex_lock(&g_embedded_cursor_ctrl_mu);
+    bool saved = tr_settings_save_embedded_cursor(enabled);
+    if (saved) {
+        pthread_mutex_lock(&host->mu);
+        host->embedded_cursor = enabled;
+        pthread_mutex_unlock(&host->mu);
+    }
+    pthread_mutex_unlock(&g_embedded_cursor_ctrl_mu);
+    if (!saved) {
+        tailhttp_send_error(conn, 500, "Failed to persist the embedded cursor setting.", NULL, false);
+        return;
+    }
+
+    tr_jb_t jb;
+    tr_jb_init(&jb, 96);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_bool(&jb, "ok", true);
+    tr_jb_kv_bool(&jb, "enabled", enabled);
+    tr_jb_obj_end(&jb);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    if (!json) {
+        tailhttp_send_error(conn, 500, "Out of memory", NULL, false);
+        return;
+    }
+    tailhttp_send_json(conn, 200, json, jlen, NULL);
+    free(json);
+}
+
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port) {
     tailhttp_config_t dcfg;
     memset(&dcfg, 0, sizeof(dcfg));
@@ -578,6 +628,15 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             return;
         }
         handle_direct_control(host, conn, req);
+        return;
+    }
+
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/embedded-cursor") == 0) {
+        if (!local || is_direct_req) {
+            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
+            return;
+        }
+        handle_embedded_cursor_control(host, conn, req);
         return;
     }
 

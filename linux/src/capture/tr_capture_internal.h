@@ -97,6 +97,7 @@ struct tr_capture {
     atomic_bool  stop_req;
     atomic_bool  settle_req;
     atomic_bool  show_cursor;
+    atomic_bool  embedded_cursor;
     atomic_bool  cursor_dirty;
     atomic_bool  dmabuf_disabled;
     bool hdr;

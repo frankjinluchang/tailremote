@@ -61,18 +61,40 @@ tr_portal_vdisp_caps_t tr_portal_eval_vdisp_caps(const char *xdg_current_desktop
                                                  int kwin_minor);
 tr_portal_vdisp_caps_t tr_portal_detect_vdisp_caps(void);
 
+/* xdg-desktop-portal ScreenCast cursor_mode bitmask values. */
+#define TR_PORTAL_CURSOR_HIDDEN   1u
+#define TR_PORTAL_CURSOR_EMBEDDED 2u
+#define TR_PORTAL_CURSOR_METADATA 4u
+
+/* Ordered cursor modes to try for a portal session. The portal picks the
+ * first mode that is advertised and accepts SelectSources, then falls back
+ * to hidden (or embedded when the session requested a visible client
+ * cursor). When prefer_embedded is set, embedded is tried before metadata;
+ * otherwise metadata stays first as upstream. */
+typedef struct {
+    uint32_t modes[3];
+    size_t count;
+} tr_portal_cursor_plan_t;
+
+tr_portal_cursor_plan_t tr_portal_cursor_mode_plan(uint32_t available_modes,
+                                                   bool show_cursor,
+                                                   bool prefer_embedded);
+
 typedef struct {
     const atomic_bool *cancel;
     char error[128];
 } tr_portal_startup_t;
 
-tr_portal_session_t *tr_portal_physical_acquire(bool show_cursor, const tr_display_t *outputs, int count, tr_portal_startup_t *startup);
+tr_portal_session_t *tr_portal_physical_acquire(bool show_cursor, bool prefer_embedded,
+                                               const tr_display_t *outputs, int count,
+                                               tr_portal_startup_t *startup);
 void tr_portal_physical_release(tr_portal_session_t *ps);
 int tr_portal_physical_displays(tr_display_t *out, int capacity);
 uint32_t tr_portal_session_display_node(tr_portal_session_t *ps, char *id, size_t capacity);
 void *tr_portal_session_create_route(tr_portal_session_t *ps, uint32_t node);
-tr_portal_session_t *tr_portal_session_open(bool show_cursor, tr_portal_startup_t *startup);
-tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor);
+tr_portal_session_t *tr_portal_session_open(bool show_cursor, bool prefer_embedded,
+                                             tr_portal_startup_t *startup);
+tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor, bool prefer_embedded);
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps);
 void tr_portal_session_unref(tr_portal_session_t *ps);
 void tr_portal_session_close(tr_portal_session_t *ps);
@@ -93,7 +115,8 @@ const tr_portal_input_ops_t *tr_portal_session_input_ops(const tr_portal_session
 bool tr_portal_virtual_matches_output(const char *id);
 bool tr_portal_virtual_is_id(const char *id);
 int tr_portal_virtual_ensure(int width, int height, int fps, float scale,
-                             char *out_name, size_t out_cap, bool *out_created);
+                             char *out_name, size_t out_cap, bool *out_created,
+                             bool prefer_embedded);
 int tr_portal_virtual_remove(const char *id);
 bool tr_portal_virtual_get_display(int32_t *w_out, int32_t *h_out,
                                    int32_t *fps_out, float *scale_out);

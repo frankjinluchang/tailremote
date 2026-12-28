@@ -83,7 +83,8 @@ void tr_capture_invalidate_displays(void);
 /* Create or resize a headless compositor output (Hyprland "TAILREMOTE" or Sway "HEADLESS-*").
  * Returns 0 on success. If out_created is non-NULL, sets *out_created when newly created. */
 int tr_capture_ensure_headless(int width, int height, int fps, float scale,
-                               char *out_name, size_t out_cap, bool *out_created);
+                               char *out_name, size_t out_cap, bool *out_created,
+                               bool prefer_embedded_cursor);
 
 /* Remove a previously created headless compositor output. Returns 0 on success. */
 int tr_capture_remove_headless(const char *name);
@@ -98,6 +99,9 @@ int tr_capture_start(tr_capture_t *cap);
 int tr_capture_start_cancellable(tr_capture_t *cap, const atomic_bool *cancel);
 void tr_capture_stop(tr_capture_t *cap);
 void tr_capture_set_show_cursor(tr_capture_t *cap, bool show);
+/* Prefer the portal's embedded cursor mode over metadata when advertised.
+ * Applies when a portal session is opened (new capture / reconnect). */
+void tr_capture_set_embedded_cursor(tr_capture_t *cap, bool prefer_embedded);
 void tr_capture_set_hdr(tr_capture_t *cap, bool hdr);
 void tr_capture_set_fps(tr_capture_t *cap, int fps);
 void tr_capture_disable_dmabuf(tr_capture_t *cap);

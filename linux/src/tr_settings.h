@@ -44,6 +44,13 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg);
 bool tr_settings_load_share_tab_is_direct(void);
 bool tr_settings_save_share_tab_is_direct(bool is_direct);
 
+/* Host-global cursor preference. The portal advertises cursor modes per
+ * compositor; when this is enabled TailRemote tries the embedded cursor mode
+ * before the metadata mode so the compositor paints the host pointer into
+ * captured frames. Missing or malformed values default to enabled. */
+bool tr_settings_load_embedded_cursor(void);
+bool tr_settings_save_embedded_cursor(bool enabled);
+
 bool tr_settings_is_valid_device_id(const char *s);
 bool tr_settings_load_or_create_device_id(char *out, size_t cap);
 

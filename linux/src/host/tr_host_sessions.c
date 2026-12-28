@@ -557,8 +557,12 @@ static void apply_virtual_display_request(tr_host_t *host, tailhttp_conn_t *conn
                                           int err_status, const char *err_msg) {
     char out_name[64] = {0};
     bool created = false;
+    pthread_mutex_lock(&host->mu);
+    bool embedded_cursor = host->embedded_cursor;
+    pthread_mutex_unlock(&host->mu);
     pthread_mutex_lock(&host->vdisp_mu);
-    if (tr_capture_ensure_headless(pw, ph, refresh, scale, out_name, sizeof(out_name), &created) != 0) {
+    if (tr_capture_ensure_headless(pw, ph, refresh, scale, out_name, sizeof(out_name),
+                                   &created, embedded_cursor) != 0) {
         pthread_mutex_unlock(&host->vdisp_mu);
         tailhttp_send_error(conn, err_status, err_msg, NULL, false);
         return;

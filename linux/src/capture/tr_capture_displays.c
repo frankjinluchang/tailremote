@@ -448,7 +448,8 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
 }
 
 static int ensure_headless(int width, int height, int fps, float scale,
-                               char *out_name, size_t out_cap, bool *out_created) {
+                               char *out_name, size_t out_cap, bool *out_created,
+                               bool prefer_embedded) {
     if (out_created) *out_created = false;
     if (width <= 0)  width = 1920;
     if (height <= 0) height = 1080;
@@ -462,7 +463,7 @@ static int ensure_headless(int width, int height, int fps, float scale,
         }
         if (tr_capture_detect_backend() == TR_CAPTURE_BACKEND_PORTAL) {
             return tr_portal_virtual_ensure(width, height, fps, scale,
-                                            out_name, out_cap, out_created);
+                                            out_name, out_cap, out_created, prefer_embedded);
         }
         return -1;
     }
@@ -558,9 +559,11 @@ static int remove_headless(const char *name) {
 }
 
 int tr_capture_ensure_headless(int width, int height, int fps, float scale,
-                               char *out_name, size_t out_cap, bool *out_created) {
+                               char *out_name, size_t out_cap, bool *out_created,
+                               bool prefer_embedded) {
     tr_capture_invalidate_displays();
-    int rc = ensure_headless(width, height, fps, scale, out_name, out_cap, out_created);
+    int rc = ensure_headless(width, height, fps, scale, out_name, out_cap, out_created,
+                             prefer_embedded);
     tr_capture_invalidate_displays();
     return rc;
 }

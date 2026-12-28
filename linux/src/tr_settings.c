@@ -299,6 +299,13 @@ static bool parse_share_tab_from_doc(const tr_jv_t *root) {
     return (tab && strcmp(tab, "direct") == 0);
 }
 
+static bool parse_embedded_cursor_from_doc(const tr_jv_t *root) {
+    if (!root) return true;
+    const tr_jv_t *v = tr_jv_get(root, "embeddedCursor");
+    if (!v || !tr_jv_is_bool(v)) return true;
+    return tr_jv_bool(v, true);
+}
+
 static bool fill_csprng_bytes(uint8_t *buf, size_t len) {
     size_t got = 0;
 #ifdef __linux__
@@ -557,6 +564,31 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct) {
     tr_jb_obj_begin(&jb);
     copy_other_root_keys(&jb, root, "shareTab", NULL);
     tr_jb_kv_str(&jb, "shareTab", is_direct ? "direct" : "tailscale");
+    tr_jb_obj_end(&jb);
+    tr_json_free(root);
+    bool ok = write_jb_atomic_locked(path, &jb);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+bool tr_settings_load_embedded_cursor(void) {
+    tr_jv_t *root = read_settings_doc();
+    bool enabled = parse_embedded_cursor_from_doc(root);
+    tr_json_free(root);
+    return enabled;
+}
+
+bool tr_settings_save_embedded_cursor(bool enabled) {
+    char path[PATH_MAX];
+    if (!tr_settings_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    tr_jv_t *root = read_settings_doc();
+    tr_jb_t jb;
+    tr_jb_init(&jb, 512);
+    tr_jb_obj_begin(&jb);
+    copy_other_root_keys(&jb, root, "embeddedCursor", NULL);
+    tr_jb_kv_bool(&jb, "embeddedCursor", enabled);
     tr_jb_obj_end(&jb);
     tr_json_free(root);
     bool ok = write_jb_atomic_locked(path, &jb);

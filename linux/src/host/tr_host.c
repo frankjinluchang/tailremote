@@ -463,6 +463,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
             (void)tr_settings_save_direct(&save_ds);
         }
     }
+    host->embedded_cursor = tr_settings_load_embedded_cursor();
 
     pthread_mutex_init(&host->mu, NULL);
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
@@ -511,8 +512,11 @@ int tr_host_start(tr_host_t *host) {
         tr_display_t d[4];
         if (tr_capture_list_displays(d, 4) <= 0) {
             char name[64] = {0};
+            pthread_mutex_lock(&host->mu);
+            bool embedded_cursor = host->embedded_cursor;
+            pthread_mutex_unlock(&host->mu);
             if (tr_capture_ensure_headless(1920, 1080, 60, 1.0f,
-                                           name, sizeof(name), NULL) == 0) {
+                                           name, sizeof(name), NULL, embedded_cursor) == 0) {
                 tr_vdisp_record_startup(&host->vdisp, name);
             }
         }

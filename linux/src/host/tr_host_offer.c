@@ -196,10 +196,12 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     bool has_slot = false;
     bool is_stopping = false;
     bool direct_revoked = false;
+    bool embedded_cursor = false;
     uint64_t offer_id = 0;
     pthread_mutex_lock(&host->vdisp_mu);
     pthread_mutex_lock(&host->mu);
     is_stopping = host->stopping;
+    embedded_cursor = host->embedded_cursor;
     if (is_direct_req &&
         ((!host->cfg.direct_mode && !host->direct_http) ||
          host->direct_auth_gen != offer_direct_gen)) {
@@ -358,6 +360,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     s->max_bitrate_bps = max_bps;
     s->target_bitrate_bps = max_bps > 12000000u ? 12000000u : max_bps;
     s->show_cursor = show_cursor;
+    s->embedded_cursor = embedded_cursor;
     s->audio_enabled = want_audio;
     s->host = host;
     s->created_ms = tr_host_now_ms();

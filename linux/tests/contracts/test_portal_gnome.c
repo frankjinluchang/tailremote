@@ -18,10 +18,52 @@ struct desktop {
     enum scenario scenario;
     int creates, wakes;
     bool locked;
+    uint32_t available_cursor_modes;
+    int select_sources_count;
+    uint32_t cursor_modes[4];
 };
+
+static void request_path(sd_bus_message *m, const char *token, char *path, size_t cap) {
+    snprintf(path, cap, TR_PORTAL_PATH "/request/%s/%s", sd_bus_message_get_sender(m) + 1, token);
+    for (char *p = path; *p; ++p) if (*p == '.') *p = '_';
+}
 
 static int portal_response(sd_bus_message *m, struct desktop *d) {
     const char *member = sd_bus_message_get_member(m);
+    if (!strcmp(member, "SelectSources")) {
+        CHECK(sd_bus_message_skip(m, "o") > 0);
+        const char *token = NULL;
+        uint32_t mode = 0;
+        bool have_mode = false;
+        CHECK(sd_bus_message_enter_container(m, 'a', "{sv}") > 0);
+        while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char *key = NULL;
+            CHECK(sd_bus_message_read(m, "s", &key) > 0 && key);
+            if (!strcmp(key, "handle_token")) {
+                CHECK(sd_bus_message_enter_container(m, 'v', "s") > 0);
+                CHECK(sd_bus_message_read(m, "s", &token) > 0 && token);
+                CHECK(sd_bus_message_exit_container(m) > 0);
+            } else if (!strcmp(key, "cursor_mode")) {
+                CHECK(sd_bus_message_enter_container(m, 'v', "u") > 0);
+                CHECK(sd_bus_message_read(m, "u", &mode) > 0);
+                CHECK(sd_bus_message_exit_container(m) > 0);
+                have_mode = true;
+            } else {
+                CHECK(sd_bus_message_skip(m, "v") > 0);
+            }
+            CHECK(sd_bus_message_exit_container(m) > 0);
+        }
+        CHECK(sd_bus_message_exit_container(m) > 0);
+        CHECK(token && token[0] && have_mode);
+        if (d->select_sources_count < 4) d->cursor_modes[d->select_sources_count] = mode;
+        d->select_sources_count++;
+        char path[256];
+        request_path(m, token, path, sizeof(path));
+        CHECK(sd_bus_reply_method_return(m, "o", path) >= 0);
+        CHECK(sd_bus_emit_signal(d->bus, path, TR_PORTAL_IFACE_REQ, "Response", "ua{sv}",
+                                 0u, 0) >= 0);
+        return 1;
+    }
     bool create = !strcmp(member, "CreateSession");
     bool start = !strcmp(member, "Start");
     if (create) d->creates++;
@@ -31,8 +73,7 @@ static int portal_response(sd_bus_message *m, struct desktop *d) {
     CHECK(sd_bus_message_enter_container(m, 'e', "sv") > 0);
     CHECK(sd_bus_message_read(m, "sv", &key, "s", &token) > 0 && !strcmp(key, "handle_token"));
     char path[256];
-    snprintf(path, sizeof(path), TR_PORTAL_PATH "/request/%s/%s", sd_bus_message_get_sender(m) + 1, token);
-    for (char *p = path; *p; ++p) if (*p == '.') *p = '_';
+    request_path(m, token, path, sizeof(path));
     CHECK(sd_bus_reply_method_return(m, "o", path) >= 0);
 
     unsigned code = 0;
@@ -67,7 +108,7 @@ static int dispatch(sd_bus_message *m, void *data, sd_bus_error *error) {
         if (!strcmp(prop, "Type"))
             return sd_bus_reply_method_return(m, "v", "s", d->scenario == X11 ? "x11" : "wayland");
         if (!strcmp(prop, "AvailableCursorModes"))
-            return sd_bus_reply_method_return(m, "v", "u", 1u);
+            return sd_bus_reply_method_return(m, "v", "u", d->available_cursor_modes);
         CHECK(!strcmp(prop, "LockedHint") && !strcmp(sd_bus_message_get_path(m), SESSION));
         if (d->scenario == UNKNOWN)
             return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_ACCESS_DENIED, "Unavailable");
@@ -106,8 +147,14 @@ static void *serve(void *data) {
     return NULL;
 }
 
-static void run(enum scenario scenario, int creates, int wakes, bool success) {
-    struct desktop d = {.scenario = scenario, .locked = scenario == LOCKED};
+static void run_ex(enum scenario scenario, int creates, int wakes, bool success,
+                   bool prefer_embedded, uint32_t available_cursor_modes,
+                   uint32_t expected_cursor_mode) {
+    struct desktop d = {
+        .scenario = scenario,
+        .locked = scenario == LOCKED,
+        .available_cursor_modes = available_cursor_modes,
+    };
     CHECK(sd_bus_open_user(&d.bus) >= 0);
     CHECK(sd_bus_request_name(d.bus, TR_PORTAL_DEST, 0) > 0);
     CHECK(sd_bus_request_name(d.bus, "org.freedesktop.login1", 0) > 0);
@@ -117,7 +164,7 @@ static void run(enum scenario scenario, int creates, int wakes, bool success) {
     pthread_t thread;
     CHECK(pthread_create(&thread, NULL, serve, &d) == 0);
     tr_portal_startup_t startup = {0};
-    tr_portal_session_t *ps = tr_portal_session_open(false, &startup);
+    tr_portal_session_t *ps = tr_portal_session_open(false, prefer_embedded, &startup);
     CHECK((ps != NULL) == success);
     if (ps) {
         CHECK(tr_portal_session_is_open(ps) && !startup.error[0]);
@@ -126,7 +173,19 @@ static void run(enum scenario scenario, int creates, int wakes, bool success) {
     atomic_store(&d.stop, true);
     CHECK(pthread_join(thread, NULL) == 0);
     sd_bus_flush_close_unref(d.bus);
+    if (expected_cursor_mode != 0u) {
+        CHECK(d.select_sources_count == 1);
+        CHECK(d.cursor_modes[0] == expected_cursor_mode);
+    }
     CHECK(d.creates == creates && d.wakes == wakes);
+}
+
+static void run(enum scenario scenario, int creates, int wakes, bool success) {
+    run_ex(scenario, creates, wakes, success, false, TR_PORTAL_CURSOR_HIDDEN, 0u);
+}
+
+static void run_cursor(bool prefer_embedded, uint32_t available_modes, uint32_t expected_mode) {
+    run_ex(IDLE, 2, 1, true, prefer_embedded, available_modes, expected_mode);
 }
 
 void test_portal_gnome(void) {
@@ -145,6 +204,15 @@ void test_portal_gnome(void) {
     run(NO_MUTTER, 1, 0, false);
     run(NO_SAVER, 1, 0, false);
     run(DENIED, 1, 1, false);
+    /* SelectSources cursor_mode follows the embedded preference, keeping the
+     * metadata-first order and hidden fallback when the preference is off. */
+    const uint32_t all_cursor_modes = TR_PORTAL_CURSOR_HIDDEN | TR_PORTAL_CURSOR_EMBEDDED |
+                                      TR_PORTAL_CURSOR_METADATA;
+    run_cursor(true, all_cursor_modes, TR_PORTAL_CURSOR_EMBEDDED);
+    run_cursor(false, all_cursor_modes, TR_PORTAL_CURSOR_METADATA);
+    run_cursor(true, TR_PORTAL_CURSOR_METADATA, TR_PORTAL_CURSOR_METADATA);
+    run_cursor(true, TR_PORTAL_CURSOR_HIDDEN, TR_PORTAL_CURSOR_HIDDEN);
+    run_cursor(false, TR_PORTAL_CURSOR_EMBEDDED, TR_PORTAL_CURSOR_HIDDEN);
     char file[] = "/tmp/tr-gnome-token-XXXXXX";
     int fd = mkstemp(file);
     CHECK(fd >= 0 && write(fd, "saved", 5) == 5);

@@ -19,13 +19,26 @@
 enum {
     TR_PORTAL_DEV_KEYBOARD    = 1u,
     TR_PORTAL_DEV_POINTER     = 2u,
-    TR_PORTAL_CURSOR_HIDDEN   = 1u,
-    TR_PORTAL_CURSOR_EMBEDDED = 2u,
-    TR_PORTAL_CURSOR_METADATA = 4u,
     TR_PORTAL_PERSIST_REVOKE  = 2u,
     TR_PORTAL_STEP_TIMEOUT_MS = 10000,
     TR_PORTAL_START_TIMEOUT_MS = 60000,
 };
+
+tr_portal_cursor_plan_t tr_portal_cursor_mode_plan(uint32_t available_modes,
+                                                   bool show_cursor,
+                                                   bool prefer_embedded) {
+    tr_portal_cursor_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    if (prefer_embedded && (available_modes & TR_PORTAL_CURSOR_EMBEDDED)) {
+        plan.modes[plan.count++] = TR_PORTAL_CURSOR_EMBEDDED;
+    }
+    if (available_modes & TR_PORTAL_CURSOR_METADATA) {
+        plan.modes[plan.count++] = TR_PORTAL_CURSOR_METADATA;
+    }
+    plan.modes[plan.count++] = show_cursor ? TR_PORTAL_CURSOR_EMBEDDED
+                                           : TR_PORTAL_CURSOR_HIDDEN;
+    return plan;
+}
 
 bool tr_portal_token_path(char *out, size_t cap) {
     if (!out || cap == 0) {
@@ -342,16 +355,21 @@ static bool portal_step_select_sources_mode(sd_bus *bus, const char *session_han
 }
 
 static bool portal_step_select_sources(sd_bus *bus, const char *session_handle,
-                                       uint32_t source_types, bool show_cursor, tr_portal_startup_t *startup) {
+                                       uint32_t source_types, bool show_cursor,
+                                       bool prefer_embedded, tr_portal_startup_t *startup) {
     uint32_t modes = 0;
     int r = sd_bus_get_property_trivial(bus, TR_PORTAL_DEST, TR_PORTAL_PATH,
         TR_PORTAL_IFACE_SC, "AvailableCursorModes", NULL, 'u', &modes);
-    if (r >= 0 && (modes & TR_PORTAL_CURSOR_METADATA) &&
-        portal_step_select_sources_mode(bus, session_handle, source_types, TR_PORTAL_CURSOR_METADATA, startup)) {
-        return true;
+    tr_portal_cursor_plan_t plan = tr_portal_cursor_mode_plan(r >= 0 ? modes : 0u,
+                                                              show_cursor,
+                                                              prefer_embedded);
+    for (size_t i = 0; i < plan.count; ++i) {
+        if (portal_step_select_sources_mode(bus, session_handle, source_types,
+                                            plan.modes[i], startup)) {
+            return true;
+        }
     }
-    uint32_t fallback = show_cursor ? TR_PORTAL_CURSOR_EMBEDDED : TR_PORTAL_CURSOR_HIDDEN;
-    return portal_step_select_sources_mode(bus, session_handle, source_types, fallback, startup);
+    return false;
 }
 
 static bool portal_step_start(sd_bus *bus, const char *session_handle, portal_resp_t *resp_out, tr_portal_startup_t *startup) {
@@ -450,9 +468,12 @@ static bool kde_streams_support_eis(const tr_portal_stream_t *streams, size_t co
     return true;
 }
 
-static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virtual_display, tr_portal_startup_t *startup) {
+static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool prefer_embedded,
+                                                     bool virtual_display,
+                                                     tr_portal_startup_t *startup) {
 #ifndef TAILREMOTE_HAS_SDBUS
     (void)show_cursor;
+    (void)prefer_embedded;
     (void)virtual_display;
     (void)startup;
     return NULL;
@@ -477,7 +498,8 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
         session_handle[0] = '\0';
         if (portal_step_create_session(bus, session_handle, sizeof(session_handle), &rejected, startup)) {
             if (portal_step_select_devices(bus, session_handle, has_token ? saved_token : NULL, startup) &&
-                portal_step_select_sources(bus, session_handle, source_types, show_cursor, startup) &&
+                portal_step_select_sources(bus, session_handle, source_types, show_cursor,
+                                           prefer_embedded, startup) &&
                 portal_step_start(bus, session_handle, &start_resp, startup)) {
                 ok = true;
                 break;
@@ -586,12 +608,13 @@ static tr_portal_session_t *portal_session_open_impl(bool show_cursor, bool virt
 #endif
 }
 
-tr_portal_session_t *tr_portal_session_open(bool show_cursor, tr_portal_startup_t *startup) {
-    return portal_session_open_impl(show_cursor, false, startup);
+tr_portal_session_t *tr_portal_session_open(bool show_cursor, bool prefer_embedded,
+                                             tr_portal_startup_t *startup) {
+    return portal_session_open_impl(show_cursor, prefer_embedded, false, startup);
 }
 
-tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor) {
-    return portal_session_open_impl(show_cursor, true, NULL);
+tr_portal_session_t *tr_portal_session_open_virtual(bool show_cursor, bool prefer_embedded) {
+    return portal_session_open_impl(show_cursor, prefer_embedded, true, NULL);
 }
 
 tr_portal_session_t *tr_portal_session_ref(tr_portal_session_t *ps) {
