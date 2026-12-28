@@ -91,7 +91,7 @@ def run_match_screen_orientation_check(
         land_path, land_body = mode_requests[-1]
         if land_path != "/api/displays/orient-1/mode" or not (
             int(land_body.get("width") or 0) > int(land_body.get("height") or 0)
-        ):
+        ) or land_body.get("hiDPI") is not False:
             raise RuntimeError(f"Expected landscape width > height in Match Screen POST: {mode_requests[-1]!r}")
         wait_until(
             lambda: cdp.evaluate("document.querySelector('#panel [data-match]')?.disabled === true", sid),
@@ -135,7 +135,7 @@ def run_match_screen_orientation_check(
         port_path, port_body = mode_requests[-1]
         if port_path != "/api/displays/orient-1/mode" or not (
             int(port_body.get("height") or 0) > int(port_body.get("width") or 0)
-        ):
+        ) or port_body.get("hiDPI") is not False:
             raise RuntimeError(f"Expected portrait height > width in Match Screen POST: {mode_requests[-1]!r}")
     finally:
         status_state.clear()
@@ -757,6 +757,98 @@ def run_windows_virtual_match_screen_check(
         win_modes[:] = prev_modes
 
 
+def run_virtual_auto_match_default_check(
+    cdp: Any,
+    base_url: str,
+    status_state: dict[str, Any],
+    mode_requests: list[tuple[str, dict[str, Any]]],
+    wait_until: Any,
+) -> None:
+    """Verify selecting a virtual display auto-matches at 1x even with a DPR-2 viewer."""
+    prev_status = dict(status_state)
+    prev_requests = list(mode_requests)
+    target_id, sid = open_cdp_target(cdp)
+    try:
+        cdp.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": """(() => {
+                  window.__trAutoMatch = { sw: 1440, sh: 900, dpr: 2 };
+                  Object.defineProperty(window, 'screen', {
+                    configurable: true,
+                    get: () => ({
+                      width: window.__trAutoMatch.sw,
+                      height: window.__trAutoMatch.sh,
+                      availWidth: window.__trAutoMatch.sw,
+                      availHeight: window.__trAutoMatch.sh,
+                    }),
+                  });
+                  Object.defineProperty(window, 'devicePixelRatio', {
+                    configurable: true,
+                    get: () => window.__trAutoMatch.dpr,
+                  });
+                })()""",
+            },
+            session_id=sid,
+        )
+        status_state.clear()
+        status_state.update({
+            "name": "auto-vdisp-host",
+            "platform": "linux",
+            "codecs": ["H264"],
+            "screenRecording": True,
+            "accessibility": True,
+            "virtualDisplays": True,
+            "displayModes": True,
+            "sameDevice": False,
+            "displays": [
+                {
+                    "id": "vdisp-auto",
+                    "name": "Auto Virtual",
+                    "width": 1920,
+                    "height": 1080,
+                    "pixelWidth": 1920,
+                    "pixelHeight": 1080,
+                    "primary": True,
+                    "isVirtual": True,
+                    "canRestore": False,
+                }
+            ],
+            "language": "en",
+            "update": None,
+        })
+        mode_requests.clear()
+        cdp.call("Page.navigate", {"url": f"{base_url}/display/vdisp-auto"}, session_id=sid)
+
+        def auto_match_requests() -> list[tuple[str, dict[str, Any]]]:
+            return [r for r in mode_requests if r[0] == "/api/displays/vdisp-auto/mode"]
+
+        wait_until(
+            lambda: len(auto_match_requests()) >= 1 and cdp.evaluate(
+                "document.readyState === 'complete' && location.pathname === '/display/vdisp-auto' "
+                "&& document.getElementById('displayButton')?.textContent?.trim() === 'Auto Virtual'",
+                sid,
+            ),
+            lambda: (
+                f"Timed out waiting for virtual-display auto-match at DPR 2: "
+                f"requests={mode_requests[-3:]!r}, "
+                f"page={cdp.evaluate('({ ready: document.readyState, path: location.pathname, label: document.getElementById(\"displayButton\")?.textContent?.trim() })', sid)!r}"
+            ),
+        )
+        auto_path, auto_body = auto_match_requests()[-1]
+        if auto_path != "/api/displays/vdisp-auto/mode" or auto_body != {
+            "width": 1440,
+            "height": 900,
+            "hiDPI": False,
+        }:
+            raise RuntimeError(f"Expected virtual-display auto-match at 1x, got: {(auto_path, auto_body)!r}")
+    finally:
+        close_cdp_target(cdp, target_id, sid)
+        mode_requests[:] = prev_requests
+        status_state.clear()
+        status_state.update(prev_status)
+
+
 def run_desktop_and_orientation_checks(
     cdp: Any,
     base_url: str,
@@ -769,3 +861,4 @@ def run_desktop_and_orientation_checks(
     run_desktop_actual_scaling_check(cdp, base_url, status_state, wait_until)
     if win_modes is not None:
         run_windows_virtual_match_screen_check(cdp, base_url, status_state, mode_requests, wait_until, win_modes)
+    run_virtual_auto_match_default_check(cdp, base_url, status_state, mode_requests, wait_until)

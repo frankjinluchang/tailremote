@@ -91,14 +91,14 @@ export function normalizeWindowsVirtualTarget({ width, height, hiDPI }) {
   };
 }
 
-export function viewerMatchTarget(platform, { hiDPI, virtual = false } = {}) {
+export function viewerMatchTarget(platform, { hiDPI = false, virtual = false } = {}) {
   const { width, height } = viewerScreenSize();
   const dpr = Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
   if (platform === 'windows') {
     const target = { width: Math.round(width * dpr), height: Math.round(height * dpr), hiDPI: false };
     return virtual ? normalizeWindowsVirtualTarget(target) : target;
   }
-  const target = { width, height, hiDPI: hiDPI ?? dpr >= 1.5 };
+  const target = { width, height, hiDPI };
   return virtual ? normalizeMacVirtualTarget(target) : target;
 }
 
@@ -157,7 +157,8 @@ export function displayModeControls(content, id, onChange, initialHost) {
   let customScale;
   let fallbackVirtual = false;
   const hostScale = () => (display && display.pixelWidth / display.width >= 1.5 ? '2' : '1');
-  const matchScale = () => customScale ?? (window.devicePixelRatio >= 1.5 ? '2' : '1');
+  // Match defaults to 1x regardless of viewer DPR; Retina is an explicit 1x/2x choice.
+  const matchScale = () => customScale ?? '1';
   const target = (hiDPI = matchScale() === '2', isVirtual = Boolean(display?.isVirtual)) =>
     viewerMatchTarget('macos', { hiDPI, virtual: isVirtual });
   const supportsMode = (w, h, hiDPI) =>

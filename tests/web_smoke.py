@@ -404,7 +404,7 @@ def main() -> int:
                     "pixelHeight": 1664,
                     "primary": True,
                     "isVirtual": False,
-                    "modes": [[1280, 832, 2], [1280, 800, 2], [1920, 1080, 1]],
+                    "modes": [[1280, 832, 2], [1280, 800, 1], [1280, 800, 2], [1920, 1080, 1]],
                 }
             ]
             mode_requests.clear()
@@ -418,11 +418,24 @@ def main() -> int:
                 lambda: len(mode_requests) >= 1 and cdp.evaluate("document.querySelector('#panel [data-match]')?.disabled === true", session_id),
                 lambda: f"Timed out waiting for notched macOS Match Screen POST: {match_diag()!r}",
             )
-            if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": True}):
+            # Even at DPR 2, Match my screen defaults to 1x instead of Retina 2x.
+            if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": False}):
                 raise RuntimeError(f"Unexpected macOS mode POST payload: {mode_requests[-1]!r}")
             mac_after = read_match_state()
             if mac_after != {"label": "Matched (1280 × 800)", "disabled": True, "dotHidden": True}:
                 raise RuntimeError(f"Notched macOS fullscreen post-match mismatch: {mac_after!r}")
+
+            # Manual 2x remains available as an explicit Retina choice.
+            cdp.evaluate("document.querySelector('#panel [data-scale=\"2\"]').click()", session_id)
+            wait_until(
+                lambda: len(mode_requests) >= 2 and cdp.evaluate(
+                    "document.querySelector('#panel [data-scale=\"2\"]')?.getAttribute('aria-pressed') === 'true'",
+                    session_id,
+                ),
+                lambda: f"Timed out waiting for manual Retina 2x mode POST: {match_diag()!r}",
+            )
+            if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": True}):
+                raise RuntimeError(f"Unexpected manual Retina 2x mode POST payload: {mode_requests[-1]!r}")
 
             # 2) Notched MacBook fullscreen against Windows host
             status_state["platform"] = "windows"
@@ -505,7 +518,7 @@ def main() -> int:
                     "pixelHeight": 1664,
                     "primary": True,
                     "isVirtual": False,
-                    "modes": [[1280, 832, 2], [1280, 800, 2]],
+                    "modes": [[1280, 832, 2], [1280, 800, 1], [1280, 800, 2]],
                 }
             ]
             mode_requests.clear()
