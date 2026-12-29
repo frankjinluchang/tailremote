@@ -262,11 +262,58 @@ static void test_verified_same_uid_server_receives_request(void) {
     cleanup_temp_key_env(root);
 }
 
+static void test_status_json_redaction(void) {
+    const char *tok = "0123456789abcdef0123456789abcdef";
+    char input[2048];
+    snprintf(input, sizeof(input),
+             "{\"url\":\"http://192.168.1.10:7444/?token=%s\","
+             "\"direct\":{\"enabled\":true,\"port\":7444,\"token\":\"%s\","
+             "\"url\":\"https://host/?token=%s\"},"
+             "\"token\":\"%s\","
+             "\"displays\":[{\"name\":\"Display\",\"url\":\"http://h/?foo=1&token=%s\"}],"
+             "\"other\":{\"url\":\"http://h/?keep=1\"},\"note\":\"ok\"}",
+             tok, tok, tok, tok, tok);
+
+    size_t out_len = 0;
+    char *out = tr_cli_status_json_redacted(input, strlen(input), &out_len);
+    assert(out != NULL);
+    assert(out_len == strlen(out));
+    assert(strstr(out, tok) == NULL);
+    assert(strstr(out, "?token=") == NULL);
+
+    tr_jv_t *root = tr_json_parse(out, out_len);
+    assert(root && tr_jv_is_obj(root));
+    assert(strcmp(tr_jv_str(tr_jv_get(root, "url"), ""), "http://192.168.1.10:7444/") == 0);
+    assert(tr_jv_get(root, "token") == NULL);
+    assert(strcmp(tr_jv_str(tr_jv_get(root, "note"), ""), "ok") == 0);
+    const tr_jv_t *direct = tr_jv_get(root, "direct");
+    assert(direct && tr_jv_is_obj(direct));
+    assert(tr_jv_bool(tr_jv_get(direct, "enabled"), false));
+    assert(tr_jv_i64(tr_jv_get(direct, "port"), 0) == 7444);
+    assert(tr_jv_get(direct, "token") == NULL);
+    assert(strcmp(tr_jv_str(tr_jv_get(direct, "url"), ""), "https://host/") == 0);
+    const tr_jv_t *displays = tr_jv_get(root, "displays");
+    assert(displays && tr_jv_is_arr(displays) && tr_jv_len(displays) == 1);
+    const tr_jv_t *display = tr_jv_at(displays, 0);
+    assert(strcmp(tr_jv_str(tr_jv_get(display, "name"), ""), "Display") == 0);
+    assert(strcmp(tr_jv_str(tr_jv_get(display, "url"), ""), "http://h/") == 0);
+    const tr_jv_t *other = tr_jv_get(root, "other");
+    assert(other && tr_jv_is_obj(other));
+    assert(strcmp(tr_jv_str(tr_jv_get(other, "url"), ""), "http://h/?keep=1") == 0);
+    tr_json_free(root);
+    free(out);
+
+    out_len = 123;
+    assert(tr_cli_status_json_redacted("{", 1, &out_len) == NULL);
+    assert(out_len == 0);
+}
+
 int main(void) {
     test_default_host_port();
     test_no_listener_never_sends_key();
     test_uid_mismatch_aborts_without_sending_key();
     test_verified_same_uid_server_receives_request();
+    test_status_json_redaction();
     printf("test_local_http_transport: PASS\n");
     return 0;
 }

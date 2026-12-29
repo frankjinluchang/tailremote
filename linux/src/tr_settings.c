@@ -452,6 +452,19 @@ bool tr_settings_load_share_tab_is_direct(void) {
     return is_direct;
 }
 
+bool tr_settings_is_valid_direct_token(const char *token) {
+    if (!token) return false;
+    size_t len = strlen(token);
+    if (len < TR_DIRECT_TOKEN_MIN_LEN || len > TR_DIRECT_TOKEN_MAX_LEN) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)token[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '~' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool tr_settings_local_key_path(char *out, size_t cap) {
     if (!out || cap == 0) return false;
     const char *override = getenv("TAILREMOTE_SETTINGS_PATH");

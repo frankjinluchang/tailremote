@@ -1,4 +1,4 @@
-export const I18N_VERSION = '6f046e375764';
+export const I18N_VERSION = 'f2e27a58d560';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -42,10 +42,13 @@ const EN_DICT = {
   "keys.hide": "Hide keyboard",
   "conn.connecting": "Connecting to your desktop…",
   "conn.connectingTo": "Connecting to {name}…",
-  "conn.authPrompt": "Enter access code to connect",
-  "conn.authPlaceholder": "Access code",
+  "conn.authPrompt": "Enter access token to connect",
+  "conn.authPlaceholder": "Access token",
   "conn.connect": "Connect",
-  "conn.badToken": "Incorrect passcode.",
+  "conn.badToken": "Incorrect access token.",
+  "conn.authHelp": "Paste a 32–64 character access token, or a 6-character code for older hosts. Long tokens are case-sensitive; codes are not.",
+  "conn.authInvalid": "Enter a 6-character code or a 32–64 character access token.",
+  "conn.authThrottled": "Too many attempts. Try again in {seconds}s.",
   "conn.switchDirection": "Disconnect and switch",
   "conn.cancel": "Cancel",
   "conn.reconnect": "Reconnect",

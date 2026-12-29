@@ -114,6 +114,8 @@ export async function api(path, method = 'GET', body, { signal } = {}) {
     error.code = data.code;
     error.authRequired = Boolean(data.authRequired);
     error.detail = rawError || `HTTP ${response.status}`;
+    const retryAfter = Number.parseInt(response.headers.get('retry-after') || '', 10);
+    if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfter = retryAfter;
     throw error;
   }
   return data;

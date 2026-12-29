@@ -31,5 +31,24 @@ test('all 8 external locale JSON packs exist and contain valid non-empty string 
     }
     assert.ok(typeof pack['conn.connect'] === 'string' && pack['conn.connect'] !== 'conn.connect');
     assert.ok(typeof pack['stage.aria'] === 'string' && pack['stage.aria'] !== 'stage.aria');
+    for (const key of [
+      'conn.authPrompt',
+      'conn.authPlaceholder',
+      'conn.badToken',
+      'conn.authHelp',
+      'conn.authInvalid',
+      'conn.authThrottled',
+    ]) {
+      assert.equal(typeof pack[key], 'string', `${lang}.json missing ${key}`);
+      assert.ok(pack[key].trim().length > 0, `${lang}.json ${key} must be non-empty`);
+      assert.notEqual(pack[key], key, `${lang}.json ${key} must be translated`);
+    }
+    assert.ok(pack['conn.authThrottled'].includes('{seconds}'),
+      `${lang}.json conn.authThrottled must interpolate {seconds}`);
+    for (const key of ['conn.authHelp', 'conn.authInvalid']) {
+      for (const marker of ['6', '32', '64']) {
+        assert.ok(pack[key].includes(marker), `${lang}.json ${key} must mention ${marker}`);
+      }
+    }
   }
 });

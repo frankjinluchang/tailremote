@@ -89,8 +89,8 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
 }
 
 int tr_host_generate_direct_token(char *out, size_t cap) {
-    if (!out || cap < 7) return -1;
-    snprintf(out, cap, "ABCDEF");
+    if (!out || cap < 33) return -1;
+    snprintf(out, cap, "0123456789abcdef0123456789abcdef");
     return 0;
 }
 
@@ -391,7 +391,7 @@ static void env_start(test_env_t *e) {
     h->cfg.headless = false;
     snprintf(h->hostname, sizeof(h->hostname), "test-host");
     snprintf(h->local_key, sizeof(h->local_key), "%s", kLocalKey);
-    snprintf(h->direct_token, sizeof(h->direct_token), "ABCDEF");
+    snprintf(h->direct_token, sizeof(h->direct_token), "0123456789abcdef0123456789abcdef");
     CHECK(pthread_mutex_init(&h->mu, NULL) == 0);
     CHECK(pthread_mutex_init(&h->direct_ctrl_mu, NULL) == 0);
     CHECK(pthread_mutex_init(&h->vdisp_mu, NULL) == 0);

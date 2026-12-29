@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Suite 3: Linux Wayland Hub UI L1 (Lifecycle Smoke) + L2 (Seeded Interactive Fuzzer)."""
+"""Suite 3: Linux Wayland Hub UI L1 (Lifecycle), L2 (Fuzzer), L3 (Direct long-token preview/QR)."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.server
 import json
 import math
@@ -36,6 +37,13 @@ FATAL_RE = re.compile(
 )
 
 PASS_RE = re.compile(r"\[panel-fuzz\] PASS seed=(\d+) steps=(\d+) frames=(\d+)")
+DIRECT_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+DIRECT_URL_RE = re.compile(r"^http://[^/\s]+:\d+/\?token=([A-Za-z0-9._~-]{32,64})$")
+DIRECT_URL_OR_LEGACY_RE = re.compile(r"^http://[^/\s]+:\d+/(?:\?token=|t/|T/)")
+DIRECT_INITIAL_TOKEN = "a8f3c92e1b4d7065c3e2b1a9f4d60718"
+DIRECT_MAX_TOKEN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+DIRECT_LEGACY_TOKEN = "A3K9M7"
+DIRECT_PREVIEW_QR_RECT = (338, 163, 88, 88)
 
 
 class MockHostState:
@@ -43,7 +51,8 @@ class MockHostState:
         self.lock = threading.Lock()
         self.direct_enabled = False
         self.direct_port = 7444
-        self.direct_token = "a8f3c92e1b4d7065"
+        self.direct_token = DIRECT_INITIAL_TOKEN
+        self.token_history = [DIRECT_INITIAL_TOKEN]
         self.token_seq = 0
         self.status_hits = 0
         self.direct_toggles = 0
@@ -99,7 +108,10 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
                         state.direct_toggles += 1
                     if data.get("rotate") is True:
                         state.token_seq += 1
-                        state.direct_token = f"rot{state.token_seq:013x}"
+                        state.direct_token = hashlib.sha256(
+                            f"tailremote-direct-rotate-{state.token_seq}".encode("utf-8")
+                        ).hexdigest()[:32]
+                        state.token_history.append(state.direct_token)
                         state.direct_rotates += 1
                     payload = {
                         "enabled": state.direct_enabled,
@@ -222,6 +234,15 @@ def build_isolated_env(tmp_dir: Path) -> dict[str, str]:
         if tool == "omarchy-launch-webapp":
             stub.write_text(
                 f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{tmp_dir / 'webapp_launches.log'}'\nexit 0\n",
+                encoding="utf-8",
+            )
+        elif tool == "wl-copy":
+            stub.write_text(
+                "#!/bin/sh\n"
+                f'f="{tmp_dir}/clip.$$"\n'
+                'printf \'ARGV:%s\\nSTDIN:\' "$*" > "$f"\n'
+                'cat >> "$f"\n'
+                "exit 0\n",
                 encoding="utf-8",
             )
         else:
@@ -392,6 +413,9 @@ def run_l2_fuzz(
     start_rss = end_rss = peak_rss = 0
     toggles_before = state.direct_toggles
     rotates_before = state.direct_rotates
+    initial_token = state.direct_token
+    if not DIRECT_TOKEN_RE.fullmatch(initial_token):
+        raise RuntimeError(f"mock initial Direct token is not 32 lowercase hex: {initial_token!r}")
 
     for s_idx, (s_seed, s_steps) in enumerate(sessions):
         if time.monotonic() >= deadline:
@@ -498,6 +522,44 @@ def run_l2_fuzz(
     ] if launch_log.is_file() else []
     if not webapp_launches or not all(u.startswith("https://") for u in webapp_launches):
         raise RuntimeError(f"L2 expected valid https:// peer Connect launches, got {webapp_launches!r}")
+    if direct_rotates <= 0:
+        raise RuntimeError("L2 did not exercise Direct Network token rotation")
+    if not DIRECT_TOKEN_RE.fullmatch(state.direct_token):
+        raise RuntimeError(f"rotated Direct token is not 32 lowercase hex: {state.direct_token!r}")
+    if state.direct_token == initial_token:
+        raise RuntimeError("Direct token rotation did not change the token")
+
+    time.sleep(0.15)  # Let short-lived wl-copy stubs finish writing their stdin capture.
+    clipboard_argvs: list[str] = []
+    clipboard_texts: list[str] = []
+    for clip_path in sorted(Path(env["XDG_CONFIG_HOME"]).parent.glob("clip.*")):
+        text = clip_path.read_text(encoding="utf-8", errors="replace")
+        head, sep, stdin = text.partition("STDIN:")
+        if not sep:
+            continue
+        if head.startswith("ARGV:"):
+            clipboard_argvs.append(head[len("ARGV:"):].strip())
+        clipboard_texts.append(stdin)
+    direct_copies: list[str] = []
+    for text in clipboard_texts:
+        for line in text.splitlines():
+            line = line.strip()
+            if DIRECT_URL_OR_LEGACY_RE.match(line):
+                direct_copies.append(line)
+    if not direct_copies:
+        raise RuntimeError("L2 did not exercise a Direct URL clipboard/QR copy")
+    known_tokens = tuple(state.token_history)
+    argv_blob = "\n".join(clipboard_argvs)
+    if "token=" in argv_blob or any(token in argv_blob for token in known_tokens):
+        raise RuntimeError("wl-copy argv leaked the Direct URL or token")
+    for url in direct_copies:
+        if "/t/" in url or "/T/" in url:
+            raise RuntimeError(f"legacy short Direct path copied: {url}")
+        match = DIRECT_URL_RE.fullmatch(url)
+        if not match:
+            raise RuntimeError(f"invalid long Direct URL copied: {url}")
+        if match.group(1) not in known_tokens:
+            raise RuntimeError(f"copied Direct token is not from the mock host: {url}")
 
     return {
         "sessions": len(sessions),
@@ -514,6 +576,7 @@ def run_l2_fuzz(
         "rss_delta_kb": rss_delta_kb,
         "direct_toggles": direct_toggles,
         "direct_rotates": direct_rotates,
+        "direct_copies": len(direct_copies),
         "webapp_launches": len(webapp_launches),
     }
 
@@ -562,31 +625,110 @@ def read_png_rows(path: Path) -> tuple[int, list[bytes]]:
 
 
 def verify_body_scroll_images(directory: Path) -> None:
+    # Mirrors tr_panel_view.h / fuzz_check_body_scroll(): 460x448 viewport,
+    # 46px header, 42px footer, 86px host-options strip (34px embedded-cursor
+    # row + 44px mouse-scroll row + 2*4px padding).
+    height = 448
+    body_top = 46
+    footer_top = height - 42
+    body_bottom = footer_top - 86
     for mode in range(3):
         images = [read_png_rows(directory / f"scroll-{mode}-{frame}.png") for frame in range(5)]
         channels, top = images[0]
-        assert len(top) == 448 and len(top[0]) == 460 * channels
+        assert len(top) == height and len(top[0]) == 460 * channels
         for _, rows in images[1:]:
-            assert rows[:46] == top[:46], "header moved with body"
-            assert rows[406:] == top[406:], "footer moved with body"
+            assert rows[:body_top] == top[:body_top], "header moved with body"
+            assert rows[footer_top:] == top[footer_top:], "footer moved with body"
         assert images[3][1] != top, "share focus ring missing"
         assert images[4][1] != images[2][1], "peer focus ring missing"
         shifted = images[1][1]
-        assert any(top[y] != shifted[y] for y in range(46, 406)), "body did not move"
-        for y in range(46, 342):
+        assert any(top[y] != shifted[y] for y in range(body_top, body_bottom)), "body did not move"
+        for y in range(body_top, body_bottom - 64):
             assert shifted[y][18 * channels:440 * channels] == top[y + 64][18 * channels:440 * channels], (
                 f"Share and My Devices must move together: mode={mode}, y={y}"
             )
 
 
+def render_direct_preview(binary: Path, env: dict[str, str], out_path: Path, token: str) -> None:
+    preview_env = env.copy()
+    for key in list(preview_env):
+        if key.startswith("TAILREMOTE_PREVIEW_"):
+            del preview_env[key]
+    preview_env["HOME"] = str(out_path.parent)
+    preview_env["TAILREMOTE_PREVIEW_TAB"] = "direct"
+    preview_env["TAILREMOTE_PREVIEW_DIRECT"] = "1"
+    preview_env["TAILREMOTE_PREVIEW_DIRECT_TOKEN"] = token
+    result = subprocess.run(
+        [str(binary), "panel", "--render-preview", str(out_path), "--scale", "1"],
+        env=preview_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Direct preview render failed for token length {len(token)} "
+            f"(rc={result.returncode}): {result.stdout.strip()}"
+        )
+
+
+def direct_qr_pixel_counts(path: Path) -> tuple[int, int]:
+    channels, rows = read_png_rows(path)
+    if len(rows) != 532 or len(rows[0]) != 460 * channels:
+        raise RuntimeError("Direct preview has unexpected dimensions")
+    x0, y0, w, h = DIRECT_PREVIEW_QR_RECT
+    bright = dark = 0
+    for y in range(y0, y0 + h):
+        row = rows[y]
+        for x in range(x0, x0 + w):
+            r, g, b = row[x * channels:x * channels + 3]
+            lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            if lum > 200:
+                bright += 1
+            elif lum < 60:
+                dark += 1
+    return bright, dark
+
+
+def verify_direct_preview_tokens(
+    binary: Path, env: dict[str, str], tmp_dir: Path
+) -> dict[str, tuple[int, int]]:
+    if len(DIRECT_MAX_TOKEN) != 64:
+        raise RuntimeError("max Direct token fixture must be 64 chars")
+    fixtures = {
+        "32": (tmp_dir / "preview-direct-32.png", DIRECT_INITIAL_TOKEN),
+        "64": (tmp_dir / "preview-direct-64.png", DIRECT_MAX_TOKEN),
+        "legacy": (tmp_dir / "preview-direct-legacy.png", DIRECT_LEGACY_TOKEN),
+    }
+    stats: dict[str, tuple[int, int]] = {}
+    for label, (out_path, token) in fixtures.items():
+        render_direct_preview(binary, env, out_path, token)
+        stats[label] = direct_qr_pixel_counts(out_path)
+    for label in ("32", "64"):
+        bright, dark = stats[label]
+        if bright < 2000 or dark < 1500:
+            raise RuntimeError(
+                f"{label}-char Direct QR missing or too sparse in 88px badge: "
+                f"bright={bright} dark={dark}"
+            )
+    legacy_bright, _ = stats["legacy"]
+    if legacy_bright >= 100:
+        raise RuntimeError(
+            f"legacy Direct token unexpectedly rendered a QR: bright={legacy_bright}"
+        )
+    return stats
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Linux Wayland Hub UI L1+L2 Smoke & Seeded Fuzzer.")
+    parser = argparse.ArgumentParser(description="Linux Wayland Hub UI L1/L2/L3 Smoke, Fuzzer & Direct checks.")
     parser.add_argument("--bin", default="/tmp/tailremote-build/tailremote", help="Path to tailremote binary")
     parser.add_argument("--l1-cycles", type=int, default=DEFAULT_L1_CYCLES, help="L1 open/close cycle count")
     parser.add_argument("--l2-steps", type=int, default=DEFAULT_L2_STEPS, help="L2 seeded fuzz action count")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic 64-bit PRNG seed")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Total timeout budget in seconds")
-    parser.add_argument("--mode", choices=("all", "l1", "l2"), default="all", help="Layers to execute")
+    parser.add_argument("--mode", choices=("all", "l1", "l2", "l3"), default="all", help="Layers to execute")
     ns = parser.parse_args()
 
     binary = Path(ns.bin).resolve()
@@ -638,7 +780,17 @@ def main() -> int:
                 f"rss={l2['rss_start_kb']}->{l2['rss_end_kb']}KiB "
                 f"(peak={l2['rss_peak_kb']}KiB, delta={l2['rss_delta_kb']:+d}KiB) "
                 f"direct_toggles={l2['direct_toggles']} direct_rotates={l2['direct_rotates']} "
+                f"direct_copies={l2['direct_copies']} "
                 f"({l2['elapsed_s']:.2f}s)"
+            )
+
+        if ns.mode in ("all", "l3"):
+            print("==> L3: Direct long-token 88px preview QR checks")
+            qr_stats = verify_direct_preview_tokens(binary, env, tmp_dir)
+            print(
+                f"    L3 PASS: 32-char QR bright={qr_stats['32'][0]} dark={qr_stats['32'][1]}; "
+                f"64-char QR bright={qr_stats['64'][0]} dark={qr_stats['64'][1]}; "
+                f"legacy 6-char token renders no QR (bright={qr_stats['legacy'][0]})"
             )
     except Exception as exc:
         sys.stderr.write(f"FAIL: {exc}\n")
@@ -652,7 +804,7 @@ def main() -> int:
     if total_elapsed > ns.timeout:
         sys.stderr.write(f"FAIL: total runtime {total_elapsed:.2f}s exceeded {ns.timeout:.1f}s budget\n")
         return 1
-    print(f"Linux Wayland Panel L1+L2 PASS (total {total_elapsed:.2f}s, 0 crashes).")
+    print(f"Linux Wayland Panel checks PASS (total {total_elapsed:.2f}s, 0 crashes).")
     return 0
 
 

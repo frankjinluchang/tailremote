@@ -66,7 +66,11 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_str(&jb, "platform", "linux");
     tr_jb_kv_str(&jb, "deviceType", host->device_type ? host->device_type : "desktop");
     tr_jb_kv_str(&jb, "language", "en");
-    tr_jb_kv_str(&jb, "url", host->url);
+    char public_url[sizeof(host->url)];
+    snprintf(public_url, sizeof(public_url), "%s", host->url);
+    char *url_query = strchr(public_url, '?');
+    if (url_query) *url_query = '\0';
+    tr_jb_kv_str(&jb, "url", public_url);
     tr_jb_kv_bool(&jb, "screenRecording", disp_count > 0);
     if (disp_count == 0 && backend == TR_CAPTURE_BACKEND_NONE && !cap_vdisp) {
         tr_jb_kv_bool(&jb, "desktopSessionUnavailable", true);
@@ -160,12 +164,6 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_kv_uint(&jb, "port", dn_port);
         tr_jb_kv_str(&jb, "token", host->direct_token);
         if (host->direct_error[0]) tr_jb_kv_str(&jb, "error", host->direct_error);
-        tr_jb_obj_end(&jb);
-    } else if (local && host->cfg.direct_mode) {
-        tr_jb_kv_obj_begin(&jb, "direct");
-        tr_jb_kv_bool(&jb, "enabled", true);
-        tr_jb_kv_uint(&jb, "port", host->http ? tailhttp_port(host->http) : host->cfg.port);
-        tr_jb_kv_str(&jb, "token", host->direct_token);
         tr_jb_obj_end(&jb);
     }
 

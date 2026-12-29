@@ -7,6 +7,8 @@
 #undef NDEBUG
 #include <arpa/inet.h>
 #include <assert.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +24,7 @@ void tr_transfer_download(tr_transfer_t *t, tailhttp_conn_t *conn, const tailhtt
 }
 
 static bool g_trusted_proxy = true;
+static const char kDirectToken[] = "0123456789abcdef0123456789abcdef";
 
 bool tr_tailscale_is_trusted_loopback_proxy(const char *peer_ip, uint16_t peer_port,
                                             uint16_t server_port) {
@@ -46,11 +49,17 @@ uint64_t tr_host_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 int tr_host_generate_direct_token(char *out, size_t cap) {
-    snprintf(out, cap, "A3K9M7");
+    if (!out || cap < strlen(kDirectToken) + 1) return -1;
+    snprintf(out, cap, "%s", kDirectToken);
     return 0;
 }
 bool tr_host_direct_token_matches(const char *candidate, const char *expected) {
-    return candidate && expected && strcmp(candidate, expected) == 0;
+    if (!candidate || !expected || !tr_settings_is_valid_direct_token(expected)) return false;
+    size_t a = strlen(candidate), b = strlen(expected);
+    if (a != b) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a; ++i) diff |= (unsigned char)(candidate[i] ^ expected[i]);
+    return diff == 0;
 }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
@@ -147,22 +156,40 @@ void tr_host_handle_upload(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_
 typedef struct {
     int status;
     int discovery_complete;
+    char headers[2048];
     char body[4096];
 } http_reply_t;
 
-static http_reply_t send_http(uint16_t port, const char *raw_req) {
+static http_reply_t send_http_to_from(uint16_t port, const char *dest_ip, const char *source_ip,
+                                      const char *raw_req, bool *connected_out) {
     http_reply_t rep;
     memset(&rep, 0, sizeof(rep));
+    if (connected_out) *connected_out = false;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
+
+    if (source_ip && source_ip[0]) {
+        struct sockaddr_in local;
+        memset(&local, 0, sizeof(local));
+        local.sin_family = AF_INET;
+        if (inet_pton(AF_INET, source_ip, &local.sin_addr) != 1 ||
+            bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+            close(fd);
+            return rep;
+        }
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
-    assert(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    if (inet_pton(AF_INET, dest_ip ? dest_ip : "127.0.0.1", &addr.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return rep;
+    }
+    if (connected_out) *connected_out = true;
 
     size_t len = strlen(raw_req);
     size_t off = 0;
@@ -188,9 +215,41 @@ static http_reply_t send_http(uint16_t port, const char *raw_req) {
     if (sp) rep.status = atoi(sp + 1);
     char *sep = strstr(buf, "\r\n\r\n");
     if (sep) {
+        size_t hlen = (size_t)(sep - buf);
+        if (hlen >= sizeof(rep.headers)) hlen = sizeof(rep.headers) - 1;
+        memcpy(rep.headers, buf, hlen);
+        rep.headers[hlen] = '\0';
         snprintf(rep.body, sizeof(rep.body), "%s", sep + 4);
     }
     return rep;
+}
+
+static http_reply_t send_http_from(uint16_t port, const char *source_ip, const char *raw_req) {
+    return send_http_to_from(port, "127.0.0.1", source_ip, raw_req, NULL);
+}
+
+static http_reply_t send_http(uint16_t port, const char *raw_req) {
+    return send_http_to_from(port, "127.0.0.1", NULL, raw_req, NULL);
+}
+
+static bool find_lan_ipv4(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0) return false;
+    bool found = false;
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t a = ntohl(sin->sin_addr.s_addr);
+        if ((a >> 24) == 0 || (a >> 24) == 127) continue;
+        if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap) == NULL) continue;
+        found = true;
+        break;
+    }
+    freeifaddrs(ifas);
+    return found;
 }
 
 static http_reply_t send_local_post(uint16_t port, const char *path, const char *local_key,
@@ -316,7 +375,7 @@ int main(void) {
     snprintf(host->hostname, sizeof(host->hostname), "Omarchy-Test");
     snprintf(host->local_key, sizeof(host->local_key),
              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    snprintf(host->direct_token, sizeof(host->direct_token), "A3K9M7");
+    snprintf(host->direct_token, sizeof(host->direct_token), "%s", kDirectToken);
     host->embedded_cursor = true;
     host->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
     host->ts.running = true;
@@ -715,6 +774,226 @@ int main(void) {
              "Cookie: tr_auth=%s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
              (unsigned)direct_port, (unsigned)direct_port, host->direct_token);
     assert(send_http(direct_port, req).status == 200);
+
+    /* 2a. Legacy short links and short tokens no longer authenticate. */
+    {
+        snprintf(req, sizeof(req),
+                 "GET /T/A3K9M7 HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)direct_port);
+        r = send_http(direct_port, req);
+        assert(r.status == 302);
+        assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+
+        const char *legacy_body = "{\"token\":\"A3K9M7\"}";
+        snprintf(req, sizeof(req),
+                 "POST /api/auth HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Origin: http://127.0.0.1:%u\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Connection: close\r\n\r\n%s",
+                 (unsigned)direct_port, (unsigned)direct_port,
+                 strlen(legacy_body), legacy_body);
+        r = send_http(direct_port, req);
+        assert(r.status == 401);
+        assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+        assert(strstr(r.body, kDirectToken) == NULL);
+
+        /* The bootstrap route still accepts an exact valid token (both cases). */
+        const char *bootstrap_paths[2] = { "/T/", "/t/" };
+        for (size_t i = 0; i < 2; ++i) {
+            snprintf(req, sizeof(req),
+                     "GET %s%s HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "Connection: close\r\n\r\n",
+                     bootstrap_paths[i], kDirectToken, (unsigned)direct_port);
+            r = send_http(direct_port, req);
+            assert(r.status == 302);
+            char cookie[160];
+            snprintf(cookie, sizeof(cookie), "Set-Cookie: tr_auth=%s;", kDirectToken);
+            assert(strstr(r.headers, cookie) != NULL);
+            assert(strstr(r.headers, "Location: /") != NULL);
+        }
+
+        /* Discard the failures recorded by the rejected legacy attempts. */
+        pthread_mutex_lock(&host->mu);
+        memset(host->auth_fails, 0, sizeof(host->auth_fails));
+        pthread_mutex_unlock(&host->mu);
+    }
+
+    /* 2b. Direct-mode status exposes no token or token-bearing URL, and a
+     * local key alone must not authenticate in direct mode. */
+    {
+        char saved_url[sizeof(host->url)];
+        snprintf(saved_url, sizeof(saved_url), "%s", host->url);
+        host->cfg.direct_mode = true;
+        snprintf(host->url, sizeof(host->url), "http://127.0.0.1:%u/?token=%s",
+                 (unsigned)direct_port, kDirectToken);
+
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)main_port, host->local_key);
+        r = send_http(main_port, req);
+        assert(r.status == 401);
+        assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+        assert(strstr(r.body, kDirectToken) == NULL);
+
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)direct_port, host->local_key);
+        r = send_http(direct_port, req);
+        assert(r.status == 401);
+        assert(strstr(r.body, kDirectToken) == NULL);
+
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Cookie: tr_auth=%s\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)main_port, kDirectToken);
+        r = send_http(main_port, req);
+        assert(r.status == 200);
+        assert(strstr(r.body, kDirectToken) == NULL);
+        assert(strstr(r.body, "?token=") == NULL);
+        tr_jv_t *st = tr_json_parse(r.body, strlen(r.body));
+        assert(st && tr_jv_is_obj(st));
+        assert(strstr(tr_jv_str(tr_jv_get(st, "url"), ""), "?token=") == NULL);
+        assert(tr_jv_get(st, "direct") == NULL);
+        tr_json_free(st);
+
+        host->cfg.direct_mode = false;
+        snprintf(host->url, sizeof(host->url), "%s", saved_url);
+
+        /* Normal-mode local-key status remains the Hub retrieval path. */
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)main_port, host->local_key);
+        r = send_http(main_port, req);
+        assert(r.status == 200);
+        st = tr_json_parse(r.body, strlen(r.body));
+        assert(st && tr_jv_is_obj(st));
+        const tr_jv_t *dn = tr_jv_get(st, "direct");
+        assert(dn && tr_jv_is_obj(dn));
+        assert(strcmp(tr_jv_str(tr_jv_get(dn, "token"), ""), kDirectToken) == 0);
+        tr_json_free(st);
+
+        /* A tailnet viewer cannot retrieve the Direct token object. */
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Connection: close\r\n\r\n");
+        r = send_http(main_port, req);
+        assert(r.status == 200);
+        assert(strstr(r.body, kDirectToken) == NULL);
+        st = tr_json_parse(r.body, strlen(r.body));
+        assert(st && tr_jv_is_obj(st));
+        assert(tr_jv_get(st, "direct") == NULL);
+        assert(strstr(tr_jv_str(tr_jv_get(st, "url"), ""), "?token=") == NULL);
+        tr_json_free(st);
+    }
+
+    /* 2c. Auth throttle aggregates every loopback source into one bucket so
+     * rotating 127.0.0.0/8 cannot bypass the login limit. */
+    {
+        const char *bad_body = "{\"token\":\"ffffffffffffffffffffffffffffffff\"}";
+        const char *sources[5] = {"127.0.0.2", "127.0.0.3", "127.0.0.4",
+                                  "127.0.0.5", "127.0.0.6"};
+
+        /* Non-loopback LAN peers remain per-IP throttled. Skip cleanly when
+         * the test environment has no routable non-loopback IPv4 address. */
+        char lan_ip[INET_ADDRSTRLEN] = {0};
+        bool lan_tested = false;
+        if (find_lan_ipv4(lan_ip, sizeof(lan_ip))) {
+            bool connected = false;
+            for (size_t i = 0; i < 5; ++i) {
+                snprintf(req, sizeof(req),
+                         "POST /api/auth HTTP/1.1\r\n"
+                         "Host: 127.0.0.1:%u\r\n"
+                         "Origin: http://127.0.0.1:%u\r\n"
+                         "Content-Type: application/json\r\n"
+                         "Content-Length: %zu\r\n"
+                         "Connection: close\r\n\r\n%s",
+                         (unsigned)direct_port, (unsigned)direct_port,
+                         strlen(bad_body), bad_body);
+                r = send_http_to_from(direct_port, lan_ip, lan_ip, req, &connected);
+                if (!connected) break;
+                assert(r.status == 401);
+                assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+                assert(strstr(r.body, kDirectToken) == NULL);
+            }
+            if (connected) {
+                r = send_http_to_from(direct_port, lan_ip, lan_ip, req, &connected);
+                if (connected) {
+                    assert(r.status == 429);
+                    assert(strstr(r.headers, "Retry-After:") != NULL);
+                    assert(strstr(r.body, "Too many failed attempts") != NULL);
+                    assert(strstr(r.body, kDirectToken) == NULL);
+                    lan_tested = true;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < 5; ++i) {
+            snprintf(req, sizeof(req),
+                     "POST /api/auth HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "Origin: http://127.0.0.1:%u\r\n"
+                     "Content-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     (unsigned)direct_port, (unsigned)direct_port,
+                     strlen(bad_body), bad_body);
+            r = send_http_from(direct_port, sources[i], req);
+            assert(r.status == 401);
+            assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+            assert(strstr(r.body, kDirectToken) == NULL);
+        }
+        r = send_http_from(direct_port, "127.0.0.7", req);
+        assert(r.status == 429);
+        assert(strstr(r.headers, "Retry-After:") != NULL);
+        assert(strstr(r.body, "Too many failed attempts") != NULL);
+        assert(strstr(r.body, kDirectToken) == NULL);
+
+        int loopback_buckets = 0;
+        bool loopback_locked = false;
+        int lan_buckets = 0;
+        bool lan_locked = false;
+        pthread_mutex_lock(&host->mu);
+        for (size_t i = 0; i < sizeof(host->auth_fails) / sizeof(host->auth_fails[0]); ++i) {
+            if (strcmp(host->auth_fails[i].ip, "loopback") == 0) {
+                loopback_buckets++;
+                loopback_locked = host->auth_fails[i].fails >= 5;
+            }
+            if (lan_tested && strcmp(host->auth_fails[i].ip, lan_ip) == 0) {
+                lan_buckets++;
+                lan_locked = host->auth_fails[i].fails >= 5;
+            }
+        }
+        pthread_mutex_unlock(&host->mu);
+        assert(loopback_buckets == 1);
+        assert(loopback_locked);
+        if (lan_tested) {
+            assert(lan_buckets == 1);
+            assert(lan_locked);
+        }
+
+        /* Clear the simulated failures so later direct-auth checks start clean. */
+        pthread_mutex_lock(&host->mu);
+        memset(host->auth_fails, 0, sizeof(host->auth_fails));
+        pthread_mutex_unlock(&host->mu);
+    }
 
     /* 3. Direct Network authenticated remote request -> 403 */
     snprintf(req, sizeof(req),

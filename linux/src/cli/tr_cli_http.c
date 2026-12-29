@@ -285,17 +285,101 @@ bool tr_cli_extract_error(const char *body, size_t body_len, char *out, size_t c
     return found;
 }
 
-void tr_cli_print_direct_urls(uint16_t port, const char *token) {
-    if (!token || !token[0]) return;
-    char ips[8][64];
-    size_t n = tr_tailscale_local_ipv4s(ips, 8);
-    if (n == 0) return;
-    printf("URLs:\n");
-    for (size_t i = 0; i < n; ++i) {
-        char url[256];
-        tr_host_format_direct_share_url(ips[i], port, token, url, sizeof(url));
-        printf("  - %s\n", url);
+static void jb_append_redacted_url(tr_jb_t *jb, const tr_jv_t *v) {
+    if (!v || v->type != TR_JV_STRING) {
+        tr_jb_null(jb);
+        return;
     }
+    const char *s = v->u.str.s ? v->u.str.s : "";
+    size_t n = v->u.str.len ? v->u.str.len : strlen(s);
+    const char *q = memchr(s, '?', n);
+    if (q) {
+        size_t tail = n - (size_t)(q - s);
+        for (size_t i = 0; i + 6 <= tail; ++i) {
+            if (memcmp(q + i, "token=", 6) == 0) {
+                n = (size_t)(q - s);
+                break;
+            }
+        }
+    }
+    tr_jb_strn(jb, s, n);
+}
+
+static void jb_append_status_jv(tr_jb_t *jb, const tr_jv_t *v) {
+    if (!v) {
+        tr_jb_null(jb);
+        return;
+    }
+    switch (v->type) {
+    case TR_JV_NULL:
+        tr_jb_null(jb);
+        break;
+    case TR_JV_BOOL:
+        tr_jb_bool(jb, v->u.b);
+        break;
+    case TR_JV_NUMBER:
+        if (v->u.num.is_int) {
+            tr_jb_int(jb, v->u.num.i);
+        } else {
+            tr_jb_double(jb, v->u.num.d);
+        }
+        break;
+    case TR_JV_STRING:
+        tr_jb_strn(jb, v->u.str.s ? v->u.str.s : "",
+                   v->u.str.len ? v->u.str.len : strlen(v->u.str.s ? v->u.str.s : ""));
+        break;
+    case TR_JV_ARRAY:
+        tr_jb_arr_begin(jb);
+        for (size_t i = 0; i < v->u.arr.count; ++i) {
+            jb_append_status_jv(jb, v->u.arr.items[i]);
+        }
+        tr_jb_arr_end(jb);
+        break;
+    case TR_JV_OBJECT:
+        tr_jb_obj_begin(jb);
+        for (size_t i = 0; i < v->u.obj.count; ++i) {
+            const tr_jv_pair_t *pair = &v->u.obj.pairs[i];
+            const char *key = pair->key ? pair->key : "";
+            if (strcmp(key, "token") == 0) continue;
+            tr_jb_key(jb, key);
+            if (strcmp(key, "url") == 0 && pair->val && pair->val->type == TR_JV_STRING) {
+                jb_append_redacted_url(jb, pair->val);
+            } else {
+                jb_append_status_jv(jb, pair->val);
+            }
+        }
+        tr_jb_obj_end(jb);
+        break;
+    }
+}
+
+char *tr_cli_status_json_redacted(const char *body, size_t len, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!body || len == 0) return NULL;
+    tr_jv_t *root = tr_json_parse(body, len);
+    if (!root || !tr_jv_is_obj(root)) {
+        tr_json_free(root);
+        return NULL;
+    }
+    tr_jb_t jb;
+    tr_jb_init(&jb, len + 32);
+    jb_append_status_jv(&jb, root);
+    tr_json_free(root);
+    return tr_jb_take(&jb, out_len);
+}
+
+static void cli_strip_token_url(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!in) return;
+    size_t n = strlen(in);
+    if (strstr(in, "token=") != NULL) {
+        const char *q = strchr(in, '?');
+        if (q) n = (size_t)(q - in);
+    }
+    if (n >= cap) n = cap - 1;
+    memcpy(out, in, n);
+    out[n] = '\0';
 }
 
 void tr_cli_print_status_summary(const tr_jv_t *status) {
@@ -305,17 +389,15 @@ void tr_cli_print_status_summary(const tr_jv_t *status) {
     const tr_jv_t *direct = tr_jv_get(status, "direct");
     bool direct_enabled = tr_jv_bool(tr_jv_get(direct, "enabled"), false);
     int64_t direct_port = tr_jv_i64(tr_jv_get(direct, "port"), TR_DIRECT_DEFAULT_PORT);
-    const char *direct_tok = tr_jv_str(tr_jv_get(direct, "token"), "");
     const tr_jv_t *displays = tr_jv_get(status, "displays");
     size_t disp_count = tr_jv_is_arr(displays) ? tr_jv_len(displays) : 0;
 
+    char printable_url[320];
+    cli_strip_token_url(url, printable_url, sizeof(printable_url));
     printf("Status:     Running\n");
-    printf("URL:        %s\n", url[0] ? url : "(unavailable)");
+    printf("URL:        %s\n", printable_url[0] ? printable_url : "(unavailable)");
     if (direct_enabled) {
         printf("Direct:     enabled (port %lld)\n", (long long)direct_port);
-        if (direct_tok[0]) {
-            tr_cli_print_direct_urls((uint16_t)direct_port, direct_tok);
-        }
     } else {
         printf("Direct:     disabled\n");
     }

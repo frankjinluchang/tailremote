@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="/style.css" />
     <link rel="modulepreload" href="/app.js" />
     <link rel="modulepreload" href="/api.js" />
+    <link rel="modulepreload" href="/auth-token.js" />
     <link rel="modulepreload" href="/codec.js" />
     <link rel="modulepreload" href="/display-mode.js" />
     <link rel="modulepreload" href="/display-switcher.js" />
@@ -33,11 +34,19 @@
     <link rel="modulepreload" href="/transfer-queue.js" />
     <link rel="modulepreload" href="/zoom.js" />
     <script>
-      if (location.search.includes('token=')) {
+      (() => {
         const u = new URL(location.href);
-        u.searchParams.delete('token');
-        history.replaceState(null, '', u.pathname + u.search + u.hash);
-      }
+        let redacted = false;
+        if (u.searchParams.has('token')) {
+          u.searchParams.delete('token');
+          redacted = true;
+        }
+        if (/^\/[tT]\/[^/]+\/?$/.test(u.pathname)) {
+          u.pathname = '/';
+          redacted = true;
+        }
+        if (redacted) history.replaceState(null, '', u.pathname + u.search + u.hash);
+      })();
       if (!window.__trInitialStatus) {
         window.__trStatusFetch = fetch('/api/status', { cache: 'no-store' });
         window.__trStatusFetch.catch(() => {});
@@ -149,16 +158,13 @@
           </div>
           <div id="connectionTitle" data-i18n="conn.connecting">Connecting to your desktop…</div>
           <div id="connectionSub" class="connectionSub" hidden></div>
-          <form id="authForm" class="authForm" hidden>
-            <div class="authCode" role="group" aria-labelledby="connectionTitle">
-              <input id="authToken" type="text" aria-label="1 / 6" aria-describedby="connectionTitle authError" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="one-time-code" inputmode="text" required />
-              <input id="authDigit2" type="text" aria-label="2 / 6" aria-describedby="connectionTitle authError" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="one-time-code" inputmode="text" required />
-              <input id="authDigit3" type="text" aria-label="3 / 6" aria-describedby="connectionTitle authError" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="one-time-code" inputmode="text" required />
-              <input id="authDigit4" type="text" aria-label="4 / 6" aria-describedby="connectionTitle authError" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="one-time-code" inputmode="text" required />
-              <input id="authDigit5" type="text" aria-label="5 / 6" aria-describedby="connectionTitle authError" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="one-time-code" inputmode="text" required />
-              <input id="authDigit6" type="text" aria-label="6 / 6" aria-describedby="connectionTitle authError" autocapitalize="characters" autocorrect="off" spellcheck="false" autocomplete="one-time-code" inputmode="text" required />
+          <form id="authForm" class="authForm" aria-labelledby="connectionTitle" novalidate hidden>
+            <div class="authTokenField" role="group" aria-labelledby="connectionTitle">
+              <input id="authToken" name="token" type="text" maxlength="64" aria-label="Access token" aria-describedby="connectionTitle authHelp authError" placeholder="Access token" data-i18n-aria="conn.authPlaceholder" data-i18n-placeholder="conn.authPlaceholder" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off" inputmode="text" required />
+              <p id="authHelp" class="authHelp" data-i18n="conn.authHelp">Paste a 32–64 character access token, or a 6-character code for older hosts. Long tokens are case-sensitive; codes are not.</p>
             </div>
             <p id="authError" class="authError" role="alert" hidden></p>
+            <button id="authSubmit" type="submit" data-i18n="conn.connect">Connect</button>
           </form>
           <form id="unlockForm" class="authForm" hidden>
             <input id="unlockInput" type="password" data-i18n-placeholder="unlock.password" data-i18n-aria="unlock.password" placeholder="Password" aria-label="Password" aria-describedby="unlockError" autocomplete="current-password" required />

@@ -1,11 +1,10 @@
 import { api, readStorage, removeStorage, writeStorage } from './api.js';
+import { redactToken } from './auth-token.js';
 import { copyTextToClipboard } from './clipboard-data.js';
 import { getLanguage, localizeError, t } from './i18n.js';
 import { formatNetworkPath, initConnectionAuth } from './panels.js';
 
 export const $ = (id) => document.getElementById(id);
-
-const redactToken = (s) => String(s ?? '').replace(/\btoken=[^\s&'"`,;)\]]+/gi, 'token=<redacted>');
 
 const TOUCH_CURSORS = {
   default: {

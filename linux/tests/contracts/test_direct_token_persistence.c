@@ -152,6 +152,15 @@ static uint16_t pick_free_loopback_port(void) {
     return port;
 }
 
+static bool is_lower_hex32(const char *token) {
+    if (!token || strlen(token) != 32) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        unsigned char c = (unsigned char)token[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 static bool loopback_status_request(uint16_t port, const char *key, int *status_out) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -399,7 +408,8 @@ static void test_fresh_normal_mode_persists_token_across_restarts(void) {
     assert(h1->scroll_direction == TR_SCROLL_DIRECTION_NATURAL);
     char tok1[65];
     snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
-    assert(tr_host_is_short_direct_token(tok1));
+    assert(is_lower_hex32(tok1));
+    assert(tr_host_is_valid_direct_token(tok1));
     tr_host_destroy(h1);
 
     struct stat st;
@@ -422,7 +432,7 @@ static void test_fresh_normal_mode_persists_token_across_restarts(void) {
     direct_cfg.direct_mode = true;
     tr_host_t *h3 = tr_host_create(&direct_cfg);
     assert(h3 != NULL);
-    assert(tr_host_is_short_direct_token(tr_host_direct_token(h3)));
+    assert(is_lower_hex32(tr_host_direct_token(h3)));
     tr_host_destroy(h3);
 
     tr_settings_load_direct(&ds);
@@ -462,7 +472,7 @@ static void test_enabled_without_token_preserves_port_and_persists_token(void) {
     assert(h1->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
     char tok1[65];
     snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
-    assert(tr_host_is_short_direct_token(tok1));
+    assert(is_lower_hex32(tok1));
     tr_host_destroy(h1);
 
     tr_direct_settings_t ds;
@@ -507,7 +517,7 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
 
     tr_host_t *hd = tr_host_create(&direct_cfg);
     assert(hd != NULL);
-    assert(tr_host_is_short_direct_token(tr_host_direct_token(hd)));
+    assert(is_lower_hex32(tr_host_direct_token(hd)));
     tr_host_sync_direct_mdns(hd);
     tr_host_destroy(hd);
 
@@ -519,12 +529,13 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
     assert(tr_settings_load_or_create_device_id(dev_id1, sizeof(dev_id1)));
     assert(tr_settings_is_valid_device_id(dev_id1));
 
-    /* Pre-configured token in settings.json must not be overwritten. */
+    /* A valid pre-configured token in settings.json must be preserved. */
+    const char *valid_seed = "0123456789abcdef0123456789abcdef";
     tr_direct_settings_t seed;
     memset(&seed, 0, sizeof(seed));
     seed.enabled = true;
     seed.port = 7446;
-    snprintf(seed.token, sizeof(seed.token), "ABCD23");
+    snprintf(seed.token, sizeof(seed.token), "%s", valid_seed);
     assert(tr_settings_save_direct(&seed));
 
     tr_host_config_t normal_cfg;
@@ -534,14 +545,14 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
 
     tr_host_t *hn = tr_host_create(&normal_cfg);
     assert(hn != NULL);
-    assert(strcmp(tr_host_direct_token(hn), "ABCD23") == 0);
+    assert(strcmp(tr_host_direct_token(hn), valid_seed) == 0);
     tr_host_destroy(hn);
 
     tr_direct_settings_t loaded;
     tr_settings_load_direct(&loaded);
     assert(loaded.has_enabled && loaded.enabled);
     assert(loaded.port == 7446);
-    assert(strcmp(loaded.token, "ABCD23") == 0);
+    assert(strcmp(loaded.token, valid_seed) == 0);
     assert(tr_settings_save_share_tab_is_direct(true));
     assert(tr_settings_load_or_create_device_id(dev_id2, sizeof(dev_id2)));
     assert(strcmp(dev_id1, dev_id2) == 0);
@@ -560,6 +571,67 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
     cleanup_settings_dir(dir, cfg_dir, settings_path);
 }
 
+static void test_short_persisted_token_rotates_and_matches_exact(void) {
+    char tmpl[] = "/tmp/tr-direct-rot-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+    char cfg_dir[PATH_MAX];
+    char settings_path[PATH_MAX];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", dir);
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
+    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+    g_tailscale_installed = false;
+
+    tr_direct_settings_t seed;
+    memset(&seed, 0, sizeof(seed));
+    seed.enabled = true;
+    seed.port = TR_DIRECT_DEFAULT_PORT;
+    snprintf(seed.token, sizeof(seed.token), "ABCD23");
+    assert(tr_settings_save_direct(&seed));
+
+    tr_host_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = 7442;
+    cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    tr_host_t *host = tr_host_create(&cfg);
+    assert(host != NULL);
+    const char *rotated = tr_host_direct_token(host);
+    assert(is_lower_hex32(rotated));
+    char rotated_copy[65] = {0};
+    snprintf(rotated_copy, sizeof(rotated_copy), "%s", rotated);
+    assert(strcmp(rotated, "ABCD23") != 0);
+    assert(!tr_host_direct_token_matches("ABCD23", rotated));
+    assert(!tr_host_direct_token_matches(rotated, "ABCD23"));
+    assert(tr_host_direct_token_matches(rotated, rotated));
+
+    char upper[65] = {0};
+    for (size_t i = 0; i < 32; ++i) {
+        char c = rotated[i];
+        upper[i] = (c >= 'a' && c <= 'f') ? (char)(c - 32) : c;
+    }
+    assert(!tr_host_direct_token_matches(upper, rotated));
+    assert(!tr_host_is_valid_direct_token("ABCD23"));
+    assert(!tr_host_is_valid_direct_token("0123456789abcdef"));
+
+    char share[256];
+    tr_host_format_direct_share_url("192.168.1.42", 7444, rotated, share, sizeof(share));
+    char expected[256];
+    snprintf(expected, sizeof(expected), "http://192.168.1.42:7444/?token=%s", rotated);
+    assert(strcmp(share, expected) == 0);
+    tr_host_destroy(host);
+
+    tr_direct_settings_t loaded;
+    tr_settings_load_direct(&loaded);
+    assert(loaded.has_enabled && loaded.enabled);
+    assert(strcmp(loaded.token, rotated_copy) == 0);
+    struct stat st;
+    assert(lstat(settings_path, &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    cleanup_settings_dir(dir, cfg_dir, settings_path);
+}
+
 int main(void) {
     test_local_key_written_after_bind_and_removed_on_stop();
     test_bind_collision_preserves_running_key();
@@ -568,6 +640,7 @@ int main(void) {
     test_fresh_normal_mode_persists_token_across_restarts();
     test_enabled_without_token_preserves_port_and_persists_token();
     test_preconfigured_token_and_ephemeral_fresh_setup();
+    test_short_persisted_token_rotates_and_matches_exact();
     printf("test_direct_token_persistence: PASS\n");
     return 0;
 }

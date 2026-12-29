@@ -29,7 +29,7 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
                                     int *http_status_out, char **body_out, size_t *body_len_out);
 tr_jv_t *tr_cli_fetch_status(uint16_t port, tr_cli_http_err_t *err_out);
 bool tr_cli_extract_error(const char *body, size_t body_len, char *out, size_t cap);
-void tr_cli_print_direct_urls(uint16_t port, const char *token);
+char *tr_cli_status_json_redacted(const char *body, size_t len, size_t *out_len);
 void tr_cli_print_status_summary(const tr_jv_t *status);
 
 int tr_cli_cmd_start(int argc, char **argv);

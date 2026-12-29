@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 static int g_checks = 0;
+static const char kDirectToken[] = "0123456789abcdef0123456789abcdef";
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -503,7 +504,7 @@ static void cleanup_http_contract(void) {
         static const char *const kFiles[] = {
             "launched", "fail_term", "settings.json",
             "bin/omarchy-launch-floating-terminal-with-presentation", "bin/curl",
-            "web/index.html"
+            "web/index.html", "token"
         };
         char p[384];
         for (size_t i = 0; i < sizeof(kFiles) / sizeof(kFiles[0]); ++i) {
@@ -525,12 +526,13 @@ static void test_http_update_contract(const char *host_bin) {
     snprintf(g_http_cleanup.tmpdir, sizeof(g_http_cleanup.tmpdir), "%s", tmpdir);
     atexit(cleanup_http_contract);
 
-    char bin_dir[256], web_dir[256], idx_path[300], settings_path[300];
+    char bin_dir[256], web_dir[256], idx_path[300], settings_path[300], token_path[300];
     char curl_link[300], term_path[320], fail_path[300], marker_path[300];
     snprintf(bin_dir, sizeof(bin_dir), "%s/bin", tmpdir);
     snprintf(web_dir, sizeof(web_dir), "%s/web", tmpdir);
     snprintf(idx_path, sizeof(idx_path), "%s/index.html", web_dir);
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", tmpdir);
+    snprintf(token_path, sizeof(token_path), "%s/token", tmpdir);
     snprintf(curl_link, sizeof(curl_link), "%s/curl", bin_dir);
     snprintf(term_path, sizeof(term_path), "%s/omarchy-launch-floating-terminal-with-presentation", bin_dir);
     snprintf(fail_path, sizeof(fail_path), "%s/fail_term", tmpdir);
@@ -538,6 +540,11 @@ static void test_http_update_contract(const char *host_bin) {
 
     CHECK(mkdir(bin_dir, 0755) == 0);
     CHECK(mkdir(web_dir, 0755) == 0);
+    int token_fd = open(token_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(token_fd >= 0);
+    CHECK(write(token_fd, kDirectToken, strlen(kDirectToken)) == (ssize_t)strlen(kDirectToken));
+    CHECK(close(token_fd) == 0);
+    CHECK(chmod(token_path, 0600) == 0);
     write_exec_script(idx_path, "<!doctype html><script></script>");
     const char *curl_real = access("/usr/bin/curl", X_OK) == 0 ? "/usr/bin/curl" : "/bin/curl";
     CHECK(symlink(curl_real, curl_link) == 0);
@@ -579,7 +586,7 @@ static void test_http_update_contract(const char *host_bin) {
         unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         char *const argv[] = {
             (char *)host_bin, "up", "--direct",
-            "--port", port_str, "--token", "TEST12",
+            "--port", port_str, "--token-file", token_path,
             "--no-serve", "--web-dir", web_dir, NULL
         };
         execv(host_bin, argv);
@@ -588,6 +595,8 @@ static void test_http_update_contract(const char *host_bin) {
     g_http_cleanup.host_pid = pid;
 
     char resp[8192];
+    char auth_body[128];
+    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", kDirectToken);
     const char *body = NULL;
     int st = -1;
     for (int i = 0; i < 100; ++i) {
@@ -602,11 +611,11 @@ static void test_http_update_contract(const char *host_bin) {
                    resp, sizeof(resp), &body) == 403);
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 401);
-    CHECK(http_req(host_port, "POST", "/api/auth", origin, NULL, "{\"token\":\"TEST12\"}",
+    CHECK(http_req(host_port, "POST", "/api/auth", origin, NULL, auth_body,
                    resp, sizeof(resp), &body) == 200);
 
     /* Idle /api/status omits "available" and /api/update/install returns 409 */
-    CHECK(http_req(host_port, "GET", "/api/status", NULL, "TEST12", NULL,
+    CHECK(http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
                    resp, sizeof(resp), &body) == 200);
     tr_jv_t *root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -616,14 +625,14 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(tr_jv_get(upd, "available") == NULL);
     tr_json_free(root);
 
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
                    resp, sizeof(resp), &body) == 409);
 
     /* Release manifest and wait for update availability */
     atomic_store(&g_http_cleanup.mctx.allow_manifest, true);
     bool got_avail = false;
     for (int i = 0; i < 80; ++i) {
-        st = http_req(host_port, "GET", "/api/status", NULL, "TEST12", NULL,
+        st = http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
                       resp, sizeof(resp), &body);
         if (st == 200 && body) {
             root = tr_json_parse(body, strlen(body));
@@ -643,12 +652,12 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(got_avail);
 
     /* Wrong Origin is rejected even when authenticated */
-    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", "TEST12", NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", kDirectToken, NULL,
                    resp, sizeof(resp), &body) == 403);
 
     /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
     if (!tr_update_platform_key()) {
-        CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
+        CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
                        resp, sizeof(resp), &body) == 409);
         CHECK(access(marker_path, F_OK) != 0);
         cleanup_http_contract();
@@ -656,7 +665,7 @@ static void test_http_update_contract(const char *host_bin) {
     }
 
     /* Terminal work is queued without blocking the HTTP handler. */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -666,7 +675,7 @@ static void test_http_update_contract(const char *host_bin) {
     tr_json_free(root);
     bool failed_launch = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, "TEST12", NULL,
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -680,7 +689,7 @@ static void test_http_update_contract(const char *host_bin) {
 
     /* Terminal launch success returns 200 with state "available" */
     CHECK(unlink(fail_path) == 0);
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -707,7 +716,7 @@ static void test_http_update_contract(const char *host_bin) {
     off_t first_size = mst.st_size;
     bool ready = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, "TEST12", NULL,
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -720,7 +729,7 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(ready);
 
     /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);

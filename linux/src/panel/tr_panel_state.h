@@ -113,7 +113,10 @@ typedef struct {
     tr_share_tab_t share_tab;
     bool direct_enabled;
     uint16_t direct_port;
-    char direct_token[64];
+    /* Auto tokens are 32 lowercase hex; custom tokens are 32-64 ASCII
+     * URL-safe characters [A-Za-z0-9._~-], exact case. 65 bytes hold the
+     * maximum token plus NUL. */
+    char direct_token[65];
     char direct_addrs[8][64];
     size_t direct_addr_count;
     size_t direct_addr_index;

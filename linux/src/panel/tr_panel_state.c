@@ -51,19 +51,47 @@ static void update_qr_cache(tr_panel_state_t *st) {
     }
 }
 
-static bool is_short_direct_token(const char *tok) {
-    static const char alphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    if (!tok || strlen(tok) != 6) return false;
-    for (int i = 0; i < 6; ++i) {
-        if (!strchr(alphabet, tok[i])) return false;
+enum {
+    TR_PANEL_DIRECT_TOKEN_MIN_LEN = 32,
+    TR_PANEL_DIRECT_TOKEN_MAX_LEN = 64,
+};
+
+/* Mirrors tr_settings_is_valid_direct_token() from the Direct-token
+ * contract: 32-64 ASCII RFC3986 unreserved bytes, exact case, no legacy
+ * short tokens or Crockford normalization. */
+static bool panel_direct_token_is_valid(const char *tok) {
+    if (!tok) return false;
+    size_t len = strlen(tok);
+    if (len < TR_PANEL_DIRECT_TOKEN_MIN_LEN || len > TR_PANEL_DIRECT_TOKEN_MAX_LEN) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)tok[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~')) {
+            return false;
+        }
     }
     return true;
+}
+
+static void panel_set_direct_token(tr_panel_state_t *st, const char *tok) {
+    if (!tok) return;
+    if (!panel_direct_token_is_valid(tok)) {
+        st->direct_token[0] = '\0';
+        st->direct_url[0] = '\0';
+        st->direct_qr_valid = false;
+        st->direct_qr_url[0] = '\0';
+        return;
+    }
+    snprintf(st->direct_token, sizeof(st->direct_token), "%s", tok);
 }
 
 void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
     if (st->direct_port == 0) st->direct_port = 7444;
 
-    if (!st->direct_enabled || !st->direct_token[0] || st->direct_addr_count == 0) {
+    if (!st->direct_enabled || !panel_direct_token_is_valid(st->direct_token) ||
+        st->direct_addr_count == 0) {
         st->direct_url[0] = '\0';
         st->direct_qr_valid = false;
         st->direct_qr_url[0] = '\0';
@@ -73,25 +101,19 @@ void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
         st->direct_addr_index = 0;
     }
     const char *addr = st->direct_addrs[st->direct_addr_index];
-    char qr_target[300];
-    if (is_short_direct_token(st->direct_token)) {
-        snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/t/%s",
-                 addr, (unsigned)st->direct_port, st->direct_token);
-        snprintf(qr_target, sizeof(qr_target), "HTTP://%s:%u/T/%s",
-                 addr, (unsigned)st->direct_port, st->direct_token);
-    } else {
-        snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/?token=%s",
-                 addr, (unsigned)st->direct_port, st->direct_token);
-        snprintf(qr_target, sizeof(qr_target), "%s", st->direct_url);
-    }
+    /* Every valid direct token (auto 32-hex or 32-64 char custom) uses the
+     * long-form query URL; the legacy /t/<token> and /T/<token> paths are
+     * intentionally no longer produced. */
+    snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/?token=%s",
+             addr, (unsigned)st->direct_port, st->direct_token);
 
-    if (st->direct_qr_valid && strcmp(st->direct_qr_url, qr_target) == 0) {
+    if (st->direct_qr_valid && strcmp(st->direct_qr_url, st->direct_url) == 0) {
         return;
     }
-    size_t len = strlen(qr_target);
-    st->direct_qr_valid = miniqr_encode((const uint8_t *)qr_target, len, st->direct_qr_buf);
+    size_t len = strlen(st->direct_url);
+    st->direct_qr_valid = miniqr_encode((const uint8_t *)st->direct_url, len, st->direct_qr_buf);
     if (st->direct_qr_valid) {
-        snprintf(st->direct_qr_url, sizeof(st->direct_qr_url), "%s", qr_target);
+        snprintf(st->direct_qr_url, sizeof(st->direct_qr_url), "%s", st->direct_url);
     } else {
         st->direct_qr_url[0] = '\0';
     }
@@ -437,7 +459,7 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         int64_t dp = tr_jv_i64(tr_jv_get(dn, "port"), 7444);
         if (dp > 0 && dp <= 65535) st->direct_port = (uint16_t)dp;
         const char *dtok = tr_jv_str(tr_jv_get(dn, "token"), NULL);
-        if (dtok) snprintf(st->direct_token, sizeof(st->direct_token), "%s", dtok);
+        panel_set_direct_token(st, dtok);
         const char *derr = tr_jv_str(tr_jv_get(dn, "error"), NULL);
         snprintf(st->direct_error, sizeof(st->direct_error), "%s", derr ? derr : "");
     }
@@ -523,7 +545,7 @@ bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_s
     int64_t dp = tr_jv_i64(tr_jv_get(root, "port"), TR_DIRECT_DEFAULT_PORT);
     if (dp > 0 && dp <= 65535) st->direct_port = (uint16_t)dp;
     const char *dtok = tr_jv_str(tr_jv_get(root, "token"), NULL);
-    if (dtok) snprintf(st->direct_token, sizeof(st->direct_token), "%s", dtok);
+    panel_set_direct_token(st, dtok);
     st->direct_error[0] = '\0';
     tr_json_free(root);
     return true;
@@ -994,10 +1016,20 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     st->share_tab = TR_TAB_TAILSCALE;
     st->direct_enabled = false;
     st->direct_port = 7444;
-    snprintf(st->direct_token, sizeof(st->direct_token), "a8f3c92e1b4d7065");
+    panel_set_direct_token(st, "a8f3c92e1b4d7065c3e2b1a9f4d60718");
     snprintf(st->direct_addrs[0], sizeof(st->direct_addrs[0]), "192.168.1.42");
     st->direct_addr_count = 1;
     st->direct_addr_index = 0;
+    /* Preview-only Direct fixtures for long-token QR screenshots; live state
+     * still comes exclusively from /api/status and /api/direct. */
+    const char *preview_direct = getenv("TAILREMOTE_PREVIEW_DIRECT");
+    if (preview_direct && preview_direct[0] == '1') {
+        st->direct_enabled = true;
+    }
+    const char *preview_direct_token = getenv("TAILREMOTE_PREVIEW_DIRECT_TOKEN");
+    if (preview_direct_token && preview_direct_token[0]) {
+        panel_set_direct_token(st, preview_direct_token);
+    }
 
     st->peer_count = 3;
 

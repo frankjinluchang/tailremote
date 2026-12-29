@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -61,6 +62,20 @@ static void resolve_default_web_dir(char *out, size_t cap) {
     snprintf(out, cap, "web");
 }
 
+static void redact_url_token(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!url) return;
+    size_t n = strlen(url);
+    if (strstr(url, "token=") != NULL) {
+        const char *q = strchr(url, '?');
+        if (q) n = (size_t)(q - url);
+    }
+    if (n >= cap) n = cap - 1;
+    memcpy(out, url, n);
+    out[n] = '\0';
+}
+
 static void print_help(void) {
     printf(
         "TailRemote %s (Linux / Omarchy native host)\n\n"
@@ -73,8 +88,7 @@ static void print_help(void) {
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct rotate-token     Generate a new Direct Network access token\n"
         "  tailremote direct port <N>         Set Direct Network listener port\n"
-        "  tailremote direct status           Show Direct Network status and share URLs\n"
-        "  tailremote direct token            Print the Direct Network access token\n"
+        "  tailremote direct status           Show Direct Network status\n"
         "  tailremote update [--check]        Check for updates and install if available\n"
         "  tailremote wake <peer|mac> [--broadcast <ip>]\n"
         "                                     Send Wake-on-LAN packet to an offline peer or MAC\n"
@@ -93,7 +107,9 @@ static void print_help(void) {
         "  --web-dir <DIR>                    Path to web/ static assets\n"
         "  --headless                         Create a headless Hyprland output if no display exists\n"
         "  --direct                           Direct Network mode (0.0.0.0 + session token auth)\n"
-        "  --token <TOKEN>                    Custom token for --direct mode\n"
+        "  --token-file <PATH>                Read custom token from an owner-only 0600 file (with --direct)\n"
+        "  --token-stdin                      Read custom token from standard input (with --direct)\n"
+        "  --token-export <PATH>              Write direct token/URL to an owner-only 0600 file (prints path only)\n"
         "  --no-serve                         Do not run 'tailscale serve --bg'\n"
         "  --allow-local                      Allow WebRTC offers from 127.0.0.1 (testing)\n\n"
         "Troubleshooting & agent guide: https://tailremote.com/SKILL.md\n",
@@ -295,9 +311,16 @@ static int cmd_status(int argc, char **argv) {
             free(body);
             return 1;
         }
-        if (body_len > 0) fwrite(body, 1, body_len, stdout);
-        if (body_len == 0 || body[body_len - 1] != '\n') fputc('\n', stdout);
+        size_t safe_len = 0;
+        char *safe = tr_cli_status_json_redacted(body, body_len, &safe_len);
         free(body);
+        if (!safe) {
+            fprintf(stderr, "Refusing to print status JSON because it could not be redacted.\n");
+            return 1;
+        }
+        if (safe_len > 0) fwrite(safe, 1, safe_len, stdout);
+        if (safe_len == 0 || safe[safe_len - 1] != '\n') fputc('\n', stdout);
+        free(safe);
         return 0;
     }
 
@@ -324,7 +347,9 @@ static int cmd_status(int argc, char **argv) {
     printf("Status:     Running\n");
 
     const char *url = tr_jv_str(tr_jv_get(root, "url"), "");
-    printf("URL:        %s\n", url[0] ? url : "(unavailable)");
+    char printable_url[320];
+    redact_url_token(url, printable_url, sizeof(printable_url));
+    printf("URL:        %s\n", printable_url[0] ? printable_url : "(unavailable)");
 
     const tr_jv_t *direct = tr_jv_get(root, "direct");
     bool direct_enabled = tr_jv_bool(tr_jv_get(direct, "enabled"), false);
@@ -471,11 +496,119 @@ static int cmd_status(int argc, char **argv) {
     return 0;
 }
 
+static bool read_bounded_token_fd(int fd, char *out, size_t cap) {
+    char buf[TR_DIRECT_TOKEN_MAX_LEN + 3];
+    size_t total = 0;
+    while (total < sizeof(buf)) {
+        ssize_t r = read(fd, buf + total, sizeof(buf) - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            memset(buf, 0, sizeof(buf));
+            return false;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
+    if (total > TR_DIRECT_TOKEN_MAX_LEN + 2) {
+        memset(buf, 0, sizeof(buf));
+        return false;
+    }
+    size_t len = total;
+    if (len > 0 && buf[len - 1] == '\n') {
+        len--;
+    }
+    if (len < TR_DIRECT_TOKEN_MIN_LEN || len > TR_DIRECT_TOKEN_MAX_LEN || len >= cap ||
+        memchr(buf, '\0', len) != NULL) {
+        memset(buf, 0, sizeof(buf));
+        return false;
+    }
+    memcpy(out, buf, len);
+    out[len] = '\0';
+    memset(buf, 0, sizeof(buf));
+    return tr_settings_is_valid_direct_token(out);
+}
+
+static bool read_token_file(const char *path, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!path || !path[0] || !out || cap == 0) return false;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 07777) != 0600 || st.st_size < 0 ||
+        st.st_size > (off_t)(TR_DIRECT_TOKEN_MAX_LEN + 2)) {
+        close(fd);
+        return false;
+    }
+    bool ok = read_bounded_token_fd(fd, out, cap);
+    close(fd);
+    if (!ok) out[0] = '\0';
+    return ok;
+}
+
+static bool export_parent_is_safe(const char *path) {
+    char dir[PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(dir)) return false;
+    char *slash = strrchr(dir, '/');
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == dir) {
+        dir[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if (st.st_uid == geteuid()) return (st.st_mode & 0022) == 0;
+    return st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0;
+}
+
+static bool export_direct_credentials(const char *path, const char *token, const char *url) {
+    if (!path || !path[0] || !tr_host_is_valid_direct_token(token) || !url || !url[0]) {
+        return false;
+    }
+    if (!export_parent_is_safe(path)) return false;
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    bool ok = fchmod(fd, 0600) == 0;
+    char payload[512];
+    int plen = snprintf(payload, sizeof(payload), "token=%s\nurl=%s\n", token, url);
+    if (plen <= 0 || (size_t)plen >= sizeof(payload)) ok = false;
+    size_t off = 0;
+    while (ok && off < (size_t)plen) {
+        ssize_t w = write(fd, payload + off, (size_t)plen - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (w == 0) {
+            ok = false;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
+    memset(payload, 0, sizeof(payload));
+    if (ok && rename(tmp, path) != 0) ok = false;
+    if (!ok) (void)unlink(tmp);
+    return ok;
+}
+
 static int cmd_up(int argc, char **argv) {
     tr_host_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = 7442;
     cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    const char *token_file = NULL;
+    const char *token_export = NULL;
+    bool token_stdin = false;
 
     char default_web[PATH_MAX];
     resolve_default_web_dir(default_web, sizeof(default_web));
@@ -502,8 +635,24 @@ static int cmd_up(int argc, char **argv) {
             cfg.headless = true;
         } else if (strcmp(argv[i], "--direct") == 0) {
             cfg.direct_mode = true;
-        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
-            cfg.direct_token = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 ||
+                   strncmp(argv[i], "--token=", 8) == 0) {
+            fprintf(stderr, "--token is no longer accepted; use --token-file or --token-stdin.\n");
+            return 1;
+        } else if (strcmp(argv[i], "--token-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing path after --token-file.\n");
+                return 1;
+            }
+            token_file = argv[++i];
+        } else if (strcmp(argv[i], "--token-stdin") == 0) {
+            token_stdin = true;
+        } else if (strcmp(argv[i], "--token-export") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing path after --token-export.\n");
+                return 1;
+            }
+            token_export = argv[++i];
         } else if (strcmp(argv[i], "--no-serve") == 0) {
             cfg.no_serve = true;
         } else if (strcmp(argv[i], "--allow-local") == 0) {
@@ -515,6 +664,30 @@ static int cmd_up(int argc, char **argv) {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
             return 1;
         }
+    }
+
+    if ((token_file || token_stdin) && !cfg.direct_mode) {
+        fprintf(stderr, "Custom Direct token input requires --direct.\n");
+        return 1;
+    }
+    if (token_export && !cfg.direct_mode) {
+        fprintf(stderr, "--token-export requires --direct.\n");
+        return 1;
+    }
+    if (token_file && token_stdin) {
+        fprintf(stderr, "Use either --token-file or --token-stdin, not both.\n");
+        return 1;
+    }
+    char custom_token[TR_DIRECT_TOKEN_MAX_LEN + 1] = {0};
+    if (token_file || token_stdin) {
+        bool ok = token_file ? read_token_file(token_file, custom_token, sizeof(custom_token))
+                             : read_bounded_token_fd(STDIN_FILENO, custom_token, sizeof(custom_token));
+        if (!ok) {
+            memset(custom_token, 0, sizeof(custom_token));
+            fprintf(stderr, "Invalid Direct token: provide 32-64 URL-safe characters from a regular owner-only 0600 file or stdin.\n");
+            return 1;
+        }
+        cfg.direct_token = custom_token;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -532,16 +705,30 @@ static int cmd_up(int argc, char **argv) {
     if (tr_host_start(host) != 0) {
         fprintf(stderr, "Failed to start HTTP server on port %u\n", (unsigned)cfg.port);
         tr_host_destroy(host);
+        memset(custom_token, 0, sizeof(custom_token));
         return 1;
+    }
+    if (cfg.direct_mode && token_export) {
+        if (!export_direct_credentials(token_export, tr_host_direct_token(host), tr_host_url(host))) {
+            fprintf(stderr, "Failed to export Direct token/URL file.\n");
+            tr_host_stop(host);
+            tr_host_destroy(host);
+            memset(custom_token, 0, sizeof(custom_token));
+            return 1;
+        }
     }
 
     printf("TailRemote %s running\n", TAILREMOTE_VERSION);
     printf("  Local HTTP: http://%s:%u\n",
            cfg.direct_mode ? "0.0.0.0" : "127.0.0.1",
            (unsigned)tr_host_http_port(host));
-    printf("  Viewer URL: %s\n", tr_host_url(host));
-    if (cfg.direct_mode) {
-        printf("  Auth Token: %s\n", tr_host_direct_token(host));
+    char printable_url[512];
+    redact_url_token(tr_host_url(host), printable_url, sizeof(printable_url));
+    printf("  Viewer URL: %s\n", printable_url);
+    if (cfg.direct_mode && token_export) {
+        printf("  Token export: %s\n", token_export);
+    } else if (cfg.direct_mode) {
+        printf("  Direct token is not printed; use --token-file/--token-stdin or --token-export <path>.\n");
     }
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
@@ -552,6 +739,7 @@ static int cmd_up(int argc, char **argv) {
     }
 
     printf("\nShutting down TailRemote...\n");
+    memset(custom_token, 0, sizeof(custom_token));
     tr_host_destroy(host);
     return 0;
 }

@@ -62,9 +62,6 @@ uint64_t tr_host_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
-static const char TR_CROCKFORD_ALPHABET[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-#define TR_SHORT_DIRECT_TOKEN_LEN 6
-
 static int read_csprng_bytes(uint8_t *buf, size_t len) {
     size_t got = 0;
 #ifdef __linux__
@@ -97,60 +94,32 @@ static int read_csprng_bytes(uint8_t *buf, size_t len) {
 }
 
 int tr_host_generate_direct_token(char *out, size_t cap) {
-    if (!out || cap < TR_SHORT_DIRECT_TOKEN_LEN + 1) {
+    if (!out || cap < TR_DIRECT_TOKEN_MIN_LEN + 1) {
         if (out && cap > 0) memset(out, 0, cap);
         return -1;
     }
-    uint8_t raw[TR_SHORT_DIRECT_TOKEN_LEN];
-    if (read_csprng_bytes(raw, sizeof(raw)) != 0) {
+    if (!tr_host_generate_random_hex(out, TR_DIRECT_TOKEN_MIN_LEN / 2)) {
         memset(out, 0, cap);
         return -1;
     }
-    for (size_t i = 0; i < TR_SHORT_DIRECT_TOKEN_LEN; ++i) {
-        out[i] = TR_CROCKFORD_ALPHABET[raw[i] & 31];
-    }
-    out[TR_SHORT_DIRECT_TOKEN_LEN] = '\0';
     return 0;
 }
 
-bool tr_host_is_short_direct_token(const char *token) {
-    if (!token) return false;
-    size_t len = strlen(token);
-    if (len != TR_SHORT_DIRECT_TOKEN_LEN) return false;
-    for (size_t i = 0; i < len; ++i) {
-        if (!strchr(TR_CROCKFORD_ALPHABET, token[i])) return false;
-    }
-    return true;
+bool tr_host_is_valid_direct_token(const char *token) {
+    return tr_settings_is_valid_direct_token(token);
 }
 
 bool tr_host_direct_token_matches(const char *candidate, const char *expected) {
-    if (!candidate || !expected || !expected[0]) return false;
-    if (!tr_host_is_short_direct_token(expected)) {
-        return tailhttp_const_time_eq(candidate, expected);
-    }
-    char norm[64];
-    size_t n = 0;
-    for (const unsigned char *p = (const unsigned char *)candidate; *p; ++p) {
-        unsigned char c = *p;
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-') continue;
-        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 32);
-        if (c == 'O') c = '0';
-        else if (c == 'I' || c == 'L') c = '1';
-        if (n + 1 >= sizeof(norm)) return false;
-        norm[n++] = (char)c;
-    }
-    norm[n] = '\0';
-    return tailhttp_const_time_eq(norm, expected);
+    if (!candidate || !expected || !tr_host_is_valid_direct_token(expected)) return false;
+    return tailhttp_const_time_eq(candidate, expected);
 }
 
 void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
                                      char *out, size_t cap) {
     if (!out || cap == 0) return;
-    if (tr_host_is_short_direct_token(token)) {
-        snprintf(out, cap, "http://%s:%u/t/%s", ip, (unsigned)port, token);
-    } else {
-        snprintf(out, cap, "http://%s:%u/?token=%s", ip, (unsigned)port, token);
-    }
+    out[0] = '\0';
+    if (!tr_host_is_valid_direct_token(token)) return;
+    snprintf(out, cap, "http://%s:%u/?token=%s", ip, (unsigned)port, token);
 }
 
 bool tr_host_generate_random_hex(char *out, size_t nbytes) {
@@ -436,6 +405,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     host->device_type = detect_device_type();
 
     host->direct_port = TR_DIRECT_DEFAULT_PORT;
+    bool persisted_token_invalid = false;
     if (!cfg->direct_mode) {
         tr_direct_settings_t ds;
         tr_settings_load_direct(&ds);
@@ -444,24 +414,36 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
             host->direct_port = ds.port;
         }
         if (ds.token[0]) {
-            snprintf(host->direct_token, sizeof(host->direct_token), "%s", ds.token);
+            if (tr_host_is_valid_direct_token(ds.token)) {
+                snprintf(host->direct_token, sizeof(host->direct_token), "%s", ds.token);
+            } else {
+                persisted_token_invalid = true;
+            }
         }
     }
     if (cfg->direct_token && cfg->direct_token[0]) {
+        if (!tr_host_is_valid_direct_token(cfg->direct_token)) {
+            free(host);
+            return NULL;
+        }
         snprintf(host->direct_token, sizeof(host->direct_token), "%s", cfg->direct_token);
-    } else if (!host->direct_token[0]) {
+    }
+    bool generated_token = false;
+    if (!host->direct_token[0]) {
         if (tr_host_generate_direct_token(host->direct_token, sizeof(host->direct_token)) != 0) {
             free(host);
             return NULL;
         }
-        if (!cfg->direct_mode && host->direct_want_enabled) {
-            tr_direct_settings_t save_ds;
-            memset(&save_ds, 0, sizeof(save_ds));
-            save_ds.enabled = true;
-            save_ds.port = host->direct_port;
-            snprintf(save_ds.token, sizeof(save_ds.token), "%s", host->direct_token);
-            (void)tr_settings_save_direct(&save_ds);
-        }
+        generated_token = true;
+    }
+    if (!cfg->direct_mode &&
+        (persisted_token_invalid || (generated_token && host->direct_want_enabled))) {
+        tr_direct_settings_t save_ds;
+        memset(&save_ds, 0, sizeof(save_ds));
+        save_ds.enabled = host->direct_want_enabled;
+        save_ds.port = host->direct_port;
+        snprintf(save_ds.token, sizeof(save_ds.token), "%s", host->direct_token);
+        (void)tr_settings_save_direct(&save_ds);
     }
     host->embedded_cursor = tr_settings_load_embedded_cursor();
     host->scroll_direction = tr_settings_load_scroll_direction();
@@ -616,8 +598,12 @@ int tr_host_start(tr_host_t *host) {
         host->reaper_started = true;
     }
 
+    char public_url[sizeof(host->url)];
+    snprintf(public_url, sizeof(public_url), "%s", host->url);
+    char *url_query = strchr(public_url, '?');
+    if (url_query) *url_query = '\0';
     char note[384];
-    snprintf(note, sizeof(note), "Listening at %s", host->url);
+    snprintf(note, sizeof(note), "Listening at %s", public_url);
     tr_omarchy_notify("TailRemote ready", note);
     return 0;
 }

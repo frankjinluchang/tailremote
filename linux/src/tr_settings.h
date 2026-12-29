@@ -11,6 +11,8 @@ extern "C" {
 #endif
 
 #define TR_DIRECT_DEFAULT_PORT 7444
+#define TR_DIRECT_TOKEN_MIN_LEN 32
+#define TR_DIRECT_TOKEN_MAX_LEN 64
 #define TR_LOCAL_KEY_HEADER "X-TailRemote-Local"
 #define TR_LOCAL_KEY_BYTES 32
 #define TR_LOCAL_KEY_HEX_LEN (TR_LOCAL_KEY_BYTES * 2)
@@ -35,6 +37,7 @@ void tr_settings_lock_release(int lock_fd);
 bool tr_settings_write_atomic_0600(const char *path, const char *data, size_t len);
 
 bool tr_settings_is_valid_direct_port(int port, uint16_t host_port);
+bool tr_settings_is_valid_direct_token(const char *token);
 bool tr_settings_parse_direct_port_jv(const tr_jv_t *v, uint16_t host_port, uint16_t *port_out);
 
 void tr_settings_load_direct(tr_direct_settings_t *out);

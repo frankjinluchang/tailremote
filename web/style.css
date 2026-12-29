@@ -276,37 +276,46 @@ body.view-mode {
 .connectionCard:has(.authForm:not([hidden])) .connectionBadge,
 .connectionCard:has(.authForm:not([hidden])) .connectionBrand span { display: none; }
 .connectionCard:has(.authForm:not([hidden])) .connectionBrand img { width: 40px; height: 40px; border-radius: 10px; }
-.authCode { display: flex; justify-content: center; gap: 6px; }
-.authCode input {
+.authTokenField {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+#authToken {
   box-sizing: border-box;
-  width: 44px;
+  width: 100%;
   min-width: 0;
   height: 48px;
-  padding: 0;
+  padding: 0 12px;
   border: 1px solid #52525b;
   border-radius: 10px;
   background: #27272a;
   color: #fafafa;
-  font: 600 23px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
+  font: 500 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-align: left;
   outline: none;
-  caret-color: transparent;
-  transition: transform 0.12s ease;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
-.authCode input:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px #60a5fa33; transform: translateY(-1px); }
-.authForm.invalid .authCode input { border-color: #f87171; }
-.authForm.invalid .authCode input:focus { box-shadow: 0 0 0 3px #f8717126; }
-.authForm.invalid .authCode { animation: authShake 0.28s ease; }
+#authToken:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px #60a5fa33; }
+.authForm.invalid #authToken { border-color: #f87171; }
+.authForm.invalid #authToken:focus { box-shadow: 0 0 0 3px #f8717126; }
+.authForm.invalid .authTokenField { animation: authShake 0.28s ease; }
+.authHelp {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: rgba(244, 244, 245, 0.62);
+}
 @keyframes authShake {
   25%, 75% { transform: translateX(-4px); }
   50% { transform: translateX(4px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .authCode input { transition: none; }
-  .authForm.invalid .authCode, .authForm.invalid #unlockInput { animation: none; }
+  #authToken { transition: none; }
+  .authForm.invalid .authTokenField, .authForm.invalid #unlockInput { animation: none; }
 }
-#unlockSubmit {
+#unlockSubmit, #authSubmit {
   min-height: 44px;
   background: #2563eb;
   border-color: #3b82f6;
@@ -316,8 +325,8 @@ body.view-mode {
   font-weight: 600;
   border-radius: 999px;
 }
-#unlockSubmit:disabled { opacity: 0.45; cursor: default; }
-#unlockSubmit:hover:not(:disabled) {
+#unlockSubmit:disabled, #authSubmit:disabled { opacity: 0.45; cursor: default; }
+#unlockSubmit:hover:not(:disabled), #authSubmit:hover:not(:disabled) {
   background: #1d4ed8;
   border-color: #60a5fa;
 }

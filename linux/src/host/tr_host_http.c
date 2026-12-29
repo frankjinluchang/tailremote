@@ -15,6 +15,38 @@ static bool is_loopback_ip(const char *ip) {
     return ip && (strcmp(ip, "127.0.0.1") == 0 || strcmp(ip, "::1") == 0);
 }
 
+/* Auth throttling must aggregate every loopback source (127.0.0.0/8, ::1 and
+ * IPv4-mapped 127/8) into one bucket so local callers cannot rotate source
+ * addresses to bypass the login limit. Non-loopback peers remain per-IP. */
+static bool is_loopback_peer_ip(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, ip, &v4) == 1) {
+        return (ntohl(v4.s_addr) >> 24) == 127;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, ip, &v6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&v6)) return true;
+        if (v6.s6_addr[0] == 0 && v6.s6_addr[1] == 0 && v6.s6_addr[2] == 0 &&
+            v6.s6_addr[3] == 0 && v6.s6_addr[4] == 0 && v6.s6_addr[5] == 0 &&
+            v6.s6_addr[6] == 0 && v6.s6_addr[7] == 0 && v6.s6_addr[8] == 0 &&
+            v6.s6_addr[9] == 0 && v6.s6_addr[10] == 0xff && v6.s6_addr[11] == 0xff &&
+            v6.s6_addr[12] == 127) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void auth_throttle_key(const char *ip, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (is_loopback_peer_ip(ip)) {
+        snprintf(out, cap, "loopback");
+    } else {
+        snprintf(out, cap, "%s", ip ? ip : "");
+    }
+}
+
 static bool extract_xff_last_ip(const tailhttp_req_t *req, char *out, size_t cap) {
     if (!req || !out || cap == 0) return false;
     const char *xff = tailhttp_header(req, "X-Forwarded-For");
@@ -78,10 +110,12 @@ static bool is_tailnet_ip(const char *ip) {
 
 static int auth_rate_limit_retry_after(tr_host_t *host, const char *ip) {
     uint64_t now = tr_host_now_ms();
+    char key[64];
+    auth_throttle_key(ip, key, sizeof(key));
     int retry_after = 0;
     pthread_mutex_lock(&host->mu);
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
-        if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
+        if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, key) == 0) {
             if (now - host->auth_fails[i].window_start_ms >= TR_AUTH_WINDOW_MS) {
                 host->auth_fails[i].ip[0] = '\0';
                 host->auth_fails[i].fails = 0;
@@ -112,13 +146,15 @@ static void auth_send_rate_limited(tailhttp_conn_t *conn, int retry_after, bool 
 
 static void auth_record_failure(tr_host_t *host, const char *ip) {
     uint64_t now = tr_host_now_ms();
+    char key[64];
+    auth_throttle_key(ip, key, sizeof(key));
     pthread_mutex_lock(&host->mu);
     int slot = -1;
     int oldest_slot = 0;
     uint64_t oldest_ms = UINT64_MAX;
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
         auth_fail_entry_t *cur = &host->auth_fails[i];
-        if (cur->ip[0] && strcmp(cur->ip, ip) == 0) {
+        if (cur->ip[0] && strcmp(cur->ip, key) == 0) {
             slot = i;
             break;
         }
@@ -131,8 +167,8 @@ static void auth_record_failure(tr_host_t *host, const char *ip) {
     }
     if (slot < 0) slot = oldest_slot;
     auth_fail_entry_t *e = &host->auth_fails[slot];
-    if (strcmp(e->ip, ip) != 0 || now - e->window_start_ms >= TR_AUTH_WINDOW_MS) {
-        snprintf(e->ip, sizeof(e->ip), "%s", ip);
+    if (strcmp(e->ip, key) != 0 || now - e->window_start_ms >= TR_AUTH_WINDOW_MS) {
+        snprintf(e->ip, sizeof(e->ip), "%s", key);
         e->fails = 1;
         e->window_start_ms = now;
     } else {
@@ -142,9 +178,11 @@ static void auth_record_failure(tr_host_t *host, const char *ip) {
 }
 
 static void auth_clear_failures(tr_host_t *host, const char *ip) {
+    char key[64];
+    auth_throttle_key(ip, key, sizeof(key));
     pthread_mutex_lock(&host->mu);
     for (int i = 0; i < TR_MAX_AUTH_TRACK; ++i) {
-        if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, ip) == 0) {
+        if (host->auth_fails[i].ip[0] && strcmp(host->auth_fails[i].ip, key) == 0) {
             host->auth_fails[i].ip[0] = '\0';
             host->auth_fails[i].fails = 0;
             break;
