@@ -301,7 +301,7 @@ actor HostHTTPServer {
             || directConfig.port != config.port
             || directIdentity?.sha256 != resolvedIdentity.sha256
             || directIdentity?.sanHash != resolvedIdentity.sanHash
-        guard needsRestart else {
+        if !needsRestart {
             directIdentity = resolvedIdentity
             directConfig = config
             directBoundPort = await directListener?.listeningPort ?? config.port
@@ -310,54 +310,119 @@ actor HostHTTPServer {
             return
         }
 
-        // Start the new listener before stopping the existing one.
-        let newServer: TailHTTPServer
-        do {
-            newServer = try TailHTTPServer(
-                host: "0.0.0.0",
-                port: config.port,
-                reuse: true,
-                pacer: pacer,
-                tlsIdentity: resolvedIdentity.secIdentity
-            )
-        } catch {
-            throw error
+        // A replacement listener cannot bind while the previous listener still
+        // owns the socket; macOS reports EADDRINUSE even with local endpoint
+        // reuse. Snapshot the old listener for rollback, stop it to release the
+        // port, and only then start the replacement identity/listener.
+        let previousListener = directListener
+        let previousTask = directTask
+        let previousIdentity = directIdentity
+        let previousConfig = directConfig
+
+        if let previousListener {
+            await previousListener.stop()
         }
-        let newTask = Task {
-            do { try await newServer.run { request in await self.httpResponseDirect(to: request) } }
+        previousTask?.cancel()
+        guard gen == directGeneration else { return }
+        directListener = nil
+        directTask = nil
+
+        let newListener: TailHTTPServer
+        let newTask: Task<Void, Never>
+        do {
+            let started = try await startDirectListener(
+                port: config.port,
+                identity: resolvedIdentity
+            )
+            newListener = started.listener
+            newTask = started.task
+        } catch let startError {
+            guard gen == directGeneration else { throw startError }
+            if previousListener != nil, let previousIdentity {
+                // Restore the old listener so a failed rotation or port change
+                // does not take Direct HTTPS down.
+                do {
+                    let restored = try await startDirectListener(
+                        port: previousConfig.port,
+                        identity: previousIdentity
+                    )
+                    let restoredPort = await restored.listener.listeningPort ?? previousConfig.port
+                    if gen == directGeneration {
+                        directListener = restored.listener
+                        directTask = restored.task
+                        directIdentity = previousIdentity
+                        directConfig = previousConfig
+                        directBoundPort = restoredPort
+                        syncAdvertiser()
+                    } else {
+                        await restored.listener.stop()
+                        restored.task.cancel()
+                    }
+                } catch let restoreError {
+                    if gen == directGeneration {
+                        directListener = nil
+                        directTask = nil
+                        directIdentity = nil
+                        directBoundPort = 0
+                        syncAdvertiser()
+                    }
+                    NSLog(
+                        "TailRemote Direct HTTPS: failed to restore listener: %@",
+                        restoreError.localizedDescription
+                    )
+                }
+            } else if gen == directGeneration {
+                directListener = nil
+                directTask = nil
+                directIdentity = nil
+                directBoundPort = 0
+                syncAdvertiser()
+            }
+            throw startError
+        }
+
+        let boundPort = await newListener.listeningPort ?? config.port
+        guard gen == directGeneration else {
+            await newListener.stop()
+            newTask.cancel()
+            return
+        }
+        directListener = newListener
+        directTask = newTask
+        directIdentity = resolvedIdentity
+        directConfig = config
+        directBoundPort = boundPort
+        syncAdvertiser()
+    }
+
+    /// Starts a Direct HTTPS listener and waits until its socket is bound.
+    /// The caller owns the returned task and must stop/cancel it.
+    private func startDirectListener(
+        port: UInt16,
+        identity: HostTLSIdentity
+    ) async throws -> (listener: TailHTTPServer, task: Task<Void, Never>) {
+        let listener = try TailHTTPServer(
+            host: "0.0.0.0",
+            port: port,
+            reuse: true,
+            pacer: pacer,
+            tlsIdentity: identity.secIdentity
+        )
+        let task = Task {
+            do { try await listener.run { request in await self.httpResponseDirect(to: request) } }
             catch is CancellationError { }
             catch {
                 NSLog("TailRemote Direct HTTPS: %@", error.localizedDescription)
             }
         }
         do {
-            try await newServer.waitUntilListening()
+            try await listener.waitUntilListening()
         } catch {
-            await newServer.stop()
-            newTask.cancel()
+            await listener.stop()
+            task.cancel()
             throw error
         }
-
-        let boundPort = await newServer.listeningPort ?? config.port
-        guard gen == directGeneration else {
-            await newServer.stop()
-            newTask.cancel()
-            return
-        }
-
-        let oldServer = directListener
-        let oldTask = directTask
-        directListener = newServer
-        directTask = newTask
-        directIdentity = resolvedIdentity
-        directConfig = config
-        directBoundPort = boundPort
-        syncAdvertiser()
-
-        if let oldServer {
-            await oldServer.stop()
-        }
-        oldTask?.cancel()
+        return (listener, task)
     }
 
     private func stopDirect() async {

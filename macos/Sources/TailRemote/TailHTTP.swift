@@ -372,6 +372,44 @@ enum TailHTTPServerError: LocalizedError, Equatable {
     }
 }
 
+/// Coordinates a Network.framework send completion with task cancellation.
+/// The checked continuation is resumed exactly once, and cleanup that must run
+/// before the waiting task wakes only runs for the winning completion.
+private final class TailHTTPSendWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    /// Installs the continuation. Returns false when the send already failed or
+    /// was cancelled, in which case the continuation has been resumed and the
+    /// caller should not start a network send.
+    func install(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(with: result)
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func complete(_ result: Result<Void, Error>, beforeResume: () -> Void = {}) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        beforeResume()
+        continuation?.resume(with: result)
+    }
+}
+
 /// Each connection has one task and one pull consumer; buffered bytes survive request boundaries.
 final class TailHTTPConnection: @unchecked Sendable {
     private static let crlf = "\r\n".data(using: .utf8)!
@@ -622,12 +660,26 @@ final class TailHTTPConnection: @unchecked Sendable {
         } catch { bodyFailed = true; throw error }
     }
     private func send(_ data: Data) async throws {
+        try Task.checkCancellation()
         if timeout > 0 { timer.schedule(deadline: .now() + timeout) }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                self.timer.schedule(deadline: .distantFuture)
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            })
+        let waiter = TailHTTPSendWaiter()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard waiter.install(continuation) else { return }
+                connection.send(content: data, completion: .contentProcessed { error in
+                    let result: Result<Void, Error>
+                    if let error {
+                        result = .failure(error)
+                    } else {
+                        result = .success(())
+                    }
+                    waiter.complete(result) {
+                        self.timer.schedule(deadline: .distantFuture)
+                    }
+                })
+            }
+        } onCancel: {
+            waiter.complete(.failure(CancellationError()))
         }
     }
     private func lingerClose() async {
