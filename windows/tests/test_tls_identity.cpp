@@ -147,11 +147,13 @@ bool serialIsPositive(PCCERT_CONTEXT cert) {
 
 std::string certNameString(PCCERT_CONTEXT cert, const CERT_NAME_BLOB& name) {
     if (!cert) return {};
-    DWORD needed = CertNameToStrA(cert->dwCertEncodingType, &name, CERT_X500_NAME_STR, nullptr, 0);
+    // CertNameToStrA takes a non-const pointer but does not modify the blob.
+    CERT_NAME_BLOB nameCopy = name;
+    DWORD needed = CertNameToStrA(cert->dwCertEncodingType, &nameCopy, CERT_X500_NAME_STR, nullptr, 0);
     if (needed == 0) return {};
     std::vector<char> buffer(needed);
     const DWORD got =
-        CertNameToStrA(cert->dwCertEncodingType, &name, CERT_X500_NAME_STR, buffer.data(), needed);
+        CertNameToStrA(cert->dwCertEncodingType, &nameCopy, CERT_X500_NAME_STR, buffer.data(), needed);
     if (got == 0 || got > needed) return {};
     std::string out(buffer.data());
     return out;
@@ -315,6 +317,12 @@ bool privateKeyResolvable(PCCERT_CONTEXT cert) {
     const bool ok = keySpec == CERT_NCRYPT_KEY_SPEC;
     if (callerFree) NCryptFreeObject(static_cast<NCRYPT_KEY_HANDLE>(key));
     return ok;
+}
+
+bool hasCertProperty(PCCERT_CONTEXT cert, DWORD propId) {
+    if (!cert) return false;
+    DWORD size = 0;
+    return CertGetCertificateContextProperty(cert, propId, nullptr, &size) != FALSE;
 }
 
 std::vector<unsigned char> derWithSerial(const std::vector<unsigned char>& serialTlv,
@@ -542,6 +550,8 @@ int main() {
         CHECK(keyProviderFromCert(identity->certificateContext()) ==
               std::wstring(MS_KEY_STORAGE_PROVIDER));
         CHECK(privateKeyResolvable(identity->certificateContext()));
+        CHECK(!hasCertProperty(identity->certificateContext(),
+                               CERT_NCRYPT_KEY_HANDLE_PROP_ID));
     }
     const std::wstring firstKeyName = keyNameFromCert(identity->certificateContext());
     CHECK(!firstKeyName.empty());
@@ -573,6 +583,7 @@ int main() {
     CHECK(loadedKeyName != firstKeyName);
     CHECK(keyExists(loadedKeyName));
     CHECK(privateKeyResolvable(loaded->certificateContext()));
+    CHECK(!hasCertProperty(loaded->certificateContext(), CERT_NCRYPT_KEY_HANDLE_PROP_ID));
 
     // Explicit rotation changes the certificate and leaves the SAN/device binding intact.
     tls::IdentityOptions rotate = base;
@@ -584,7 +595,11 @@ int main() {
           tls::Identity::shortCodeFromSha256(firstSha));
     CHECK(rotated->metadata().subject.find("O=TailRemote, CN=") == 0);
     loaded.reset();
+    CHECK(!keyExists(loadedKeyName));
     CHECK(keyExists(keyNameFromCert(rotated->certificateContext())));
+    CHECK(!hasCertProperty(rotated->certificateContext(), CERT_NCRYPT_KEY_HANDLE_PROP_ID));
+    const std::wstring rotatedKeyName = keyNameFromCert(rotated->certificateContext());
+    CHECK(!rotatedKeyName.empty());
     const std::string secondSha = rotated->metadata().certSha256;
 
     // A changed host device ID binds a fresh certificate to the new ID.
@@ -593,7 +608,10 @@ int main() {
     auto otherIdentity = tls::Identity::loadOrCreate(otherHost, &err);
     CHECK(otherIdentity != nullptr);
     CHECK(otherIdentity->metadata().certSha256 != secondSha);
+    const std::wstring otherKeyName = keyNameFromCert(otherIdentity->certificateContext());
+    CHECK(!otherKeyName.empty());
     rotated.reset();
+    CHECK(!keyExists(rotatedKeyName));
     {
         std::string otherMeta;
         CHECK(settings::readPrivateFile(fs::join(dir, L"meta.json"), otherMeta, 64 * 1024));
@@ -606,7 +624,10 @@ int main() {
     changedSans.ipv4s.push_back("192.0.2.11");
     changedSans.dnsNames.push_back("extra-host");
     const std::string thirdSha = otherIdentity->metadata().certSha256;
+    const std::wstring otherIdentityKeyName =
+        keyNameFromCert(otherIdentity->certificateContext());
     otherIdentity.reset();
+    CHECK(!keyExists(otherIdentityKeyName));
     auto changed = tls::Identity::loadOrCreate(changedSans, &err);
     CHECK(changed != nullptr);
     CHECK(changed->metadata().certSha256 != thirdSha);
@@ -622,7 +643,9 @@ int main() {
     // on-disk metadata is replaced rather than trusted.
     const std::wstring certFile = fs::join(dir, L"cert.der");
     const std::string changedSha = changed->metadata().certSha256;
+    const std::wstring changedKeyName = keyNameFromCert(changed->certificateContext());
     changed.reset();
+    CHECK(!keyExists(changedKeyName));
     CHECK(settings::writePrivateFileAtomic(certFile, "not a DER certificate", nullptr));
     auto repaired = tls::Identity::loadOrCreate(changedSans, &err);
     CHECK(repaired != nullptr);
@@ -633,7 +656,128 @@ int main() {
         CHECK(inspectCertificate(repaired->certificateContext(), info));
         CHECK(info.ok && info.serialPositive);
     }
+    const std::wstring repairedKeyName = keyNameFromCert(repaired->certificateContext());
     repaired.reset();
+    CHECK(!keyExists(repairedKeyName));
+
+    // 3b. Failure injection: CNG, certificate, and persistence failures must
+    //     delete every attempted key container and leave an existing identity
+    //     untouched until all generation steps have succeeded.
+    {
+        const std::wstring failDir =
+            fs::join(tempRoot, L"tr-tls-fail-" + std::to_wstring(GetCurrentProcessId()));
+        struct FailCleanup {
+            std::wstring dir;
+            ~FailCleanup() {
+                tls::testing::clearFailureState();
+                (void)fs::removeAll(dir);
+            }
+        } failCleanup{failDir};
+        (void)fs::removeAll(failDir);
+        tls::IdentityOptions seedOptions = base;
+        seedOptions.directory = failDir;
+        tls::testing::clearFailureState();
+        auto seed = tls::Identity::loadOrCreate(seedOptions, &err);
+        CHECK(seed != nullptr);
+        const std::string seedSha = seed->metadata().certSha256;
+        const std::wstring seedKeyName = keyNameFromCert(seed->certificateContext());
+        CHECK(!seedKeyName.empty());
+        std::string seedCert, seedKey, seedMeta;
+        CHECK(settings::readPrivateFile(fs::join(failDir, L"cert.der"), seedCert, 64 * 1024));
+        CHECK(settings::readPrivateFile(fs::join(failDir, L"key.pkcs8"), seedKey, 32 * 1024));
+        CHECK(settings::readPrivateFile(fs::join(failDir, L"meta.json"), seedMeta, 64 * 1024));
+        seed.reset();
+        CHECK(!keyExists(seedKeyName));
+
+        auto seedFilesUnchanged = [&]() {
+            std::string cert, key, meta;
+            if (!settings::readPrivateFile(fs::join(failDir, L"cert.der"), cert, 64 * 1024))
+                return false;
+            if (!settings::readPrivateFile(fs::join(failDir, L"key.pkcs8"), key, 32 * 1024))
+                return false;
+            if (!settings::readPrivateFile(fs::join(failDir, L"meta.json"), meta, 64 * 1024))
+                return false;
+            return cert == seedCert && key == seedKey && meta == seedMeta;
+        };
+
+        const unsigned flags[] = {
+            tls::testing::FailGenerateKeyFinalize,
+            tls::testing::FailCreateCertificate,
+            tls::testing::FailInstallKey,
+            tls::testing::FailExportKey,
+            tls::testing::FailWriteCertificate,
+        };
+        for (unsigned flag : flags) {
+            tls::testing::clearFailureState();
+            tls::testing::setFailureMask(flag);
+            tls::IdentityOptions rotateFail = seedOptions;
+            rotateFail.forceRotate = true;
+            std::string failErr;
+            auto failed = tls::Identity::loadOrCreate(rotateFail, &failErr);
+            CHECK(failed == nullptr);
+            CHECK(!failErr.empty());
+            CHECK(tls::testing::failureMask() == flag);
+            const auto attempted = tls::testing::attemptedKeyNames();
+            CHECK(attempted.size() == 1);
+            for (const auto& name : attempted) {
+                CHECK(name.rfind(L"TailRemoteTls-", 0) == 0);
+                CHECK(!keyExists(name));
+            }
+            CHECK(seedFilesUnchanged());
+        }
+
+        // A load-path import finalize failure followed by a generation finalize
+        // failure must delete both the imported key and the newly created key.
+        tls::testing::clearFailureState();
+        tls::testing::setFailureMask(tls::testing::FailImportKeyFinalize |
+                                     tls::testing::FailGenerateKeyFinalize);
+        std::string importFailErr;
+        auto importFailed = tls::Identity::loadOrCreate(seedOptions, &importFailErr);
+        CHECK(importFailed == nullptr);
+        CHECK(!importFailErr.empty());
+        {
+            const auto attempted = tls::testing::attemptedKeyNames();
+            CHECK(attempted.size() == 2);
+            for (const auto& name : attempted) CHECK(!keyExists(name));
+        }
+        CHECK(seedFilesUnchanged());
+
+        // Clearing the injection reloads the preserved identity and key.
+        tls::testing::clearFailureState();
+        auto recovered = tls::Identity::loadOrCreate(seedOptions, &err);
+        CHECK(recovered != nullptr);
+        CHECK(recovered->metadata().certSha256 == seedSha);
+        CHECK(!hasCertProperty(recovered->certificateContext(),
+                               CERT_NCRYPT_KEY_HANDLE_PROP_ID));
+        const std::wstring recoveredKey = keyNameFromCert(recovered->certificateContext());
+        recovered.reset();
+        CHECK(!keyExists(recoveredKey));
+
+        // Fresh-generation persistence failures remove every file written so
+        // far and delete the created CNG container (no partial state).
+        for (unsigned flag : {tls::testing::FailWriteKey, tls::testing::FailWriteMetadata}) {
+            const std::wstring freshDir =
+                fs::join(tempRoot, L"tr-tls-fresh-" + std::to_wstring(flag));
+            (void)fs::removeAll(freshDir);
+            tls::IdentityOptions fresh = base;
+            fresh.directory = freshDir;
+            tls::testing::clearFailureState();
+            tls::testing::setFailureMask(flag);
+            std::string freshErr;
+            auto failedFresh = tls::Identity::loadOrCreate(fresh, &freshErr);
+            CHECK(failedFresh == nullptr);
+            CHECK(!freshErr.empty());
+            const auto attempted = tls::testing::attemptedKeyNames();
+            CHECK(attempted.size() == 1);
+            for (const auto& name : attempted) CHECK(!keyExists(name));
+            CHECK(!fs::exists(fs::join(freshDir, L"cert.der")));
+            CHECK(!fs::exists(fs::join(freshDir, L"key.pkcs8")));
+            CHECK(!fs::exists(fs::join(freshDir, L"meta.json")));
+            tls::testing::clearFailureState();
+            (void)fs::removeAll(freshDir);
+        }
+        tls::testing::clearFailureState();
+    }
 
     // 4. Advertised SAN set helpers: canonical IPv4s and DNS caps.
     const std::vector<std::string> directIps = tls::Identity::directIPv4Sans();

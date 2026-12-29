@@ -6,13 +6,28 @@
 #include "WinFs.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <vector>
 
 namespace tv::tls {
 namespace {
+
+std::atomic<unsigned> gFailureMask{0};
+std::mutex gAttemptedKeyMu;
+std::vector<std::wstring> gAttemptedKeyNames;
+
+void recordAttemptedKeyName(const std::wstring& name) {
+    std::lock_guard lock(gAttemptedKeyMu);
+    gAttemptedKeyNames.push_back(name);
+}
+
+bool injectedFailure(testing::FailureFlag flag) {
+    return (gFailureMask.load(std::memory_order_relaxed) & static_cast<unsigned>(flag)) != 0;
+}
 
 constexpr ULONGLONG kFileTimePerSecond = 10000000ULL;
 constexpr ULONGLONG kFileTimeUnixEpoch = 116444736000000000ULL;
@@ -389,7 +404,8 @@ bool importPkcs8(NCRYPT_PROV_HANDLE provider, const std::string& pkcs8,
         NCryptFreeObject(key);
         return false;
     }
-    if (NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
+    if (injectedFailure(testing::FailImportKeyFinalize) ||
+        NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
         if (NCryptDeleteKey(key, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) NCryptFreeObject(key);
         return false;
     }
@@ -399,6 +415,7 @@ bool importPkcs8(NCRYPT_PROV_HANDLE provider, const std::string& pkcs8,
 
 bool exportPkcs8(NCRYPT_KEY_HANDLE key, std::string& out) {
     out.clear();
+    if (injectedFailure(testing::FailExportKey)) return false;
     DWORD needed = 0;
     if (NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, nullptr, nullptr, 0, &needed, 0) !=
         ERROR_SUCCESS) {
@@ -468,6 +485,24 @@ struct AllocGuard {
 };
 
 } // namespace
+
+namespace testing {
+void setFailureMask(unsigned mask) {
+    gFailureMask.store(mask, std::memory_order_relaxed);
+}
+unsigned failureMask() {
+    return gFailureMask.load(std::memory_order_relaxed);
+}
+void clearFailureState() {
+    gFailureMask.store(0, std::memory_order_relaxed);
+    std::lock_guard lock(gAttemptedKeyMu);
+    gAttemptedKeyNames.clear();
+}
+std::vector<std::wstring> attemptedKeyNames() {
+    std::lock_guard lock(gAttemptedKeyMu);
+    return gAttemptedKeyNames;
+}
+} // namespace testing
 
 bool derSerialPositiveMinimal(const unsigned char* der, size_t size) {
     if (!der || size == 0 || size > static_cast<size_t>((std::numeric_limits<DWORD>::max)()))
@@ -587,6 +622,7 @@ bool Identity::rotationNeeded(const std::vector<std::string>& ipv4s,
 }
 
 bool Identity::installKeyOnCertificate(const std::wstring& keyName) {
+    if (injectedFailure(testing::FailInstallKey)) return false;
     if (!cert_ || !key_ || keyName.empty()) return false;
     // Link the persisted CNG key to the certificate through its provider and
     // container name. This is the documented link CryptAcquireCertificatePrivateKey
@@ -656,6 +692,7 @@ bool Identity::load(const IdentityOptions& options) {
     }
     ownsProvider_ = true;
     keyName_ = keyNameForNewKey();
+    recordAttemptedKeyName(keyName_);
     if (!importPkcs8(provider_, pkcs8, keyName_, &key_) || !key_) return false;
     ownsKey_ = true;
     cert_ = CertCreateCertificateContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
@@ -737,6 +774,7 @@ bool Identity::generate(const IdentityOptions& options, std::string* err) {
     ownsProvider_ = true;
 
     keyName_ = keyNameForNewKey();
+    recordAttemptedKeyName(keyName_);
     NCRYPT_KEY_HANDLE key = 0;
     if (NCryptCreatePersistedKey(provider_, &key, BCRYPT_ECDSA_P256_ALGORITHM,
                                  keyName_.c_str(), 0, 0) != ERROR_SUCCESS ||
@@ -750,7 +788,8 @@ bool Identity::generate(const IdentityOptions& options, std::string* err) {
                           NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG)) {
         return fail("Could not configure the TLS private key");
     }
-    if (NCryptFinalizeKey(key_, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
+    if (injectedFailure(testing::FailGenerateKeyFinalize) ||
+        NCryptFinalizeKey(key_, NCRYPT_SILENT_FLAG) != ERROR_SUCCESS) {
         return fail("Could not finalize the TLS private key");
     }
 
@@ -879,6 +918,9 @@ bool Identity::generate(const IdentityOptions& options, std::string* err) {
     // non-minimal DER INTEGER instead of persisting it; retry in case the
     // generated random serial was unsuitable.
     for (int attempt = 0; attempt < kMaxSerialAttempts; ++attempt) {
+        if (injectedFailure(testing::FailCreateCertificate)) {
+            return fail("Could not create the self-signed TLS certificate");
+        }
         cert_ = CertCreateSelfSignCertificate(key_, &subjectBlob, 0, &provInfo, &sigAlg,
                                               &startTime, &endTime, &certExtensions);
         if (!cert_) return fail("Could not create the self-signed TLS certificate");
@@ -925,14 +967,17 @@ bool Identity::generate(const IdentityOptions& options, std::string* err) {
     for (const auto& ip : ipv4Sans_) ipArr.push(ip);
     const std::string metaJson = metaDoc.dump();
 
-    if (!tv::settings::writePrivateFileAtomic(certPath_, certDer, err)) {
+    if (injectedFailure(testing::FailWriteCertificate) ||
+        !tv::settings::writePrivateFileAtomic(certPath_, certDer, err)) {
         return fail(err && !err->empty() ? *err : "Could not persist the TLS certificate");
     }
-    if (!tv::settings::writePrivateFileAtomic(keyPath_, pkcs8, err)) {
+    if (injectedFailure(testing::FailWriteKey) ||
+        !tv::settings::writePrivateFileAtomic(keyPath_, pkcs8, err)) {
         tv::fs::removePath(certPath_);
         return fail(err && !err->empty() ? *err : "Could not persist the TLS private key");
     }
-    if (!tv::settings::writePrivateFileAtomic(metaPath_, metaJson, err)) {
+    if (injectedFailure(testing::FailWriteMetadata) ||
+        !tv::settings::writePrivateFileAtomic(metaPath_, metaJson, err)) {
         tv::fs::removePath(certPath_);
         tv::fs::removePath(keyPath_);
         return fail(err && !err->empty() ? *err : "Could not persist the TLS certificate metadata");

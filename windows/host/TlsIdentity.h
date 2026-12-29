@@ -113,4 +113,28 @@ private:
     int64_t notAfterUnix_ = 0;
 };
 
+namespace testing {
+// Test-only failure injection for generation/import paths. Production never
+// sets a non-zero mask, so normal behavior is unchanged. Flags are checked at
+// the CNG and persistence boundaries to let tests prove cleanup and that an
+// existing identity survives a failed rotation before files are replaced.
+enum FailureFlag : unsigned {
+    FailNone = 0,
+    FailImportKeyFinalize = 1u << 0,
+    FailGenerateKeyFinalize = 1u << 1,
+    FailCreateCertificate = 1u << 2,
+    FailInstallKey = 1u << 3,
+    FailExportKey = 1u << 4,
+    FailWriteCertificate = 1u << 5,
+    FailWriteKey = 1u << 6,
+    FailWriteMetadata = 1u << 7,
+};
+void setFailureMask(unsigned mask);
+unsigned failureMask();
+// Clears the failure mask and the attempted-container-name log.
+void clearFailureState();
+// Key-container names attempted since the last clearFailureState().
+std::vector<std::wstring> attemptedKeyNames();
+} // namespace testing
+
 } // namespace tv::tls

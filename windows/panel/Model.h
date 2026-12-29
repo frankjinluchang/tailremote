@@ -143,7 +143,7 @@ inline std::wstring formatTlsNotAfterLocal(const std::wstring &iso) {
                lst.wYear, lst.wMonth, lst.wDay, lst.wHour, lst.wMinute);
     return buf;
 }
-inline tv::JsonDoc request(const tv::http::Connection &connection, const wchar_t *path,
+inline tv::JsonDoc request(const tv::http::ClientConnection &connection, const wchar_t *path,
                            std::string body = {}, std::string *errOut = nullptr) {
     auto fail = [&](const char *msg) -> tv::JsonDoc {
         if (errOut) *errOut = msg;

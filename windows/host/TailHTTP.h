@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace tv::tls {
-struct Identity;
+class Identity;
 struct ServerCredential;
 } // namespace tv::tls
 

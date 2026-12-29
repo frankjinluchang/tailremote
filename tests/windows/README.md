@@ -11,6 +11,12 @@ socket while still asserting HTTPS origins and Secure cookies). Occupied-port re
 launcher stops cooperatively over stdin. Only its own process may be killed on a
 shutdown timeout. The installed TailRemote service is never controlled.
 
+A third suite, `test_browser_e2e.py`, drives the same production test host through
+Microsoft Edge (or another Chromium build) with Playwright. It covers the browser-only
+layers the raw-TCP suites cannot: the Direct HTTPS waiting page, test-only acceptance
+of the self-signed certificate, cookie handling and local approval reload, the `#cert`
+fragment, the real SPA boot, legacy token surfaces, and the fail-closed `/enroll` page.
+
 From the repository root, in PowerShell:
 
 ```powershell
@@ -21,8 +27,10 @@ python tests/windows/test_http_approval_contract.py
 ```
 
 An alternate launcher is supported with `--host C:\absolute\path\tailremote-http-test.exe`.
-The tests require Python 3 and the existing Windows build dependencies; no pip
-packages, browser, clipboard changes, capture sessions, or production port are used.
+The two raw-TCP suites require Python 3 and the existing Windows build dependencies;
+no pip packages, browser, clipboard changes, capture sessions, or production port are
+used. The browser E2E suite additionally requires Playwright and a Chromium-based
+browser (see below).
 
 `test_host_access` is the in-process C++ test for the approval gate and registry. Run it from
 the same build (for example `ctest --test-dir "$env:LOCALAPPDATA\TailRemoteBuild-tailrtc\build-x64" -C Release -R test_host_access --output-on-failure`).
@@ -31,6 +39,65 @@ full CTest suite) to cover the CLI device-add workflow, the certificate profile/
 serial vectors, and the SChannel transport. `test_peers_auth` covers Serve/Direct peer discovery
 under the approval gate, and `test_direct_network` covers the approval-only Direct status/URL
 helpers.
+
+## Real-browser E2E (`test_browser_e2e.py`)
+
+The suite starts `tailremote-http-test.exe` with per-test temporary Web/Transfer,
+`local.key`, `access.json`, and Direct TLS directories, then uses Playwright to drive
+Microsoft Edge (preinstalled on `windows-latest`) or another Chromium build. It accepts
+the generated self-signed Direct certificate only in the explicitly configured test
+browser context; a second context with normal verification must fail with a certificate
+error. Approval is performed through the loopback local-admin API (`X-TailRemote-Local`
+from the per-test key file), never by weakening the host's gate.
+
+The browser checks cover:
+
+- unapproved Direct navigation to `https://127.0.0.1:<port>/#cert=<sha256>` shows the
+  server-rendered waiting page, pairing code, HttpOnly/Secure/SameSite=Lax long-lived
+  `tr_device` cookie, and no SPA;
+- the `#cert` fragment stays in `location.hash` and never appears in a browser HTTP
+  request;
+- local approval activates the already-issued cookie; the waiting page reloads into the
+  real SPA served from `web/` (or the built `Web/` directory), which boots and can call
+  `/api/status`, while `/api/access` and `/api/tls` remain 403 on Direct; a reload keeps
+  the approved state;
+- a pre-issued unattended `tr_device` cookie added to a fresh context loads the SPA
+  directly without creating a pending request;
+- legacy `?token=`, `tr_direct` cookie, `/T/<token>`, `/t/<token>`, and `/api/auth`
+  surfaces do not authenticate;
+- the loopback `/enroll` page fails closed without a Tailscale Serve origin and exposes
+  no enrollment form, script, or verifier in the URL, cookies, localStorage, or
+  sessionStorage; the Direct listener rejects `/enroll` with 403.
+
+The full Serve enrollment exchange (`/api/access/self-enroll/start` ->
+`/api/enroll/arm` -> `/api/enroll/exchange`) cannot run against
+`tailremote-http-test.exe`: the production launcher has no Tailscale Serve origin and no
+hook to inject one, so start returns 409 and the page stays in its fail-closed state.
+That exchange remains covered in-process by `test_host_access` with injected Serve
+authority. Browser automation of the exchange would need a test-only Serve origin hook
+in the host build.
+
+Local run from the repository root, in PowerShell:
+
+```powershell
+.\windows\build.ps1 -Architecture x64 -UnitTests -HttpTests
+python -m pip install -r tests/windows/requirements-browser.txt
+python tests/windows/test_browser_e2e.py `
+  --host "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\tailremote-http-test.exe" `
+  --web "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\Web"
+
+# Alternate CTest-only build layout:
+python tests/windows/test_browser_e2e.py --host "$env:LOCALAPPDATA\TailRemoteBuild-tailrtc\build-x64\Release\tailremote-http-test.exe"
+```
+
+`--browser msedge` is the default (Microsoft Edge is preinstalled on `windows-latest`).
+Use `--browser chromium` after `python -m playwright install chromium`, or
+`--browser chrome` for a local Chrome install. `--web` selects the Web assets directory
+and defaults to the repository `web/` directory. `--headed` shows the browser for
+debugging. A missing host executable, Web assets, Playwright, or browser fails the suite
+with an explicit message; there is no skip path. The browser suite needs network access
+only for `pip install` of the pinned `tests/windows/requirements-browser.txt`
+(Playwright 1.66.1).
 
 ## Coverage
 
@@ -63,8 +130,15 @@ untrusted verification, checks `#cert` fragments, `/api/tls` local-only access, 
 attributes.
 
 The Windows CI workflow runs `ctest` (which includes `test_host_access`, `test_cli_access`,
-`test_peers_auth`, `test_direct_network`, `test_tls_identity`, and `test_tls_transport`) and then
-both Python suites with `--host <tailremote-http-test.exe>`.
+`test_peers_auth`, `test_direct_network`, `test_tls_identity`, and `test_tls_transport`), then
+both raw-TCP Python suites with `--host <tailremote-http-test.exe>`, then the browser E2E
+suite with Playwright and Microsoft Edge against the built
+`Release\tailremote-http-test.exe` and `Release\Web` assets, and finally the Windows GUI
+smoke/fuzzer (`tests/gui/windows_ui_smoke.ps1`) against the built
+`Release\TailRemote.exe`. The browser and GUI steps fail explicitly when their
+prerequisites are absent; neither is skipped. The GUI smoke opens real Win32 windows and
+drives UIAutomation, so it needs an interactive desktop/window station; if the runner
+session lacks one, that step fails rather than silently passing.
 
 ## Fixture hooks
 

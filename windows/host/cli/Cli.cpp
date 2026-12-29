@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <atomic>
 #include <charconv>
 #include <cstdio>
 
@@ -18,6 +19,13 @@ namespace tv {
 namespace {
 using cli::fail;
 using cli::fetchStatus;
+
+std::atomic<int> gApiPortOverride{0};
+
+int localAdminPort() {
+    const int port = gApiPortOverride.load(std::memory_order_relaxed);
+    return port > 0 ? port : 17581;
+}
 
 std::string utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -64,9 +72,9 @@ bool isHostNotRunningError(DWORD err) {
 }
 
 HttpResult localApi(const wchar_t* method, const wchar_t* path, const std::string& body = {}, int receiveTimeoutMs = 3000) {
-    std::wstring headers = body.empty()
-        ? L"Origin: http://127.0.0.1:17581\r\n"
-        : L"Origin: http://127.0.0.1:17581\r\nContent-Type: application/json\r\n";
+    const int port = localAdminPort();
+    std::wstring headers = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
+    if (!body.empty()) headers += L"Content-Type: application/json\r\n";
     if (const std::string localKey = settings::readLocalKey(); !localKey.empty()) {
         headers += settings::kLocalKeyHeaderW;
         headers += L": ";
@@ -79,7 +87,8 @@ HttpResult localApi(const wchar_t* method, const wchar_t* path, const std::strin
     opts.headers = headers.c_str();
     opts.body = body;
     opts.maxBytes = 1024 * 1024;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", 17581, opts, 1500, 1500, 2000, receiveTimeoutMs);
+    auto resp = tv::http::requestDirect(L"127.0.0.1", static_cast<uint16_t>(port), opts, 1500, 1500,
+                                        2000, receiveTimeoutMs);
     HttpResult res;
     res.status = resp.status;
     res.winHttpError = resp.winHttpError;
@@ -442,6 +451,14 @@ std::optional<JsonDoc> fetchLocalTls() {
     if (!parsed.isObject()) return std::nullopt;
     return parsed;
 }
+} // namespace cli
+
+namespace cli {
+namespace testing {
+void setApiPortOverride(int port) {
+    gApiPortOverride.store(port > 0 ? port : 0, std::memory_order_relaxed);
+}
+} // namespace testing
 } // namespace cli
 
 std::vector<std::string> commandLineArgs() {

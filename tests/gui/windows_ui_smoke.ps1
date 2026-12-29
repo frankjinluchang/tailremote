@@ -9,6 +9,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Requires an interactive Windows desktop / window station: the panel, the
+# Access dialog, its MessageBoxes, and the certificate save dialog are real
+# Win32 windows driven through UIA and window messages. Invoke directly:
+#   pwsh -File tests/gui/windows_ui_smoke.ps1 -ExePath <path to TailRemote.exe>
+# No extra parameters or environment variables are required. Text assertions
+# assume an English (en-US) UI; control IDs, states and request checks are
+# locale-independent.
+
 if (-not (Test-Path -LiteralPath $ExePath)) {
     throw "Release TailRemote.exe not found at: $ExePath"
 }
@@ -29,7 +37,9 @@ public static class WinGuiHarness {
     public const uint GR_GDIOBJECTS = 0;
     public const uint GR_USEROBJECTS = 1;
     public const uint WM_NULL = 0x0000;
+    public const uint WM_GETTEXT = 0x000D;
     public const uint WM_CLOSE = 0x0010;
+    public const uint WM_COMMAND = 0x0111;
     public const uint WM_THEMECHANGED = 0x031A;
     public const uint WM_DPICHANGED = 0x02E0;
     public const uint WM_KEYDOWN = 0x0100;
@@ -77,6 +87,15 @@ public static class WinGuiHarness {
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern bool IsWindowEnabled(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW", ExactSpelling = true)]
+    public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -104,6 +123,28 @@ public static class WinGuiHarness {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, ref RECT lParam,
         uint flags, uint timeoutMs, out IntPtr result);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW", ExactSpelling = true, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam,
+        uint flags, uint timeoutMs, out IntPtr result);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", EntryPoint = "GetClipboardData", SetLastError = true)]
+    private static extern IntPtr GetClipboardDataNative(uint uFormat);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalUnlock(IntPtr hMem);
 
     [DllImport("user32.dll")]
     public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
@@ -181,6 +222,114 @@ public static class WinGuiHarness {
         }
         return count;
     }
+
+    public static int GetClientWidth(IntPtr hWnd) {
+        RECT r;
+        if (!GetClientRect(hWnd, out r)) return 0;
+        return r.Right - r.Left;
+    }
+
+    public static int GetClientHeight(IntPtr hWnd) {
+        RECT r;
+        if (!GetClientRect(hWnd, out r)) return 0;
+        return r.Bottom - r.Top;
+    }
+
+    public static string GetWindowTitle(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return string.Empty;
+        var sb = new StringBuilder(512);
+        GetWindowTextW(hWnd, sb, sb.Capacity);
+        return sb.ToString();
+    }
+
+    // WM_GETTEXT is a system message, so user32 marshals the buffer across
+    // processes even when the control belongs to another process. GetWindowText
+    // alone cannot read child-control text across processes.
+    public static string GetControlText(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return string.Empty;
+        var sb = new StringBuilder(2048);
+        IntPtr res;
+        if (SendMessageTimeoutW(hWnd, WM_GETTEXT, new IntPtr(sb.Capacity), sb, SMTO_ABORTIFHUNG, 2000, out res) == IntPtr.Zero)
+            return string.Empty;
+        return sb.ToString();
+    }
+
+    public static ButtonInfo GetButton(IntPtr parent, int id) {
+        IntPtr h = GetDlgItem(parent, id);
+        if (h == IntPtr.Zero) {
+            return new ButtonInfo { Exists = false, Visible = false, Enabled = false, Text = string.Empty };
+        }
+        return new ButtonInfo {
+            Exists = true,
+            Visible = IsWindowVisible(h),
+            Enabled = IsWindowEnabled(h),
+            Text = GetControlText(h)
+        };
+    }
+
+    public static bool SendCommand(IntPtr parent, int id) {
+        IntPtr h = GetDlgItem(parent, id);
+        if (h == IntPtr.Zero) return false;
+        IntPtr res;
+        return SendMessageTimeoutW(parent, WM_COMMAND, new IntPtr(id), h, SMTO_ABORTIFHUNG, 2000, out res) != IntPtr.Zero;
+    }
+
+    public static string GetDialogBody(IntPtr dialog) {
+        if (dialog == IntPtr.Zero) return string.Empty;
+        var sb = new StringBuilder();
+        IntPtr child = IntPtr.Zero;
+        while ((child = FindWindowExW(dialog, child, "Static", null)) != IntPtr.Zero) {
+            string text = GetControlText(child);
+            if (text.Length > 0) {
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(text);
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static bool ClearClipboard() {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (OpenClipboard(IntPtr.Zero)) {
+                try {
+                    return EmptyClipboard();
+                } finally {
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(25);
+        }
+        return false;
+    }
+
+    public static string GetClipboardText() {
+        for (int attempt = 0; attempt < 20; attempt++) {
+            if (OpenClipboard(IntPtr.Zero)) {
+                try {
+                    IntPtr h = GetClipboardDataNative(13); // CF_UNICODETEXT
+                    if (h == IntPtr.Zero) return string.Empty;
+                    IntPtr p = GlobalLock(h);
+                    if (p == IntPtr.Zero) return string.Empty;
+                    try {
+                        return Marshal.PtrToStringUni(p) ?? string.Empty;
+                    } finally {
+                        GlobalUnlock(h);
+                    }
+                } finally {
+                    CloseClipboard();
+                }
+            }
+            Thread.Sleep(25);
+        }
+        return string.Empty;
+    }
+}
+
+public sealed class ButtonInfo {
+    public bool Exists;
+    public bool Visible;
+    public bool Enabled;
+    public string Text;
 }
 
 public sealed class UiaControlInfo {
@@ -407,6 +556,37 @@ public sealed class UiaBridge : IDisposable {
     }
 }
 
+public sealed class CapturedRequest {
+    public string Method;
+    public string Path;
+    public string Body;
+    public string Origin;
+    public string ContentType;
+}
+
+public sealed class MockAccessPending {
+    public string Id;
+    public string Code;
+    public string Peer;
+    public string Ip;
+    public string UserAgent;
+    public long CreatedAt;
+    public long ExpiresAt;
+}
+
+public sealed class MockAccessDevice {
+    public string Id;
+    public string Login;
+    public string Name;
+    public string Peer;
+    public string Ip;
+    public string UserAgent;
+    public long CreatedAt;
+    public long LastSeen;
+    public int ActiveSessions;
+    public bool Unattended;
+}
+
 public sealed class MockHostServer : IDisposable {
     private const string TlsSha = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41";
     private const string TlsDisplay = "3F:1F:D4:B3:4F:BC:EA:D6:15:65:BD:9C:67:FF:FC:84:DA:34:76:E9:D7:DC:C9:B6:68:8C:E1:00:CD:8E:9B:41";
@@ -415,6 +595,10 @@ public sealed class MockHostServer : IDisposable {
     private readonly CancellationTokenSource _cts = new CancellationTokenSource();
     private readonly Thread _acceptThread;
     private readonly object _lock = new object();
+    private readonly List<MockAccessPending> _pending = new List<MockAccessPending>();
+    private readonly List<MockAccessDevice> _devices = new List<MockAccessDevice>();
+    private readonly List<CapturedRequest> _requests = new List<CapturedRequest>();
+    private bool _selfEnrollActive;
 
     public int Port { get; private set; }
     public bool LaunchAtLogin { get; set; }
@@ -424,6 +608,20 @@ public sealed class MockHostServer : IDisposable {
     public bool Online { get; set; }
     public bool FailPeers { get; set; }
     public int PeerCount { get; set; }
+    public bool FailEnrollStart { get; set; }
+
+    public int PendingCount {
+        get { lock (_lock) { return _pending.Count; } }
+    }
+
+    public int DeviceCount {
+        get { lock (_lock) { return _devices.Count; } }
+    }
+
+    public bool SelfEnrollActive {
+        get { lock (_lock) { return _selfEnrollActive; } }
+        set { lock (_lock) { _selfEnrollActive = value; } }
+    }
 
     public MockHostServer() {
         LaunchAtLogin = false;
@@ -432,12 +630,144 @@ public sealed class MockHostServer : IDisposable {
         Online = true;
         FailPeers = false;
         PeerCount = 2;
+        FailEnrollStart = false;
+        ResetAccess();
 
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _acceptThread = new Thread(AcceptLoop) { IsBackground = true };
         _acceptThread.Start();
+    }
+
+    public void ResetAccess() {
+        lock (_lock) {
+            _pending.Clear();
+            _devices.Clear();
+            _pending.Add(new MockAccessPending {
+                Id = "11112222333344445555666677778888",
+                Code = "ABC123",
+                Peer = "127.0.0.1",
+                Ip = "192.168.1.50",
+                UserAgent = "smoke-browser-1",
+                CreatedAt = 1,
+                ExpiresAt = 9999999999L
+            });
+            _pending.Add(new MockAccessPending {
+                Id = "22223333444455556666777788889999",
+                Code = "DEF456",
+                Peer = "127.0.0.1",
+                Ip = "192.168.1.50",
+                UserAgent = "smoke-browser-2",
+                CreatedAt = 2,
+                ExpiresAt = 9999999999L
+            });
+            _devices.Add(new MockAccessDevice {
+                Id = "aaaabbbbccccddddeeeeffff00001111",
+                Login = "",
+                Name = "Dev One",
+                Peer = "127.0.0.1",
+                Ip = "192.168.1.50",
+                UserAgent = "smoke-browser",
+                CreatedAt = 1,
+                LastSeen = 2,
+                ActiveSessions = 0,
+                Unattended = false
+            });
+            _devices.Add(new MockAccessDevice {
+                Id = "bbbbccccddddeeeeffff000011112222",
+                Login = "",
+                Name = "Automation",
+                Peer = "",
+                Ip = "",
+                UserAgent = "",
+                CreatedAt = 1,
+                LastSeen = 0,
+                ActiveSessions = 0,
+                Unattended = true
+            });
+            _selfEnrollActive = false;
+            FailEnrollStart = false;
+        }
+    }
+
+    public void ClearRequests() {
+        lock (_lock) { _requests.Clear(); }
+    }
+
+    public int CountRequests(string method, string path) {
+        lock (_lock) {
+            int count = 0;
+            foreach (var r in _requests) {
+                if (r.Method == method && r.Path == path) count++;
+            }
+            return count;
+        }
+    }
+
+    public CapturedRequest FindRequest(string method, string path) {
+        lock (_lock) {
+            for (int i = _requests.Count - 1; i >= 0; i--) {
+                if (_requests[i].Method == method && _requests[i].Path == path) return _requests[i];
+            }
+            return null;
+        }
+    }
+
+    public string FirstPendingId() {
+        lock (_lock) { return _pending.Count > 0 ? _pending[0].Id : string.Empty; }
+    }
+
+    public string FirstDeviceId() {
+        lock (_lock) { return _devices.Count > 0 ? _devices[0].Id : string.Empty; }
+    }
+
+    public bool HasDevice(string id) {
+        lock (_lock) {
+            foreach (var d in _devices) {
+                if (d.Id == id) return true;
+            }
+            return false;
+        }
+    }
+
+    private string AccessStateJsonLocked() {
+        var sb = new StringBuilder();
+        sb.Append("{\"enabled\":true,\"pending\":[");
+        for (int i = 0; i < _pending.Count; i++) {
+            if (i > 0) sb.Append(',');
+            var p = _pending[i];
+            sb.Append("{\"id\":\"").Append(EscapeJson(p.Id))
+              .Append("\",\"code\":\"").Append(EscapeJson(p.Code))
+              .Append("\",\"login\":\"\",\"name\":\"\",\"peer\":\"").Append(EscapeJson(p.Peer))
+              .Append("\",\"ip\":\"").Append(EscapeJson(p.Ip))
+              .Append("\",\"userAgent\":\"").Append(EscapeJson(p.UserAgent))
+              .Append("\",\"createdAt\":").Append(p.CreatedAt)
+              .Append(",\"expiresAt\":").Append(p.ExpiresAt).Append('}');
+        }
+        sb.Append("],\"devices\":[");
+        for (int i = 0; i < _devices.Count; i++) {
+            if (i > 0) sb.Append(',');
+            var d = _devices[i];
+            sb.Append("{\"id\":\"").Append(EscapeJson(d.Id))
+              .Append("\",\"login\":\"").Append(EscapeJson(d.Login))
+              .Append("\",\"name\":\"").Append(EscapeJson(d.Name))
+              .Append("\",\"peer\":\"").Append(EscapeJson(d.Peer))
+              .Append("\",\"ip\":\"").Append(EscapeJson(d.Ip))
+              .Append("\",\"userAgent\":\"").Append(EscapeJson(d.UserAgent))
+              .Append("\",\"createdAt\":").Append(d.CreatedAt)
+              .Append(",\"lastSeen\":").Append(d.LastSeen)
+              .Append(",\"activeSessions\":").Append(d.ActiveSessions)
+              .Append(",\"unattended\":").Append(d.Unattended ? "true" : "false").Append('}');
+        }
+        sb.Append("],\"selfEnroll\":{\"active\":").Append(_selfEnrollActive ? "true" : "false")
+          .Append(",\"expiresAt\":").Append(_selfEnrollActive ? 9999999999L : 0L).Append("}}");
+        return sb.ToString();
+    }
+
+    private static string EscapeJson(string s) {
+        if (s == null) return string.Empty;
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
     }
 
     private void AcceptLoop() {
@@ -478,6 +808,7 @@ public sealed class MockHostServer : IDisposable {
                 string path = parts[1];
                 int contentLength = 0;
                 string origin = string.Empty;
+                string contentType = string.Empty;
                 for (int i = 1; i < lines.Length; i++) {
                     int colon = lines[i].IndexOf(':');
                     if (colon <= 0) continue;
@@ -487,6 +818,8 @@ public sealed class MockHostServer : IDisposable {
                         int.TryParse(v, out contentLength);
                     else if (k.Equals("Origin", StringComparison.OrdinalIgnoreCase))
                         origin = v;
+                    else if (k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                        contentType = v;
                 }
 
                 int bodyStart = headerEnd + 4;
@@ -507,6 +840,13 @@ public sealed class MockHostServer : IDisposable {
 
                 lock (_lock) {
                     RequestCount++;
+                    _requests.Add(new CapturedRequest {
+                        Method = method,
+                        Path = path,
+                        Body = body,
+                        Origin = origin,
+                        ContentType = contentType
+                    });
                     if (method == "GET" && path == "/api/status") {
                         string urlVal = Online ? "https://smoke-pc.example.test:7443" : "";
                         string directBase = "https://192.168.1.50:" + DirectPort + "#cert=" + TlsSha;
@@ -536,16 +876,7 @@ public sealed class MockHostServer : IDisposable {
                             json = "{\"error\":\"HTTPS certificate unavailable.\"}";
                         }
                     } else if (method == "GET" && path == "/api/access") {
-                        json = "{\"enabled\":true,\"pending\":[{\"id\":\"11112222333344445555666677778888\",\"code\":\"ABC123\"," +
-                            "\"login\":\"\",\"name\":\"\",\"peer\":\"127.0.0.1\",\"ip\":\"192.168.1.50\",\"userAgent\":\"smoke-browser\"," +
-                            "\"createdAt\":1,\"expiresAt\":9999999999}]," +
-                            "\"devices\":[{\"id\":\"aaaabbbbccccddddeeeeffff00001111\",\"login\":\"\",\"name\":\"Smoke Device\"," +
-                            "\"peer\":\"127.0.0.1\",\"ip\":\"192.168.1.50\",\"userAgent\":\"smoke-browser\",\"createdAt\":1," +
-                            "\"lastSeen\":2,\"activeSessions\":0,\"unattended\":false}," +
-                            "{\"id\":\"bbbbccccddddeeeeffff000011112222\",\"login\":\"\",\"name\":\"Automation\"," +
-                            "\"peer\":\"\",\"ip\":\"\",\"userAgent\":\"\",\"createdAt\":1,\"lastSeen\":0," +
-                            "\"activeSessions\":0,\"unattended\":true}]," +
-                            "\"selfEnroll\":{\"active\":false,\"expiresAt\":0}}";
+                        json = AccessStateJsonLocked();
                     } else if (method == "GET" && path.StartsWith("/api/peers", StringComparison.Ordinal)) {
                         extraHeaders = "X-Discovery-Complete: 1\r\n";
                         if (FailPeers) {
@@ -592,9 +923,64 @@ public sealed class MockHostServer : IDisposable {
                         } else if (path == "/api/update/check") {
                             json = "{\"ok\":true,\"updateAvailable\":false,\"currentVersion\":\"1.2.1\"}";
                         } else if (path == "/api/access/self-enroll/start") {
-                            json = "{\"url\":\"http://127.0.0.1:" + Port + "/enroll\",\"expiresAt\":9999999999}";
+                            if (FailEnrollStart) {
+                                code = 500;
+                                json = "{\"error\":\"Serve is not available for enrollment.\"}";
+                            } else {
+                                _selfEnrollActive = true;
+                                json = "{\"url\":\"http://127.0.0.1:" + Port + "/enroll\",\"expiresAt\":9999999999}";
+                            }
                         } else if (path == "/api/access/self-enroll/cancel") {
+                            _selfEnrollActive = false;
                             json = "{\"ok\":true}";
+                        } else if (path.StartsWith("/api/access/pending/", StringComparison.Ordinal)) {
+                            string rest = path.Substring("/api/access/pending/".Length);
+                            int slash = rest.LastIndexOf('/');
+                            string id = slash > 0 ? rest.Substring(0, slash) : string.Empty;
+                            string action = slash > 0 ? rest.Substring(slash + 1) : string.Empty;
+                            int idx = -1;
+                            for (int i = 0; i < _pending.Count; i++) {
+                                if (_pending[i].Id == id) { idx = i; break; }
+                            }
+                            if (idx >= 0 && action == "approve") {
+                                var approved = _pending[idx];
+                                _pending.RemoveAt(idx);
+                                _devices.Add(new MockAccessDevice {
+                                    Id = "approved-" + approved.Code.ToLowerInvariant(),
+                                    Login = "",
+                                    Name = "Approved " + approved.Code,
+                                    Peer = approved.Peer,
+                                    Ip = approved.Ip,
+                                    UserAgent = approved.UserAgent,
+                                    CreatedAt = 9999999999L,
+                                    LastSeen = 0,
+                                    ActiveSessions = 0,
+                                    Unattended = false
+                                });
+                                json = "{\"ok\":true,\"sessionsClosed\":0}";
+                            } else if (idx >= 0 && action == "deny") {
+                                _pending.RemoveAt(idx);
+                                json = "{\"ok\":true,\"sessionsClosed\":0}";
+                            } else {
+                                code = 404;
+                                json = "{\"error\":\"Unknown pending request.\"}";
+                            }
+                        } else if (path.StartsWith("/api/access/devices/", StringComparison.Ordinal)) {
+                            string rest = path.Substring("/api/access/devices/".Length);
+                            int slash = rest.LastIndexOf('/');
+                            string id = slash > 0 ? rest.Substring(0, slash) : string.Empty;
+                            string action = slash > 0 ? rest.Substring(slash + 1) : string.Empty;
+                            int idx = -1;
+                            for (int i = 0; i < _devices.Count; i++) {
+                                if (_devices[i].Id == id) { idx = i; break; }
+                            }
+                            if (idx >= 0 && action == "revoke") {
+                                _devices.RemoveAt(idx);
+                                json = "{\"ok\":true,\"sessionsClosed\":0}";
+                            } else {
+                                code = 404;
+                                json = "{\"error\":\"Unknown device.\"}";
+                            }
                         } else if (path.StartsWith("/api/access/", StringComparison.Ordinal)) {
                             json = "{\"ok\":true,\"sessionsClosed\":0}";
                         } else if (path == "/api/wake") {
@@ -610,7 +996,7 @@ public sealed class MockHostServer : IDisposable {
                 }
 
                 byte[] payload = Encoding.UTF8.GetBytes(json);
-                string statusText = code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 503 ? "Service Unavailable" : "Not Found";
+                string statusText = code == 200 ? "OK" : code == 403 ? "Forbidden" : code == 500 ? "Internal Server Error" : code == 503 ? "Service Unavailable" : "Not Found";
                 string respHead = "HTTP/1.1 " + code + " " + statusText + "\r\n" +
                     "Content-Type: application/json\r\n" +
                     extraHeaders +
@@ -709,6 +1095,314 @@ function Close-IsolatedPanel {
     }
 }
 
+function Assert-ContainsText {
+    param([string]$Text, [string]$Needle, [string]$Label)
+    if ($Text.IndexOf($Needle, [System.StringComparison]::Ordinal) -lt 0) {
+        throw "$Label missing expected text '$Needle'; actual text: $Text"
+    }
+}
+
+function Wait-PidDialog {
+    param([int]$ProcessId, [string]$Title = '', [int]$TimeoutMs = 5000)
+    return Wait-Until -Label 'Dialog #32770' -TimeoutMs $TimeoutMs -Condition {
+        $d = [WinGuiHarness]::FindWindowForPid($ProcessId, '#32770')
+        if ($d -ne [IntPtr]::Zero -and [WinGuiHarness]::IsWindowVisible($d)) {
+            if ((-not $Title) -or [WinGuiHarness]::GetWindowTitle($d) -ceq $Title) { return $d }
+        }
+        return $null
+    }
+}
+
+function Open-AccessDialog {
+    param($Uia, [IntPtr]$PanelHwnd, [int]$ProcessId)
+    if (-not $Uia.Invoke($PanelHwnd, 'AccessBtn')) { throw "UIA Invoke(AccessBtn) failed" }
+    return Wait-Until -Label 'TailRemote.AccessDialog open' -TimeoutMs 4000 -Condition {
+        $a = [WinGuiHarness]::FindWindowForPid($ProcessId, 'TailRemote.AccessDialog')
+        if ($a -ne [IntPtr]::Zero -and [WinGuiHarness]::IsWindowVisible($a)) { return $a }
+        return $null
+    }
+}
+
+function Assert-AccessDialogTitle {
+    param([IntPtr]$AccessHwnd, [string]$Expected, [int]$TimeoutMs = 4000)
+    Wait-Until -Label "Access dialog title '$Expected'" -TimeoutMs $TimeoutMs -Condition {
+        return ([WinGuiHarness]::GetWindowTitle($AccessHwnd) -ceq $Expected)
+    } | Out-Null
+}
+
+function Click-AccessClientDip {
+    param([IntPtr]$AccessHwnd, [double]$DipX, [double]$DipY)
+    $w = [WinGuiHarness]::GetClientWidth($AccessHwnd)
+    if ($w -le 0) { throw "Access dialog has invalid client width $w" }
+    $scale = $w / 680.0
+    if ($scale -lt 0.5) { throw "Access dialog client width $w is unexpectedly small" }
+    $x = [int][math]::Round($DipX * $scale)
+    $y = [int][math]::Round($DipY * $scale)
+    [WinGuiHarness]::ClickClient($AccessHwnd, $x, $y)
+}
+
+function Wait-AccessButtonState {
+    param([IntPtr]$AccessHwnd, [int]$Id, [bool]$Visible, [bool]$Enabled, [int]$TimeoutMs = 4000)
+    Wait-Until -Label "Access button $Id visible=$Visible enabled=$Enabled" -TimeoutMs $TimeoutMs -Condition {
+        $b = [WinGuiHarness]::GetButton($AccessHwnd, $Id)
+        return ($b.Exists -and ($b.Visible -eq $Visible) -and ($b.Enabled -eq $Enabled))
+    } | Out-Null
+}
+
+function Wait-AccessButtonText {
+    param([IntPtr]$AccessHwnd, [int]$Id, [string]$Text, [int]$TimeoutMs = 4000)
+    Wait-Until -Label "Access button $Id text '$Text'" -TimeoutMs $TimeoutMs -Condition {
+        $b = [WinGuiHarness]::GetButton($AccessHwnd, $Id)
+        return ($b.Exists -and ($b.Text -ceq $Text))
+    } | Out-Null
+}
+
+function Wait-AccessIdle {
+    param([IntPtr]$AccessHwnd, $Server, [int]$MinGetCount = 0, [int]$TimeoutMs = 5000)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $enroll = [WinGuiHarness]::GetButton($AccessHwnd, 406)
+        $refresh = [WinGuiHarness]::GetButton($AccessHwnd, 405)
+        if ($enroll.Exists -and $enroll.Visible -and $enroll.Enabled -and
+            $refresh.Exists -and $refresh.Visible -and $refresh.Enabled -and
+            $Server.CountRequests('GET', '/api/access') -ge $MinGetCount) {
+            Start-Sleep -Milliseconds 60
+            $enroll2 = [WinGuiHarness]::GetButton($AccessHwnd, 406)
+            $refresh2 = [WinGuiHarness]::GetButton($AccessHwnd, 405)
+            if ($enroll2.Enabled -and $refresh2.Enabled -and
+                $Server.CountRequests('GET', '/api/access') -ge $MinGetCount) {
+                return
+            }
+        }
+        Start-Sleep -Milliseconds 15
+    }
+    throw "Timed out waiting for Access dialog idle (min GET count $MinGetCount)"
+}
+
+function Invoke-AccessAction {
+    param([IntPtr]$AccessHwnd, [int]$ButtonId, [string]$Path, [int]$TimeoutMs = 6000)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $existing = $server.FindRequest('POST', $Path)
+        if ($existing) { return $existing }
+        $b = [WinGuiHarness]::GetButton($AccessHwnd, $ButtonId)
+        if ($b.Exists -and $b.Visible -and $b.Enabled) {
+            [void][WinGuiHarness]::SendCommand($AccessHwnd, $ButtonId)
+        }
+        $short = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($short.ElapsedMilliseconds -lt 250) {
+            $req = $server.FindRequest('POST', $Path)
+            if ($req) { return $req }
+            Start-Sleep -Milliseconds 15
+        }
+    }
+    throw "Access action $ButtonId did not produce POST $Path"
+}
+
+function Invoke-AccessRefresh {
+    param([IntPtr]$AccessHwnd, $Server, [int]$TimeoutMs = 5000)
+    $before = $Server.CountRequests('GET', '/api/access')
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        $b = [WinGuiHarness]::GetButton($AccessHwnd, 405)
+        if ($b.Exists -and $b.Visible -and $b.Enabled) {
+            [void][WinGuiHarness]::SendCommand($AccessHwnd, 405)
+        }
+        $short = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($short.ElapsedMilliseconds -lt 250) {
+            if ($Server.CountRequests('GET', '/api/access') -gt $before) { return }
+            Start-Sleep -Milliseconds 15
+        }
+    }
+    throw "Access Refresh did not trigger a new GET /api/access"
+}
+
+function Close-AccessDialogViaButton {
+    param([IntPtr]$AccessHwnd, [int]$ProcessId)
+    Wait-Until -Label 'Access Close button enabled' -TimeoutMs 4000 -Condition {
+        $b = [WinGuiHarness]::GetButton($AccessHwnd, 404)
+        return ($b.Exists -and $b.Visible -and $b.Enabled)
+    } | Out-Null
+    if (-not [WinGuiHarness]::SendCommand($AccessHwnd, 404)) { throw "SendCommand(Access Close) failed" }
+    Wait-Until -Label 'TailRemote.AccessDialog close' -TimeoutMs 3000 -Condition {
+        return ([WinGuiHarness]::FindWindowForPid($ProcessId, 'TailRemote.AccessDialog') -eq [IntPtr]::Zero)
+    } | Out-Null
+}
+
+function Invoke-ServeAccessChecks {
+    param($Proc, [IntPtr]$PanelHwnd, $Uia, $Server)
+
+    $expectedOrigin = "http://127.0.0.1:$($Server.Port)"
+    $Server.ResetAccess()
+    $Server.ClearRequests()
+
+    $accessHwnd = Open-AccessDialog -Uia $Uia -PanelHwnd $PanelHwnd -ProcessId $Proc.Id
+    Assert-AccessDialogTitle -AccessHwnd $accessHwnd -Expected 'Device access'
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
+
+    $expectedLabels = @{
+        401 = 'Approve'
+        402 = 'Deny'
+        403 = 'Revoke'
+        404 = 'Close'
+        405 = 'Refresh'
+        406 = 'Use this browser'
+    }
+    foreach ($id in 401, 402, 403, 404, 405, 406) {
+        $b = [WinGuiHarness]::GetButton($accessHwnd, $id)
+        if (-not $b.Exists) { throw "Access button $id is missing" }
+        if ($b.Text -cne $expectedLabels[$id]) {
+            throw "Access button $id text='$($b.Text)', expected '$($expectedLabels[$id])'"
+        }
+    }
+    foreach ($id in 401, 402, 403) {
+        Wait-AccessButtonState -AccessHwnd $accessHwnd -Id $id -Visible $false -Enabled $false
+    }
+    if ($Server.PendingCount -ne 2 -or $Server.DeviceCount -ne 2) {
+        throw "Unexpected initial mock access state: pending=$($Server.PendingCount), devices=$($Server.DeviceCount)"
+    }
+
+    # Pending row 0 center: content top 196 + header 24 + half row 25 = 245 dip.
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 245
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $true -Enabled $true
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $true -Enabled $true
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 403 -Visible $false -Enabled $false
+
+    $approvePath = '/api/access/pending/11112222333344445555666677778888/approve'
+    $getBefore = $Server.CountRequests('GET', '/api/access')
+    $approveReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 401 -Path $approvePath
+    if ($approveReq.Body -cne '{}') { throw "Approve body='$($approveReq.Body)', expected '{}'" }
+    if ($approveReq.Origin -cne $expectedOrigin) { throw "Approve Origin='$($approveReq.Origin)', expected '$expectedOrigin'" }
+    if ($approveReq.ContentType -cne 'application/json') { throw "Approve Content-Type='$($approveReq.ContentType)', expected 'application/json'" }
+    Wait-Until -Label 'Approve updated mock registry' -TimeoutMs 4000 -Condition {
+        return ($Server.PendingCount -eq 1 -and $Server.DeviceCount -eq 3 -and $Server.HasDevice('approved-abc123'))
+    } | Out-Null
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $false -Enabled $false
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $false -Enabled $false
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
+
+    # The remaining pending request is now row 0; deny it.
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 245
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $true -Enabled $true
+    $denyPath = '/api/access/pending/22223333444455556666777788889999/deny'
+    $getBefore = $Server.CountRequests('GET', '/api/access')
+    $denyReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 402 -Path $denyPath
+    if ($denyReq.Body -cne '{}' -or $denyReq.Origin -cne $expectedOrigin -or $denyReq.ContentType -cne 'application/json') {
+        throw "Deny request metadata mismatch: body='$($denyReq.Body)' origin='$($denyReq.Origin)' type='$($denyReq.ContentType)'"
+    }
+    Wait-Until -Label 'Deny updated mock registry' -TimeoutMs 4000 -Condition {
+        return ($Server.PendingCount -eq 0 -and $Server.DeviceCount -eq 3 -and $Server.HasDevice('approved-abc123'))
+    } | Out-Null
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $false -Enabled $false
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $false -Enabled $false
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
+
+    # With no pending rows, device row 0 center is 196 + 24 + 28 + 12 + 24 + 25 = 309 dip.
+    $firstDeviceId = $Server.FirstDeviceId()
+    if (-not $firstDeviceId) { throw "Mock access state has no first device" }
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 309
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 403 -Visible $true -Enabled $true
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $false -Enabled $false
+    $revokePath = "/api/access/devices/$firstDeviceId/revoke"
+    $getBefore = $Server.CountRequests('GET', '/api/access')
+    $revokeReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 403 -Path $revokePath
+    if ($revokeReq.Body -cne '{}' -or $revokeReq.Origin -cne $expectedOrigin -or $revokeReq.ContentType -cne 'application/json') {
+        throw "Revoke request metadata mismatch: body='$($revokeReq.Body)' origin='$($revokeReq.Origin)' type='$($revokeReq.ContentType)'"
+    }
+    Wait-Until -Label 'Revoke updated mock registry' -TimeoutMs 4000 -Condition {
+        return ($Server.DeviceCount -eq 2 -and (-not $Server.HasDevice($firstDeviceId)))
+    } | Out-Null
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 403 -Visible $false -Enabled $false
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
+
+    # Refresh issues a new GET /api/access.
+    Invoke-AccessRefresh -AccessHwnd $accessHwnd -Server $Server
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
+
+    # Self-enroll cancel path: the mock reports an active enrollment, so the
+    # button reads "Cancel enrollment" and POSTs the cancel endpoint.
+    $Server.SelfEnrollActive = $true
+    Invoke-AccessRefresh -AccessHwnd $accessHwnd -Server $Server
+    Wait-AccessButtonText -AccessHwnd $accessHwnd -Id 406 -Text 'Cancel enrollment'
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
+    $getBefore = $Server.CountRequests('GET', '/api/access')
+    $cancelPath = '/api/access/self-enroll/cancel'
+    $cancelReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 406 -Path $cancelPath
+    if ($cancelReq.Body -cne '{}' -or $cancelReq.Origin -cne $expectedOrigin -or $cancelReq.ContentType -cne 'application/json') {
+        throw "Enroll cancel request metadata mismatch: body='$($cancelReq.Body)' origin='$($cancelReq.Origin)' type='$($cancelReq.ContentType)'"
+    }
+    Wait-Until -Label 'Enroll cancel cleared mock state' -TimeoutMs 4000 -Condition {
+        return (-not $Server.SelfEnrollActive)
+    } | Out-Null
+    Wait-AccessButtonText -AccessHwnd $accessHwnd -Id 406 -Text 'Use this browser'
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
+
+    # Self-enroll start error path: the mock returns 500 so the panel shows its
+    # error MessageBox instead of launching a real browser.
+    $Server.FailEnrollStart = $true
+    $getBefore = $Server.CountRequests('GET', '/api/access')
+    $startPath = '/api/access/self-enroll/start'
+    $startReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 406 -Path $startPath
+    if ($startReq.Body -cne '{}' -or $startReq.Origin -cne $expectedOrigin -or $startReq.ContentType -cne 'application/json') {
+        throw "Enroll start request metadata mismatch: body='$($startReq.Body)' origin='$($startReq.Origin)' type='$($startReq.ContentType)'"
+    }
+    $errDialog = Wait-PidDialog -ProcessId $Proc.Id -Title 'Device access' -TimeoutMs 5000
+    $errBody = [WinGuiHarness]::GetDialogBody($errDialog)
+    Assert-ContainsText -Text $errBody -Needle 'Enrollment failed.' -Label 'Enroll failure MessageBox'
+    Assert-ContainsText -Text $errBody -Needle 'Serve is not available for enrollment.' -Label 'Enroll failure MessageBox'
+    [void][WinGuiHarness]::PostMessageW($errDialog, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-Until -Label 'Enroll failure MessageBox close' -TimeoutMs 3000 -Condition {
+        return ([WinGuiHarness]::FindWindowForPid($Proc.Id, '#32770') -eq [IntPtr]::Zero)
+    } | Out-Null
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
+
+    Close-AccessDialogViaButton -AccessHwnd $accessHwnd -ProcessId $Proc.Id
+    if ($Proc.HasExited -or -not [WinGuiHarness]::IsWindow($PanelHwnd)) {
+        throw "Panel died after closing the Serve-mode Access dialog"
+    }
+    $Server.ResetAccess()
+    $Server.ClearRequests()
+}
+
+function Invoke-DirectAccessChecks {
+    param($Proc, [IntPtr]$PanelHwnd, $Uia, $Server)
+
+    $expectedOrigin = "http://127.0.0.1:$($Server.Port)"
+    $Server.ResetAccess()
+    $Server.ClearRequests()
+
+    $accessHwnd = Open-AccessDialog -Uia $Uia -PanelHwnd $PanelHwnd -ProcessId $Proc.Id
+    Assert-AccessDialogTitle -AccessHwnd $accessHwnd -Expected 'Device access'
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
+    Wait-AccessButtonText -AccessHwnd $accessHwnd -Id 406 -Text 'Use this browser'
+    foreach ($id in 401, 402, 403) {
+        Wait-AccessButtonState -AccessHwnd $accessHwnd -Id $id -Visible $false -Enabled $false
+    }
+    if ($Server.PendingCount -ne 2 -or $Server.DeviceCount -ne 2) {
+        throw "Unexpected Direct-mode mock access state: pending=$($Server.PendingCount), devices=$($Server.DeviceCount)"
+    }
+
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 245
+    Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $true -Enabled $true
+    $approvePath = '/api/access/pending/11112222333344445555666677778888/approve'
+    $getBefore = $Server.CountRequests('GET', '/api/access')
+    $approveReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 401 -Path $approvePath
+    if ($approveReq.Body -cne '{}' -or $approveReq.Origin -cne $expectedOrigin -or $approveReq.ContentType -cne 'application/json') {
+        throw "Direct-mode approve request metadata mismatch: body='$($approveReq.Body)' origin='$($approveReq.Origin)' type='$($approveReq.ContentType)'"
+    }
+    Wait-Until -Label 'Direct-mode approve updated mock registry' -TimeoutMs 4000 -Condition {
+        return ($Server.PendingCount -eq 1 -and $Server.DeviceCount -eq 3 -and $Server.HasDevice('approved-abc123'))
+    } | Out-Null
+    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
+
+    Close-AccessDialogViaButton -AccessHwnd $accessHwnd -ProcessId $Proc.Id
+    if ($Proc.HasExited -or -not [WinGuiHarness]::IsWindow($PanelHwnd)) {
+        throw "Panel died after closing the Direct-mode Access dialog"
+    }
+    $Server.ResetAccess()
+    $Server.ClearRequests()
+}
+
 $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $server = [MockHostServer]::new()
 $uia = [UiaBridge]::new()
@@ -751,6 +1445,12 @@ try {
     if (-not $snap.ContainsKey('AccessBtn') -or -not $snap['AccessBtn'].Enabled) {
         throw "AccessBtn must be present and enabled while Direct is off"
     }
+
+    # Deep Access checks in the default Serve-only mode: rendering/selection
+    # hit-tests, approve/deny/revoke request paths and bodies, refresh, and
+    # self-enroll cancel/error states against the mock admin endpoint.
+    Invoke-ServeAccessChecks -Proc $proc -PanelHwnd $hwnd -Uia $uia -Server $server
+
     if (-not $uia.Toggle($hwnd, 'Login')) { throw "UIA Toggle(Login) failed" }
     Wait-Until -Label 'Login toggle ON' -TimeoutMs 4000 -Condition {
         $s = $uia.Snapshot($hwnd)
@@ -786,24 +1486,74 @@ try {
             $s.ContainsKey('TlsTrustBtn') -and $s['TlsTrustBtn'].Enabled
     } | Out-Null
 
+    # TLS action labels and enabled states. Text assertions assume the runner's
+    # UI language is English (GitHub Windows images); control IDs/states are
+    # locale-independent.
+    $ellipsis = [char]0x2026
+    $tlsLabels = @{
+        TlsCopyShaBtn = 'Copy SHA-256'
+        TlsCopyCodeBtn = 'Copy code'
+        TlsSaveBtn = ('Save certificate' + $ellipsis)
+        TlsTrustBtn = ('How to trust' + $ellipsis)
+    }
+    Wait-Until -Label 'TLS control labels' -TimeoutMs 4000 -Condition {
+        $s = $uia.Snapshot($hwnd)
+        foreach ($k in $tlsLabels.Keys) {
+            if (-not $s.ContainsKey($k) -or $s[$k].Name -cne $tlsLabels[$k] -or (-not $s[$k].Enabled)) {
+                return $false
+            }
+        }
+        return $true
+    } | Out-Null
+
+    # Copy actions: the transient "Copied" label is painted only in the custom
+    # surface (UIA exposes the stable action name), so verify the clipboard data.
+    $expectedShaDisplay = '3F:1F:D4:B3:4F:BC:EA:D6:15:65:BD:9C:67:FF:FC:84:DA:34:76:E9:D7:DC:C9:B6:68:8C:E1:00:CD:8E:9B:41'
+    $expectedShortCode = '7WFX-9CTF'
+    if (-not [WinGuiHarness]::ClearClipboard()) { throw "Could not clear clipboard for SHA-256 copy check" }
+    if (-not $uia.Invoke($hwnd, 'TlsCopyShaBtn')) { throw "UIA Invoke(TlsCopyShaBtn) failed" }
+    Wait-Until -Label 'TLS SHA-256 clipboard value' -TimeoutMs 3000 -Condition {
+        return ([WinGuiHarness]::GetClipboardText() -ceq $expectedShaDisplay)
+    } | Out-Null
+    if (-not [WinGuiHarness]::ClearClipboard()) { throw "Could not clear clipboard for code copy check" }
+    if (-not $uia.Invoke($hwnd, 'TlsCopyCodeBtn')) { throw "UIA Invoke(TlsCopyCodeBtn) failed" }
+    Wait-Until -Label 'TLS short-code clipboard value' -TimeoutMs 3000 -Condition {
+        return ([WinGuiHarness]::GetClipboardText() -ceq $expectedShortCode)
+    } | Out-Null
+
+    # Save opens the standard certificate save dialog; cancel it so nothing is
+    # written. This also proves the parsed certPem reached the panel.
+    if (-not $uia.Invoke($hwnd, 'TlsSaveBtn')) { throw "UIA Invoke(TlsSaveBtn) failed" }
+    $saveDlg = Wait-PidDialog -ProcessId $proc.Id -TimeoutMs 6000
+    [void][WinGuiHarness]::PostMessageW($saveDlg, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-Until -Label 'Certificate save dialog close' -TimeoutMs 3000 -Condition {
+        return ([WinGuiHarness]::FindWindowForPid($proc.Id, '#32770') -eq [IntPtr]::Zero)
+    } | Out-Null
+    if (-not [WinGuiHarness]::PingWindow($hwnd, 3000)) { throw "Panel unresponsive after cancelling certificate save" }
+
+    # Trust guidance content.
+    if (-not $uia.Invoke($hwnd, 'TlsTrustBtn')) { throw "UIA Invoke(TlsTrustBtn) failed" }
+    $trustDlg = Wait-PidDialog -ProcessId $proc.Id -Title 'Trust the TailRemote certificate' -TimeoutMs 5000
+    $trustBody = [WinGuiHarness]::GetDialogBody($trustDlg)
+    Assert-ContainsText -Text $trustBody -Needle 'To trust this self-signed certificate:' -Label 'Trust guidance'
+    Assert-ContainsText -Text $trustBody -Needle '1. Save the certificate (.crt) with the button on the Connection security card.' -Label 'Trust guidance'
+    Assert-ContainsText -Text $trustBody -Needle 'certutil -user -addstore Root' -Label 'Trust guidance'
+    Assert-ContainsText -Text $trustBody -Needle 'Only trust the certificate if the SHA-256 fingerprint matches' -Label 'Trust guidance'
+    Assert-ContainsText -Text $trustBody -Needle 'never installs certificates automatically' -Label 'Trust guidance'
+    [void][WinGuiHarness]::PostMessageW($trustDlg, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-Until -Label 'Trust guidance MessageBox close' -TimeoutMs 3000 -Condition {
+        return ([WinGuiHarness]::FindWindowForPid($proc.Id, '#32770') -eq [IntPtr]::Zero)
+    } | Out-Null
+
     # Device approval is always on: Access is present and the retired reset control is gone.
     Wait-Until -Label 'Access controls visible' -TimeoutMs 5000 -Condition {
         $s = $uia.Snapshot($hwnd)
         return $s.ContainsKey('AccessBtn') -and $s['AccessBtn'].Enabled -and $s.ContainsKey('DirCopyBtn') -and
             (-not $s.ContainsKey('DirResetBtn'))
     } | Out-Null
-    if (-not $uia.Invoke($hwnd, 'AccessBtn')) { throw "UIA Invoke(AccessBtn) failed" }
-    $accessHwnd = Wait-Until -Label 'TailRemote.AccessDialog open' -TimeoutMs 4000 -Condition {
-        $a = [WinGuiHarness]::FindWindowForPid($proc.Id, 'TailRemote.AccessDialog')
-        if ($a -ne [IntPtr]::Zero -and [WinGuiHarness]::IsWindowVisible($a)) { return $a }
-        return $null
-    }
-    [void][WinGuiHarness]::PingWindow($accessHwnd, 2000)
-    [void][WinGuiHarness]::PostMessageW($accessHwnd, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    Wait-Until -Label 'TailRemote.AccessDialog close' -TimeoutMs 3000 -Condition {
-        return [WinGuiHarness]::FindWindowForPid($proc.Id, 'TailRemote.AccessDialog') -eq [IntPtr]::Zero
-    } | Out-Null
-    if (-not [WinGuiHarness]::IsWindow($hwnd)) { throw "Panel died after closing Access dialog" }
+
+    # Access must also open and operate when Direct mode is active.
+    Invoke-DirectAccessChecks -Proc $proc -PanelHwnd $hwnd -Uia $uia -Server $server
 
     if (-not $uia.Invoke($hwnd, 'TabTailscale')) { throw "UIA Invoke(TabTailscale) failed" }
     Wait-Until -Label 'Tailscale tab active' -TimeoutMs 4000 -Condition {
@@ -945,7 +1695,7 @@ try {
         if ($proc.HasExited) {
             throw "Panel exited unexpectedly before fuzz action $i (exit=0x$($proc.ExitCode.ToString('X8')))"
         }
-        $action = & $nextRand 12
+        $action = & $nextRand 13
         [void]$seenActions.Add($action)
         switch ($action) {
             0 {
@@ -1017,6 +1767,14 @@ try {
                 $timerId = if ((& $nextRand 2) -eq 0) { 1 } else { 3 }
                 [void][WinGuiHarness]::PostMessageW($hwnd, [WinGuiHarness]::WM_TIMER, [IntPtr]$timerId, [IntPtr]::Zero)
             }
+            12 {
+                $access = [WinGuiHarness]::FindWindowForPid($proc.Id, 'TailRemote.AccessDialog')
+                if ($access -ne [IntPtr]::Zero) {
+                    [void][WinGuiHarness]::PostMessageW($access, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+                } else {
+                    [void]$uia.Invoke($hwnd, 'AccessBtn')
+                }
+            }
         }
         if ($i -eq 75 -or $i -eq 150) {
             Close-IsolatedPanel -Session $activeSession
@@ -1042,6 +1800,13 @@ try {
     $pop = [WinGuiHarness]::FindWindowForPid($activeSession.Proc.Id, 'TailRemote.PortPopover')
     if ($pop -ne [IntPtr]::Zero) {
         [void][WinGuiHarness]::PostMessageW($pop, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    $access = [WinGuiHarness]::FindWindowForPid($activeSession.Proc.Id, 'TailRemote.AccessDialog')
+    if ($access -ne [IntPtr]::Zero) {
+        [void][WinGuiHarness]::PostMessageW($access, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+        Wait-Until -Label 'L2 AccessDialog close' -TimeoutMs 3000 -Condition {
+            return [WinGuiHarness]::FindWindowForPid($activeSession.Proc.Id, 'TailRemote.AccessDialog') -eq [IntPtr]::Zero
+        } | Out-Null
     }
     if (-not [WinGuiHarness]::PingWindow($activeSession.Hwnd, 3000)) {
         throw "Panel unresponsive after $FuzzActions fuzz actions"

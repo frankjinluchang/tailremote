@@ -4,6 +4,7 @@
 #include "HostInternal.h"
 #include "HostAccess.h"
 #include "SettingsStore.h"
+#include "TlsIdentity.h"
 #include "WinFs.h"
 #include <algorithm>
 #include <atomic>
@@ -656,7 +657,6 @@ int main() {
         });
         CHECK(sawUnattended);
     }
-    std::string registryText;
     CHECK(settings::readPrivateFile(state.accessFile, registryText, kAccessFileMaxBytes));
     CHECK(registryText.find("tokenHash") != std::string::npos);
     CHECK(registryText.find("\"unattended\": true") != std::string::npos ||
@@ -1070,6 +1070,149 @@ int main() {
     {
         JsonDoc sdoc = JsonDoc::parse(adminGet(mainPort, state).body);
         CHECK(sdoc.root()["devices"].size() == kAccessMaxDevices);
+    }
+
+    // 11. Registry breadth: valid JSON with an invalid schema, oversized files,
+    //     and a pre-upgrade fixture whose approved cookie survives reload.
+    {
+        auto noDevices = [&]() {
+            JsonDoc sdoc = JsonDoc::parse(adminGet(mainPort, state).body);
+            return sdoc.isObject() && sdoc.root()["devices"].size() == 0;
+        };
+        accessShutdown(state);
+
+        // Valid JSON object whose devices field has the wrong type: nothing is
+        // trusted, but the registry itself is treated as empty rather than an
+        // unreadable file.
+        CHECK(settings::writePrivateFileAtomic(
+            state.accessFile, "{\"version\":1,\"devices\":{\"id\":\"x\"}}", nullptr));
+        CHECK(accessInit(state));
+        CHECK(noDevices());
+
+        // A JSON array at the root is not a registry object and fails closed.
+        CHECK(settings::writePrivateFileAtomic(state.accessFile, "[]", nullptr));
+        CHECK(!accessInit(state));
+        CHECK(noDevices());
+
+        // Valid schema with malformed rows: non-object rows, ids with unsafe
+        // characters or over the 64-character cap, bad hashes, and duplicate
+        // ids are skipped; an overlong unattended label falls back to the
+        // bounded display label and unattended records drop any login. Both
+        // well-formed rows load.
+        const std::string validHash(kAccessHashLen, 'c');
+        {
+            auto doc = MutJsonDoc::object();
+            auto root = doc.root();
+            root.set("version", 1);
+            auto arr = root.addArr("devices");
+            arr.push(42);
+            auto badId = arr.pushObj();
+            badId.set("id", "bad/id").set("tokenHash", validHash);
+            auto longId = arr.pushObj();
+            longId.set("id", std::string(65, 'a')).set("tokenHash", validHash);
+            auto badHash = arr.pushObj();
+            badHash.set("id", "schema-bad-hash").set("tokenHash", "xyz");
+            auto good = arr.pushObj();
+            good.set("id", "schema-device-1")
+                .set("tokenHash", validHash)
+                .set("unattended", true)
+                .set("name", "Fixture Device")
+                .set("login", "legacy-login");
+            auto dup = arr.pushObj();
+            dup.set("id", "schema-device-1").set("tokenHash", validHash);
+            auto longLabel = arr.pushObj();
+            longLabel.set("id", "schema-device-2")
+                .set("tokenHash", validHash)
+                .set("unattended", true)
+                .set("name", std::string(200, 'x'));
+            CHECK(settings::writePrivateFileAtomic(state.accessFile, doc.dump(), nullptr));
+        }
+        CHECK(accessInit(state));
+        {
+            JsonDoc sdoc = JsonDoc::parse(adminGet(mainPort, state).body);
+            CHECK(sdoc.isObject());
+            auto devices = sdoc.root()["devices"];
+            CHECK(devices.size() == 2);
+            bool sawGood = false, sawLong = false;
+            devices.forEachArray([&](JsonVal d) {
+                if (d.str("id") == "schema-device-1") {
+                    sawGood = d.boolean("unattended", false) && d.str("login").empty() &&
+                              d.str("name") == "Fixture Device";
+                }
+                if (d.str("id") == "schema-device-2") {
+                    sawLong = d.str("name") == std::string(128, 'x');
+                }
+            });
+            CHECK(sawGood);
+            CHECK(sawLong);
+        }
+
+        // Oversized access.json (larger than kAccessFileMaxBytes) fails closed.
+        {
+            std::string oversized = "{\"version\":1,\"devices\":[]";
+            oversized.append(600 * 1024, ' ');
+            oversized += "}";
+            CHECK(oversized.size() > kAccessFileMaxBytes);
+            CHECK(settings::writePrivateFileAtomic(state.accessFile, oversized, nullptr));
+        }
+        CHECK(!accessInit(state));
+        CHECK(noDevices());
+
+        // Pre-upgrade fixture: a hand-written access.json from before this
+        // build (same on-disk schema) authenticates an approved tr_device
+        // cookie across accessInit/accessShutdown reloads. The retired legacy
+        // Direct token is still rejected, and the legacy settings token field
+        // is discarded by the Direct config parser.
+        const std::string legacyToken(64, 'd');
+        const std::string legacyHash = tls::Identity::sha256Hex(
+            reinterpret_cast<const unsigned char*>(legacyToken.data()), legacyToken.size());
+        CHECK(legacyHash.size() == kAccessHashLen);
+        {
+            auto doc = MutJsonDoc::object();
+            auto root = doc.root();
+            root.set("version", 1);
+            auto arr = root.addArr("devices");
+            auto row = arr.pushObj();
+            row.set("id", "pre-upgrade-device")
+                .set("tokenHash", legacyHash)
+                .set("login", "old-user")
+                .set("name", "Pre-upgrade device")
+                .set("peer", "old-peer")
+                .set("ip", "192.0.2.44")
+                .set("userAgent", "old-agent")
+                .set("createdAt", static_cast<int64_t>(1700000000))
+                .set("lastSeen", static_cast<int64_t>(1700000100));
+            CHECK(settings::writePrivateFileAtomic(state.accessFile, doc.dump(), nullptr));
+        }
+        CHECK(accessInit(state));
+        r = rawRequest(directPort, "GET", "/api/probe", directHost,
+                       {{"Cookie", "tr_device=" + legacyToken}});
+        CHECK(r.status == 200 && r.body == "probe-ok");
+        CHECK(rawRequest(directPort, "GET", "/api/probe", directHost,
+                         {{"Cookie", "tr_direct=A3K9M7"}}).status == 401);
+        accessShutdown(state);
+        CHECK(accessInit(state));
+        r = rawRequest(directPort, "GET", "/api/probe", directHost,
+                       {{"Cookie", "tr_device=" + legacyToken}});
+        CHECK(r.status == 200 && r.body == "probe-ok");
+        CHECK(rawRequest(directPort, "GET", "/api/probe", directHost,
+                         {{"Cookie", "tr_direct=A3K9M7"}}).status == 401);
+
+        {
+            JsonDoc settingsDoc = JsonDoc::parse(
+                "{\"directNetwork\":{\"enabled\":true,\"port\":7444,\"token\":\"A3K9M7\"}}");
+            CHECK(settingsDoc.isObject());
+            CHECK(settingsDoc.root()["directNetwork"].str("token") == "A3K9M7");
+            DirectConfig legacyCfg = parseDirectConfig(settingsDoc.root(), true);
+            CHECK(legacyCfg.enabled);
+            CHECK(legacyCfg.port == 7444);
+            auto statusDoc = directStatusDoc(legacyCfg, {}, legacyHash);
+            const std::string statusText = statusDoc.dump();
+            CHECK(statusText.find("token") == std::string::npos);
+            CHECK(statusText.find("shareUrl") == std::string::npos);
+            CHECK(statusText.find("qrUrl") == std::string::npos);
+            CHECK(statusDoc.root().view().boolean("approvalRequired", false));
+        }
     }
 
     mainRun.srv.stop();

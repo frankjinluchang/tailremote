@@ -64,9 +64,11 @@ HttpResult sendRequest(int port, const wchar_t* method, const wchar_t* path,
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     (void)WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
     if (secure) {
+        // The server presents a self-signed leaf with no revocation information.
+        // WinHTTP does not define SECURITY_FLAG_IGNORE_REVOCATION; ignoring the
+        // unknown CA also means no revocation check can be performed.
         DWORD security = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE |
-                         SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                         SECURITY_FLAG_IGNORE_REVOCATION;
+                         SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
         if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_SECURITY_FLAGS, &security, sizeof(security))) {
             out.error = GetLastError();
             return out;

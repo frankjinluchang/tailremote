@@ -20,7 +20,7 @@ bool validDns(const std::string& dns) {
     return !dns.empty() &&
            dns.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == std::string::npos;
 }
-JsonDoc requestOnConnection(const tv::http::Connection& connect, const std::wstring& host, const wchar_t* path, bool post) {
+JsonDoc requestOnConnection(const tv::http::ClientConnection& connect, const std::wstring& host, const wchar_t* path, bool post) {
     auto origin = L"Origin: https://" + host + L":7443\r\n";
     tv::http::RequestOptions opts;
     opts.method = post ? L"POST" : L"GET";

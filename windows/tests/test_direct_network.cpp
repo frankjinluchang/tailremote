@@ -91,7 +91,7 @@ int main() {
     statusCfg.enabled = true;
     statusCfg.port = 7444;
     auto statusDoc = directStatusDoc(statusCfg, {}, fixtureSha);
-    auto root = statusDoc.root();
+    auto root = statusDoc.root().view();
     CHECK(root.boolean("enabled", false));
     CHECK(root.i32("port", 0) == 7444);
     CHECK(root.boolean("approvalRequired", false));
@@ -131,14 +131,14 @@ int main() {
     });
     CHECK(urlsOk);
     auto withError = directStatusDoc(statusCfg, "driver error", fixtureSha);
-    CHECK(withError.root().str("error") == "driver error");
-    CHECK(withError.root().boolean("approvalRequired", false));
+    CHECK(withError.root().view().str("error") == "driver error");
+    CHECK(withError.root().view().boolean("approvalRequired", false));
     DirectConfig disabledCfg;
     disabledCfg.enabled = false;
     auto disabledDoc = directStatusDoc(disabledCfg, {});
-    CHECK(!disabledDoc.root().boolean("enabled", true));
-    CHECK(disabledDoc.root().boolean("approvalRequired", false));
-    CHECK(!disabledDoc.root().contains("token"));
+    CHECK(!disabledDoc.root().view().boolean("enabled", true));
+    CHECK(disabledDoc.root().view().boolean("approvalRequired", false));
+    CHECK(!disabledDoc.root().view().contains("token"));
 
     // 3. Per-boot local management key persistence & safe removal
     {
