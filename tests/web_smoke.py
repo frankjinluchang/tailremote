@@ -658,6 +658,23 @@ def main() -> int:
             if mac_after != {"label": "Matched (1280 × 800)", "disabled": True, "dotHidden": True}:
                 raise RuntimeError(f"Notched macOS fullscreen post-match mismatch: {mac_after!r}")
 
+            # The mode fieldset stays disabled until the Match Screen POST and
+            # its follow-up reconnect settle. A click on a disabled control is
+            # ignored, so wait for the Retina control to be actionable first.
+            wait_until(
+                lambda: cdp.evaluate(
+                    """(() => {
+                      const fieldset = document.querySelector('#panel fieldset');
+                      const button = document.querySelector('#panel [data-scale="2"]');
+                      return Boolean(fieldset && !fieldset.disabled && button &&
+                                     !button.disabled && !button.matches(':disabled') &&
+                                     button.getAttribute('aria-pressed') === 'false');
+                    })()""",
+                    session_id,
+                ),
+                lambda: f"Timed out waiting for the macOS Retina 2x control to become actionable: {match_diag()!r}",
+            )
+
             # Manual 2x remains available as an explicit Retina choice.
             cdp.evaluate("document.querySelector('#panel [data-scale=\"2\"]').click()", session_id)
             wait_until(
@@ -669,6 +686,13 @@ def main() -> int:
             )
             if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": True}):
                 raise RuntimeError(f"Unexpected manual Retina 2x mode POST payload: {mode_requests[-1]!r}")
+            wait_until(
+                lambda: cdp.evaluate(
+                    "(() => { const fieldset = document.querySelector('#panel fieldset'); return Boolean(fieldset && !fieldset.disabled); })()",
+                    session_id,
+                ),
+                lambda: f"Timed out waiting for manual Retina 2x mode POST to settle: {match_diag()!r}",
+            )
 
             # 2) Notched MacBook fullscreen against Windows host
             status_state["platform"] = "windows"
@@ -702,6 +726,13 @@ def main() -> int:
                 raise RuntimeError(f"Unexpected Windows mode POST payload: {mode_requests[-1]!r}")
             if not cdp.evaluate("document.getElementById('displayMismatchDot').hidden === true", session_id):
                 raise RuntimeError("Windows #displayMismatchDot stayed visible after matching 2560x1600")
+            wait_until(
+                lambda: cdp.evaluate(
+                    "(() => { const fieldset = document.querySelector('#panel fieldset'); return Boolean(fieldset && !fieldset.disabled); })()",
+                    session_id,
+                ),
+                lambda: f"Timed out waiting for notched Windows Match Screen POST to settle: {match_diag()!r}",
+            )
 
             # 3) External 1920x1080 display fullscreen (already matched)
             cdp.evaluate(

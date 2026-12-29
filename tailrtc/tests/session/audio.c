@@ -1,5 +1,68 @@
 #include "support.h"
 
+/* Raw RTP packets captured during the startup IDR test and authenticated
+ * afterwards, away from the audio-feedback hot path. */
+typedef struct part_b_packet_s {
+    uint16_t len;
+    uint8_t data[2048];
+} part_b_packet_t;
+
+/* tailrtc_send_video_frame_ex() packetizes the whole IDR while holding the
+ * send lock. Running it on the test thread would prevent the peer from
+ * supplying the next audio packet during that whole packetization window,
+ * which is not how hosts feed TailRTC (audio and video are submitted from
+ * separate producer threads). Submit the frame from its own short-lived
+ * thread so the receive/audio loop stays responsive. */
+typedef struct part_b_video_sender_s {
+    tailrtc_t *rtc;
+    const tailrtc_video_frame_t *frame;
+    int result;
+#if defined(_WIN32)
+    HANDLE thread;
+#else
+    pthread_t thread;
+#endif
+} part_b_video_sender_t;
+
+static void part_b_video_sender_run(part_b_video_sender_t *sender)
+{
+    sender->result = tailrtc_send_video_frame_ex(sender->rtc, sender->frame);
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI part_b_video_sender_main(LPVOID arg)
+{
+    part_b_video_sender_run((part_b_video_sender_t *)arg);
+    return 0;
+}
+#else
+static void *part_b_video_sender_main(void *arg)
+{
+    part_b_video_sender_run((part_b_video_sender_t *)arg);
+    return NULL;
+}
+#endif
+
+static void part_b_video_sender_start(part_b_video_sender_t *sender)
+{
+#if defined(_WIN32)
+    sender->thread = CreateThread(NULL, 0, part_b_video_sender_main, sender, 0, NULL);
+    CHECK(sender->thread != NULL);
+#else
+    CHECK(pthread_create(&sender->thread, NULL, part_b_video_sender_main, sender) == 0);
+#endif
+}
+
+static void part_b_video_sender_join(part_b_video_sender_t *sender)
+{
+#if defined(_WIN32)
+    CHECK(WaitForSingleObject(sender->thread, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(sender->thread);
+#else
+    CHECK(pthread_join(sender->thread, NULL) == 0);
+#endif
+}
+
 static void make_padded_opus(uint8_t *packet, size_t size)
 {
     memset(packet, 0, size);
@@ -345,41 +408,108 @@ void run_m3_audio_renegotiation_and_dc_scenario(void)
     uint64_t start_us = tailrtc_now_us();
     uint32_t audio_sent = 7u;
     CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame), audio_sent * 960u) == 0);
-    int fragments = tailrtc_send_video_frame_ex(rtc, &frame);
-    CHECK(fragments > 450);
-    int video_received = 0, audio_at = -1;
-    int last_audio_at = 0, peak_burst = 0, pending = 1;
+    part_b_video_sender_t sender;
+    memset(&sender, 0, sizeof(sender));
+    sender.rtc = rtc;
+    sender.frame = &frame;
+    sender.result = -1;
+    part_b_video_sender_start(&sender);
+
+    /* Keep this receive loop cheap: classify by the plaintext RTP header and
+     * copy packets for SRTP verification afterwards. Producing the next audio
+     * packet used to sit behind per-packet SRTP unprotect and assertions; under
+     * ASan that let the 240 Mbps clean-LAN pacer queue a video burst ahead of
+     * the next audio send and made the burst measurement track test throughput
+     * instead of transport pacing. */
+    size_t packet_count = 0u, packet_cap = 1024u;
+    part_b_packet_t *packets =
+        (part_b_packet_t *)calloc(packet_cap, sizeof(*packets));
+    CHECK(packets != NULL);
+    int video_seen = 0, pending = 1, final_marker = 0, video_done = 0;
     deadline = tailrtc_now_ms() + 2000u;
-    while (tailrtc_now_ms() < deadline) {
+    while (!video_done && tailrtc_now_ms() < deadline) {
+        for (;;) {
+            uint8_t rx[2048];
+            ssize_t n = tailrtc_recvfrom(peer_sock, rx, sizeof(rx), 0, NULL, NULL);
+            if (n <= 0) break;
+            if (tailrtc_demux_packet(rx, (size_t)n) != TAILRTC_PKT_RTP) continue;
+            if (packet_count == packet_cap) {
+                size_t new_cap = packet_cap * 2u;
+                part_b_packet_t *grown =
+                    (part_b_packet_t *)realloc(packets, new_cap * sizeof(*grown));
+                CHECK(grown != NULL);
+                packets = grown;
+                packet_cap = new_cap;
+            }
+            CHECK((size_t)n <= sizeof(packets[0].data));
+            packets[packet_count].len = (uint16_t)n;
+            memcpy(packets[packet_count].data, rx, (size_t)n);
+            packet_count++;
+
+            if ((rx[1] & 127u) == 111u) {
+                CHECK(pending);
+                pending = 0;
+                if (final_marker) {
+                    video_done = 1;
+                    break;
+                }
+                continue;
+            }
+            CHECK((rx[1] & 127u) == 104u);
+            video_seen++;
+            if (rx[1] & 128u) {
+                final_marker = 1;
+                if (!pending) {
+                    video_done = 1;
+                    break;
+                }
+            } else if (!pending) {
+                audio_sent++;
+                CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame),
+                                                audio_sent * 960u) == 0);
+                pending = 1;
+            }
+        }
+        if (video_done) break;
         if (!test_poll_read(peer_sock, 10)) continue;
-        uint8_t rx[2048];
-        ssize_t n = tailrtc_recvfrom(peer_sock, rx, sizeof(rx), 0, NULL, NULL);
-        if (n <= 0 || tailrtc_demux_packet(rx, (size_t)n) != TAILRTC_PKT_RTP) continue;
-        int len = (int)n;
+    }
+    uint64_t elapsed_us = tailrtc_now_us() - start_us;
+    part_b_video_sender_join(&sender);
+    int fragments = sender.result;
+    CHECK(fragments > 450);
+    CHECK(video_seen == fragments);
+    CHECK(video_done);
+
+    int video_received = 0, audio_at = -1;
+    int last_audio_at = 0, peak_burst = 0;
+    uint32_t audio_received = 0;
+    uint32_t expected_audio_ts = 7u * 960u;
+    for (size_t i = 0; i < packet_count; ++i) {
+        uint8_t *rx = packets[i].data;
+        int len = (int)packets[i].len;
         CHECK(tailrtc_srtp_unprotect_rtp(peer_srtp, rx, &len) == 0);
         if ((rx[1] & 127u) == 111u) {
-            CHECK(pending && tailrtc_rd_be32(rx + 4) == audio_sent * 960u);
+            CHECK(tailrtc_rd_be32(rx + 4) == expected_audio_ts);
+            expected_audio_ts += 960u;
+            audio_received++;
             if (audio_at < 0) audio_at = video_received;
             last_audio_at = video_received;
-            pending = 0;
-            if (video_received == fragments) break;
             continue;
         }
         CHECK((rx[1] & 127u) == 104u);
         video_received++;
         int burst = video_received - last_audio_at;
         if (burst > peak_burst) peak_burst = burst;
-        if (rx[1] & 128u) {
-            CHECK(video_received == fragments);
-            if (!pending) break;
-        } else if (!pending) {
-            audio_sent++;
-            CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame), audio_sent * 960u) == 0);
-            pending = 1;
+        if (video_received == fragments) {
+            CHECK((rx[1] & 128u) != 0u);
+        } else {
+            CHECK((rx[1] & 128u) == 0u);
         }
     }
-    CHECK(video_received == fragments && !pending);
-    uint64_t elapsed_us = tailrtc_now_us() - start_us;
+    CHECK(video_received == fragments);
+    CHECK(audio_received == audio_sent - 7u + 1u);
+    CHECK(expected_audio_ts == (audio_sent + 1u) * 960u);
+    free(packets);
     printf("Startup IDR: %llu us, audio after %d/%d, longest video run %d packets\n",
            (unsigned long long)elapsed_us, audio_at, fragments, peak_burst);
     CHECK(audio_at >= 0 && audio_at <= 16);
