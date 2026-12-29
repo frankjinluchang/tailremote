@@ -3,15 +3,28 @@
 #include "wol/tr_wol.h"
 
 #undef NDEBUG
+#include <arpa/inet.h>
 #include <assert.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 static bool g_tailscale_installed = false;
+static bool g_key_file_at_http_start = false;
+static bool g_key_memory_at_http_start = false;
+static char g_key_memory_snapshot_at_http_start[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+
+static void lifecycle_http_handler(tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                                   void *userdata) {
+    (void)req;
+    (void)userdata;
+    tailhttp_send_json(conn, 200, "{}", 2, NULL);
+}
 
 bool tr_tailscale_is_installed(void) { return g_tailscale_installed; }
 int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port) {
@@ -48,7 +61,32 @@ int tr_capture_remove_headless(const char *name) { (void)name; return 0; }
 
 void tr_host_lock_start(tr_host_t *host) { (void)host; }
 void tr_host_lock_stop(tr_host_t *host) { (void)host; }
-int tr_host_start_http(tr_host_t *host) { (void)host; return -1; }
+int tr_host_start_http(tr_host_t *host) {
+    char key_path[PATH_MAX] = {0};
+    g_key_file_at_http_start =
+        tr_settings_local_key_path(key_path, sizeof(key_path)) && access(key_path, F_OK) == 0;
+    pthread_mutex_lock(&host->mu);
+    g_key_memory_at_http_start = host->local_key[0] != '\0';
+    snprintf(g_key_memory_snapshot_at_http_start, sizeof(g_key_memory_snapshot_at_http_start),
+             "%s", host->local_key);
+    pthread_mutex_unlock(&host->mu);
+
+    tailhttp_config_t hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.bind_addr = host->cfg.direct_mode ? "0.0.0.0" : "127.0.0.1";
+    hcfg.port = host->cfg.port;
+    hcfg.on_request = lifecycle_http_handler;
+    hcfg.userdata = host;
+    host->http = tailhttp_create(&hcfg);
+    if (!host->http) return -1;
+    if (tailhttp_start(host->http) != 0) {
+        tailhttp_destroy(host->http);
+        host->http = NULL;
+        return -1;
+    }
+    return 0;
+}
+
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port) {
     (void)host; (void)port; return NULL;
 }
@@ -73,11 +111,268 @@ bool tr_mdns_matches(const tr_mdns_t *mdns, const tr_mdns_config_t *cfg) { (void
 
 static void cleanup_settings_dir(const char *dir, const char *cfg_dir, const char *settings_path) {
     char lock_path[PATH_MAX];
+    char key_path[PATH_MAX];
+    char key_lock_path[PATH_MAX];
     snprintf(lock_path, sizeof(lock_path), "%s.lock", settings_path);
+    snprintf(key_path, sizeof(key_path), "%s/local.key", cfg_dir);
+    snprintf(key_lock_path, sizeof(key_lock_path), "%s/local.key.lock", cfg_dir);
     (void)unlink(settings_path);
     (void)unlink(lock_path);
+    (void)unlink(key_path);
+    (void)unlink(key_lock_path);
     (void)rmdir(cfg_dir);
     (void)rmdir(dir);
+}
+
+static void make_settings_dir(char *dir, size_t dir_cap, char *cfg_dir, size_t cfg_cap,
+                              char *settings_path, size_t settings_cap) {
+    char tmpl[] = "/tmp/tr-local-key-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    snprintf(dir, dir_cap, "%s", root);
+    snprintf(cfg_dir, cfg_cap, "%s/cfg", root);
+    snprintf(settings_path, settings_cap, "%s/settings.json", cfg_dir);
+    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+}
+
+static uint16_t pick_free_loopback_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+    uint16_t port = ntohs(addr.sin_port);
+    assert(port != 0);
+    close(fd);
+    return port;
+}
+
+static bool loopback_status_request(uint16_t port, const char *key, int *status_out) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+    char req[512];
+    int rlen = snprintf(req, sizeof(req),
+                        "GET /api/status HTTP/1.0\r\n"
+                        "Host: 127.0.0.1:%u\r\n"
+                        "%s: %s\r\n"
+                        "Connection: close\r\n\r\n",
+                        (unsigned)port, TR_LOCAL_KEY_HEADER, key);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
+        send(fd, req, (size_t)rlen, 0) != rlen) {
+        close(fd);
+        return false;
+    }
+    char buf[512];
+    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    const char *sp = strchr(buf, ' ');
+    if (!sp) return false;
+    if (status_out) *status_out = atoi(sp + 1);
+    return true;
+}
+
+static void test_local_key_written_after_bind_and_removed_on_stop(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
+    g_tailscale_installed = false;
+
+    tr_host_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = pick_free_loopback_port();
+    cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+
+    tr_host_t *host = tr_host_create(&cfg);
+    assert(host != NULL);
+    g_key_file_at_http_start = true;
+    g_key_memory_at_http_start = false;
+    g_key_memory_snapshot_at_http_start[0] = '\0';
+    assert(tr_host_start(host) == 0);
+    assert(!g_key_file_at_http_start);
+    assert(g_key_memory_at_http_start);
+    assert(tr_settings_is_valid_local_key(g_key_memory_snapshot_at_http_start));
+
+    char key_path[PATH_MAX];
+    assert(tr_settings_local_key_path(key_path, sizeof(key_path)));
+    struct stat st;
+    assert(lstat(key_path, &st) == 0);
+    assert(S_ISREG(st.st_mode));
+    assert((st.st_mode & 0777) == 0600);
+    assert(st.st_uid == geteuid());
+    char key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    assert(tr_settings_read_local_key(key, sizeof(key)));
+    /* The key published to worker threads before bind is the same key that is
+     * persisted after bind; the file is not written before the bind succeeds. */
+    assert(strcmp(key, g_key_memory_snapshot_at_http_start) == 0);
+    assert(strcmp(key, host->local_key) == 0);
+    assert(host->local_key_written);
+
+    int status = 0;
+    assert(loopback_status_request(cfg.port, key, &status));
+    assert(status == 200);
+
+    tr_host_stop(host);
+    assert(!host->local_key_written);
+    assert(lstat(key_path, &st) != 0);
+    tr_host_destroy(host);
+
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    cleanup_settings_dir(dir, cfg_dir, settings_path);
+}
+
+static void test_bind_collision_preserves_running_key(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
+    g_tailscale_installed = false;
+
+    uint16_t port = pick_free_loopback_port();
+    struct stat st;
+    tr_host_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = port;
+    cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+
+    tr_host_t *first = tr_host_create(&cfg);
+    assert(first != NULL);
+    assert(tr_host_start(first) == 0);
+    char key_path[PATH_MAX];
+    assert(tr_settings_local_key_path(key_path, sizeof(key_path)));
+    char original[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    assert(tr_settings_read_local_key(original, sizeof(original)));
+    char original_file[TR_LOCAL_KEY_HEX_LEN + 2] = {0};
+    assert(strlen(original) == TR_LOCAL_KEY_HEX_LEN);
+    snprintf(original_file, sizeof(original_file), "%s\n", original);
+
+    tr_host_t *second = tr_host_create(&cfg);
+    assert(second != NULL);
+    g_key_file_at_http_start = false;
+    g_key_memory_at_http_start = false;
+    g_key_memory_snapshot_at_http_start[0] = '\0';
+    assert(tr_host_start(second) != 0);
+    assert(g_key_file_at_http_start);
+    assert(g_key_memory_at_http_start);
+    assert(tr_settings_is_valid_local_key(g_key_memory_snapshot_at_http_start));
+    assert(strcmp(g_key_memory_snapshot_at_http_start, original) != 0);
+    assert(second->local_key[0] == '\0');
+    assert(!second->local_key_written);
+
+    char current[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    assert(tr_settings_read_local_key(current, sizeof(current)));
+    assert(strcmp(current, original) == 0);
+    char raw[TR_LOCAL_KEY_HEX_LEN + 2] = {0};
+    FILE *fp = fopen(key_path, "rb");
+    assert(fp != NULL);
+    size_t raw_n = fread(raw, 1, sizeof(raw) - 1, fp);
+    fclose(fp);
+    assert(raw_n == strlen(original_file));
+    assert(strcmp(raw, original_file) == 0);
+
+    /* The loser's cleanup passes stop semantics and must leave the winner's
+     * key and listener intact. */
+    tr_host_stop(second);
+    assert(tr_settings_read_local_key(current, sizeof(current)));
+    assert(strcmp(current, original) == 0);
+    int status = 0;
+    assert(loopback_status_request(port, original, &status));
+    assert(status == 200);
+
+    tr_host_stop(first);
+    assert(lstat(key_path, &st) != 0);
+    tr_host_destroy(second);
+    tr_host_destroy(first);
+
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    cleanup_settings_dir(dir, cfg_dir, settings_path);
+}
+
+static void test_bind_failure_without_key_leaves_no_key(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
+    g_tailscale_installed = false;
+
+    uint16_t port = pick_free_loopback_port();
+    int holder = socket(AF_INET, SOCK_STREAM, 0);
+    assert(holder >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    assert(bind(holder, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(holder, 4) == 0);
+
+    tr_host_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = port;
+    cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    tr_host_t *host = tr_host_create(&cfg);
+    assert(host != NULL);
+    g_key_file_at_http_start = true;
+    g_key_memory_at_http_start = false;
+    g_key_memory_snapshot_at_http_start[0] = '\0';
+    assert(tr_host_start(host) != 0);
+    assert(!g_key_file_at_http_start);
+    assert(g_key_memory_at_http_start);
+    assert(tr_settings_is_valid_local_key(g_key_memory_snapshot_at_http_start));
+    assert(host->local_key[0] == '\0');
+    assert(!host->local_key_written);
+    char key_path[PATH_MAX];
+    assert(tr_settings_local_key_path(key_path, sizeof(key_path)));
+    struct stat st;
+    assert(lstat(key_path, &st) != 0);
+
+    tr_host_stop(host);
+    tr_host_destroy(host);
+    close(holder);
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    cleanup_settings_dir(dir, cfg_dir, settings_path);
+}
+
+static void test_stop_removes_only_matching_key(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
+    g_tailscale_installed = false;
+
+    tr_host_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = pick_free_loopback_port();
+    cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    tr_host_t *host = tr_host_create(&cfg);
+    assert(host != NULL);
+    assert(tr_host_start(host) == 0);
+
+    static const char replacement[] =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    assert(tr_settings_write_local_key(replacement));
+    tr_host_stop(host);
+    char current[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    assert(tr_settings_read_local_key(current, sizeof(current)));
+    assert(strcmp(current, replacement) == 0);
+    assert(!host->local_key_written);
+    assert(host->local_key[0] == '\0');
+    tr_host_destroy(host);
+
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    cleanup_settings_dir(dir, cfg_dir, settings_path);
 }
 
 static void test_fresh_normal_mode_persists_token_across_restarts(void) {
@@ -266,6 +561,10 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
 }
 
 int main(void) {
+    test_local_key_written_after_bind_and_removed_on_stop();
+    test_bind_collision_preserves_running_key();
+    test_bind_failure_without_key_leaves_no_key();
+    test_stop_removes_only_matching_key();
     test_fresh_normal_mode_persists_token_across_restarts();
     test_enabled_without_token_preserves_port_and_persists_token();
     test_preconfigured_token_and_ephemeral_fresh_setup();

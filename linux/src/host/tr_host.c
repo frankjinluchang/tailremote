@@ -498,15 +498,22 @@ int tr_host_start(tr_host_t *host) {
 
     pthread_mutex_lock(&host->mu);
     host->stopping = false;
+    host->local_key[0] = '\0';
+    host->local_key_written = false;
     pthread_mutex_unlock(&host->mu);
 
+    /* Generate and publish the key in memory before the HTTP worker threads
+     * can serve requests, so no request can observe an empty or torn key.
+     * The key is only persisted after the listener has bound: a bind collision
+     * must not overwrite or remove another instance's key. */
+    char pending_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
     if (!host->cfg.direct_mode) {
-        if (!tr_host_generate_random_hex(host->local_key, TR_LOCAL_KEY_BYTES) ||
-            !tr_settings_write_local_key(host->local_key)) {
-            host->local_key[0] = '\0';
+        if (!tr_host_generate_random_hex(pending_key, TR_LOCAL_KEY_BYTES)) {
             return -1;
         }
-        host->local_key_written = true;
+        pthread_mutex_lock(&host->mu);
+        memcpy(host->local_key, pending_key, sizeof(host->local_key));
+        pthread_mutex_unlock(&host->mu);
     }
 
     if (host->cfg.headless) {
@@ -530,12 +537,31 @@ int tr_host_start(tr_host_t *host) {
 
     tr_host_lock_start(host);
     if (tr_host_start_http(host) != 0) {
+        pthread_mutex_lock(&host->mu);
+        host->local_key[0] = '\0';
+        host->local_key_written = false;
+        pthread_mutex_unlock(&host->mu);
         tr_host_lock_stop(host);
-        if (host->local_key_written) {
-            tr_settings_remove_local_key(host->local_key);
-            host->local_key_written = false;
-        }
         return -1;
+    }
+
+    if (!host->cfg.direct_mode) {
+        if (!tr_settings_write_local_key(pending_key)) {
+            if (host->http) {
+                tailhttp_stop(host->http);
+                tailhttp_destroy(host->http);
+                host->http = NULL;
+            }
+            pthread_mutex_lock(&host->mu);
+            host->local_key[0] = '\0';
+            host->local_key_written = false;
+            pthread_mutex_unlock(&host->mu);
+            tr_host_lock_stop(host);
+            return -1;
+        }
+        pthread_mutex_lock(&host->mu);
+        host->local_key_written = true;
+        pthread_mutex_unlock(&host->mu);
     }
 
     uint16_t bound_port = tailhttp_port(host->http);
@@ -625,10 +651,17 @@ void tr_host_stop(tr_host_t *host) {
         tailhttp_destroy(host->http);
         host->http = NULL;
     }
+    char key_to_remove[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    bool remove_key = false;
+    pthread_mutex_lock(&host->mu);
     if (host->local_key_written) {
-        tr_settings_remove_local_key(host->local_key);
+        snprintf(key_to_remove, sizeof(key_to_remove), "%s", host->local_key);
         host->local_key_written = false;
+        host->local_key[0] = '\0';
+        remove_key = true;
     }
+    pthread_mutex_unlock(&host->mu);
+    if (remove_key) tr_settings_remove_local_key(key_to_remove);
     tr_host_sync_direct_mdns(host);
     if (host->direct_http) {
         tailhttp_stop(host->direct_http);

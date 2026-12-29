@@ -1,5 +1,6 @@
 #include "cli/tr_cli.h"
 #include "host/tr_host.h"
+#include "host/tr_tailscale_proxy_peer.h"
 #include "tr_settings.h"
 #include "tr_tailscale.h"
 
@@ -89,6 +90,13 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
         return (so_err == ECONNREFUSED || so_err == ENOENT)
                    ? TR_CLI_HTTP_NOT_RUNNING
                    : TR_CLI_HTTP_ERROR;
+    }
+
+    /* Loopback is not trusted by itself: prove the accepted server socket is
+     * owned by this user before reading or transmitting the local key. */
+    if (!tr_loopback_connected_server_same_user(fd)) {
+        close(fd);
+        return TR_CLI_HTTP_UNVERIFIED;
     }
 
     char local_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};

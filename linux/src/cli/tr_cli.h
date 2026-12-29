@@ -15,6 +15,9 @@ typedef enum {
     TR_CLI_HTTP_NOT_RUNNING = 1,
     TR_CLI_HTTP_TIMEOUT = 2,
     TR_CLI_HTTP_ERROR = 3,
+    /* The loopback listener could not be proven to be owned by this user, or
+     * was not found in /proc; the local-key request was not sent. */
+    TR_CLI_HTTP_UNVERIFIED = 4,
 } tr_cli_http_err_t;
 
 int tr_cli_fail(const char *msg);

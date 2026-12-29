@@ -68,7 +68,7 @@ static void print_help(void) {
         "  tailremote                         Open the native Wayland Hub UI (or 'up' when headless)\n"
         "  tailremote start                   Start tailremote-host.service and wait until ready\n"
         "  tailremote stop                    Stop the running TailRemote host\n"
-        "  tailremote status                  Show host status, URL, displays, and diagnostics\n"
+        "  tailremote status [--port N] [--json]  Show host status, URL, displays, and diagnostics\n"
         "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct rotate-token     Generate a new Direct Network access token\n"
@@ -105,102 +105,32 @@ typedef enum {
     STATUS_Q_NOT_RUNNING = 1,
     STATUS_Q_TIMEOUT = 2,
     STATUS_Q_BAD_RESPONSE = 3,
+    STATUS_Q_UNVERIFIED = 4,
 } status_query_err_t;
 
 static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
     if (err_out) *err_out = STATUS_Q_BAD_RESPONSE;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return NULL;
-
-    struct timeval tv_conn = { .tv_sec = 0, .tv_usec = 500000 };
-    struct timeval tv_recv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_conn, sizeof(tv_conn));
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_recv, sizeof(tv_recv));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int e = errno;
-        close(fd);
+    int http_status = 0;
+    char *body = NULL;
+    size_t body_len = 0;
+    tr_cli_http_err_t err = tr_cli_local_http(port, "GET", "/api/status", NULL, 3000,
+                                              &http_status, &body, &body_len);
+    if (err != TR_CLI_HTTP_OK) {
+        free(body);
         if (err_out) {
-            *err_out = (e == ECONNREFUSED || e == ENOENT) ? STATUS_Q_NOT_RUNNING : STATUS_Q_TIMEOUT;
+            if (err == TR_CLI_HTTP_NOT_RUNNING) *err_out = STATUS_Q_NOT_RUNNING;
+            else if (err == TR_CLI_HTTP_TIMEOUT) *err_out = STATUS_Q_TIMEOUT;
+            else if (err == TR_CLI_HTTP_UNVERIFIED) *err_out = STATUS_Q_UNVERIFIED;
         }
         return NULL;
     }
-
-    char local_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
-    bool has_key = tr_settings_read_local_key(local_key, sizeof(local_key));
-    char req[256];
-    int rlen = 0;
-    if (has_key) {
-        rlen = snprintf(req, sizeof(req),
-                        "GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:%u\r\n"
-                        "%s: %s\r\nConnection: close\r\n\r\n",
-                        (unsigned)port, TR_LOCAL_KEY_HEADER, local_key);
-    } else {
-        rlen = snprintf(req, sizeof(req),
-                        "GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-                        (unsigned)port);
-    }
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req) || send(fd, req, (size_t)rlen, 0) != rlen) {
-        int e = errno;
-        close(fd);
-        if (err_out) {
-            *err_out = (e == EAGAIN || e == EWOULDBLOCK || e == ETIMEDOUT) ? STATUS_Q_TIMEOUT : STATUS_Q_BAD_RESPONSE;
-        }
+    if (http_status != 200 || !body) {
+        free(body);
         return NULL;
     }
 
-    const size_t cap = 65536;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        close(fd);
-        return NULL;
-    }
-
-    size_t total = 0;
-    bool timed_out = false;
-    while (total + 1 < cap) {
-        ssize_t n = recv(fd, buf + total, cap - 1 - total, 0);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) timed_out = true;
-            break;
-        }
-        if (n == 0) break;
-        total += (size_t)n;
-    }
-    close(fd);
-    buf[total] = '\0';
-
-    if (timed_out) {
-        free(buf);
-        if (err_out) *err_out = STATUS_Q_TIMEOUT;
-        return NULL;
-    }
-
-    if (strncmp(buf, "HTTP/1.", 7) != 0) {
-        free(buf);
-        return NULL;
-    }
-    const char *sp = strchr(buf, ' ');
-    if (!sp || atoi(sp + 1) != 200) {
-        free(buf);
-        return NULL;
-    }
-
-    const char *body = strstr(buf, "\r\n\r\n");
-    if (!body) {
-        free(buf);
-        return NULL;
-    }
-    body += 4;
-
-    tr_jv_t *root = tr_json_parse(body, strlen(body));
-    free(buf);
+    tr_jv_t *root = tr_json_parse(body, body_len);
+    free(body);
     if (root && tr_jv_is_obj(root)) {
         if (err_out) *err_out = STATUS_Q_OK;
         return root;
@@ -334,12 +264,41 @@ static const char *detect_platform_tag(const tr_jv_t *status_root) {
 }
 
 static int cmd_status(int argc, char **argv) {
-    uint16_t port = 7442;
+    uint16_t port = tr_cli_host_port();
+    bool json = false;
     for (int i = 0; i < argc; ++i) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             int v = atoi(argv[++i]);
             if (v > 0 && v <= 65535) port = (uint16_t)v;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json = true;
         }
+    }
+
+    if (json) {
+        int http_status = 0;
+        char *body = NULL;
+        size_t body_len = 0;
+        tr_cli_http_err_t err = tr_cli_local_http(port, "GET", "/api/status", NULL, 3000,
+                                                  &http_status, &body, &body_len);
+        if (err != TR_CLI_HTTP_OK || http_status != 200 || !body) {
+            if (err == TR_CLI_HTTP_NOT_RUNNING) {
+                fprintf(stderr, "TailRemote host is not running on 127.0.0.1:%u.\n", (unsigned)port);
+            } else if (err == TR_CLI_HTTP_UNVERIFIED) {
+                fprintf(stderr, "Local host on 127.0.0.1:%u is not owned by the current user; refusing to connect.\n",
+                        (unsigned)port);
+            } else if (err == TR_CLI_HTTP_TIMEOUT) {
+                fprintf(stderr, "Timed out querying 127.0.0.1:%u.\n", (unsigned)port);
+            } else {
+                fprintf(stderr, "TailRemote host is unavailable on 127.0.0.1:%u.\n", (unsigned)port);
+            }
+            free(body);
+            return 1;
+        }
+        if (body_len > 0) fwrite(body, 1, body_len, stdout);
+        if (body_len == 0 || body[body_len - 1] != '\n') fputc('\n', stdout);
+        free(body);
+        return 0;
     }
 
     status_query_err_t qerr = STATUS_Q_OK;
@@ -352,6 +311,9 @@ static int cmd_status(int argc, char **argv) {
             printf("Status:     Not running (start with: systemctl --user start tailremote-host.service)\n");
         } else if (qerr == STATUS_Q_TIMEOUT) {
             printf("Status:     Unresponsive (timed out querying 127.0.0.1:%u/api/status)\n", (unsigned)port);
+        } else if (qerr == STATUS_Q_UNVERIFIED) {
+            printf("Status:     Unavailable (local host on 127.0.0.1:%u is not owned by the current user; refusing to connect)\n",
+                   (unsigned)port);
         } else {
             printf("Status:     Error (invalid response from 127.0.0.1:%u/api/status)\n", (unsigned)port);
         }

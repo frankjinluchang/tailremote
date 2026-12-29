@@ -20,7 +20,8 @@ static int64_t monotonic_ms(void) {
 static bool load_direct_state(uint16_t host_port, bool *enabled_out, uint16_t *port_out,
                               char *tok_out, size_t tok_cap, bool *from_host_out) {
     if (from_host_out) *from_host_out = false;
-    tr_jv_t *status = tr_cli_fetch_status(host_port, NULL);
+    tr_cli_http_err_t status_err = TR_CLI_HTTP_OK;
+    tr_jv_t *status = tr_cli_fetch_status(host_port, &status_err);
     if (status) {
         const tr_jv_t *dn = tr_jv_get(status, "direct");
         if (tr_jv_is_obj(dn)) {
@@ -35,6 +36,7 @@ static bool load_direct_state(uint16_t host_port, bool *enabled_out, uint16_t *p
         }
         tr_json_free(status);
     }
+    if (status_err == TR_CLI_HTTP_UNVERIFIED) return false;
 
     tr_direct_settings_t cfg;
     tr_settings_load_direct(&cfg);
@@ -42,6 +44,14 @@ static bool load_direct_state(uint16_t host_port, bool *enabled_out, uint16_t *p
     if (port_out) *port_out = cfg.port ? cfg.port : TR_DIRECT_DEFAULT_PORT;
     if (tok_out && tok_cap > 0) snprintf(tok_out, tok_cap, "%s", cfg.token);
     return true;
+}
+
+static int fail_unverified_local_host(uint16_t port) {
+    char msg[192];
+    snprintf(msg, sizeof(msg),
+             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send the local key.",
+             (unsigned)port);
+    return tr_cli_fail(msg);
 }
 
 static void print_direct_summary(bool enabled, uint16_t port, const char *token, bool offline) {
@@ -82,7 +92,9 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         bool enabled = false;
         uint16_t port = TR_DIRECT_DEFAULT_PORT;
         char token[65] = {0};
-        load_direct_state(host_port, &enabled, &port, token, sizeof(token), NULL);
+        if (!load_direct_state(host_port, &enabled, &port, token, sizeof(token), NULL)) {
+            return fail_unverified_local_host(host_port);
+        }
         print_direct_summary(enabled, port, token, false);
         return 0;
     }
@@ -90,7 +102,9 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     if (strcmp(action, "token") == 0) {
         if (argc > 1) return tr_cli_fail("Unexpected argument for `tailremote direct token`.");
         char token[65] = {0};
-        load_direct_state(host_port, NULL, NULL, token, sizeof(token), NULL);
+        if (!load_direct_state(host_port, NULL, NULL, token, sizeof(token), NULL)) {
+            return fail_unverified_local_host(host_port);
+        }
         if (!token[0]) {
             return tr_cli_fail("No Direct Network token configured. Run `tailremote direct on` first.");
         }
@@ -193,6 +207,10 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     if (herr == TR_CLI_HTTP_TIMEOUT) {
         free(resp_body);
         return tr_cli_fail("Timed out waiting for TailRemote host to update Direct Network settings.");
+    }
+    if (herr == TR_CLI_HTTP_UNVERIFIED) {
+        free(resp_body);
+        return fail_unverified_local_host(host_port);
     }
     if (herr != TR_CLI_HTTP_OK) {
         free(resp_body);

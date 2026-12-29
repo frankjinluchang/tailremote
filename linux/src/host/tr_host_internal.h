@@ -201,7 +201,7 @@ void tr_host_reap_stale_sessions(tr_host_t *host);
 /* tr_host_http.c */
 void tr_host_get_caller_ip(const tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req,
                            char *out, size_t cap);
-bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req);
+bool tr_host_is_local_request(tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req);
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port);
 void tr_host_sync_direct_mdns(tr_host_t *host);
 int tr_host_start_http(tr_host_t *host);

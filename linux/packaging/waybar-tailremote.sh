@@ -10,16 +10,10 @@
 
 set -euo pipefail
 
-API_URL="${TAILREMOTE_API_URL:-http://127.0.0.1:7443/api/status}"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tailremote"
-LOCAL_KEY_FILE="${CONFIG_DIR}/local.key"
-LOCAL_KEY=""
-if [[ -f "$LOCAL_KEY_FILE" && ! -L "$LOCAL_KEY_FILE" ]]; then
-    CANDIDATE="$(tr -d '\r\n' < "$LOCAL_KEY_FILE" 2>/dev/null || true)"
-    if [[ "$CANDIDATE" =~ ^[0-9a-f]{64}$ ]]; then
-        LOCAL_KEY="$CANDIDATE"
-    fi
-fi
+# Query through the verified CLI status path (default 127.0.0.1:7442; override
+# with TAILREMOTE_HOST_PORT). The CLI verifies the loopback listener belongs to
+# this user before sending the local key and never puts it in process argv.
+TAILREMOTE_CLI="${TAILREMOTE_CLI:-tailremote}"
 
 json_escape() {
     local s="$1"
@@ -31,16 +25,9 @@ json_escape() {
     printf '%s' "$s"
 }
 
-if [[ -n "$LOCAL_KEY" ]]; then
-    if ! payload="$(printf 'header = "X-TailRemote-Local: %s"\n' "$LOCAL_KEY" | curl -fsS --max-time 1 --config - "$API_URL" 2>/dev/null)"; then
-        printf '{"text":"","tooltip":"TailRemote offline","class":"offline","alt":"offline"}\n'
-        exit 0
-    fi
-else
-    if ! payload="$(curl -fsS --max-time 1 "$API_URL" 2>/dev/null)"; then
-        printf '{"text":"","tooltip":"TailRemote offline","class":"offline","alt":"offline"}\n'
-        exit 0
-    fi
+if ! payload="$("$TAILREMOTE_CLI" status --json 2>/dev/null)"; then
+    printf '{"text":"","tooltip":"TailRemote offline","class":"offline","alt":"offline"}\n'
+    exit 0
 fi
 
 connections=0

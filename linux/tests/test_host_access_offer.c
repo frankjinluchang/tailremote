@@ -40,7 +40,7 @@ bool tr_host_generate_random_hex(char *out, size_t nbytes) {
     return true;
 }
 
-bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req,
+bool tr_host_is_local_request(tr_host_t *host, const tailhttp_req_t *req,
                               bool is_direct_req) {
     (void)host;
     (void)req;

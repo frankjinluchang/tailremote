@@ -382,6 +382,34 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_local_auth COMMAND test_local_auth)
 
+  add_executable(test_local_http_transport
+    tests/test_local_http_transport.c
+    src/cli/tr_cli_http.c
+    src/host/tr_tailscale_proxy_peer.c
+    src/tr_settings.c
+    src/tr_json.c
+  )
+  target_include_directories(test_local_http_transport PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+  )
+  target_compile_definitions(test_local_http_transport PRIVATE
+    _GNU_SOURCE
+    TAILREMOTE_PROXY_PEER_TEST_HOOKS=1
+  )
+  target_compile_options(test_local_http_transport PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_local_http_transport PRIVATE pthread)
+  add_test(NAME test_local_http_transport COMMAND test_local_http_transport)
+
+  add_test(NAME test_waybar_local_key
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_waybar_local_key.sh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/packaging/waybar-tailremote.sh")
+
   add_executable(test_embedded_cursor_settings
     tests/test_embedded_cursor_settings.c
     src/tr_settings.c
@@ -530,7 +558,10 @@ if(BUILD_TESTING)
   target_include_directories(test_tailscale_proxy_peer PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
   )
-  target_compile_definitions(test_tailscale_proxy_peer PRIVATE _GNU_SOURCE)
+  target_compile_definitions(test_tailscale_proxy_peer PRIVATE
+    _GNU_SOURCE
+    TAILREMOTE_PROXY_PEER_TEST_HOOKS=1
+  )
   target_compile_options(test_tailscale_proxy_peer PRIVATE -Wall -Wextra -Werror)
   add_test(NAME test_tailscale_proxy_peer COMMAND test_tailscale_proxy_peer)
 

@@ -37,6 +37,7 @@ static const char kTsAuthority[] = "test.tailnet.ts.net";
 /* ------------------------------------------------------------------------- */
 
 static bool g_trusted_proxy = true;
+static bool g_same_user = true;
 static int g_teardown_count = 0;
 static tr_session_t *g_teardown_sessions[TR_MAX_SESSIONS];
 static char g_offer_device_id[TR_HOST_ACCESS_ID_MAX + 1];
@@ -54,6 +55,14 @@ bool tr_tailscale_is_trusted_loopback_proxy(const char *peer_ip, uint16_t peer_p
     (void)peer_port;
     (void)server_port;
     return g_trusted_proxy;
+}
+
+bool tr_loopback_peer_same_user(const char *peer_ip, uint16_t peer_port,
+                                uint16_t server_port) {
+    (void)peer_ip;
+    (void)peer_port;
+    (void)server_port;
+    return g_same_user;
 }
 
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
@@ -339,6 +348,31 @@ static void do_local(const test_env_t *e, const char *method, const char *path,
     http_roundtrip(tailhttp_port(e->host->http), req, resp);
 }
 
+static void do_loopback_no_key(const test_env_t *e, const char *method, const char *path,
+                               const char *body, http_resp_t *resp) {
+    char req[4096];
+    uint16_t port = tailhttp_port(e->host->http);
+    bool state_change = strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 ||
+                        strcmp(method, "DELETE") == 0 || strcmp(method, "PATCH") == 0;
+    char origin_hdr[128] = "";
+    if (state_change) {
+        snprintf(origin_hdr, sizeof(origin_hdr), "Origin: http://127.0.0.1:%u\r\n",
+                 (unsigned)port);
+    }
+    size_t blen = body ? strlen(body) : 0;
+    int n = snprintf(req, sizeof(req),
+                     "%s %s HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "%s"
+                     "Connection: close\r\n"
+                     "Content-Length: %zu\r\n"
+                     "\r\n"
+                     "%s",
+                     method, path, (unsigned)port, origin_hdr, blen, body ? body : "");
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    http_roundtrip(port, req, resp);
+}
+
 static void env_start(test_env_t *e) {
     memset(e, 0, sizeof(*e));
     char tmpl[] = "/tmp/tr-host-access-XXXXXX";
@@ -545,6 +579,89 @@ static void check_sha256_vectors(void) {
     CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
     CHECK(tr_host_access_sha256_hex("", 0, hex));
     CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+}
+
+static void test_local_transport_requires_same_uid_and_key(void) {
+    test_env_t e;
+    env_start(&e);
+    http_resp_t r;
+
+    /* A loopback request is not local unless both the peer socket UID and the
+     * local key match. */
+    uint16_t port = tailhttp_port(e.host->http);
+    tailhttp_req_t req;
+    memset(&req, 0, sizeof(req));
+    snprintf(req.peer_ip, sizeof(req.peer_ip), "127.0.0.1");
+    req.peer_port = 40000;
+    snprintf(req.method, sizeof(req.method), "GET");
+    snprintf(req.path, sizeof(req.path), "/api/status");
+    char host_name[] = "Host";
+    char key_name[] = TR_LOCAL_KEY_HEADER;
+    char host_hdr[64];
+    char key_val[TR_LOCAL_KEY_HEX_LEN + 1];
+    snprintf(host_hdr, sizeof(host_hdr), "127.0.0.1:%u", (unsigned)port);
+    snprintf(key_val, sizeof(key_val), "%s", kLocalKey);
+    req.headers[0].name = host_name;
+    req.headers[0].value = host_hdr;
+    req.headers[1].name = key_name;
+    req.headers[1].value = key_val;
+    req.header_count = 2;
+    g_same_user = true;
+    CHECK(tr_host_is_local_request(e.host, &req, false));
+    g_same_user = false;
+    CHECK(!tr_host_is_local_request(e.host, &req, false));
+    g_same_user = true;
+
+    /* Raw loopback without the local key must not be treated as local on any
+     * management or data route. */
+    struct {
+        const char *method;
+        const char *path;
+        const char *body;
+    } endpoints[] = {
+        { "GET",  "/api/access", NULL },
+        { "POST", "/api/access/pending/0123456789abcdef0123456789abcdef/approve", NULL },
+        { "POST", "/api/embedded-cursor", "{\"enabled\":true}" },
+        { "POST", "/api/scroll-direction", "{\"direction\":\"natural\"}" },
+        { "POST", "/api/direct", "{\"enabled\":false}" },
+        { "GET",  "/api/status", NULL },
+        { "POST", "/api/offer", "{}" },
+        { "GET",  "/api/sessions/test-session", NULL },
+        { "GET",  "/app.js", NULL },
+        { "GET",  "/", NULL },
+    };
+    g_offer_seen = false;
+    for (size_t i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); ++i) {
+        do_loopback_no_key(&e, endpoints[i].method, endpoints[i].path,
+                           endpoints[i].body, &r);
+        CHECK(r.status == 403);
+    }
+    CHECK(!g_offer_seen);
+
+    /* A loopback peer owned by another UID is rejected even with a valid key. */
+    g_same_user = false;
+    do_local(&e, "GET", "/api/status", NULL, NULL, &r);
+    CHECK(r.status == 403);
+    do_local(&e, "GET", "/api/access", NULL, NULL, &r);
+    CHECK(r.status == 403);
+    do_local(&e, "POST", "/api/embedded-cursor", NULL, "{\"enabled\":true}", &r);
+    CHECK(r.status == 403);
+    g_same_user = true;
+    do_local(&e, "GET", "/api/status", NULL, NULL, &r);
+    CHECK(r.status == 200);
+
+    /* Trusted Tailscale Serve proxy sockets must remain root-owned; a
+     * non-root loopback client posing with XFF must not reach remote routes. */
+    g_trusted_proxy = false;
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "Agent/1.0",
+              NULL, NULL, NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    g_trusted_proxy = true;
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "Agent/1.0",
+              NULL, NULL, NULL, false, NULL, &r);
+    CHECK(r.status == 404);
+
+    env_stop(&e);
 }
 
 #if TAILREMOTE_DEVICE_APPROVAL
@@ -1380,12 +1497,14 @@ static void test_compiled_off(void) {
 int main(void) {
     check_sha256_vectors();
 #if TAILREMOTE_DEVICE_APPROVAL
+    test_local_transport_requires_same_uid_and_key();
     test_preissued_pairing_flow();
     test_deny_expiry_and_recovery();
     test_pending_caps_and_creation_rate();
     test_persistence_load_and_permissions();
     printf("test_host_access: PASS\n");
 #else
+    test_local_transport_requires_same_uid_and_key();
     test_compiled_off();
     printf("test_host_access_off: PASS\n");
 #endif

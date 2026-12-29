@@ -38,19 +38,26 @@ void tr_host_get_caller_ip(const tr_host_t *host, const tailhttp_req_t *req, boo
     snprintf(out, cap, "%s", req->peer_ip);
 }
 
-bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req) {
+bool tr_host_is_local_request(tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req) {
     if (!host || !req || is_direct_req || host->cfg.direct_mode) return false;
     if (!is_loopback_ip(req->peer_ip)) return false;
+    uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
+    /* Loopback alone is not local: the connecting socket must belong to this
+     * same UID. This complements the local key and never treats a foreign
+     * local user's loopback connection as local management access. */
+    if (!tr_loopback_peer_same_user(req->peer_ip, req->peer_port, bound_port)) return false;
     if (tailhttp_header(req, "X-Forwarded-For") != NULL) return false;
     const char *host_hdr = tailhttp_header(req, "Host");
     if (!host_hdr || !host_hdr[0]) return false;
-    uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
     char expected_host[64];
     snprintf(expected_host, sizeof(expected_host), "127.0.0.1:%u", (unsigned)bound_port);
     if (strcmp(host_hdr, expected_host) != 0) return false;
     const char *local_hdr = tailhttp_header(req, TR_LOCAL_KEY_HEADER);
-    if (!local_hdr || !local_hdr[0] || !host->local_key[0]) return false;
-    return tailhttp_const_time_eq(local_hdr, host->local_key);
+    if (!local_hdr || !local_hdr[0]) return false;
+    pthread_mutex_lock(&host->mu);
+    bool matched = host->local_key[0] && tailhttp_const_time_eq(local_hdr, host->local_key);
+    pthread_mutex_unlock(&host->mu);
+    return matched;
 }
 
 static bool is_tailnet_ip(const char *ip) {

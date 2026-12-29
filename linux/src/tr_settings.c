@@ -546,17 +546,18 @@ static bool local_key_const_time_eq(const char *a, const char *b) {
 }
 
 void tr_settings_remove_local_key(const char *expected_key) {
+    /* Removal is always scoped to the caller's key. An empty/missing key must
+     * never delete whatever another instance may have written. */
+    if (!tr_settings_is_valid_local_key(expected_key)) return;
     char path[PATH_MAX];
     if (!tr_settings_local_key_path(path, sizeof(path))) return;
     int lock_fd = tr_settings_lock_acquire(path);
     if (lock_fd < 0) return;
-    if (expected_key && expected_key[0]) {
-        char current[TR_LOCAL_KEY_HEX_LEN + 1];
-        if (!tr_settings_read_local_key(current, sizeof(current)) ||
-            !local_key_const_time_eq(current, expected_key)) {
-            tr_settings_lock_release(lock_fd);
-            return;
-        }
+    char current[TR_LOCAL_KEY_HEX_LEN + 1];
+    if (!tr_settings_read_local_key(current, sizeof(current)) ||
+        !local_key_const_time_eq(current, expected_key)) {
+        tr_settings_lock_release(lock_fd);
+        return;
     }
     (void)unlink(path);
     tr_settings_lock_release(lock_fd);

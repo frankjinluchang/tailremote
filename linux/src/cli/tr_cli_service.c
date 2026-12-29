@@ -44,6 +44,14 @@ static bool status_is_ready(const tr_jv_t *status) {
     return tr_jv_bool(tr_jv_get(direct, "enabled"), false);
 }
 
+static int fail_unverified_local_host(uint16_t port) {
+    char msg[192];
+    snprintf(msg, sizeof(msg),
+             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send the local key.",
+             (unsigned)port);
+    return tr_cli_fail(msg);
+}
+
 int tr_cli_cmd_start(int argc, char **argv) {
     uint16_t port = tr_cli_host_port();
     for (int i = 0; i < argc; ++i) {
@@ -56,11 +64,15 @@ int tr_cli_cmd_start(int argc, char **argv) {
         return tr_cli_fail(msg);
     }
 
-    tr_jv_t *existing = tr_cli_fetch_status(port, NULL);
+    tr_cli_http_err_t status_err = TR_CLI_HTTP_OK;
+    tr_jv_t *existing = tr_cli_fetch_status(port, &status_err);
     if (existing) {
         tr_cli_print_status_summary(existing);
         tr_json_free(existing);
         return 0;
+    }
+    if (status_err == TR_CLI_HTTP_UNVERIFIED) {
+        return fail_unverified_local_host(port);
     }
 
     if (!tr_proc_find_in_path("systemctl")) {
@@ -86,7 +98,12 @@ int tr_cli_cmd_start(int argc, char **argv) {
 
     tr_jv_t *last_status = NULL;
     for (int i = 0; i < 60; ++i) {
-        tr_jv_t *st = tr_cli_fetch_status(port, NULL);
+        tr_cli_http_err_t poll_err = TR_CLI_HTTP_OK;
+        tr_jv_t *st = tr_cli_fetch_status(port, &poll_err);
+        if (!st && poll_err == TR_CLI_HTTP_UNVERIFIED) {
+            tr_json_free(last_status);
+            return fail_unverified_local_host(port);
+        }
         if (st) {
             tr_json_free(last_status);
             last_status = st;

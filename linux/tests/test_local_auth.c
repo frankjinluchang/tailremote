@@ -67,6 +67,10 @@ static void test_local_key_persistence_and_guards(void) {
     tr_settings_remove_local_key(kKeyA);
     assert(tr_settings_read_local_key(got, sizeof(got)));
     assert(tailhttp_const_time_eq(got, kKeyB));
+    tr_settings_remove_local_key(NULL);
+    tr_settings_remove_local_key("");
+    assert(tr_settings_read_local_key(got, sizeof(got)));
+    assert(tailhttp_const_time_eq(got, kKeyB));
 
     /* Group/world-readable key file is rejected. */
     assert(chmod(key_path, 0644) == 0);

@@ -31,6 +31,14 @@ bool tr_tailscale_is_trusted_loopback_proxy(const char *peer_ip, uint16_t peer_p
     return g_trusted_proxy;
 }
 
+bool tr_loopback_peer_same_user(const char *peer_ip, uint16_t peer_port,
+                                uint16_t server_port) {
+    (void)peer_ip;
+    (void)peer_port;
+    (void)server_port;
+    return true;
+}
+
 /* Minimal stubs for non-/api/peers host symbols referenced by tr_host_http.c */
 uint64_t tr_host_now_ms(void) {
     struct timespec ts;
