@@ -297,5 +297,15 @@ jobs:
       - name: Run macOS Swift tests
         run: swift test --package-path macos
 
+      - name: Run macOS CLI and Direct HTTPS integration tests
+        run: |
+          set -euo pipefail
+          BIN="$(swift build --package-path macos --show-bin-path)/TailRemote"
+          test -x "$BIN"
+          export TAILREMOTE_TEST_BIN="$BIN"
+          python3 -m unittest -v \
+            tests/macos/test_macos_cli_integration.py \
+            tests/macos/test_macos_direct_https_e2e.py
+
       - name: Run macOS release contract tests
         run: python3 -m unittest -v tests/macos/test_release_contract.py

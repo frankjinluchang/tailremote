@@ -9,6 +9,11 @@ enum TailRemoteApp {
         if CommandLine.arguments.contains("--daemon") {
             PrivilegedInputDaemon.run()
         }
+        #if !TAILREMOTE_RELEASE_APP
+        if TailRemoteTestHost.shouldHandle(CommandLine.arguments) {
+            TailRemoteTestHost.run()
+        }
+        #endif
         if TailRemoteCLI.shouldHandle(CommandLine.arguments) {
             TailRemoteCLI.run(CommandLine.arguments)
         }

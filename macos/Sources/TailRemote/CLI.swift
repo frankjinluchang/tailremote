@@ -134,7 +134,7 @@ enum TailRemoteCLI {
         if let lastStatus {
             return emitStatus(lastStatus, includePeers: false)
         }
-        return failC("Timed out waiting for TailRemote host on 127.0.0.1:17581.")
+        return fail("Timed out waiting for TailRemote host on 127.0.0.1:\(TSAccess.localPort).")
     }
 
     @inline(never)
@@ -1281,7 +1281,8 @@ enum TailRemoteCLI {
 
     @inline(never)
     private static func localRequest(method: UnsafePointer<CChar>, path: String, body: Data?, timeout: TimeInterval = 5) -> LocalRequestResult {
-        guard let url = URL(string: "http://127.0.0.1:17581" + path) else { return .transportError("Invalid local API URL.") }
+        let localOrigin = "http://127.0.0.1:\(TSAccess.localPort)"
+        guard let url = URL(string: localOrigin + path) else { return .transportError("Invalid local API URL.") }
         let methodStr = String(cString: method)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = methodStr
@@ -1289,7 +1290,7 @@ enum TailRemoteCLI {
             req.setValue(localKey, forHTTPHeaderField: LocalKeyStore.headerName)
         }
         if methodStr != "GET" && methodStr != "HEAD" {
-            req.setValue("http://127.0.0.1:17581", forHTTPHeaderField: "Origin")
+            req.setValue(localOrigin, forHTTPHeaderField: "Origin")
         }
         if let body {
             req.httpBody = body
