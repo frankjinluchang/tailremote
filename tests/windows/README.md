@@ -21,7 +21,7 @@ From the repository root, in PowerShell:
 
 ```powershell
 cmake -S windows -B "$env:LOCALAPPDATA\TailRemoteBuild-tailrtc\build-x64" -A x64 -DTAILREMOTE_BUILD_TESTS=ON -DTAILREMOTE_HTTP_TESTS=ON
-cmake --build "$env:LOCALAPPDATA\TailRemoteBuild-tailrtc\build-x64" --config Release --target TailRemote tailremote-http-test test_host_access test_cli_access test_peers_auth test_direct_network test_tls_identity test_tls_transport -j 4
+cmake --build "$env:LOCALAPPDATA\TailRemoteBuild-tailrtc\build-x64" --config Release --target TailRemote tailremote-http-test test_host_access test_cli_access test_cli_commands test_peers_auth test_direct_network test_tls_identity test_tls_transport -j 4
 python tests/windows/test_http_contract.py
 python tests/windows/test_http_approval_contract.py
 ```
@@ -34,11 +34,11 @@ browser (see below).
 
 `test_host_access` is the in-process C++ test for the approval gate and registry. Run it from
 the same build (for example `ctest --test-dir "$env:LOCALAPPDATA\TailRemoteBuild-tailrtc\build-x64" -C Release -R test_host_access --output-on-failure`).
-Run `test_cli_access`, `test_tls_identity`, and `test_tls_transport` the same way (or run the
-full CTest suite) to cover the CLI device-add workflow, the certificate profile/fingerprint and
-serial vectors, and the SChannel transport. `test_peers_auth` covers Serve/Direct peer discovery
-under the approval gate, and `test_direct_network` covers the approval-only Direct status/URL
-helpers.
+Run `test_cli_access`, `test_cli_commands`, `test_tls_identity`, and `test_tls_transport` the
+same way (or run the full CTest suite) to cover the CLI device-add workflow, the remaining CLI
+commands, the certificate profile/fingerprint and serial vectors, and the SChannel transport.
+`test_peers_auth` covers Serve/Direct peer discovery under the approval gate, and
+`test_direct_network` covers the approval-only Direct status/URL helpers.
 
 ## Real-browser E2E (`test_browser_e2e.py`)
 
@@ -130,9 +130,9 @@ untrusted verification, checks `#cert` fragments, `/api/tls` local-only access, 
 attributes.
 
 The Windows CI workflow runs `ctest` (which includes `test_host_access`, `test_cli_access`,
-`test_peers_auth`, `test_direct_network`, `test_tls_identity`, and `test_tls_transport`), then
-both raw-TCP Python suites with `--host <tailremote-http-test.exe>`, then the browser E2E
-suite with Playwright and Microsoft Edge against the built
+`test_cli_commands`, `test_peers_auth`, `test_direct_network`, `test_tls_identity`, and
+`test_tls_transport`), then both raw-TCP Python suites with `--host <tailremote-http-test.exe>`,
+then the browser E2E suite with Playwright and Microsoft Edge against the built
 `Release\tailremote-http-test.exe` and `Release\Web` assets, and finally the Windows GUI
 smoke/fuzzer (`tests/gui/windows_ui_smoke.ps1`) against the built
 `Release\TailRemote.exe`. The browser and GUI steps fail explicitly when their

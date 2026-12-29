@@ -89,6 +89,8 @@ same-host enrollment, unattended device administration, registry persistence, se
 binding/revocation, owner-SID decisions, self-enroll TTL expiry, and deny/expiry/rate/device caps;
 `test_cli_access` covers `access device add` exclusive pre-create, exact cookie-file content,
 no raw-token output, and API/write-failure rollback;
+`test_cli_commands` covers the remaining CLI commands: `access` list/pending/devices/approve/deny/revoke/enroll,
+`status`/`url`, and `direct rotate-cert` against an isolated loopback admin endpoint;
 `test_tls_identity` covers the certificate profile, fingerprint vectors, protected storage,
 host-ID binding, serial minimality vectors, private-key resolution, SAN/expiry rotation
 triggers, and key cleanup; `test_tls_transport` covers the SChannel handshake/read/write path,

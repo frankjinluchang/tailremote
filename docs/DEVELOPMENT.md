@@ -71,6 +71,13 @@ python3 tests/web_smoke.py
 swift build --package-path macos
 swift test --package-path macos
 swift test --package-path macos --filter HostHTTPServerTests
+
+# macOS headless CLI + Direct HTTPS integration (debug --test-host)
+BIN="$(swift build --package-path macos --show-bin-path)/TailRemote"
+TAILREMOTE_TEST_BIN="$BIN" python3 -m unittest -v \
+  tests/macos/test_macos_cli_integration.py \
+  tests/macos/test_macos_direct_https_e2e.py
+
 TAILREMOTE_UI_TEST=1 ./macos/build.sh --release
 python3 tests/macos/ui_smoke_fuzz.py --app macos/.build/TailRemote.app
 python3 -m unittest -v tests/macos/test_release_contract.py
@@ -80,10 +87,35 @@ python3 -m unittest -v tests/macos/test_release_contract.py
 ctest --test-dir "$env:LOCALAPPDATA\TailRemoteBuild\build-x64" -C Release --output-on-failure
 python tests/windows/test_http_contract.py --host "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\tailremote-http-test.exe"
 python tests/windows/test_http_approval_contract.py --host "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\tailremote-http-test.exe"
-.\tests\gui\windows_ui_smoke.ps1
+python -m pip install -r tests/windows/requirements-browser.txt
+python tests/windows/test_browser_e2e.py `
+  --host "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\tailremote-http-test.exe" `
+  --web "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\Web" `
+  --browser msedge
+pwsh -File tests/gui/windows_ui_smoke.ps1 -ExePath "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\TailRemote.exe"
 ```
 
-Workspace-relative paths in the Linux commands assume the repository root. The Windows Python suites default to the `TailRemoteBuild-tailrtc` CMake build path, so the commands above pass an explicit `--host` for the `build.ps1` output; see [tests/windows/README.md](../tests/windows/README.md) for the alternate CMake invocation. See [SECURITY.md](../SECURITY.md) for the security model and trust limits, and the platform READMEs for setup details.
+Workspace-relative paths in the Linux commands assume the repository root. The Windows Python suites default to the `TailRemoteBuild-tailrtc` CMake build path for `tailremote-http-test.exe`, so the commands above pass an explicit `--host` for the `build.ps1` output; the browser command also passes `--web` for the built `Web` assets, and `--host` can be omitted when using that CMake build path. See [tests/windows/README.md](../tests/windows/README.md) for the alternate CMake invocation. See [SECURITY.md](../SECURITY.md) for the security model and trust limits, and the platform READMEs for setup details.
+
+### macOS headless CLI and Direct HTTPS tests
+
+`tests/macos/test_macos_cli_integration.py` and `tests/macos/test_macos_direct_https_e2e.py` exercise the real debug `TailRemote` executable through the debug-only `--test-host` mode in `macos/Sources/TailRemote/TestHost.swift`. That mode runs the same `HostController`, `HostAccessStore`, local-key admin listener, and Direct TLS server as the app without creating windows or a status item; release builds compile it out. `macos_headless_harness.py` starts it in an isolated temporary directory with its own `HOME`, settings/access/TLS paths, and ephemeral local-admin and Direct ports, then drives the real CLI and HTTPS listener. The suites require macOS and Python 3 (`python3`, standard library only; no pip packages), and do not launch AppKit or require an Aqua/WindowServer session. They fail if the binary is missing, is not a debug build, exits early, or any expectation fails; they never skip silently. `tailremote status` is covered in its human-output form; the macOS CLI does not implement `status --json`. See [tests/macos/README.md](../tests/macos/README.md).
+
+### Windows browser E2E tests
+
+`tests/windows/test_browser_e2e.py` drives the production test host (`tailremote-http-test.exe`, built `Web` assets, and Microsoft Edge or another Chromium build via Playwright). It starts the host with per-test temporary Web/Transfer, `local.key`, `access.json`, and Direct TLS directories, accepts the test-only self-signed certificate in one browser context (a second context with normal verification must fail with a certificate error), and approves through the loopback local-key admin API. The checks cover the Direct waiting page and pairing code; the `HttpOnly; Secure; SameSite=Lax` long-lived `tr_device` cookie; `#cert` staying in `location.hash` and never appearing in HTTP requests; local approval reloading the SPA; `/api/access` and `/api/tls` remaining 403 on Direct; a pre-issued unattended cookie loading the SPA directly; rejected legacy token paths; and the fail-closed `/enroll` page (also rejected with 403 on Direct).
+
+Requirements are Windows, a built `tailremote-http-test.exe` and Web assets, Python 3, and the Playwright pin in `tests/windows/requirements-browser.txt` (`playwright==1.66.1`). Microsoft Edge is preinstalled on `windows-latest`; `--browser` defaults to `msedge`, accepts `chrome` for a local Chrome install, or `chromium` after `python -m playwright install chromium`. `--web` defaults to the repository `web/` directory; `--host` defaults to `%LOCALAPPDATA%\TailRemoteBuild-tailrtc\build-x64\Release\tailremote-http-test.exe`; `--headed` shows the browser for debugging. Missing prerequisites fail explicitly; there is no skip path. Network access is needed only for the `pip install`. The Windows CI workflow (`.github/workflows/build-windows.yml`) builds the host and tests with `windows/build.ps1 -UnitTests -HttpTests`, runs `ctest` and both raw-TCP suites, installs `tests/windows/requirements-browser.txt`, then runs `python tests/windows/test_browser_e2e.py --host <Release\tailremote-http-test.exe> --web <Release\Web> --browser msedge` against the built host and Web assets.
+
+Known limitation: the full Serve enrollment exchange (`/api/access/self-enroll/start` -> `/api/enroll/arm` -> `/api/enroll/exchange`) cannot run against `tailremote-http-test.exe`, because the production launcher has no Tailscale Serve origin or injection hook: enrollment start returns 409 and the page stays in its fail-closed state. That exchange is covered in-process by `test_host_access` with an injected Serve authority; browser automation of it would need a test-only Serve origin hook in the host build. See [tests/windows/README.md](../tests/windows/README.md).
+
+### Windows GUI smoke and fuzzer
+
+`tests/gui/windows_ui_smoke.ps1` opens the real Win32 panel, the Access dialog and its message boxes, the TLS security card, and the certificate save dialog, driving them through UI Automation and window messages, then runs the deterministic UI fuzzer and GDI/USER handle-leak checks. It requires an interactive Windows desktop/window station; if the runner session lacks one, the script fails rather than silently passing. Text assertions assume an English (en-US) UI; control IDs, states, and request checks are locale-independent. `-ExePath` defaults to `%LOCALAPPDATA%\TailRemoteBuild\build-x64\Release\TailRemote.exe` and the script throws if that file is missing. Optional parameters are `-Seed` (default 133742), `-FuzzActions` (220), `-LeakCycles` (20), and `-MaxSeconds` (15 s total runtime budget). No extra environment variables are required. The Windows CI workflow invokes the script with the built `Release\TailRemote.exe` after the HTTP and browser suites.
+
+### Windows CTest coverage
+
+`windows/build.ps1 -Architecture x64 -UnitTests -HttpTests` configures `TAILREMOTE_BUILD_TESTS=ON` and builds all test targets, so the `ctest` command above runs the full C++ suite including `test_cli_commands` (the CLI `access` subcommands, `status`/`url`, and `direct rotate-cert` against an isolated loopback admin endpoint). `ctest` also includes `test_host_access`, `test_cli_access`, `test_peers_auth`, `test_direct_network`, `test_tls_identity`, and `test_tls_transport`, plus the existing unit suites.
 
 ---
 
