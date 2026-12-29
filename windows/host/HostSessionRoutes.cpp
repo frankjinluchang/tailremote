@@ -104,9 +104,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& lastSessionError = state.lastSessionError;
     auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
     auto& idleSince = state.idleSince;
+    // Stored route lambdas below capture this by value. It is an automatic
+    // local rather than a HostState member, so capturing it through [&] would
+    // leave the routes with a dangling reference.
     const bool directApproval = isDirect;
     auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
-    auto control = [&, ownerOf](const Req& r, Res& res){
+    auto control = [&, ownerOf, directApproval](const Req& r, Res& res){
         std::vector<std::shared_ptr<Session>> kicked;
         bool active = false;
         auto owner = ownerOf(r);
@@ -314,7 +317,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                   .set("sdp", sdp);
         reply(res, doc);
     });
-    auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
+    auto sessionRoute = [&, ownerOf, directApproval](const Req& r, Res& res) {
         std::shared_ptr<Session> session;
         std::vector<std::string> hostIPs;
         std::string networkPath;

@@ -408,8 +408,10 @@ int main() {
     CHECK(JsonDoc::parse(adminGet(mainPort, state).body).root()["pending"].size() == 0);
 
     // 4. Session ownership follows the approved device id, not the shared LAN IP.
-    const std::string sessA = "sess-a";
-    const std::string sessB = "sess-b";
+    // Route paths accept only hex session ids, so keep these routable for the
+    // session data-route ownership check below.
+    const std::string sessA = "a0a";
+    const std::string sessB = "b0b";
     {
         std::lock_guard lock(state.mutex);
         Active b;
@@ -433,6 +435,17 @@ int main() {
     r = controlGet(tokenB);
     CHECK(r.status == 200);
     CHECK(viewingOf(r));
+
+    // Session data routes authorize by approved device id too: A must not be
+    // able to close B's session even though both share the loopback address.
+    r = rawRequest(directPort, "DELETE", "/api/sessions/" + sessB, directHost,
+                   {{"Cookie", "tr_device=" + tokenA}, {"Origin", directOrigin}});
+    CHECK(r.status == 404);
+    CHECK(JsonDoc::parse(r.body).root().str("error") == "Session closed");
+    {
+        std::lock_guard lock(state.mutex);
+        CHECK(state.sessions.find(sessB) != state.sessions.end());
+    }
 
     r = rawRequest(directPort, "GET", "/api/control-state", directHost, {{"Cookie", "tr_direct=A3K9M7"}});
     CHECK(r.status == 401);

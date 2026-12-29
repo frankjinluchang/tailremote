@@ -224,7 +224,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         reply(res, doc);
     });
-    auto buildStatusDoc = [&, isDirect](const Req& r) {
+    auto buildStatusDoc = [&, isDirect, writeLanList](const Req& r) {
         auto doc = MutJsonDoc::object();
         auto payload = doc.root();
         const bool hostLocal = !isDirect && local(r);
@@ -566,7 +566,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         writeUpdateStatus(doc.root().addObj("update"), updaterMgr.snapshot());
         reply(res, doc);
     });
-    auto displayModeRoute = [&, ownerOf](const Req& r, Res& res) {
+    auto displayModeRoute = [&, ownerOf, isDirect](const Req& r, Res& res) {
         if (!physicalModes) return replyError(res, "Physical display modes unavailable", 404);
         const std::string reqId = r.segment;
         auto findDisplay = [&](std::vector<Display>& list) {
