@@ -14,11 +14,41 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Environment path overrides must name a file under an explicit absolute
+ * directory. Reject relative/pathless values, trailing slashes, and empty,
+ * "." or ".." components so local.key, settings.json, and access.json can
+ * never resolve through the process CWD or an ambiguous directory. */
+static bool settings_path_override_is_safe(const char *path) {
+    if (!path || path[0] != '/') return false;
+    size_t len = strlen(path);
+    if (len < 3 || len >= PATH_MAX) return false;
+    if (path[len - 1] == '/') return false;
+    bool has_parent = false;
+    const char *p = path + 1;
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t seg_len = (size_t)(p - seg);
+        if (seg_len == 0 ||
+            (seg_len == 1 && seg[0] == '.') ||
+            (seg_len == 2 && seg[0] == '.' && seg[1] == '.')) {
+            return false;
+        }
+        if (*p == '/') {
+            has_parent = true;
+            p++;
+        }
+    }
+    return has_parent;
+}
+
 static bool verify_or_repair_parent_dir(const char *path, bool create_missing) {
+    if (!path || path[0] != '/') return false;
     char dir[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s", path);
+    int written = snprintf(dir, sizeof(dir), "%s", path);
+    if (written <= 0 || (size_t)written >= sizeof(dir)) return false;
     char *slash = strrchr(dir, '/');
-    if (!slash || slash == dir) return true;
+    if (!slash || slash == dir) return false;
     *slash = '\0';
 
     if (create_missing) {
@@ -63,6 +93,7 @@ bool tr_settings_path(char *out, size_t cap) {
     if (!out || cap == 0) return false;
     const char *override = getenv("TAILREMOTE_SETTINGS_PATH");
     if (override && override[0]) {
+        if (!settings_path_override_is_safe(override)) return false;
         int n = snprintf(out, cap, "%s", override);
         return n > 0 && (size_t)n < cap;
     }
@@ -76,6 +107,7 @@ bool tr_settings_access_path(char *out, size_t cap) {
     if (!out || cap == 0) return false;
     const char *override = getenv("TAILREMOTE_ACCESS_PATH");
     if (override && override[0]) {
+        if (!settings_path_override_is_safe(override)) return false;
         int n = snprintf(out, cap, "%s", override);
         return n > 0 && (size_t)n < cap;
     }
@@ -83,6 +115,11 @@ bool tr_settings_access_path(char *out, size_t cap) {
     if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
     int n = snprintf(out, cap, "%s/access.json", dir);
     return n > 0 && (size_t)n < cap;
+}
+
+bool tr_settings_verify_parent_dir(const char *path) {
+    if (!path || !path[0]) return false;
+    return verify_or_repair_parent_dir(path, false);
 }
 
 int tr_settings_lock_acquire(const char *path) {
@@ -469,13 +506,11 @@ bool tr_settings_local_key_path(char *out, size_t cap) {
     if (!out || cap == 0) return false;
     const char *override = getenv("TAILREMOTE_SETTINGS_PATH");
     if (override && override[0]) {
+        if (!settings_path_override_is_safe(override)) return false;
         const char *slash = strrchr(override, '/');
-        if (slash && slash != override) {
-            size_t dir_len = (size_t)(slash - override);
-            int n = snprintf(out, cap, "%.*s/local.key", (int)dir_len, override);
-            return n > 0 && (size_t)n < cap;
-        }
-        int n = snprintf(out, cap, "local.key");
+        if (!slash || slash == override) return false;
+        size_t dir_len = (size_t)(slash - override);
+        int n = snprintf(out, cap, "%.*s/local.key", (int)dir_len, override);
         return n > 0 && (size_t)n < cap;
     }
     char dir[PATH_MAX];

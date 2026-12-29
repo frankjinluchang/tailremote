@@ -654,6 +654,9 @@ static void access_drop_pending_locked(access_pending_t *p) {
 static bool access_load(struct tr_host_access *a) {
     char path[PATH_MAX];
     if (!tr_settings_access_path(path, sizeof(path))) return false;
+    /* A registry load must not follow an attacker-controlled or symlinked
+     * parent directory, even when the final file has 0600 ownership. */
+    if (!tr_settings_verify_parent_dir(path)) return false;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     struct stat st;

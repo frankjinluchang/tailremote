@@ -70,6 +70,9 @@ int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *
 int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path);
 
 bool tailhttp_const_time_eq(const char *a, const char *b);
+/* Strict same-origin compare for a browser Origin header. An absent or empty
+ * Origin never matches; callers separately decide client exemptions and the
+ * Sec-Fetch-Site: same-origin fallback. */
 bool tailhttp_origin_matches(const char *origin_hdr, const char *expected_origin);
 const char *tailhttp_mime_for_path(const char *path);
 

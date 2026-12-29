@@ -341,6 +341,39 @@ static void do_remote(const test_env_t *e, const char *method, const char *path,
     http_roundtrip(tailhttp_port(e->host->http), req, resp);
 }
 
+#if TAILREMOTE_DEVICE_APPROVAL
+/* Remote POST with caller-controlled Origin / Sec-Fetch-Site header lines so
+ * tests can exercise absent, empty, mismatched, and fallback cases. Pass NULL
+ * for absent, or a complete "Header-Name: value\r\n" line. */
+static void do_remote_post_headers(const test_env_t *e, const char *path, const char *xff,
+                                   const char *cookie_pair, const char *origin_hdr,
+                                   const char *sfs_hdr, const char *body,
+                                   http_resp_t *resp) {
+    char req[8192];
+    char cookie_hdr[384] = "";
+    if (cookie_pair && cookie_pair[0]) {
+        snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: %s\r\n", cookie_pair);
+    }
+    size_t blen = body ? strlen(body) : 0;
+    int n = snprintf(req, sizeof(req),
+                     "POST %s HTTP/1.1\r\n"
+                     "Host: %s\r\n"
+                     "X-Forwarded-For: %s\r\n"
+                     "User-Agent: OriginTest/1.0\r\n"
+                     "Tailscale-User-Login: alice@example.com\r\n"
+                     "Tailscale-User-Name: Alice\r\n"
+                     "%s%s%s"
+                     "Connection: close\r\n"
+                     "Content-Length: %zu\r\n"
+                     "\r\n%s",
+                     path, kTsAuthority, xff, cookie_hdr,
+                     origin_hdr ? origin_hdr : "", sfs_hdr ? sfs_hdr : "",
+                     blen, body ? body : "");
+    CHECK(n > 0 && (size_t)n < sizeof(req));
+    http_roundtrip(tailhttp_port(e->host->http), req, resp);
+}
+#endif
+
 static void do_local(const test_env_t *e, const char *method, const char *path,
                      const char *cookie, const char *body, http_resp_t *resp) {
     char req[4096];
@@ -1745,6 +1778,143 @@ static void test_self_source_direct_mode_unaffected(void) {
     env_stop(&e);
 }
 
+static void test_cookie_origin_required(void) {
+    test_env_t e;
+    env_start(&e);
+    http_resp_t r;
+    tr_jv_t *root = NULL;
+    const char *remote = "100.64.0.5";
+    const char *offer_body = "{\"sdp\":\"x\",\"displayId\":\"D1\"}";
+
+    char token[129] = {0};
+    char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, remote, "OriginBrowser/1.0", "alice@example.com", "Alice",
+                  token, sizeof(token), code, sizeof(code), &r);
+    char pending_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    snprintf(pending_id, sizeof(pending_id), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    CHECK(is_hex_len(pending_id, 32));
+    tr_json_free(root);
+    root = NULL;
+
+    char action[192];
+    snprintf(action, sizeof(action), "/api/access/pending/%s/approve", pending_id);
+    admin_post(&e, action, &r);
+    CHECK(r.status == 200);
+
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
+    const tr_jv_t *d = tr_jv_at(tr_jv_get(root, "devices"), 0);
+    snprintf(device_id, sizeof(device_id), "%s", tr_jv_str(tr_jv_get(d, "id"), ""));
+    CHECK(is_hex_len(device_id, 32));
+    tr_json_free(root);
+    root = NULL;
+
+    char cookie_pair[320];
+    snprintf(cookie_pair, sizeof(cookie_pair), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token);
+    char origin_ok[128];
+    snprintf(origin_ok, sizeof(origin_ok), "Origin: https://%s\r\n", kTsAuthority);
+
+    /* Approved-device browser GET navigation is not affected. */
+    do_remote(&e, "GET", "/", remote, "OriginBrowser/1.0", "alice@example.com", "Alice",
+              cookie_pair, true, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "tailremote-index") != NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+
+    /* Approved device state change with a valid Origin still succeeds. */
+    g_offer_seen = false;
+    snprintf(g_offer_device_id, sizeof(g_offer_device_id), "stale");
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, origin_ok, NULL,
+                           offer_body, &r);
+    CHECK(r.status == 200);
+    CHECK(g_offer_seen);
+    CHECK(strcmp(g_offer_device_id, device_id) == 0);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    /* Missing or empty Origin without Sec-Fetch-Site: same-origin is rejected
+     * before the handler, with no side effect. */
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, NULL, NULL,
+                           offer_body, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Open this action from TailRemote.") != NULL);
+    CHECK(!g_offer_seen);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, "Origin: \r\n", NULL,
+                           offer_body, &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair,
+                           "Origin: https://evil.example\r\n", NULL, offer_body, &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, NULL,
+                           "Sec-Fetch-Site: cross-site\r\n", offer_body, &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, NULL,
+                           "Sec-Fetch-Site: none\r\n", offer_body, &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+
+    /* Sec-Fetch-Site: same-origin replaces a missing Origin; a valid Origin
+     * still wins over a conflicting Sec-Fetch-Site. A mismatched Origin is
+     * rejected even with Sec-Fetch-Site: same-origin. */
+    g_offer_seen = false;
+    snprintf(g_offer_device_id, sizeof(g_offer_device_id), "stale");
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, NULL,
+                           "Sec-Fetch-Site: same-origin\r\n", offer_body, &r);
+    CHECK(r.status == 200);
+    CHECK(g_offer_seen);
+    CHECK(strcmp(g_offer_device_id, device_id) == 0);
+
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair, origin_ok,
+                           "Sec-Fetch-Site: cross-site\r\n", offer_body, &r);
+    CHECK(r.status == 200);
+    CHECK(g_offer_seen);
+
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", remote, cookie_pair,
+                           "Origin: https://evil.example\r\n",
+                           "Sec-Fetch-Site: same-origin\r\n", offer_body, &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+
+    /* A pending (unapproved) cookie is not cookie-authenticated and keeps the
+     * normal device gate response; it still cannot reach the handler. */
+    char token_b[129] = {0};
+    char code_b[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, "100.64.0.6", "PendingBrowser/2.0", "alice@example.com", "Alice",
+                  token_b, sizeof(token_b), code_b, sizeof(code_b), &r);
+    char cookie_pair_b[320];
+    snprintf(cookie_pair_b, sizeof(cookie_pair_b), "%s=%s",
+             TR_HOST_ACCESS_DEVICE_COOKIE, token_b);
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", "100.64.0.6", cookie_pair_b, NULL, NULL,
+                           offer_body, &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "Open this action from TailRemote.") == NULL);
+    CHECK(!g_offer_seen);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    env_stop(&e);
+}
+
 static void test_persistence_load_and_permissions(void) {
     test_env_t e;
     env_start(&e);
@@ -1883,6 +2053,47 @@ static void test_persistence_load_and_permissions(void) {
     CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
     CHECK(chmod(path, 0600) == 0);
 
+    /* Parent verification also applies to access loads: the now-valid default
+     * registry reloads, but the same 0600 owner file behind a symlinked parent
+     * does not, and an unsafe relative override fails closed instead of
+     * falling back to the default path. */
+    tr_host_access_destroy(e.host);
+    CHECK(tr_host_access_init(e.host));
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
+    tr_json_free(root);
+
+    char link_parent[PATH_MAX];
+    snprintf(link_parent, sizeof(link_parent), "%s/access-parent-link", e.root);
+    CHECK(symlink(cfg_dir, link_parent) == 0);
+    char linked_path[PATH_MAX];
+    snprintf(linked_path, sizeof(linked_path), "%s/access.json", link_parent);
+    CHECK(setenv("TAILREMOTE_ACCESS_PATH", linked_path, 1) == 0);
+    tr_host_access_destroy(e.host);
+    CHECK(tr_host_access_init(e.host));
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    CHECK(!tr_host_access_device_valid(e.host, device_id_copy));
+    do_remote(&e, "GET", "/api/device", "100.64.0.20", "PersistAgent/1.0",
+              "bob@example.com", "Bob", cookie, false, NULL, &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(unlink(link_parent) == 0);
+
+    CHECK(setenv("TAILREMOTE_ACCESS_PATH", "relative/access.json", 1) == 0);
+    char invalid_access[PATH_MAX];
+    CHECK(!tr_settings_access_path(invalid_access, sizeof(invalid_access)));
+    tr_host_access_destroy(e.host);
+    CHECK(tr_host_access_init(e.host));
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    unsetenv("TAILREMOTE_ACCESS_PATH");
+
     env_stop(&e);
 }
 
@@ -1964,6 +2175,7 @@ int main(void) {
     test_self_serve_source_rejected();
     test_self_source_live_interfaces_and_fail_closed();
     test_self_source_direct_mode_unaffected();
+    test_cookie_origin_required();
     test_persistence_load_and_permissions();
     printf("test_host_access: PASS\n");
 #else

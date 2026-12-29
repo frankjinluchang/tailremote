@@ -272,6 +272,49 @@ static http_reply_t send_local_post(uint16_t port, const char *path, const char 
     return send_http(port, req);
 }
 
+static http_reply_t send_local_post_no_origin(uint16_t port, const char *path,
+                                              const char *local_key, const char *body) {
+    char req[1024];
+    snprintf(req, sizeof(req),
+             "POST %s HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: %s\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             path, (unsigned)port, local_key, strlen(body), body);
+    return send_http(port, req);
+}
+
+/* Direct-mode POST with optional tr_auth cookie, Origin, and Sec-Fetch-Site
+ * headers. NULL omits a header; "" sends an empty header value. */
+static http_reply_t send_direct_post(uint16_t port, const char *path, const char *direct_cookie,
+                                     const char *origin, const char *sec_fetch_site,
+                                     const char *body) {
+    char req[1024];
+    char cookie_hdr[320] = "";
+    if (direct_cookie && direct_cookie[0]) {
+        snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: tr_auth=%s\r\n", direct_cookie);
+    }
+    char origin_hdr[160] = "";
+    if (origin) snprintf(origin_hdr, sizeof(origin_hdr), "Origin: %s\r\n", origin);
+    char sfs_hdr[160] = "";
+    if (sec_fetch_site) {
+        snprintf(sfs_hdr, sizeof(sfs_hdr), "Sec-Fetch-Site: %s\r\n", sec_fetch_site);
+    }
+    int n = snprintf(req, sizeof(req),
+                     "POST %s HTTP/1.1\r\n"
+                     "Host: 127.0.0.1:%u\r\n"
+                     "%s%s%s"
+                     "Content-Type: application/json\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     path, (unsigned)port, cookie_hdr, origin_hdr, sfs_hdr,
+                     strlen(body), body);
+    assert(n > 0 && (size_t)n < sizeof(req));
+    return send_http(port, req);
+}
+
 static void assert_peer_row_json(const char *body) {
     tr_jv_t *arr = tr_json_parse(body, strlen(body));
     assert(tr_jv_is_arr(arr));
@@ -599,6 +642,18 @@ int main(void) {
         /* Local POST without a matching Origin is rejected. */
         assert(send_local_post(main_port, "/api/embedded-cursor", host->local_key,
                                "http://evil.example", body_true).status == 403);
+        /* F4 exemption: local-key state changes do not require an Origin. */
+        http_reply_t no_origin_rep = send_local_post_no_origin(
+            main_port, "/api/embedded-cursor", host->local_key, body_false);
+        assert(no_origin_rep.status == 200);
+        assert(!host->embedded_cursor);
+        tr_jv_t *no_origin_jv = tr_json_parse(no_origin_rep.body,
+                                              strlen(no_origin_rep.body));
+        assert(no_origin_jv && tr_jv_is_obj(no_origin_jv));
+        const tr_jv_t *no_origin_ok = tr_jv_get(no_origin_jv, "ok");
+        assert(no_origin_ok && tr_jv_is_bool(no_origin_ok) &&
+               tr_jv_bool(no_origin_ok, false));
+        tr_json_free(no_origin_jv);
         /* Localhost without the local key is not a local panel caller. */
         snprintf(req, sizeof(req),
                  "POST /api/embedded-cursor HTTP/1.1\r\n"
@@ -779,6 +834,48 @@ int main(void) {
              "Cookie: tr_auth=%s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
              (unsigned)direct_port, (unsigned)direct_port, host->direct_token);
     assert(send_http(direct_port, req).status == 200);
+
+    /* F4: Direct tr_auth-cookie state changes require Origin (or
+     * Sec-Fetch-Site: same-origin when Origin is absent/empty). */
+    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, NULL, NULL, "{}");
+    assert(r.status == 403);
+    assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
+    assert(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, "", NULL, "{}");
+    assert(r.status == 403);
+    assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
+
+    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, NULL,
+                         "same-origin", "{}");
+    assert(r.status == 200);
+
+    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, NULL,
+                         "cross-site", "{}");
+    assert(r.status == 403);
+
+    /* A valid Origin still wins over a conflicting Sec-Fetch-Site. */
+    char direct_origin[64];
+    snprintf(direct_origin, sizeof(direct_origin), "http://127.0.0.1:%u",
+             (unsigned)direct_port);
+    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, direct_origin,
+                         "cross-site", "{}");
+    assert(r.status == 200);
+
+    /* Unauthenticated state changes keep the normal 401 response. */
+    r = send_direct_post(direct_port, "/api/unlock", NULL, NULL, NULL, "{}");
+    assert(r.status == 401);
+    assert(strstr(r.body, "Authentication required.") != NULL);
+
+    /* Direct /api/auth token bootstrap stays exempt from the Origin rule. */
+    char auth_body[160];
+    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", host->direct_token);
+    r = send_direct_post(direct_port, "/api/auth", NULL, NULL, NULL, auth_body);
+    assert(r.status == 200);
+    char expected_cookie[192];
+    snprintf(expected_cookie, sizeof(expected_cookie), "Set-Cookie: tr_auth=%s;",
+             host->direct_token);
+    assert(strstr(r.headers, expected_cookie) != NULL);
 
     /* 2a. Legacy short links and short tokens no longer authenticate. */
     {

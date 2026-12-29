@@ -222,7 +222,9 @@ bool tailhttp_const_time_eq(const char *a, const char *b) {
 }
 
 bool tailhttp_origin_matches(const char *origin_hdr, const char *expected_origin) {
-    if (!origin_hdr || !origin_hdr[0]) return true;
+    /* An absent/empty Origin is not a match. Callers decide which
+     * requests are exempt or may fall back to Sec-Fetch-Site. */
+    if (!origin_hdr || !origin_hdr[0]) return false;
     if (!expected_origin || !expected_origin[0]) return false;
     return strcasecmp(origin_hdr, expected_origin) == 0;
 }
@@ -502,4 +504,3 @@ parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t
     conn->is_head = (strcmp(req->method, "HEAD") == 0);
     return PARSE_OK;
 }
-

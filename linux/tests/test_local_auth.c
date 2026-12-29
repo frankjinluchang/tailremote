@@ -113,9 +113,104 @@ static void test_local_key_persistence_and_guards(void) {
     unsetenv("TAILREMOTE_SETTINGS_PATH");
 }
 
+static void test_path_override_safety(void) {
+    char tmpl[] = "/tmp/tr-path-override-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+    char settings_path[PATH_MAX];
+    char access_path[PATH_MAX];
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", dir);
+    snprintf(access_path, sizeof(access_path), "%s/access.json", dir);
+
+    char out[PATH_MAX];
+    char expected[PATH_MAX];
+    char key_out[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+
+    /* Legitimate absolute XDG config paths keep working when overrides are
+     * absent or empty. */
+    assert(setenv("XDG_CONFIG_HOME", dir, 1) == 0);
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    unsetenv("TAILREMOTE_ACCESS_PATH");
+    snprintf(expected, sizeof(expected), "%s/tailremote/settings.json", dir);
+    assert(tr_settings_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+    snprintf(expected, sizeof(expected), "%s/tailremote/access.json", dir);
+    assert(tr_settings_access_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+    snprintf(expected, sizeof(expected), "%s/tailremote/local.key", dir);
+    assert(tr_settings_local_key_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+    assert(setenv("TAILREMOTE_SETTINGS_PATH", "", 1) == 0);
+    assert(setenv("TAILREMOTE_ACCESS_PATH", "", 1) == 0);
+    snprintf(expected, sizeof(expected), "%s/tailremote/settings.json", dir);
+    assert(tr_settings_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+    snprintf(expected, sizeof(expected), "%s/tailremote/access.json", dir);
+    assert(tr_settings_access_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+    snprintf(expected, sizeof(expected), "%s/tailremote/local.key", dir);
+    assert(tr_settings_local_key_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+
+    /* Legitimate absolute overrides are accepted. */
+    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+    assert(tr_settings_path(out, sizeof(out)) && strcmp(out, settings_path) == 0);
+    snprintf(expected, sizeof(expected), "%s/local.key", dir);
+    assert(tr_settings_local_key_path(out, sizeof(out)) && strcmp(out, expected) == 0);
+    assert(setenv("TAILREMOTE_ACCESS_PATH", access_path, 1) == 0);
+    assert(tr_settings_access_path(out, sizeof(out)) && strcmp(out, access_path) == 0);
+
+    /* Relative, parentless, trailing-slash, and traversal-style overrides must
+     * be rejected instead of resolving through the process CWD. */
+    const char *unsafe_settings[] = {
+        "settings.json",
+        "cfg/settings.json",
+        "~/.config/tailremote/settings.json",
+        "/settings.json",
+        "/",
+        "/tmp",
+        "/tmp/",
+        "/tmp//settings.json",
+        "/tmp/./settings.json",
+        "/tmp/../settings.json",
+    };
+    for (size_t i = 0; i < sizeof(unsafe_settings) / sizeof(unsafe_settings[0]); ++i) {
+        assert(setenv("TAILREMOTE_SETTINGS_PATH", unsafe_settings[i], 1) == 0);
+        assert(!tr_settings_path(out, sizeof(out)));
+        assert(!tr_settings_local_key_path(out, sizeof(out)));
+        assert(!tr_settings_read_local_key(key_out, sizeof(key_out)));
+        assert(!tr_settings_write_local_key(kKeyA));
+    }
+
+    const char *unsafe_access[] = {
+        "access.json",
+        "cfg/access.json",
+        "/access.json",
+        "/",
+        "/tmp",
+        "/tmp/",
+        "/tmp//access.json",
+        "/tmp/./access.json",
+        "/tmp/../access.json",
+    };
+    for (size_t i = 0; i < sizeof(unsafe_access) / sizeof(unsafe_access[0]); ++i) {
+        assert(setenv("TAILREMOTE_ACCESS_PATH", unsafe_access[i], 1) == 0);
+        assert(!tr_settings_access_path(out, sizeof(out)));
+    }
+
+    /* An unsafe override fails closed; it does not fall back to XDG. */
+    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+    assert(setenv("TAILREMOTE_ACCESS_PATH", "access.json", 1) == 0);
+    assert(!tr_settings_access_path(out, sizeof(out)));
+    assert(setenv("TAILREMOTE_SETTINGS_PATH", "settings.json", 1) == 0);
+    assert(setenv("TAILREMOTE_ACCESS_PATH", access_path, 1) == 0);
+    assert(!tr_settings_path(out, sizeof(out)));
+    assert(!tr_settings_local_key_path(out, sizeof(out)));
+
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    unsetenv("TAILREMOTE_ACCESS_PATH");
+    unsetenv("XDG_CONFIG_HOME");
+    (void)rmdir(dir);
+}
+
 int main(void) {
     test_local_key_validation();
     test_local_key_persistence_and_guards();
+    test_path_override_safety();
     printf("test_local_auth: PASS\n");
     return 0;
 }

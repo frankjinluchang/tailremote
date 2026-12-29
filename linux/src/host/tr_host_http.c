@@ -7,12 +7,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define TR_AUTH_MAX_FAILS            5
 #define TR_AUTH_WINDOW_MS            60000ULL
 
 static bool is_loopback_ip(const char *ip) {
     return ip && (strcmp(ip, "127.0.0.1") == 0 || strcmp(ip, "::1") == 0);
+}
+
+static bool method_changes_state(const tailhttp_req_t *req) {
+    if (!req || !req->method[0]) return false;
+    return strcmp(req->method, "POST") == 0 || strcmp(req->method, "DELETE") == 0 ||
+           strcmp(req->method, "PUT") == 0 || strcmp(req->method, "PATCH") == 0;
+}
+
+/* Modern browsers send Origin on state-changing requests. Sec-Fetch-Site:
+ * same-origin is the accepted fallback when Origin is absent or empty. */
+static bool sec_fetch_site_same_origin(const tailhttp_req_t *req) {
+    const char *site = tailhttp_header(req, "Sec-Fetch-Site");
+    return site && strcasecmp(site, "same-origin") == 0;
 }
 
 /* Auth throttling must aggregate every loopback source (127.0.0.0/8, ::1 and
@@ -545,13 +559,20 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
     }
 
-    /* Enforce Origin match on state-changing API requests */
-    if (strcmp(req->method, "POST") == 0 || strcmp(req->method, "DELETE") == 0 ||
-        strcmp(req->method, "PUT") == 0 || strcmp(req->method, "PATCH") == 0) {
+    /* Reject a mismatched Origin on every state-changing request. An absent
+     * or empty Origin is handled after authentication below: only requests
+     * authenticated by a browser cookie must prove same-origin intent, while
+     * local-key/CLI and Direct /api/auth token-bootstrap requests stay exempt. */
+    bool state_change = method_changes_state(req);
+    bool origin_validated = false;
+    if (state_change) {
         const char *origin = tailhttp_header(req, "Origin");
-        if (!tailhttp_origin_matches(origin, expected_origin)) {
-            tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
-            return;
+        if (origin && origin[0]) {
+            if (!tailhttp_origin_matches(origin, expected_origin)) {
+                tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
+                return;
+            }
+            origin_validated = true;
         }
     }
 
@@ -703,6 +724,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
 
     /* Tailscale Serve browser gate: local-key and Direct requests bypass it. */
     char access_device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    bool access_cookie_auth = false;
     if (tr_host_access_gate_applies(host, is_direct_req, local)) {
         bool stale_device_cookie = false;
         if (!tr_host_access_device_for_request(host, req, access_device_id,
@@ -711,6 +733,17 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             tr_host_access_handle_gate(host, conn, req, stale_device_cookie);
             return;
         }
+        access_cookie_auth = true;
+    }
+
+    /* A browser-cookie-authenticated state change must carry a same-origin
+     * signal. A matching Origin was validated above; otherwise accept
+     * Sec-Fetch-Site: same-origin. Local-key/CLI requests, Direct /api/auth
+     * token bootstrap, and unauthenticated/pending-cookie requests are exempt. */
+    if (state_change && (direct_cookie_auth || access_cookie_auth) && !origin_validated &&
+        !sec_fetch_site_same_origin(req)) {
+        tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
+        return;
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/unlock") == 0) {
