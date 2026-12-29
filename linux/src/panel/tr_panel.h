@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    uint16_t host_port;             /* Local host HTTP port (default: 7442, fallback 7443) */
+    uint16_t host_port;             /* Local host HTTP port (default: 7442) */
     const char *theme_path;         /* Optional explicit Omarchy colors.toml path */
     const char *render_preview_path;/* Output PNG path when running headless preview */
     int preview_scale;              /* HiDPI scale for preview PNG (default: 2) */

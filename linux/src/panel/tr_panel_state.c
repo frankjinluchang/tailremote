@@ -1,4 +1,5 @@
 #include "tr_panel_state.h"
+#include "host/tr_tailscale_proxy_peer.h"
 #include "host/tr_update.h"
 #include "tr_capture.h"
 #include "tr_json.h"
@@ -311,6 +312,13 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
     int so_err = 0;
     socklen_t so_len = sizeof(so_err);
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+        close(fd);
+        return false;
+    }
+
+    /* Fail closed: never read or send X-TailRemote-Local until the accepted
+     * loopback server socket is proven to be owned by this user. */
+    if (!tr_loopback_connected_server_same_user(fd)) {
         close(fd);
         return false;
     }
@@ -734,9 +742,7 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
 
     st->host_running = false;
     uint16_t p1 = host_port ? host_port : 7442;
-    if (!fetch_local_status_port(p1, st) && p1 != TR_TS_DEFAULT_HTTPS_PORT) {
-        (void)fetch_local_status_port(TR_TS_DEFAULT_HTTPS_PORT, st);
-    }
+    (void)fetch_local_status_port(p1, st);
 
     if (!fuzz_mode && st->host_running) {
         (void)fetch_local_access_port(st->host_port, st);
