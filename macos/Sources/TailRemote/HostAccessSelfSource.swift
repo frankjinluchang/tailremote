@@ -131,7 +131,7 @@ enum HostAccessSelfSource {
               components.scheme == "http",
               components.host == "127.0.0.1",
               let port = components.port,
-              port > 0,
+              (1...65535).contains(port),
               components.user == nil,
               components.password == nil,
               components.query == nil,

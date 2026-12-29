@@ -431,7 +431,15 @@ actor HostHTTPServer {
         }
 
         if !local {
-            let liveSelfIPs = liveSelfIPProvider?() ?? HostAccessSelfSource.liveInterfaceIPs()
+            // A configured provider is authoritative. If it reports live
+            // interfaces as unavailable (nil), fail closed instead of falling
+            // back to the host's real interfaces.
+            let liveSelfIPs: [String]?
+            if let provider = liveSelfIPProvider {
+                liveSelfIPs = provider()
+            } else {
+                liveSelfIPs = HostAccessSelfSource.liveInterfaceIPs()
+            }
             let source = HostAccessSelfSource.classify(
                 callerIP: clientIP,
                 cachedSelfIPs: cachedSelfIPs,

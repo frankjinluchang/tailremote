@@ -156,6 +156,14 @@ final class HostAccessSelfSourceTests: XCTestCase {
             HostAccessSelfSource.validLoopbackEnrollURL("http://127.0.0.1:7444/enroll")?.absoluteString,
             "http://127.0.0.1:7444/enroll"
         )
+        XCTAssertEqual(
+            HostAccessSelfSource.validLoopbackEnrollURL("http://127.0.0.1:65535/enroll")?.absoluteString,
+            "http://127.0.0.1:65535/enroll"
+        )
+        XCTAssertEqual(
+            HostAccessSelfSource.validLoopbackEnrollURL("http://127.0.0.1:1/enroll")?.absoluteString,
+            "http://127.0.0.1:1/enroll"
+        )
         for invalid in [
             "",
             "https://127.0.0.1:17581/enroll",

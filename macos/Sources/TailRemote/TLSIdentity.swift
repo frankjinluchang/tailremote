@@ -560,14 +560,18 @@ struct HostTLSIdentity: @unchecked Sendable {
         ])
         let extensionsWrapper = HostTLSASN1.element(tag: 0xA3, extensions)
 
+        // RFC 5280 TBSCertificate order is issuer, validity, subject.
+        // This identity is self-signed, so issuer and subject use the same name.
+        let issuer = name
+        let subject = name
         let tbs = HostTLSASN1.sequence([
             // version [0] EXPLICIT INTEGER 2 (v3)
             HostTLSASN1.element(tag: 0xA0, HostTLSASN1.integer(Data([0x02]))),
             HostTLSASN1.integer(serial),
             signatureAlgorithm,
-            name,
-            name,
+            issuer,
             validity,
+            subject,
             subjectPublicKeyInfo,
             extensionsWrapper
         ])

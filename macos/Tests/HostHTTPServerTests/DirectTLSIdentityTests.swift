@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -82,12 +83,14 @@ final class DirectTLSIdentityTests: XCTestCase {
 
     func testFingerprintShortCodeAndURLVectors() throws {
         let fixture = try fixtureDER()
+        let fixtureDigest = Data(SHA256.hash(data: fixture))
         XCTAssertEqual(fixture.count, 535)
+        XCTAssertEqual(fixtureDigest.count, 32)
         XCTAssertEqual(HostTLSFingerprint.sha256Hex(fixture), Self.fixtureSHA)
         XCTAssertEqual(HostTLSFingerprint.display(Self.fixtureSHA), Self.fixtureDisplay)
         XCTAssertEqual(HostTLSFingerprint.shortCode(fromSHA256Hex: Self.fixtureSHA), "7WFX-9CTF")
-        XCTAssertEqual(HostTLSFingerprint.shortCode(fromDigest: fixture), "7WFX-9CTF")
-        XCTAssertEqual(HostTLSFingerprint.decodeHex(Self.fixtureSHA), fixture)
+        XCTAssertEqual(HostTLSFingerprint.shortCode(fromDigest: fixtureDigest), "7WFX-9CTF")
+        XCTAssertEqual(HostTLSFingerprint.decodeHex(Self.fixtureSHA), fixtureDigest)
         XCTAssertEqual(HostTLSFingerprint.normalizeSHA256(Self.fixtureSHA.uppercased()), Self.fixtureSHA)
         XCTAssertNil(HostTLSFingerprint.normalizeSHA256(String(repeating: "g", count: 64)))
         XCTAssertNil(HostTLSFingerprint.shortCode(fromDigestHex: "abcd"))
@@ -234,6 +237,15 @@ final class DirectTLSIdentityTests: XCTestCase {
         XCTAssertTrue(contains(der, [0x17, 0x0D] + Array("280130062247Z".utf8)), "notAfter now + 397d")
         XCTAssertTrue(contains(der, Array("TailRemote".utf8)))
         XCTAssertTrue(contains(der, Array("TailRemote vector-host".utf8)))
+
+        // RFC 5280 TBSCertificate order: issuer, validity, subject.
+        let issuerName = try XCTUnwrap(der.range(of: Data("TailRemote vector-host".utf8)))
+        let subjectName = try XCTUnwrap(
+            der.range(of: Data("TailRemote vector-host".utf8), options: .backwards)
+        )
+        let validityRange = try XCTUnwrap(der.range(of: Data("261229052247Z".utf8)))
+        XCTAssertLessThan(issuerName.lowerBound, validityRange.lowerBound, "issuer precedes validity")
+        XCTAssertLessThan(validityRange.lowerBound, subjectName.lowerBound, "validity precedes subject")
 
         let certificate = try XCTUnwrap(SecCertificateCreateWithData(nil, der as CFData))
         let certKey = try XCTUnwrap(SecCertificateCopyKey(certificate))
