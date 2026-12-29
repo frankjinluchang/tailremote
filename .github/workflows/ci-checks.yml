@@ -276,10 +276,11 @@ jobs:
     if: >-
       needs.changes.outputs.macos == 'true' &&
       (github.repository != 'LewisOrton/tailremote-dev' || github.event_name == 'workflow_dispatch')
-    # Temporary workaround: GitHub-hosted macOS arm64 (macos-15) capacity
-    # starvation has been cancelling this job in the queue. Run on the Intel
-    # pool until arm64 capacity recovers, then switch back to macos-15.
-    runs-on: macos-15-intel
+    # Temporary workaround: macos-15, macos-15-intel, macos-latest, and macos-26
+    # did not acquire runners for this repo; the probe showed macos-26-intel does.
+    # Keep testing on macos-26-intel until the standard labels acquire, then
+    # switch back to macos-15 (arm64).
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - name: Checkout repository
