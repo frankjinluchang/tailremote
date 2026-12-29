@@ -1,0 +1,52 @@
+# Temporary diagnostic workflow: probes which GitHub-hosted macOS runner labels
+# can actually be allocated to this repository. Safe to delete after the run.
+# Dispatch with:
+#   gh workflow run macos-runner-probe.yml --repo frankjinluchang/tailremote
+name: macOS Runner Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - os: macos-latest
+            kind: macos
+          - os: macos-26
+            kind: macos
+          - os: macos-26-intel
+            kind: macos
+          - os: macos-15
+            kind: macos
+          - os: macos-15-intel
+            kind: macos
+          - os: ubuntu-latest
+            kind: linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Print uname and runner arch
+        shell: bash
+        run: |
+          uname -a
+          echo "RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH"
+
+      - name: Print sw_vers
+        if: matrix.kind == 'macos'
+        run: sw_vers
+
+      - name: Print Xcode version
+        if: matrix.kind == 'macos'
+        run: xcodebuild -version
+
+      - name: Report probe success
+        shell: bash
+        run: echo "PROBE_OK ${{ matrix.os }}"
