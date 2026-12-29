@@ -79,4 +79,4 @@ TAILREMOTE_UI_TEST=1 ./build.sh --release
 python3 ../tests/macos/ui_smoke_fuzz.py --app .build/TailRemote.app
 ```
 
-The host is built and tested natively on macOS CI; cross-compiling or running the Swift tests on Linux is not supported.
+The host is built and tested natively on macOS CI (Intel x64 runner: Swift tests, headless CLI/Direct HTTPS integration, and release contract tests). The CI suites use the debug-only headless test host, so the packaged GUI app, the UI smoke test above, and arm64-specific behavior are not covered by CI Checks. Cross-compiling or running the Swift tests on Linux is not supported.

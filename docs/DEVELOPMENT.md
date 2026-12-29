@@ -48,11 +48,14 @@ TAILREMOTE_WEBRTC_LOCAL_PATH=/path/to/WebRTC.xcframework swift test --package-pa
 
 ## Verification Status & Native Test Commands
 
-Current status of the approval-only browser auth, native Direct Network TLS, and Linux headless `--direct` changes:
+Current CI verification status of the approval-only browser auth, native Direct Network TLS, and Linux headless `--direct` changes (CI Checks run 52540689328 on commit `d594590`; all green):
 
-- **Linux**: native Debug build, CTest unit/contract suites, the Direct HTTPS end-to-end test, the Wayland panel smoke/fuzz checks, and independent verification completed. Remaining CTest failures in this environment are test-only dependency gaps unrelated to these changes (`test_proc` expects `/usr/bin/mv`; `test_encoder_sw` requires a local x264/OpenH264 library; `test_encoder_color` is skipped without the hardware path).
-- **Shared web viewer**: `python3 scripts/minify-web.py --check`, `node --test tests/*.test.mjs`, and the Chromium smoke test (`python3 tests/web_smoke.py`) passed.
-- **macOS and Windows**: implementations are source-complete and were statically reviewed, but native builds and native tests have **not** been run in this environment. Run the commands below on native CI/hosts before treating their runtime behavior as verified.
+- **Linux and TailRTC**: CI is green (Arch build/CTest, TailRTC C tests with Mbed TLS and OpenSSL 3 under ASan/UBSan, Linux Debug + ASan/UBSan C tests, Direct HTTPS end-to-end test, `.deb` builds/tests on amd64/arm64). Local environment-only CTest gaps remain (`test_proc` expects `/usr/bin/mv`; `test_encoder_sw` requires a local x264/OpenH264 library; `test_encoder_color` is skipped without the hardware path); the Wayland panel smoke/fuzz checks were run locally, not in CI.
+- **Shared web viewer**: CI is green (`scripts/minify-web.py --check`, `node --test tests/*.test.mjs`, `python3 tests/web_smoke.py` including the presentation watchdog, and `node --test tests/e2e/datachannel-recovery.test.mjs`).
+- **Windows**: CI is green (27/27 CTest entries including `test_cli_commands` and `test_host_access`, both raw-TCP HTTP suites, 4/4 Playwright Edge browser E2E tests, GUI smoke/fuzzer, packaging/uploads); see the CI limits below.
+- **macOS**: CI is green on an Intel x64 runner (269 Swift tests with 0 failures, 0 skipped; CLI/Direct HTTPS integration 5/5; release contract tests 5/5); see the CI limits below.
+
+Known CI limits: macOS CI currently runs on an Intel x64 hosted runner because standard macOS labels were not being allocated to this repository; arm64-specific behavior, the packaged GUI app, and the macOS UI smoke/fuzz and release-smoke checks remain unverified by CI Checks. The macOS CLI/Direct HTTPS integration suites use the debug-only `--test-host` headless harness. Other GUI/theme/release-smoke/panel suites (Linux Wayland panel/theme checks, macOS UI smoke, Windows panel render, and release smoke) are not run by CI Checks; macOS UI smoke and Windows panel render are manual Release-workflow steps. Windows browser E2E cannot complete the Serve `/enroll` exchange (covered in-process by `test_host_access`), and the Windows raw-TCP fixture does not exercise the production SYSTEM tailscaled peer check. Windows GUI smoke requires an interactive desktop/window station and assumes an en-US UI.
 
 ```sh
 # Linux

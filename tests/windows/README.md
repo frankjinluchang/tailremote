@@ -138,7 +138,8 @@ smoke/fuzzer (`tests/gui/windows_ui_smoke.ps1`) against the built
 `Release\TailRemote.exe`. The browser and GUI steps fail explicitly when their
 prerequisites are absent; neither is skipped. The GUI smoke opens real Win32 windows and
 drives UIAutomation, so it needs an interactive desktop/window station; if the runner
-session lacks one, that step fails rather than silently passing.
+session lacks one, that step fails rather than silently passing. Text assertions assume an
+English (en-US) UI; control IDs, states, and request checks are locale-independent.
 
 ## Fixture hooks
 

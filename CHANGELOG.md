@@ -22,8 +22,9 @@ Each release section is the single source of truth for GitHub Release notes (ext
 - **Automation**: replace token URLs/QRs with `tailremote access device add --label <text> --unattended --cookie-out <path>` and provision the `tr_device` cookie into the target browser context for each host HTTPS origin.
 
 ### Verification
-- **Linux**: native Debug build, CTest unit/contract suites (only pre-existing environment-dependent test failures: `test_proc` missing `/usr/bin/mv`, `test_encoder_sw` missing a local x264/OpenH264 library), Direct HTTPS end-to-end test, Wayland panel smoke/fuzz, and independent verification completed. Shared web viewer unit tests and Chromium smoke passed.
-- **macOS and Windows**: implementations are source-complete and statically reviewed; native macOS/Windows builds and tests were not run in this environment and remain for native CI. Their commands are listed in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (`swift test --package-path macos --filter HostHTTPServerTests`; `.\windows\build.ps1 -Architecture x64 -UnitTests -HttpTests` and `ctest`).
+- **Linux and TailRTC**: CI is green (Arch build/CTest, TailRTC C tests with Mbed TLS and OpenSSL 3 under ASan/UBSan, Linux Debug + ASan/UBSan C tests, Direct HTTPS end-to-end test, `.deb` amd64/arm64); local environment-only CTest gaps remain `test_proc` (missing `/usr/bin/mv`) and `test_encoder_sw` (missing a local x264/OpenH264 library). Shared web viewer: CI is green (minifier check, Node tests, headless Chromium smoke including the presentation watchdog, DataChannel recovery E2E).
+- **Windows**: CI is green: CTest, both raw-TCP HTTP suites, Playwright Edge browser E2E, GUI smoke/fuzzer, and packaging/uploads. The raw-TCP fixture cannot exercise the production SYSTEM tailscaled peer check, and browser E2E cannot complete the Serve `/enroll` exchange (`test_host_access` covers it in-process).
+- **macOS**: CI is green on an Intel x64 runner (Swift tests, headless CLI/Direct HTTPS integration, release contract tests). The suites use the debug-only headless test host, so arm64-specific behavior and the packaged GUI app remain unverified in CI. Their commands are listed in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## v2.5.1 (2026-12-27)
 
