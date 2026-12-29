@@ -187,6 +187,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     container: archlinux:base-devel
     steps:
       - name: Checkout repository
@@ -204,6 +205,9 @@ jobs:
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 
+      - name: Run Linux Direct HTTPS end-to-end test
+        run: python3 tests/linux/test_linux_direct_https_e2e.py --bin build-linux/tailremote
+
       - name: Build and test Linux C tests (Debug + ASan/UBSan)
         env:
           ASAN_OPTIONS: detect_leaks=0
@@ -214,14 +218,15 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-linux-asan --parallel --target \
-            tailremote test_proc test_tailhttp_guards test_wol test_input_xkb test_update_check test_local_auth test_serve_error_log test_tailscale test_tailscale_proxy_peer test_transfer_sanitize test_vaapi_hevc_geom test_vaapi_dmabuf_import test_encoder_sw test_portal_pipewire test_direct_token_persistence test_sway_displays test_peers_auth test_mdns test_media_clock test_cursor_hash test_host_media_wire test_stylus_wire test_transfer_export test_cli_subcommands
+            tailremote test_proc test_tailhttp_guards test_wol test_input_xkb test_update_check test_local_auth test_local_http_transport test_serve_error_log test_tailscale test_tailscale_proxy_peer test_transfer_sanitize test_vaapi_hevc_geom test_vaapi_dmabuf_import test_encoder_sw test_portal_pipewire test_access_persistence test_host_access test_host_access_offer test_tailtls test_tailhttp_tls test_sway_displays test_peers_auth test_mdns test_media_clock test_cursor_hash test_host_media_wire test_stylus_wire test_transfer_export test_cli_subcommands
           ctest --test-dir build-linux-asan --output-on-failure \
-            -R "^(test_proc|test_tailhttp_guards|test_wol|test_input_xkb|test_update_check|test_local_auth|test_serve_error_log|test_tailscale|test_tailscale_proxy_peer|test_transfer_sanitize|test_vaapi_hevc_geom|test_vaapi_dmabuf_import|test_encoder_sw|test_portal_pipewire|test_portal_gnome|test_direct_token_persistence|test_sway_displays|test_peers_auth|test_mdns|test_media_clock|test_cursor_hash|test_host_media_wire|test_stylus_wire|test_transfer_export|test_cli_subcommands)$"
+            -R "^(test_proc|test_tailhttp_guards|test_wol|test_input_xkb|test_update_check|test_local_auth|test_local_http_transport|test_serve_error_log|test_tailscale|test_tailscale_proxy_peer|test_transfer_sanitize|test_vaapi_hevc_geom|test_vaapi_dmabuf_import|test_encoder_sw|test_portal_pipewire|test_portal_gnome|test_access_persistence|test_host_access|test_host_access_offer|test_tailtls|test_tailhttp_tls|test_sway_displays|test_peers_auth|test_mdns|test_media_clock|test_cursor_hash|test_host_media_wire|test_stylus_wire|test_transfer_export|test_cli_subcommands)$"
 
   build-linux-deb:
     name: Linux Host Build, Tests & .deb (${{ matrix.arch }})
     needs: changes
     if: needs.changes.outputs.linux == 'true'
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -250,6 +255,9 @@ jobs:
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 
+      - name: Run Linux Direct HTTPS end-to-end test
+        run: python3 tests/linux/test_linux_direct_https_e2e.py --bin build-linux/tailremote
+
       - name: Package and verify .deb
         run: |
           ldd build-linux/tailremote
@@ -263,12 +271,13 @@ jobs:
           dpkg-deb --contents "$DEB"
 
   macos-tests:
-    name: macOS HostHTTPServerTests
+    name: macOS Build & Swift Tests
     needs: changes
     if: >-
       needs.changes.outputs.macos == 'true' &&
       (github.repository != 'LewisOrton/tailremote-dev' || github.event_name == 'workflow_dispatch')
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -282,8 +291,11 @@ jobs:
       - name: Build minimal Mbed TLS 3.6.x
         run: ./tailrtc/scripts/build_mbedtls_min.sh
 
-      - name: Run macOS HostHTTPServerTests
-        run: swift test --package-path macos --filter HostHTTPServerTests
+      - name: Build macOS app
+        run: swift build --package-path macos
+
+      - name: Run macOS Swift tests
+        run: swift test --package-path macos
 
       - name: Run macOS release contract tests
         run: python3 -m unittest -v tests/macos/test_release_contract.py
