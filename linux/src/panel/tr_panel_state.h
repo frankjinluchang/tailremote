@@ -33,6 +33,7 @@ typedef struct {
     char peer[128];
     char ip[64];
     char user_agent[256];
+    char code[16];
     int64_t created_at;
     int64_t expires_at;
 } tr_panel_access_pending_t;
@@ -91,6 +92,20 @@ typedef struct {
     int active_sessions;
     int display_count;
     bool launch_at_login;
+    /* Host-global embedded cursor preference (GET /api/status field
+     * "embeddedCursor", updated via local-only POST /api/embedded-cursor).
+     * No local persistence: the host owns the setting. */
+    bool embedded_cursor;
+    bool embedded_cursor_known;
+    bool embedded_cursor_busy;
+    char embedded_cursor_error[160];
+    /* Host-global mouse scroll direction (GET /api/status field
+     * "scrollDirection", updated via local-only POST /api/scroll-direction).
+     * Defaults to natural; no local persistence. */
+    tr_scroll_direction_t scroll_direction;
+    bool scroll_direction_known;
+    bool scroll_direction_busy;
+    char scroll_direction_error[160];
     bool server_decorations;
     int shadow_pad;
 

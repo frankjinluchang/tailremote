@@ -536,7 +536,7 @@ static void on_pointer_axis(void *data, struct wl_pointer *pointer, uint32_t tim
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || p->state.update_sheet_open ||
         p->ptr_x < p->layout.body_viewport.x ||
         p->ptr_x >= p->layout.body_viewport.x + p->layout.body_viewport.w ||
-        p->ptr_y < p->layout.body_viewport.y || p->ptr_y >= p->layout.footer.y) return;
+        p->ptr_y < p->layout.body_viewport.y || p->ptr_y >= p->layout.host_options.y) return;
     double delta = wl_fixed_to_double(value) * 2.2;
     double max_sc = tr_panel_max_content_scroll(&p->layout);
     double ns = p->scroll_y + delta;

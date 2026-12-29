@@ -134,6 +134,8 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
     const tr_text_style_t f_peer = { "Inter, Sans", 13.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
     const tr_text_style_t f_sub = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
     const tr_text_style_t f_pbtn = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_code_label = { "Inter, Sans", 10.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_code = { "JetBrains Mono, Monospace", 12.0, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
     size_t n = st->access_pending_count <= TR_PANEL_ACCESS_MAX_PENDING
                    ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
     bool any_busy = st->access_busy_id[0] != '\0';
@@ -142,7 +144,7 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
     for (size_t i = 0; i < n; ++i) {
         const tr_panel_access_pending_t *rec = &st->access_pending[i];
         tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
-        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->footer.y) continue;
+        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->host_options.y) continue;
 
         bool row_hot = ((hovered.kind == TR_HIT_ACCESS_APPROVE || hovered.kind == TR_HIT_ACCESS_DENY) &&
                         hovered.peer_index == (int)i);
@@ -169,7 +171,36 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
         if (text_w < 40.0) text_w = 40.0;
 
         const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip);
-        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 9.0, text_w, 21.0, &f_peer, pal->fg);
+        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 7.0, text_w, 19.0, &f_peer, pal->fg);
+
+        /* Pairing code shown prominently before Approve/Deny so the host can
+         * compare it with the browser waiting page.  Older hosts may omit the
+         * code; keep the row readable with a muted placeholder in that case. */
+        const char *pairing_code = rec->code[0] ? rec->code : "\xE2\x80\x94";
+        bool code_known = rec->code[0] != '\0';
+        double code_y = row.y + 26.0;
+        double code_label_w = 0.0, code_label_h = 0.0;
+        double code_w = 0.0, code_h = 0.0;
+        tr_panel_measure_text(g, cr, pairing_code, &f_code, 80.0, &code_w, &code_h);
+        double code_pill_w = code_w + 14.0;
+        if (code_pill_w < 32.0) code_pill_w = 32.0;
+        double code_gap = 6.0;
+        double code_label_max = text_w - code_gap - code_pill_w;
+        if (code_label_max > 140.0) code_label_max = 140.0;
+        if (code_label_max < 20.0) code_label_max = 20.0;
+        tr_panel_measure_text(g, cr, "Pairing code:", &f_code_label, code_label_max,
+                              &code_label_w, &code_label_h);
+        tr_panel_draw_text_box(g, cr, "Pairing code:", text_x, code_y, code_label_max, 18.0,
+                               &f_code_label, pal->fg_secondary);
+        double code_pill_x = text_x + code_label_w + code_gap;
+        if (code_pill_x + code_pill_w > text_x + text_w) {
+            code_pill_x = text_x + text_w - code_pill_w;
+        }
+        tr_panel_fill_stroke_rounded_rect(g, cr, code_pill_x, code_y, code_pill_w, 18.0, 6.0,
+                                          code_known ? pal->warning_bg : pal->surface_alt,
+                                          code_known ? pal->warning_border : pal->border, 1.0);
+        tr_panel_draw_text_box(g, cr, pairing_code, code_pill_x, code_y, code_pill_w, 18.0,
+                               &f_code, code_known ? pal->warning : pal->fg_muted);
 
         char line2[320];
         bool peer_shown = false;
@@ -185,7 +216,7 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
         } else {
             snprintf(line2, sizeof(line2), "Awaiting approval");
         }
-        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 27.0, text_w, 16.0, &f_sub, pal->fg_secondary);
+        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 44.0, text_w, 15.0, &f_sub, pal->fg_secondary);
 
         char meta[512];
         meta[0] = '\0';
@@ -203,7 +234,7 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
             access_meta_append(meta, sizeof(meta), rec->peer);
         if (!ip_shown && rec->ip[0] && strcmp(label, rec->ip) != 0)
             access_meta_append(meta, sizeof(meta), rec->ip);
-        tr_panel_draw_text_box(g, cr, meta, text_x, row.y + 43.0, text_w, 16.0, &f_sub, pal->fg_muted);
+        tr_panel_draw_text_box(g, cr, meta, text_x, row.y + 59.0, text_w, 15.0, &f_sub, pal->fg_muted);
 
         bool busy_here = any_busy && strcmp(st->access_busy_id, rec->id) == 0;
         bool approving = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE;
@@ -234,7 +265,7 @@ static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_lay
     for (size_t i = 0; i < n; ++i) {
         const tr_panel_access_device_t *rec = &st->access_devices[i];
         tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
-        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->footer.y) continue;
+        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->host_options.y) continue;
 
         bool row_hot = (hovered.kind == TR_HIT_ACCESS_REVOKE && hovered.peer_index == (int)i);
         if (row_hot) {
@@ -750,7 +781,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
             const tr_panel_peer_t *peer = &st->peers[i];
             tr_rect_t row = tr_panel_peer_row_rect(l, i, 0.0);
             if (row.y + row.h - scroll_y < l->body_viewport.y ||
-                row.y - scroll_y > l->footer.y) {
+                row.y - scroll_y > l->host_options.y) {
                 continue;
             }
 
@@ -888,7 +919,147 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
         g->fill(cr);
     }
 
-    /* 7. Refined Subtle Footer Bar: Left muted version | Right Launch at Login */
+    /* 7. Shared Host Options strip (above the footer): host-global preferences
+     * that may grow to multiple rows (e.g. mouse scroll direction). */
+    tr_panel_draw_hline(g, cr, l->content_x + (double)TR_OUTER_MARGIN,
+                        l->content_x + l->content_w - (double)TR_OUTER_MARGIN,
+                        l->host_options.y + 0.5,
+                        tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.08 : 0.06));
+    {
+        bool cursor_disabled = !st->host_running || st->embedded_cursor_busy;
+        bool cursor_hot = (hovered.kind == TR_HIT_EMBEDDED_CURSOR) && !cursor_disabled;
+        bool cursor_prs = (pressed.kind == TR_HIT_EMBEDDED_CURSOR) && !cursor_disabled;
+        double cursor_row_y = l->host_options.y + (double)TR_HOST_OPTIONS_PAD_Y;
+
+        if (cursor_hot || cursor_prs) {
+            tr_panel_fill_stroke_rounded_rect(g, cr, l->embed_cursor_hit.x, l->embed_cursor_hit.y,
+                                              l->embed_cursor_hit.w, l->embed_cursor_hit.h, 8.0,
+                                              cursor_prs ? pal->press : pal->hover,
+                                              tr_panel_rgba_make(0, 0, 0, 0), 0.0);
+        }
+
+        tr_palette_t cursor_pal = *pal;
+        if (cursor_disabled) {
+            cursor_pal.accent = tr_panel_rgba_with_alpha(pal->fg, 0.18);
+            cursor_pal.accent_hover = cursor_pal.accent;
+            cursor_pal.accent_fg = pal->fg_secondary;
+        }
+        tr_panel_draw_checkbox(g, cr, l->embed_cursor_box, st->embedded_cursor,
+                               cursor_hot, &cursor_pal);
+
+        const tr_text_style_t f_note = { "Inter, Sans", 10.0, TR_PANGO_WEIGHT_NORMAL,
+                                         TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+        const tr_text_style_t f_status = { "Inter, Sans", 10.0, TR_PANGO_WEIGHT_MEDIUM,
+                                           TR_PANGO_ALIGN_RIGHT, TR_PANGO_ELLIPSIZE_END };
+        double label_w = 0.0, label_h = 0.0;
+        tr_panel_measure_text(g, cr, "Embed host cursor", &f_footer, 220.0, &label_w, &label_h);
+        double label_x = l->embed_cursor_box.x + l->embed_cursor_box.w + 8.0;
+        double right_edge = l->content_x + l->content_w - (double)TR_OUTER_MARGIN;
+
+        const char *status = NULL;
+        tr_rgba_t status_col = pal->fg_secondary;
+        if (st->embedded_cursor_busy) {
+            status = "Saving…";
+            status_col = pal->fg_secondary;
+        } else if (st->embedded_cursor_error[0]) {
+            status = "Update failed";
+            status_col = pal->warning;
+        }
+        double status_w = 0.0, status_h = 0.0;
+        if (status) {
+            tr_panel_measure_text(g, cr, status, &f_status, 160.0, &status_w, &status_h);
+        }
+        double status_x = status ? right_edge - status_w - 2.0 : right_edge;
+        double note_x = label_x + label_w + 12.0;
+        double note_w = (status ? status_x - 10.0 : right_edge) - note_x;
+        if (note_w < 24.0) note_w = 24.0;
+
+        tr_rgba_t label_col = cursor_disabled ? pal->fg_muted
+                             : (cursor_hot || cursor_prs) ? pal->fg : pal->fg_secondary;
+        tr_panel_draw_text_box(g, cr, "Embed host cursor", label_x, cursor_row_y,
+                               label_w + 2.0, (double)TR_HOST_OPTIONS_ROW_H, &f_footer, label_col);
+        tr_panel_draw_text_box(g, cr, "Applies to new sessions", note_x, cursor_row_y,
+                               note_w, (double)TR_HOST_OPTIONS_ROW_H, &f_note, pal->fg_muted);
+        if (status) {
+            tr_panel_draw_text_box(g, cr, status, status_x, cursor_row_y,
+                                   status_w + 2.0, (double)TR_HOST_OPTIONS_ROW_H,
+                                   &f_status, status_col);
+        }
+    }
+
+    /* Second row: mouse scroll direction (Natural | Traditional). */
+    tr_panel_draw_hline(g, cr, l->content_x + (double)TR_OUTER_MARGIN,
+                        l->content_x + l->content_w - (double)TR_OUTER_MARGIN,
+                        l->host_options.y + (double)TR_HOST_OPTIONS_PAD_Y +
+                            (double)TR_HOST_OPTIONS_ROW_H + 0.5,
+                        tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.06 : 0.045));
+    {
+        bool scroll_disabled = !st->host_running || st->scroll_direction_busy;
+        bool natural_selected = st->scroll_direction != TR_SCROLL_DIRECTION_TRADITIONAL;
+        bool traditional_selected = !natural_selected;
+        double scroll_row_y = l->host_options.y + (double)TR_HOST_OPTIONS_PAD_Y +
+                              (double)TR_HOST_OPTIONS_ROW_H;
+        double block_x = l->content_x + (double)TR_OUTER_MARGIN;
+        double block_w = l->scroll_dir_track.x - 10.0 - block_x;
+        if (block_w < 40.0) block_w = 40.0;
+        double note_w = l->content_x + l->content_w - (double)TR_OUTER_MARGIN - block_x;
+        const tr_text_style_t f_scroll_label = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD,
+                                                 TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+        const tr_text_style_t f_scroll_note = { "Inter, Sans", 10.0, TR_PANGO_WEIGHT_NORMAL,
+                                                TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+        const tr_text_style_t f_scroll_btn = { "Inter, Sans", 11.0, TR_PANGO_WEIGHT_SEMIBOLD,
+                                               TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+
+        tr_panel_draw_text_box(g, cr, "Mouse scroll direction", block_x, scroll_row_y + 2.0,
+                               block_w, 17.0, &f_scroll_label,
+                               scroll_disabled ? pal->fg_muted : pal->fg_secondary);
+
+        const char *scroll_note = "Applies immediately · Touch gestures unchanged";
+        tr_rgba_t scroll_note_col = pal->fg_muted;
+        if (st->scroll_direction_busy) {
+            scroll_note = "Saving…";
+            scroll_note_col = pal->fg_secondary;
+        } else if (st->scroll_direction_error[0]) {
+            scroll_note = "Update failed";
+            scroll_note_col = pal->warning;
+        }
+        tr_panel_draw_text_box(g, cr, scroll_note, block_x, scroll_row_y + 29.0,
+                               note_w, 14.0, &f_scroll_note, scroll_note_col);
+
+        tr_panel_draw_seg_control_bg(g, cr, l->scroll_dir_track, pal);
+        if (natural_selected) {
+            tr_panel_draw_seg_active_pill(g, cr, l->scroll_dir_natural, pal);
+        } else {
+            tr_panel_draw_seg_active_pill(g, cr, l->scroll_dir_traditional, pal);
+        }
+        struct {
+            tr_rect_t rect;
+            const char *label;
+            tr_hit_kind_t kind;
+            bool selected;
+        } options[2] = {
+            { l->scroll_dir_natural, "Natural", TR_HIT_SCROLL_NATURAL, natural_selected },
+            { l->scroll_dir_traditional, "Traditional", TR_HIT_SCROLL_TRADITIONAL, traditional_selected },
+        };
+        for (int i = 0; i < 2; ++i) {
+            bool hot = hovered.kind == options[i].kind && !scroll_disabled;
+            bool prs = pressed.kind == options[i].kind && !scroll_disabled;
+            if (!options[i].selected && (hot || prs)) {
+                tr_panel_fill_stroke_rounded_rect(g, cr, options[i].rect.x, options[i].rect.y,
+                                                  options[i].rect.w, options[i].rect.h, 6.0,
+                                                  prs ? pal->press : pal->hover,
+                                                  tr_panel_rgba_make(0, 0, 0, 0), 0.0);
+            }
+            tr_rgba_t label_col = scroll_disabled ? pal->fg_muted
+                                  : options[i].selected ? pal->fg
+                                  : (hot || prs) ? pal->fg : pal->fg_secondary;
+            tr_panel_draw_text_box(g, cr, options[i].label, options[i].rect.x,
+                                   options[i].rect.y, options[i].rect.w, options[i].rect.h,
+                                   &f_scroll_btn, label_col);
+        }
+    }
+
+    /* 8. Refined Subtle Footer Bar: Left muted version | Right Launch at Login */
     tr_panel_draw_hline(g, cr, l->content_x + (double)TR_OUTER_MARGIN,
                         l->content_x + l->content_w - (double)TR_OUTER_MARGIN,
                         l->footer.y + 0.5, tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.08 : 0.06));
@@ -955,14 +1126,14 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
         }
     }
 
-    /* 8. Subtle toast overlay if active */
+    /* 9. Subtle toast overlay if active */
     if (st->toast_text[0] && now_ms < st->toast_until_ms) {
         double tw = 0.0, th = 0.0;
         tr_panel_measure_text(g, cr, st->toast_text, &f_pill, 280.0, &tw, &th);
         double box_w = tw + 24.0;
         double box_h = 28.0;
         double box_x = l->content_x + (l->content_w - box_w) * 0.5;
-        double box_y = l->footer.y - box_h - 10.0;
+        double box_y = l->host_options.y - box_h - 10.0;
         tr_panel_fill_stroke_rounded_rect(g, cr, box_x, box_y, box_w, box_h, 14.0,
                                           pal->fg, tr_panel_rgba_make(0, 0, 0, 0), 0.0);
         tr_text_style_t f_toast = f_pill;
@@ -970,7 +1141,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
         tr_panel_draw_text_box(g, cr, st->toast_text, box_x, box_y, box_w, box_h, &f_toast, pal->bg);
     }
 
-    /* 9. In-panel Update Available modal sheet */
+    /* 10. In-panel Update Available modal sheet */
     if (st->update_sheet_open) {
         tr_panel_draw_update_sheet(g, cr, l, pal, st, hovered, pressed);
     }

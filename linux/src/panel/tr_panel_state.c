@@ -434,6 +434,23 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         snprintf(st->direct_error, sizeof(st->direct_error), "%s", derr ? derr : "");
     }
 
+    const tr_jv_t *embedded_cursor = tr_jv_get(root, "embeddedCursor");
+    if (tr_jv_is_bool(embedded_cursor)) {
+        st->embedded_cursor = tr_jv_bool(embedded_cursor, true);
+        st->embedded_cursor_known = true;
+    }
+
+    const char *scroll_dir = tr_jv_str(tr_jv_get(root, "scrollDirection"), NULL);
+    if (scroll_dir && scroll_dir[0]) {
+        if (strcmp(scroll_dir, "natural") == 0) {
+            st->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+            st->scroll_direction_known = true;
+        } else if (strcmp(scroll_dir, "traditional") == 0) {
+            st->scroll_direction = TR_SCROLL_DIRECTION_TRADITIONAL;
+            st->scroll_direction_known = true;
+        }
+    }
+
     const tr_jv_t *upd = tr_jv_get(root, "update");
     const char *ver = tr_jv_str(tr_jv_get(upd, "current"), NULL);
     if (ver && ver[0]) snprintf(st->version, sizeof(st->version), "%s", ver);
@@ -558,6 +575,7 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                 access_copy_field(item, "peer", rec.peer, sizeof(rec.peer));
                 access_copy_field(item, "ip", rec.ip, sizeof(rec.ip));
                 access_copy_field(item, "userAgent", rec.user_agent, sizeof(rec.user_agent));
+                access_copy_field(item, "code", rec.code, sizeof(rec.code));
                 rec.created_at = tr_jv_i64(tr_jv_get(item, "createdAt"), 0);
                 rec.expires_at = tr_jv_i64(tr_jv_get(item, "expiresAt"), 0);
                 st->access_pending[st->access_pending_count++] = rec;
@@ -640,6 +658,7 @@ static void populate_sample_access(tr_panel_state_t *st) {
     snprintf(p0->user_agent, sizeof(p0->user_agent),
              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
              "Chrome/131.0.0.0 Safari/537.36");
+    snprintf(p0->code, sizeof(p0->code), "KQMWXA");
     p0->created_at = now - 120;
     p0->expires_at = now + 480;
 
@@ -647,6 +666,7 @@ static void populate_sample_access(tr_panel_state_t *st) {
     snprintf(p1->id, sizeof(p1->id), "req-2b8e4d10");
     snprintf(p1->peer, sizeof(p1->peer), "iphone.tail9a2f.ts.net");
     snprintf(p1->ip, sizeof(p1->ip), "100.64.0.23");
+    snprintf(p1->code, sizeof(p1->code), "HFRDZU");
     p1->created_at = now - 35;
     p1->expires_at = now + 565;
 
@@ -674,6 +694,16 @@ static void populate_sample_access(tr_panel_state_t *st) {
 
 void tr_panel_init_state_defaults(tr_panel_state_t *st) {
     if (!st) return;
+    if (!st->embedded_cursor_known) {
+        /* Host and UI default to embedding the host cursor. */
+        st->embedded_cursor = true;
+        st->embedded_cursor_known = true;
+    }
+    if (!st->scroll_direction_known) {
+        /* Host and UI default to natural mouse scrolling. */
+        st->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+        st->scroll_direction_known = true;
+    }
     if (!st->version[0]) {
         snprintf(st->version, sizeof(st->version), "%s", TAILREMOTE_VERSION);
     }
@@ -727,6 +757,14 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
     }
 
     if (fuzz_mode) {
+        if (!st->embedded_cursor_known) {
+            st->embedded_cursor = true;
+            st->embedded_cursor_known = true;
+        }
+        if (!st->scroll_direction_known) {
+            st->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+            st->scroll_direction_known = true;
+        }
         if (!st->access_loaded) {
             populate_sample_access(st);
         }
@@ -774,6 +812,18 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
     if (src->host_running) {
         if (dst->host_port != src->host_port) { dst->host_port = src->host_port; changed = true; }
         if (dst->active_sessions != src->active_sessions) { dst->active_sessions = src->active_sessions; changed = true; }
+        if (src->embedded_cursor_known &&
+            (dst->embedded_cursor != src->embedded_cursor || !dst->embedded_cursor_known)) {
+            dst->embedded_cursor = src->embedded_cursor;
+            dst->embedded_cursor_known = true;
+            changed = true;
+        }
+        if (src->scroll_direction_known &&
+            (dst->scroll_direction != src->scroll_direction || !dst->scroll_direction_known)) {
+            dst->scroll_direction = src->scroll_direction;
+            dst->scroll_direction_known = true;
+            changed = true;
+        }
         if (dst->direct_enabled != src->direct_enabled) { dst->direct_enabled = src->direct_enabled; changed = true; }
         if (dst->direct_port != src->direct_port) { dst->direct_port = src->direct_port; changed = true; }
         changed |= copy_str_changed(dst->direct_token, sizeof(dst->direct_token), src->direct_token);
@@ -892,6 +942,38 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     st->active_sessions = 0;
     st->display_count = 1;
     st->launch_at_login = true;
+    st->embedded_cursor = true;
+    st->embedded_cursor_known = true;
+    st->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
+    st->scroll_direction_known = true;
+
+    const char *preview_cursor = getenv("TAILREMOTE_PREVIEW_EMBEDDED_CURSOR");
+    if (preview_cursor && preview_cursor[0] &&
+        (strcmp(preview_cursor, "0") == 0 || strcmp(preview_cursor, "off") == 0)) {
+        st->embedded_cursor = false;
+    }
+    const char *preview_cursor_busy = getenv("TAILREMOTE_PREVIEW_EMBEDDED_CURSOR_BUSY");
+    if (preview_cursor_busy && preview_cursor_busy[0] == '1') {
+        st->embedded_cursor_busy = true;
+    }
+    const char *preview_cursor_error = getenv("TAILREMOTE_PREVIEW_EMBEDDED_CURSOR_ERROR");
+    if (preview_cursor_error && preview_cursor_error[0] == '1' && !st->embedded_cursor_busy) {
+        snprintf(st->embedded_cursor_error, sizeof(st->embedded_cursor_error),
+                 "Failed to persist the embedded cursor setting.");
+    }
+    const char *preview_scroll = getenv("TAILREMOTE_PREVIEW_SCROLL_DIRECTION");
+    if (preview_scroll && strcmp(preview_scroll, "traditional") == 0) {
+        st->scroll_direction = TR_SCROLL_DIRECTION_TRADITIONAL;
+    }
+    const char *preview_scroll_busy = getenv("TAILREMOTE_PREVIEW_SCROLL_DIRECTION_BUSY");
+    if (preview_scroll_busy && preview_scroll_busy[0] == '1') {
+        st->scroll_direction_busy = true;
+    }
+    const char *preview_scroll_error = getenv("TAILREMOTE_PREVIEW_SCROLL_DIRECTION_ERROR");
+    if (preview_scroll_error && preview_scroll_error[0] == '1' && !st->scroll_direction_busy) {
+        snprintf(st->scroll_direction_error, sizeof(st->scroll_direction_error),
+                 "Failed to persist the scroll direction setting.");
+    }
 
     const char *preview_upd = getenv("TAILREMOTE_PREVIEW_UPDATE");
     if (preview_upd && preview_upd[0]) {

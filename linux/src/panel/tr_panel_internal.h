@@ -146,6 +146,26 @@ typedef struct {
     char access_result_label[96];
     char access_result_error[160];
 
+    /* Async embedded-cursor preference worker (POST /api/embedded-cursor) */
+    pthread_t embedded_cursor_thread;
+    pthread_mutex_t embedded_cursor_mu;
+    bool embedded_cursor_mu_init;
+    bool embedded_cursor_thread_active;
+    bool embedded_cursor_done;
+    bool embedded_cursor_result_ok;
+    bool embedded_cursor_result_enabled;
+    char embedded_cursor_result_error[160];
+
+    /* Async mouse scroll-direction preference worker (POST /api/scroll-direction) */
+    pthread_t scroll_direction_thread;
+    pthread_mutex_t scroll_direction_mu;
+    bool scroll_direction_mu_init;
+    bool scroll_direction_thread_active;
+    bool scroll_direction_done;
+    bool scroll_direction_result_ok;
+    tr_scroll_direction_t scroll_direction_result;
+    char scroll_direction_result_error[160];
+
     /* Async update launcher worker */
     pthread_t update_thread;
     pthread_mutex_t update_mu;
@@ -207,6 +227,10 @@ void tr_panel_poll_autostart_result(tr_wl_panel_t *p);
 void tr_panel_cleanup_autostart(tr_wl_panel_t *p);
 void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now);
 void tr_panel_cleanup_access(tr_wl_panel_t *p);
+void tr_panel_poll_embedded_cursor_result(tr_wl_panel_t *p);
+void tr_panel_cleanup_embedded_cursor(tr_wl_panel_t *p);
+void tr_panel_poll_scroll_direction_result(tr_wl_panel_t *p);
+void tr_panel_cleanup_scroll_direction(tr_wl_panel_t *p);
 void tr_panel_action_copy_url(tr_wl_panel_t *p);
 void tr_panel_action_copy_direct_url(tr_wl_panel_t *p);
 void tr_panel_relayout(tr_wl_panel_t *p);

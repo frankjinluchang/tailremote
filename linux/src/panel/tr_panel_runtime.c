@@ -249,7 +249,8 @@ static void fuzz_check_body_scroll(tr_wl_panel_t *p) {
         SCROLL_CHECK(p->focused.kind == TR_HIT_PEER_ACTION && p->focused.peer_index == 15);
         tr_rect_t focused_row = tr_panel_peer_row_rect(l, 15, p->scroll_y);
         tr_rect_t focused_btn = tr_panel_peer_action_btn_rect(&focused_row);
-        SCROLL_CHECK(focused_btn.y >= l->body_viewport.y && focused_btn.y + focused_btn.h <= l->footer.y);
+        SCROLL_CHECK(focused_btn.y >= l->body_viewport.y &&
+                     focused_btn.y + focused_btn.h <= l->host_options.y);
         p->focused = (tr_hit_t){ TR_HIT_NONE, -1 };
         tr_rect_t track, thumb;
         SCROLL_CHECK(tr_panel_scrollbar(l, 0.0, &track, &thumb));
@@ -435,15 +436,22 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
             }
         } else if (p->state.peer_count > 0) {
             tr_rect_t row = tr_panel_peer_row_rect(&p->layout, (size_t)(fuzz_next(rng) % p->state.peer_count), p->scroll_y);
-            if (row.y >= p->layout.body_viewport.y && row.y + row.h <= p->layout.footer.y) {
+            if (row.y >= p->layout.body_viewport.y && row.y + row.h <= p->layout.host_options.y) {
                 tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
                 fuzz_click_rect(p, (r & 16U) ? tr_panel_peer_name_hit_rect(&row, &btn) : btn);
             }
         }
         break;
-    case 8:
-        fuzz_click_rect(p, (r & 16U) ? p->layout.footer_version : p->layout.launch_login_hit);
+    case 8: {
+        uint64_t pick = fuzz_next(rng) % 5U;
+        tr_rect_t target = pick == 0 ? p->layout.footer_version
+                         : pick == 1 ? p->layout.launch_login_hit
+                         : pick == 2 ? p->layout.embed_cursor_hit
+                         : pick == 3 ? p->layout.scroll_dir_natural
+                                     : p->layout.scroll_dir_traditional;
+        fuzz_click_rect(p, target);
         break;
+    }
     default: {
         uint64_t sub = fuzz_next(rng) % 3U;
         if (sub == 0) {
@@ -483,8 +491,8 @@ bool tr_panel_focus_key(tr_wl_panel_t *p, uint32_t key) {
         if (body) {
             if (rect.y - p->scroll_y < p->layout.body_viewport.y)
                 p->scroll_y = rect.y - p->layout.body_viewport.y;
-            if (rect.y + rect.h - p->scroll_y > p->layout.footer.y)
-                p->scroll_y = rect.y + rect.h - p->layout.footer.y;
+            if (rect.y + rect.h - p->scroll_y > p->layout.host_options.y)
+                p->scroll_y = rect.y + rect.h - p->layout.host_options.y;
         }
     } else if (key == TR_KEY_ENTER || key == TR_KEY_SPACE) {
         if (p->focused.kind == TR_HIT_NONE) return false;

@@ -196,10 +196,19 @@ enum {
     TR_QR_SIZE         = 88,
     TR_HEADER_H        = 46,
     TR_FOOTER_H        = 42,
+    /* Shared host-options strip above the footer: the embedded-cursor row
+     * plus the taller mouse-scroll row (label/selector over a full-width
+     * note).  The body viewport follows the strip height automatically. */
+    TR_HOST_OPTIONS_PAD_Y   = 4,
+    TR_HOST_OPTIONS_ROW_H   = 34,
+    TR_HOST_OPTIONS_SCROLL_ROW_H = 44,
+    TR_HOST_OPTIONS_H       = 2 * TR_HOST_OPTIONS_PAD_Y +
+                               TR_HOST_OPTIONS_ROW_H + TR_HOST_OPTIONS_SCROLL_ROW_H,
     TR_PEERS_PAD_Y     = 4,
     TR_PEER_ROW_H      = 56,
     TR_PEER_ACTION_W   = TR_QR_SIZE,
     TR_PEER_ACTION_H   = 28,
+    TR_ACCESS_PENDING_ROW_H = 80, /* extra line for the pairing code */
     TR_ACCESS_ROW_H    = 68,
     TR_ACCESS_PAD_Y    = 4,
     TR_ACCESS_EMPTY_H  = 64,
@@ -236,6 +245,9 @@ typedef enum {
     TR_HIT_FOOTER_VERSION,
     TR_HIT_FOOTER_UPDATE,
     TR_HIT_LAUNCH_LOGIN,
+    TR_HIT_EMBEDDED_CURSOR,
+    TR_HIT_SCROLL_NATURAL,
+    TR_HIT_SCROLL_TRADITIONAL,
     TR_HIT_PEER_ACTION, /* peer_index >= 0 */
     TR_HIT_PEER_NAME,   /* peer_index >= 0 */
     TR_HIT_PEER_ROW,    /* peer_index >= 0 */
@@ -297,6 +309,12 @@ typedef struct {
     tr_rect_t footer_version;
     tr_rect_t launch_login_hit;
     tr_rect_t launch_login_box;
+    tr_rect_t host_options;
+    tr_rect_t embed_cursor_hit;
+    tr_rect_t embed_cursor_box;
+    tr_rect_t scroll_dir_track;
+    tr_rect_t scroll_dir_natural;
+    tr_rect_t scroll_dir_traditional;
 
     tr_rect_t update_sheet_card;
     tr_rect_t update_sheet_now_btn;

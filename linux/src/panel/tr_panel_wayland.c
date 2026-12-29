@@ -491,6 +491,8 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     if (pthread_mutex_init(&p.autostart_mu, NULL) == 0) p.autostart_mu_init = true;
     if (pthread_mutex_init(&p.refresh_mu, NULL) == 0) p.refresh_mu_init = true;
     if (pthread_mutex_init(&p.access_mu, NULL) == 0) p.access_mu_init = true;
+    if (pthread_mutex_init(&p.embedded_cursor_mu, NULL) == 0) p.embedded_cursor_mu_init = true;
+    if (pthread_mutex_init(&p.scroll_direction_mu, NULL) == 0) p.scroll_direction_mu_init = true;
     const char *no_probe_env = getenv("TAILREMOTE_PANEL_NO_PEER_PROBE");
     bool enable_peer_probe = (p.cfg.fuzz_steps == 0) && (!no_probe_env || no_probe_env[0] == '\0');
     if (enable_peer_probe) {
@@ -637,6 +639,8 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
         tr_panel_poll_update_result(&p);
         tr_panel_poll_autostart_result(&p);
         tr_panel_poll_access_result(&p, now);
+        tr_panel_poll_embedded_cursor_result(&p);
+        tr_panel_poll_scroll_direction_result(&p);
 
         /* Harvest async peer probe results & kick periodic discovery */
         tr_panel_poll_peer_probe_result(&p);
@@ -691,7 +695,8 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
                        : (any_clip_pending ? 20
                        : (any_active_timer || p.probe_thread_active || p.wake_thread_active ||
                           p.update_thread_active || p.refresh_thread_active ||
-                          p.access_thread_active ? 80 : 500));
+                          p.access_thread_active || p.embedded_cursor_thread_active ||
+                          p.scroll_direction_thread_active ? 80 : 500));
 
         struct pollfd pfds[3];
         nfds_t nfds = 1;
@@ -748,6 +753,8 @@ cleanup:
     tr_panel_cleanup_refresh(&p);
     tr_panel_cleanup_autostart(&p);
     tr_panel_cleanup_access(&p);
+    tr_panel_cleanup_embedded_cursor(&p);
+    tr_panel_cleanup_scroll_direction(&p);
     tr_panel_cleanup_update(&p);
     tr_panel_cleanup_wake(&p);
     if (p.probe_thread_active) {

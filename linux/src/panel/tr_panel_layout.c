@@ -215,10 +215,11 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
         size_t devices = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
                              ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
         int pending_h = pending > 0
-            ? (int)pending * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
+            ? (int)pending * TR_ACCESS_PENDING_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
         int devices_h = devices > 0
             ? (int)devices * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
-        int h = 80 + pending_h + 18 + 24 + devices_h + 14 + TR_FOOTER_H;
+        int h = 80 + pending_h + 18 + 24 + devices_h + 14 +
+                TR_HOST_OPTIONS_H + TR_FOOTER_H;
         if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
         if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
         if (out_w) *out_w = w;
@@ -238,7 +239,7 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
         if (rows > 16) rows = 16;
         peers_h = (int)rows * TR_PEER_ROW_H + 2 * TR_PEERS_PAD_Y;
     }
-    int h = peers_y + peers_h + 14 + TR_FOOTER_H;
+    int h = peers_y + peers_h + 14 + TR_HOST_OPTIONS_H + TR_FOOTER_H;
     if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
     if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
     if (out_w) *out_w = w;
@@ -422,14 +423,67 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         34.0, 32.0
     };
 
-    /* 3. Footer Bar (bottom 44px) */
+    /* 3. Footer Bar and shared Host Options strip */
     l->footer = (tr_rect_t){ ox, oy + content_h - (double)TR_FOOTER_H, content_w, (double)TR_FOOTER_H };
+    l->host_options = (tr_rect_t){
+        ox,
+        l->footer.y - (double)TR_HOST_OPTIONS_H,
+        content_w,
+        (double)TR_HOST_OPTIONS_H
+    };
+    double host_row_y = l->host_options.y + (double)TR_HOST_OPTIONS_PAD_Y;
+    l->embed_cursor_hit = (tr_rect_t){
+        l->host_options.x + m - 4.0,
+        host_row_y,
+        content_w - 2.0 * m + 8.0,
+        (double)TR_HOST_OPTIONS_ROW_H
+    };
+    l->embed_cursor_box = (tr_rect_t){
+        l->host_options.x + m,
+        host_row_y + ((double)TR_HOST_OPTIONS_ROW_H - 15.0) * 0.5,
+        15.0, 15.0
+    };
+    /* Second row: two-option mouse scroll direction selector, right-aligned
+     * in the same strip so the label/note keep the remaining width. */
+    double host_row2_y = host_row_y + (double)TR_HOST_OPTIONS_ROW_H;
+    double scroll_nat_w = 55.0, scroll_trad_w = 76.0;
+    if (g && g->image_surface_create && g->create) {
+        cairo_surface_t *surf = g->image_surface_create(TR_CAIRO_FORMAT_ARGB32, 1, 1);
+        if (surf) {
+            cairo_t *cr = g->create(surf);
+            if (cr) {
+                const tr_text_style_t f_scroll_measure = {
+                    "Inter, Sans", 11.0, TR_PANGO_WEIGHT_SEMIBOLD,
+                    TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END
+                };
+                double tw = 0.0, th = 0.0;
+                tr_panel_measure_text(g, cr, "Natural", &f_scroll_measure, 80.0, &tw, &th);
+                if (tw > 0.0) scroll_nat_w = tw + 10.0;
+                tr_panel_measure_text(g, cr, "Traditional", &f_scroll_measure, 120.0, &tw, &th);
+                if (tw > 0.0) scroll_trad_w = tw + 10.0;
+                g->destroy(cr);
+            }
+            g->surface_destroy(surf);
+        }
+    }
+    double scroll_track_h = 26.0;
+    double scroll_track_w = 2.0 + scroll_nat_w + 2.0 + scroll_trad_w + 2.0;
+    double scroll_track_x = l->content_x + l->content_w - m - scroll_track_w;
+    double scroll_track_y = host_row2_y + 2.0;
+    l->scroll_dir_track = (tr_rect_t){ scroll_track_x, scroll_track_y, scroll_track_w, scroll_track_h };
+    l->scroll_dir_natural = (tr_rect_t){
+        scroll_track_x + 2.0, scroll_track_y + 2.0, scroll_nat_w, scroll_track_h - 4.0
+    };
+    l->scroll_dir_traditional = (tr_rect_t){
+        scroll_track_x + 2.0 + scroll_nat_w + 2.0, scroll_track_y + 2.0,
+        scroll_trad_w, scroll_track_h - 4.0
+    };
 
     /* 4. My Devices Section */
     l->peers_title_y = l->share_card.y + l->share_card.h + 18.0;
     double peers_y = l->peers_title_y + 24.0;
     l->body_viewport = (tr_rect_t){ ox, oy + TR_HEADER_H, content_w,
-                                       l->footer.y - oy - TR_HEADER_H };
+                                       l->host_options.y - oy - TR_HEADER_H };
     double peers_h = st && st->peer_count
         ? (double)st->peer_count * TR_PEER_ROW_H + 2.0 * TR_PEERS_PAD_Y : 72.0;
 
@@ -444,7 +498,7 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         size_t devices = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
                              ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
         double pending_h = pending > 0
-            ? (double)pending * TR_ACCESS_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
+            ? (double)pending * TR_ACCESS_PENDING_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
         l->access_pending_title_y = oy + 54.0;
         l->access_pending_card = (tr_rect_t){ ox + m, access_y, cw, pending_h };
         l->access_devices_title_y = access_y + pending_h + 18.0;
@@ -524,22 +578,23 @@ tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn
     return r;
 }
 
-static tr_rect_t access_row_rect(const tr_rect_t *card, size_t idx, double scroll_y) {
+static tr_rect_t access_row_rect(const tr_rect_t *card, size_t idx, double row_h,
+                                 double scroll_y) {
     tr_rect_t r = {
         card->x + 1.0,
-        card->y + (double)TR_ACCESS_PAD_Y + (double)idx * (double)TR_ACCESS_ROW_H - scroll_y,
+        card->y + (double)TR_ACCESS_PAD_Y + (double)idx * row_h - scroll_y,
         card->w - 2.0,
-        (double)TR_ACCESS_ROW_H
+        row_h
     };
     return r;
 }
 
 tr_rect_t tr_panel_access_pending_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
-    return access_row_rect(&l->access_pending_card, idx, scroll_y);
+    return access_row_rect(&l->access_pending_card, idx, (double)TR_ACCESS_PENDING_ROW_H, scroll_y);
 }
 
 tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
-    return access_row_rect(&l->access_devices_card, idx, scroll_y);
+    return access_row_rect(&l->access_devices_card, idx, (double)TR_ACCESS_ROW_H, scroll_y);
 }
 
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row) {
@@ -647,8 +702,20 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         h.kind = TR_HIT_LAUNCH_LOGIN;
         return h;
     }
+    if (rect_contains(l->embed_cursor_hit, x, y)) {
+        h.kind = TR_HIT_EMBEDDED_CURSOR;
+        return h;
+    }
+    if (rect_contains(l->scroll_dir_natural, x, y)) {
+        h.kind = TR_HIT_SCROLL_NATURAL;
+        return h;
+    }
+    if (rect_contains(l->scroll_dir_traditional, x, y)) {
+        h.kind = TR_HIT_SCROLL_TRADITIONAL;
+        return h;
+    }
 
-    if (!rect_contains(l->body_viewport, x, y) || y >= l->footer.y) return h;
+    if (!rect_contains(l->body_viewport, x, y) || y >= l->host_options.y) return h;
     y += scroll_y;
 
     if (st->share_tab == TR_TAB_TAILSCALE) {
@@ -814,6 +881,9 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
         if (st->peers[i].online || st->peers[i].can_wake)
             TARGET(TR_HIT_PEER_ACTION, btn, true, (int)i);
     }
+    TARGET(TR_HIT_EMBEDDED_CURSOR, l->embed_cursor_hit, false, -1);
+    TARGET(TR_HIT_SCROLL_NATURAL, l->scroll_dir_natural, false, -1);
+    TARGET(TR_HIT_SCROLL_TRADITIONAL, l->scroll_dir_traditional, false, -1);
     TARGET(st->update_available && st->update_latest[0] ? TR_HIT_FOOTER_UPDATE : TR_HIT_FOOTER_VERSION,
            l->footer_version, false, -1);
     TARGET(TR_HIT_LAUNCH_LOGIN, l->launch_login_hit, false, -1);

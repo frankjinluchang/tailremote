@@ -460,6 +460,351 @@ static void action_toggle_launch_at_login(tr_wl_panel_t *p) {
 
 typedef struct {
     tr_wl_panel_t *panel;
+    uint16_t host_port;
+    bool enable;
+} tr_embedded_cursor_job_t;
+
+static void *embedded_cursor_toggle_worker(void *arg) {
+    tr_embedded_cursor_job_t *job = (tr_embedded_cursor_job_t *)arg;
+    tr_wl_panel_t *p = job->panel;
+    char body[48];
+    snprintf(body, sizeof(body), "{\"enabled\":%s}", job->enable ? "true" : "false");
+
+    char resp[4096];
+    const char *rbody = NULL;
+    size_t rlen = 0;
+    int status = 0;
+    bool ok = tr_panel_local_http_request(job->host_port, "POST", "/api/embedded-cursor",
+                                          body, 2500, resp, sizeof(resp),
+                                          &rbody, &rlen, &status);
+    bool result_ok = false;
+    bool result_enabled = job->enable;
+    char err[160] = {0};
+    tr_jv_t *root = (ok && rbody && rlen > 0) ? tr_json_parse(rbody, rlen) : NULL;
+    if (ok && status == 200) {
+        const tr_jv_t *en = tr_jv_is_obj(root) ? tr_jv_get(root, "enabled") : NULL;
+        const tr_jv_t *okv = tr_jv_is_obj(root) ? tr_jv_get(root, "ok") : NULL;
+        if (tr_jv_is_bool(en) && (!okv || tr_jv_bool(okv, true))) {
+            result_ok = true;
+            result_enabled = tr_jv_bool(en, job->enable);
+        } else {
+            snprintf(err, sizeof(err), "Host returned an invalid response");
+        }
+    } else if (ok) {
+        const char *emsg = tr_jv_is_obj(root) ? tr_jv_str(tr_jv_get(root, "error"), NULL) : NULL;
+        if (emsg && emsg[0]) {
+            snprintf(err, sizeof(err), "%s", emsg);
+        } else if (status == 401) {
+            snprintf(err, sizeof(err), "Host rejected the local key");
+        } else if (status == 403) {
+            snprintf(err, sizeof(err), "Host rejected the request");
+        } else if (status == 404) {
+            snprintf(err, sizeof(err), "This host does not support embedded cursor settings");
+        } else if (status >= 500) {
+            snprintf(err, sizeof(err), "Failed to update embedded cursor setting");
+        } else {
+            snprintf(err, sizeof(err), "Host rejected the embedded cursor setting");
+        }
+    } else {
+        snprintf(err, sizeof(err), "Could not reach the TailRemote host");
+    }
+    tr_json_free(root);
+
+    if (p->embedded_cursor_mu_init) {
+        pthread_mutex_lock(&p->embedded_cursor_mu);
+        p->embedded_cursor_result_ok = result_ok;
+        p->embedded_cursor_result_enabled = result_enabled;
+        snprintf(p->embedded_cursor_result_error, sizeof(p->embedded_cursor_result_error),
+                 "%s", err);
+        p->embedded_cursor_done = true;
+        pthread_mutex_unlock(&p->embedded_cursor_mu);
+    }
+    if (p->wake_evfd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
+        (void)wr;
+    }
+    free(job);
+    return NULL;
+}
+
+void tr_panel_poll_embedded_cursor_result(tr_wl_panel_t *p) {
+    if (!p || !p->embedded_cursor_thread_active || !p->embedded_cursor_mu_init) return;
+    bool done = false;
+    bool ok = false;
+    bool enabled = false;
+    char err[160] = {0};
+    pthread_mutex_lock(&p->embedded_cursor_mu);
+    if (p->embedded_cursor_done) {
+        done = true;
+        ok = p->embedded_cursor_result_ok;
+        enabled = p->embedded_cursor_result_enabled;
+        snprintf(err, sizeof(err), "%s", p->embedded_cursor_result_error);
+        p->embedded_cursor_done = false;
+    }
+    pthread_mutex_unlock(&p->embedded_cursor_mu);
+    if (!done) return;
+
+    pthread_join(p->embedded_cursor_thread, NULL);
+    p->embedded_cursor_thread_active = false;
+    p->state.embedded_cursor_busy = false;
+    if (ok) {
+        p->state.embedded_cursor = enabled;
+        p->state.embedded_cursor_known = true;
+        p->state.embedded_cursor_error[0] = '\0';
+        tr_panel_invalidate_refresh(p);
+        if (p->cfg.fuzz_steps == 0 && !p->refresh_thread_active) {
+            tr_panel_start_refresh_async(p);
+        }
+    } else {
+        snprintf(p->state.embedded_cursor_error, sizeof(p->state.embedded_cursor_error),
+                 "%s", err[0] ? err : "Failed to update embedded cursor setting");
+        tr_panel_show_toast(p, err[0] ? err : "Could not update embedded cursor setting", 2400);
+    }
+    p->dirty = true;
+}
+
+void tr_panel_cleanup_embedded_cursor(tr_wl_panel_t *p) {
+    if (!p) return;
+    if (p->embedded_cursor_thread_active) {
+        pthread_join(p->embedded_cursor_thread, NULL);
+        p->embedded_cursor_thread_active = false;
+    }
+    if (p->embedded_cursor_mu_init) {
+        pthread_mutex_destroy(&p->embedded_cursor_mu);
+        p->embedded_cursor_mu_init = false;
+    }
+    p->embedded_cursor_done = false;
+    p->state.embedded_cursor_busy = false;
+}
+
+static void action_toggle_embedded_cursor(tr_wl_panel_t *p) {
+    if (!p || p->state.embedded_cursor_busy) return;
+    bool next = !p->state.embedded_cursor;
+    if (p->cfg.fuzz_steps > 0) {
+        p->state.embedded_cursor = next;
+        p->state.embedded_cursor_known = true;
+        p->state.embedded_cursor_error[0] = '\0';
+        p->dirty = true;
+        return;
+    }
+    if (!p->state.host_running || p->state.host_port == 0) {
+        tr_panel_show_toast(p, "Start TailRemote host to change this setting", 2200);
+        return;
+    }
+    if (!p->embedded_cursor_mu_init || p->embedded_cursor_thread_active) return;
+
+    tr_embedded_cursor_job_t *job = (tr_embedded_cursor_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        tr_panel_show_toast(p, "Could not update embedded cursor setting", 2400);
+        return;
+    }
+    job->panel = p;
+    job->host_port = p->state.host_port;
+    job->enable = next;
+
+    pthread_mutex_lock(&p->embedded_cursor_mu);
+    p->embedded_cursor_done = false;
+    p->embedded_cursor_result_ok = false;
+    p->embedded_cursor_result_enabled = next;
+    p->embedded_cursor_result_error[0] = '\0';
+    pthread_mutex_unlock(&p->embedded_cursor_mu);
+
+    if (pthread_create(&p->embedded_cursor_thread, NULL, embedded_cursor_toggle_worker, job) != 0) {
+        free(job);
+        tr_panel_show_toast(p, "Could not update embedded cursor setting", 2400);
+        return;
+    }
+    p->embedded_cursor_thread_active = true;
+    p->state.embedded_cursor_busy = true;
+    p->state.embedded_cursor_error[0] = '\0';
+    p->dirty = true;
+}
+
+static const char *scroll_direction_name(tr_scroll_direction_t direction) {
+    return direction == TR_SCROLL_DIRECTION_TRADITIONAL ? "traditional" : "natural";
+}
+
+static bool scroll_direction_parse(const char *value, tr_scroll_direction_t *out) {
+    if (!value || !value[0]) return false;
+    if (strcmp(value, "natural") == 0) {
+        if (out) *out = TR_SCROLL_DIRECTION_NATURAL;
+        return true;
+    }
+    if (strcmp(value, "traditional") == 0) {
+        if (out) *out = TR_SCROLL_DIRECTION_TRADITIONAL;
+        return true;
+    }
+    return false;
+}
+
+typedef struct {
+    tr_wl_panel_t *panel;
+    uint16_t host_port;
+    tr_scroll_direction_t direction;
+} tr_scroll_direction_job_t;
+
+static void *scroll_direction_worker(void *arg) {
+    tr_scroll_direction_job_t *job = (tr_scroll_direction_job_t *)arg;
+    tr_wl_panel_t *p = job->panel;
+    char body[64];
+    snprintf(body, sizeof(body), "{\"direction\":\"%s\"}", scroll_direction_name(job->direction));
+
+    char resp[4096];
+    const char *rbody = NULL;
+    size_t rlen = 0;
+    int status = 0;
+    bool ok = tr_panel_local_http_request(job->host_port, "POST", "/api/scroll-direction",
+                                          body, 2500, resp, sizeof(resp),
+                                          &rbody, &rlen, &status);
+    bool result_ok = false;
+    tr_scroll_direction_t result_direction = job->direction;
+    char err[160] = {0};
+    tr_jv_t *root = (ok && rbody && rlen > 0) ? tr_json_parse(rbody, rlen) : NULL;
+    if (ok && status == 200) {
+        const tr_jv_t *dirv = tr_jv_is_obj(root) ? tr_jv_get(root, "direction") : NULL;
+        const tr_jv_t *okv = tr_jv_is_obj(root) ? tr_jv_get(root, "ok") : NULL;
+        const char *dirs = tr_jv_str(dirv, NULL);
+        tr_scroll_direction_t parsed = TR_SCROLL_DIRECTION_NATURAL;
+        if (scroll_direction_parse(dirs, &parsed) && (!okv || tr_jv_bool(okv, true))) {
+            result_ok = true;
+            result_direction = parsed;
+        } else {
+            snprintf(err, sizeof(err), "Host returned an invalid response");
+        }
+    } else if (ok) {
+        const char *emsg = tr_jv_is_obj(root) ? tr_jv_str(tr_jv_get(root, "error"), NULL) : NULL;
+        if (emsg && emsg[0]) {
+            snprintf(err, sizeof(err), "%s", emsg);
+        } else if (status == 401) {
+            snprintf(err, sizeof(err), "Host rejected the local key");
+        } else if (status == 403) {
+            snprintf(err, sizeof(err), "Host rejected the request");
+        } else if (status == 404) {
+            snprintf(err, sizeof(err), "This host does not support scroll direction settings");
+        } else if (status >= 500) {
+            snprintf(err, sizeof(err), "Failed to update scroll direction setting");
+        } else {
+            snprintf(err, sizeof(err), "Host rejected the scroll direction setting");
+        }
+    } else {
+        snprintf(err, sizeof(err), "Could not reach the TailRemote host");
+    }
+    tr_json_free(root);
+
+    if (p->scroll_direction_mu_init) {
+        pthread_mutex_lock(&p->scroll_direction_mu);
+        p->scroll_direction_result_ok = result_ok;
+        p->scroll_direction_result = result_direction;
+        snprintf(p->scroll_direction_result_error, sizeof(p->scroll_direction_result_error),
+                 "%s", err);
+        p->scroll_direction_done = true;
+        pthread_mutex_unlock(&p->scroll_direction_mu);
+    }
+    if (p->wake_evfd >= 0) {
+        uint64_t one = 1;
+        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
+        (void)wr;
+    }
+    free(job);
+    return NULL;
+}
+
+void tr_panel_poll_scroll_direction_result(tr_wl_panel_t *p) {
+    if (!p || !p->scroll_direction_thread_active || !p->scroll_direction_mu_init) return;
+    bool done = false;
+    bool ok = false;
+    tr_scroll_direction_t direction = TR_SCROLL_DIRECTION_NATURAL;
+    char err[160] = {0};
+    pthread_mutex_lock(&p->scroll_direction_mu);
+    if (p->scroll_direction_done) {
+        done = true;
+        ok = p->scroll_direction_result_ok;
+        direction = p->scroll_direction_result;
+        snprintf(err, sizeof(err), "%s", p->scroll_direction_result_error);
+        p->scroll_direction_done = false;
+    }
+    pthread_mutex_unlock(&p->scroll_direction_mu);
+    if (!done) return;
+
+    pthread_join(p->scroll_direction_thread, NULL);
+    p->scroll_direction_thread_active = false;
+    p->state.scroll_direction_busy = false;
+    if (ok) {
+        p->state.scroll_direction = direction;
+        p->state.scroll_direction_known = true;
+        p->state.scroll_direction_error[0] = '\0';
+        tr_panel_invalidate_refresh(p);
+        if (p->cfg.fuzz_steps == 0 && !p->refresh_thread_active) {
+            tr_panel_start_refresh_async(p);
+        }
+    } else {
+        snprintf(p->state.scroll_direction_error, sizeof(p->state.scroll_direction_error),
+                 "%s", err[0] ? err : "Failed to update scroll direction setting");
+        tr_panel_show_toast(p, err[0] ? err : "Could not update scroll direction setting", 2400);
+    }
+    p->dirty = true;
+}
+
+void tr_panel_cleanup_scroll_direction(tr_wl_panel_t *p) {
+    if (!p) return;
+    if (p->scroll_direction_thread_active) {
+        pthread_join(p->scroll_direction_thread, NULL);
+        p->scroll_direction_thread_active = false;
+    }
+    if (p->scroll_direction_mu_init) {
+        pthread_mutex_destroy(&p->scroll_direction_mu);
+        p->scroll_direction_mu_init = false;
+    }
+    p->scroll_direction_done = false;
+    p->state.scroll_direction_busy = false;
+}
+
+static void action_set_scroll_direction(tr_wl_panel_t *p, tr_scroll_direction_t direction) {
+    if (!p || p->state.scroll_direction_busy) return;
+    if (p->state.scroll_direction_known && p->state.scroll_direction == direction) return;
+    if (p->cfg.fuzz_steps > 0) {
+        p->state.scroll_direction = direction;
+        p->state.scroll_direction_known = true;
+        p->state.scroll_direction_error[0] = '\0';
+        p->dirty = true;
+        return;
+    }
+    if (!p->state.host_running || p->state.host_port == 0) {
+        tr_panel_show_toast(p, "Start TailRemote host to change this setting", 2200);
+        return;
+    }
+    if (!p->scroll_direction_mu_init || p->scroll_direction_thread_active) return;
+
+    tr_scroll_direction_job_t *job = (tr_scroll_direction_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        tr_panel_show_toast(p, "Could not update scroll direction setting", 2400);
+        return;
+    }
+    job->panel = p;
+    job->host_port = p->state.host_port;
+    job->direction = direction;
+
+    pthread_mutex_lock(&p->scroll_direction_mu);
+    p->scroll_direction_done = false;
+    p->scroll_direction_result_ok = false;
+    p->scroll_direction_result = direction;
+    p->scroll_direction_result_error[0] = '\0';
+    pthread_mutex_unlock(&p->scroll_direction_mu);
+
+    if (pthread_create(&p->scroll_direction_thread, NULL, scroll_direction_worker, job) != 0) {
+        free(job);
+        tr_panel_show_toast(p, "Could not update scroll direction setting", 2400);
+        return;
+    }
+    p->scroll_direction_thread_active = true;
+    p->state.scroll_direction_busy = true;
+    p->state.scroll_direction_error[0] = '\0';
+    p->dirty = true;
+}
+
+typedef struct {
+    tr_wl_panel_t *panel;
     tr_update_info_t info;
     uint64_t checked_ms;
     bool show_sheet;
@@ -969,6 +1314,15 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     }
     case TR_HIT_LAUNCH_LOGIN:
         action_toggle_launch_at_login(p);
+        break;
+    case TR_HIT_EMBEDDED_CURSOR:
+        action_toggle_embedded_cursor(p);
+        break;
+    case TR_HIT_SCROLL_NATURAL:
+        action_set_scroll_direction(p, TR_SCROLL_DIRECTION_NATURAL);
+        break;
+    case TR_HIT_SCROLL_TRADITIONAL:
+        action_set_scroll_direction(p, TR_SCROLL_DIRECTION_TRADITIONAL);
         break;
     case TR_HIT_PEER_NAME:
         action_peer_copy_url(p, hit.peer_index);
