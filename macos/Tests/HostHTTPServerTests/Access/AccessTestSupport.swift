@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+@testable import TailRemote
 
 final class AccessTestClock: @unchecked Sendable {
     private let lock = NSLock()

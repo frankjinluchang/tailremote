@@ -84,7 +84,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         }
         let host = fields.first(where: { $0.key.lowercased() == "host" })?.value ?? ""
         if host != "127.0.0.1:\(port)",
-           !fields.keys.contains(where: { $0.key.lowercased() == "cookie" }) {
+           !fields.keys.contains(where: { $0.lowercased() == "cookie" }) {
             fields["Cookie"] = serveCookie
         }
         if !fields.keys.contains(where: { $0.lowercased() == "content-length" }) {

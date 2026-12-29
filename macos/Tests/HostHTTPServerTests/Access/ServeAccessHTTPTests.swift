@@ -333,10 +333,10 @@ final class ServeAccessHTTPTests: XCTestCase {
                 port: port,
                 method: "POST",
                 path: "/api/enroll/exchange",
+                host: serveHost,
                 xff: "100.64.0.9",
                 headers: ["Origin": serveOrigin, "Content-Type": "application/x-www-form-urlencoded"],
-                body: Data("id=\(String(repeating: "0", count: 32))&verifier=\(String(repeating: "a", count: 64))".utf8),
-                host: serveHost
+                body: Data("id=\(String(repeating: "0", count: 32))&verifier=\(String(repeating: "a", count: 64))".utf8)
             )
             XCTAssertEqual(exchange.status, 403)
             XCTAssertNil(exchange.headers["set-cookie"])
@@ -811,9 +811,10 @@ final class ServeAccessHTTPTests: XCTestCase {
                     "Origin": serveOrigin,
                     "Content-Type": "application/x-www-form-urlencoded"
                 ],
-                body: formBody.replacingOccurrences(
-                    of: idForm(arm.id),
-                    with: idForm(arm3.id)
+                body: Data(
+                    String(decoding: formBody, as: UTF8.self)
+                        .replacingOccurrences(of: idForm(arm.id), with: idForm(arm3.id))
+                        .utf8
                 )
             )
             XCTAssertEqual(consumedReplay.status, 403)
