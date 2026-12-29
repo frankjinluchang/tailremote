@@ -3,7 +3,7 @@ import Foundation
 import Network
 import Security
 
-struct WireResponse {
+struct WireResponse: Sendable {
     let status: Int
     let headers: [String: String]
     let body: Data

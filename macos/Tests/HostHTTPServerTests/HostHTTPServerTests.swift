@@ -796,11 +796,16 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
         XCTAssertEqual(openTransfers(), 1, "download must remain stalled while status completes")
         client.close(reset: true)
-        for _ in 0..<100 {
-            if openTransfers() == 0 { break }
+        // The reset can take a moment to fail the server's blocked send on a
+        // busy runner; allow ample time for that task to close the file.
+        let releaseDeadline = Date().addingTimeInterval(10)
+        while openTransfers() > 0 && Date() < releaseDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(openTransfers(), 0)
+        XCTAssertEqual(
+            openTransfers(), 0,
+            "download file descriptor was not released after the client reset"
+        )
         XCTAssertEqual(try request("/api/status").status, 200)
     }
 

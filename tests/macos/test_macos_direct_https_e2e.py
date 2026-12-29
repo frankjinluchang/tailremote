@@ -223,27 +223,6 @@ class MacOSDirectHTTPSAndApprovalE2ETests(unittest.TestCase):
                 host.check("set-cookie" not in response_headers,
                            f"unapproved /api/status ({label}) set a cookie")
 
-            for path in ("/api/access", "/api/tls", "/api/tls/rotate"):
-                status, _, body = host.https_request(
-                    host.direct_port, "GET", path, headers={"Cookie": cookie}
-                )
-                host.check(status == 403,
-                           f"admin route {path} on Direct returned {status}, expected 403")
-                host.check(json.loads(body).get("error") == "Local access required.",
-                           f"admin route {path} on Direct returned the wrong error")
-            direct_post_status, _, direct_post_body = host.https_request(
-                host.direct_port,
-                "POST",
-                "/api/direct",
-                headers={"Cookie": cookie},
-                origin=f"https://127.0.0.1:{host.direct_port}",
-                content_type="application/json",
-                body=json.dumps({"enabled": False}),
-            )
-            host.check(direct_post_status == 403,
-                       f"POST /api/direct on Direct returned {direct_post_status}, expected 403")
-            host.check(json.loads(direct_post_body).get("error") == "Local access required.",
-                       "POST /api/direct on Direct returned the wrong error")
             enrollment_errors = {
                 "/enroll": "Enrollment is only available on this host.",
                 "/api/enroll/arm": "Enrollment is only available on this host.",
@@ -343,6 +322,40 @@ class MacOSDirectHTTPSAndApprovalE2ETests(unittest.TestCase):
             host.check(device.get("userAgent") == "Mac E2E Browser/1.0",
                        "approved device userAgent mismatch")
             host.check(token not in json.dumps(devices), "access devices leaked the raw token")
+
+            # Even an approved Direct browser cannot call local-only admin routes.
+            for path in ("/api/access", "/api/tls"):
+                status, _, body = host.https_request(
+                    host.direct_port, "GET", path, headers={"Cookie": cookie}
+                )
+                host.check(status == 403,
+                           f"admin route {path} on Direct returned {status}, expected 403")
+                host.check(json.loads(body).get("error") == "Local access required.",
+                           f"admin route {path} on Direct returned the wrong error")
+            rotate_status, _, rotate_body = host.https_request(
+                host.direct_port,
+                "POST",
+                "/api/tls/rotate",
+                headers={"Cookie": cookie},
+                origin=f"https://127.0.0.1:{host.direct_port}",
+            )
+            host.check(rotate_status == 403,
+                       f"POST /api/tls/rotate on Direct returned {rotate_status}, expected 403")
+            host.check(json.loads(rotate_body).get("error") == "Local access required.",
+                       "POST /api/tls/rotate on Direct returned the wrong error")
+            direct_post_status, _, direct_post_body = host.https_request(
+                host.direct_port,
+                "POST",
+                "/api/direct",
+                headers={"Cookie": cookie},
+                origin=f"https://127.0.0.1:{host.direct_port}",
+                content_type="application/json",
+                body=json.dumps({"enabled": False}),
+            )
+            host.check(direct_post_status == 403,
+                       f"POST /api/direct on Direct returned {direct_post_status}, expected 403")
+            host.check(json.loads(direct_post_body).get("error") == "Local access required.",
+                       "POST /api/direct on Direct returned the wrong error")
 
             # The approved device still cannot reach loopback-only enrollment
             # or retired token surfaces.

@@ -141,12 +141,38 @@ final class DirectTLSServerTests: XCTestCase {
         }
     }
 
+    /// Runs a blocking wire client off the main actor. The in-process server's
+    /// request handler awaits the @MainActor HostController, so an @MainActor
+    /// test must not block the main thread while waiting for a response.
+    private static func runBlockingClient<T: Sendable>(
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await Task.detached(priority: .userInitiated) {
+            try operation()
+        }.value
+    }
+
+    @MainActor
     private func plainRequest(
         port: UInt16,
         method: String = "GET",
         path: String,
         headers: [String: String] = [:],
         body: Data = Data()
+    ) async throws -> WireResponse {
+        try await Self.runBlockingClient {
+            try Self.plainRequestSync(
+                port: port, method: method, path: path, headers: headers, body: body
+            )
+        }
+    }
+
+    private static func plainRequestSync(
+        port: UInt16,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data
     ) throws -> WireResponse {
         var fields = headers
         if !fields.keys.contains(where: { $0.lowercased() == "content-length" }) {
@@ -165,24 +191,46 @@ final class DirectTLSServerTests: XCTestCase {
         return try client.response(head: method == "HEAD")
     }
 
+    @MainActor
     private func localHTTP(
         method: String = "GET",
         path: String,
         headers: [String: String] = [:],
         body: Data = Data()
-    ) throws -> WireResponse {
-        var fields = headers
-        fields["Host"] = "127.0.0.1:\(localPort)"
-        fields[LocalKeyStore.headerName] = server.localKey
-        return try plainRequest(port: localPort, method: method, path: path, headers: fields, body: body)
+    ) async throws -> WireResponse {
+        let port = localPort
+        let localKey = server.localKey
+        return try await Self.runBlockingClient {
+            var fields = headers
+            fields["Host"] = "127.0.0.1:\(port)"
+            fields[LocalKeyStore.headerName] = localKey
+            return try Self.plainRequestSync(
+                port: port, method: method, path: path, headers: fields, body: body
+            )
+        }
     }
 
+    @MainActor
     private func secureRequest(
         port: UInt16,
         method: String = "GET",
         path: String,
         headers: [String: String] = [:],
         body: Data = Data()
+    ) async throws -> WireResponse {
+        try await Self.runBlockingClient {
+            try Self.secureRequestSync(
+                port: port, method: method, path: path, headers: headers, body: body
+            )
+        }
+    }
+
+    private static func secureRequestSync(
+        port: UInt16,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data
     ) throws -> WireResponse {
         var fields = headers
         if !fields.keys.contains(where: { $0.lowercased() == "host" }) {
@@ -229,7 +277,7 @@ final class DirectTLSServerTests: XCTestCase {
         XCTAssertEqual(host.directConfig.port, port)
 
         // Direct /api/status over TLS has the HTTPS transport and certificate metadata.
-        let directStatus = try secureRequest(
+        let directStatus = try await secureRequest(
             port: port,
             path: "/api/status",
             headers: ["Cookie": approvedCookie]
@@ -268,7 +316,7 @@ final class DirectTLSServerTests: XCTestCase {
 
         // An unapproved navigation over TLS gets the approval page and a
         // Secure, HttpOnly device cookie; a retired token query does not log in.
-        let bootstrap = try secureRequest(port: port, path: "/?token=retired-short-token")
+        let bootstrap = try await secureRequest(port: port, path: "/?token=retired-short-token")
         XCTAssertEqual(bootstrap.status, 200)
         assertNoHSTS(bootstrap)
         let bootstrapCookie = bootstrap.headers["set-cookie"] ?? ""
@@ -280,7 +328,7 @@ final class DirectTLSServerTests: XCTestCase {
         XCTAssertTrue(String(decoding: bootstrap.body, as: UTF8.self).contains("Device approval required"))
 
         // HTTPS Origin is accepted for an approved state-changing request; HTTP is rejected.
-        let goodOrigin = try secureRequest(
+        let goodOrigin = try await secureRequest(
             port: port,
             method: "POST",
             path: "/api/control-state",
@@ -291,7 +339,7 @@ final class DirectTLSServerTests: XCTestCase {
         assertNoHSTS(goodOrigin)
         XCTAssertEqual(try parseJSON(goodOrigin.body)["viewing"] as? Bool, false)
 
-        let badOrigin = try secureRequest(
+        let badOrigin = try await secureRequest(
             port: port,
             method: "POST",
             path: "/api/control-state",
@@ -302,31 +350,44 @@ final class DirectTLSServerTests: XCTestCase {
         assertNoHSTS(badOrigin)
 
         // Keep-alive works across multiple requests on one TLS connection.
-        let keepAlive = try TLSClient(port: port)
+        let keepAliveCookie = approvedCookie
         let keepAliveRequest =
-            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nCookie: \(approvedCookie)\r\n\r\n"
-        try keepAlive.write(keepAliveRequest)
-        let first = try keepAlive.response()
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nCookie: \(keepAliveCookie)\r\n\r\n"
+        let keepAliveResponses = try await Self.runBlockingClient { () -> [WireResponse] in
+            let keepAlive = try TLSClient(port: port)
+            try keepAlive.write(keepAliveRequest)
+            let first = try keepAlive.response()
+            try keepAlive.write(keepAliveRequest)
+            let second = try keepAlive.response()
+            return [first, second]
+        }
+        let first = keepAliveResponses[0]
         XCTAssertEqual(first.status, 200)
         XCTAssertTrue(first.json["tls"] is [String: Any])
-        try keepAlive.write(keepAliveRequest)
-        let second = try keepAlive.response()
+        let second = keepAliveResponses[1]
         XCTAssertEqual(second.status, 200)
         assertNoHSTS(first)
         assertNoHSTS(second)
 
         // A plaintext HTTP request to the Direct port must not yield HTTP bytes.
-        let plaintext = try TCPClient(port: port)
-        try plaintext.write("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n")
-        if plaintext.readable(milliseconds: 3000) {
+        let plaintextFailure = try await Self.runBlockingClient { () -> String? in
+            let plaintext = try TCPClient(port: port)
+            try plaintext.write("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\r\n")
+            guard plaintext.readable(milliseconds: 3000) else {
+                return "a plaintext HTTP client should be rejected or closed by the TLS listener"
+            }
             // A TLS alert or a close is expected; neither is a valid HTTP response.
-            XCTAssertThrowsError(try plaintext.response())
-        } else {
-            XCTFail("a plaintext HTTP client should be rejected or closed by the TLS listener")
+            do {
+                let response = try plaintext.response()
+                return "a plaintext HTTP client received HTTP status \(response.status)"
+            } catch {
+                return nil
+            }
         }
+        if let plaintextFailure { XCTFail(plaintextFailure) }
 
         // Loopback stays plain HTTP and reports the loopback transport.
-        let localStatus = try localHTTP(path: "/api/status")
+        let localStatus = try await localHTTP(path: "/api/status")
         XCTAssertEqual(localStatus.status, 200)
         assertNoHSTS(localStatus)
         let localJSON = try parseJSON(localStatus.body)
@@ -343,7 +404,7 @@ final class DirectTLSServerTests: XCTestCase {
         )
 
         // Local-only certificate export works on loopback and is rejected elsewhere.
-        let localExport = try localHTTP(path: "/api/tls")
+        let localExport = try await localHTTP(path: "/api/tls")
         XCTAssertEqual(localExport.status, 200)
         assertNoHSTS(localExport)
         let exportJSON = try parseJSON(localExport.body)
@@ -354,13 +415,13 @@ final class DirectTLSServerTests: XCTestCase {
         XCTAssertEqual(exportJSON["certPem"] as? String, identity.certPEM)
         XCTAssertEqual(exportJSON["certPath"] as? String, identity.certURL.path)
 
-        let xffLocal = try localHTTP(
+        let xffLocal = try await localHTTP(
             path: "/api/tls",
             headers: ["X-Forwarded-For": "203.0.113.9"]
         )
         XCTAssertEqual(xffLocal.status, 403)
 
-        let directExport = try secureRequest(
+        let directExport = try await secureRequest(
             port: port,
             path: "/api/tls",
             headers: ["Cookie": approvedCookie]
@@ -371,7 +432,7 @@ final class DirectTLSServerTests: XCTestCase {
             URL(string: "https://mac.ts.net:\(localPort)")!,
             selfIPs: ["100.64.0.1"]
         )
-        let serveExport = try plainRequest(
+        let serveExport = try await plainRequest(
             port: localPort,
             path: "/api/tls",
             headers: [
@@ -390,12 +451,12 @@ final class DirectTLSServerTests: XCTestCase {
         _ = try await enableDirect(port: port)
         let oldIdentity = try XCTUnwrap(host.directTLS)
 
-        let oldExport = try localHTTP(path: "/api/tls")
+        let oldExport = try await localHTTP(path: "/api/tls")
         XCTAssertEqual(oldExport.status, 200)
         let oldPEM = try XCTUnwrap(try parseJSON(oldExport.body)["certPem"] as? String)
         XCTAssertEqual(oldPEM, oldIdentity.certPEM)
 
-        let rotate = try localHTTP(
+        let rotate = try await localHTTP(
             method: "POST",
             path: "/api/tls/rotate",
             headers: ["Origin": "http://127.0.0.1:\(localPort)"]
@@ -418,7 +479,7 @@ final class DirectTLSServerTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: newIdentity.certURL), newIdentity.certDER)
 
         // The same port now serves the new identity, while the approval is unchanged.
-        let status = try secureRequest(
+        let status = try await secureRequest(
             port: port,
             path: "/api/status",
             headers: ["Cookie": approvedCookie]
@@ -433,7 +494,7 @@ final class DirectTLSServerTests: XCTestCase {
             newIdentity.sha256
         )
 
-        let newExport = try localHTTP(path: "/api/tls")
+        let newExport = try await localHTTP(path: "/api/tls")
         XCTAssertEqual(newExport.status, 200)
         let newPEM = try XCTUnwrap(try parseJSON(newExport.body)["certPem"] as? String)
         XCTAssertEqual(newPEM, newIdentity.certPEM)
@@ -478,7 +539,7 @@ final class DirectTLSServerTests: XCTestCase {
         XCTAssertEqual(host.directConfig.port, port)
 
         // The old identity is still served and reported after the failed swap.
-        let statusAfterFailure = try secureRequest(
+        let statusAfterFailure = try await secureRequest(
             port: port,
             path: "/api/status",
             headers: ["Cookie": approvedCookie]
@@ -501,7 +562,7 @@ final class DirectTLSServerTests: XCTestCase {
         XCTAssertEqual(changes.value, 1)
         XCTAssertTrue(host.directTLSRotationNotice)
 
-        let statusAfterRetry = try secureRequest(
+        let statusAfterRetry = try await secureRequest(
             port: port,
             path: "/api/status",
             headers: ["Cookie": approvedCookie]
