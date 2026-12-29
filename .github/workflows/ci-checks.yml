@@ -276,10 +276,11 @@ jobs:
     if: >-
       needs.changes.outputs.macos == 'true' &&
       (github.repository != 'LewisOrton/tailremote-dev' || github.event_name == 'workflow_dispatch')
-    # Temporary workaround: macos-15, macos-15-intel, macos-latest, and macos-26
-    # did not acquire runners for this repo; the probe showed macos-26-intel does.
-    # Keep testing on macos-26-intel until the standard labels acquire, then
-    # switch back to macos-15 (arm64).
+    # Standard GitHub-hosted macOS labels did not acquire runners for this
+    # repository, while macos-26-intel does (runner-label probe evidence).
+    # Keep using macos-26-intel until standard labels are reliably allocated
+    # for this repo, then switch back to macos-15 (arm64). This provides
+    # Intel x64-only coverage while the workaround is in place.
     runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
