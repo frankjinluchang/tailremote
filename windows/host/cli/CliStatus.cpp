@@ -71,6 +71,8 @@ int emitStatus(const JsonDoc& statusDoc, bool includePeers) {
     const std::string directErr = directObj.str("error");
     const bool directListening = directObj.boolean("listening", directEnabled && directErr.empty());
     const bool directReady = directEnabled && directListening && directErr.empty();
+    std::optional<JsonDoc> tlsDoc;
+    if (directEnabled) tlsDoc = cli::fetchLocalTls();
 
     std::vector<std::string> actions;
     if (url.empty() && !directReady) {
@@ -163,6 +165,24 @@ int emitStatus(const JsonDoc& statusDoc, bool includePeers) {
         d["urls"].forEachArray([](JsonVal u) {
             if (u.isString()) std::fprintf(stdout, "  - %s\n", u.str().c_str());
         });
+        if (tlsDoc) {
+            auto tls = tlsDoc->root()["tls"];
+            std::string display = tls.str("certSha256Display");
+            if (display.empty()) display = tls.str("sha256Display");
+            const std::string shortCode = tls.str("shortCode");
+            const std::string notAfter = tls.str("notAfter");
+            const std::string certPath = tlsDoc->root().str("certPath");
+            if (!display.empty() || !shortCode.empty()) {
+                std::string line = "Certificate: self-signed";
+                if (!display.empty()) line += "; SHA-256 " + display;
+                if (!shortCode.empty()) line += "; code " + shortCode;
+                if (!notAfter.empty()) line += "; valid until " + notAfter;
+                std::fprintf(stdout, "%s\n", line.c_str());
+                if (!certPath.empty()) {
+                    std::fprintf(stdout, "Certificate path: %s\n", certPath.c_str());
+                }
+            }
+        }
     } else {
         std::fputs("Direct:   disabled\n", stdout);
     }

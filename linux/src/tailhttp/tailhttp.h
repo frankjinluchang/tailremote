@@ -33,6 +33,7 @@ typedef struct {
 
 typedef struct tailhttp_conn tailhttp_conn_t;
 typedef struct tailhttp_server tailhttp_server_t;
+typedef struct tailhttp_tls tailhttp_tls_t;
 
 typedef bool (*tailhttp_body_chunk_cb)(const uint8_t *data, size_t len, void *userdata);
 typedef void (*tailhttp_handler_cb)(tailhttp_conn_t *conn, const tailhttp_req_t *req, void *userdata);
@@ -44,7 +45,18 @@ typedef struct {
     tailhttp_handler_cb on_request;
     tailhttp_is_streaming_cb is_streaming;
     void *userdata;
+    /* TLS identity for this listener. Non-loopback binds require it and fail
+     * closed without one; loopback listeners may leave it NULL. The server
+     * takes its own reference; callers release theirs with tailhttp_tls_free. */
+    tailhttp_tls_t *tls;
 } tailhttp_config_t;
+
+/* Create a TLS identity from certificate/key PEM files or in-memory PEM.
+ * Returns NULL on any load/key-mismatch/OpenSSL error. */
+tailhttp_tls_t *tailhttp_tls_create(const char *cert_path, const char *key_path);
+tailhttp_tls_t *tailhttp_tls_create_from_pem(const char *cert_pem, const char *key_pem);
+void tailhttp_tls_up_ref(tailhttp_tls_t *tls);
+void tailhttp_tls_free(tailhttp_tls_t *tls);
 
 tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg);
 int tailhttp_start(tailhttp_server_t *srv);

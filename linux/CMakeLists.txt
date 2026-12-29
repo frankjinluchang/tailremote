@@ -5,14 +5,6 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
 
-option(TAILREMOTE_DEVICE_APPROVAL
-  "Require approved device cookies for Tailscale Serve browser access" ON)
-if(TAILREMOTE_DEVICE_APPROVAL)
-  set(TR_DEVICE_APPROVAL_VALUE 1)
-else()
-  set(TR_DEVICE_APPROVAL_VALUE 0)
-endif()
-
 include(CheckCCompilerFlag)
 include(CheckLinkerFlag)
 
@@ -31,6 +23,7 @@ set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(TAILRTC_CRYPTO_BACKEND "openssl" CACHE STRING "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
+find_package(OpenSSL 3.0 REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
@@ -105,6 +98,7 @@ add_library(tailhttp STATIC
   src/tailhttp/tailhttp.c
   src/tailhttp/tailhttp_request.c
   src/tailhttp/tailhttp_response.c
+  src/tailhttp/tailhttp_tls.c
 )
 target_include_directories(tailhttp
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -120,6 +114,7 @@ target_compile_options(tailhttp PRIVATE
 target_link_options(tailhttp INTERFACE
   $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
 )
+target_link_libraries(tailhttp PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 target_link_libraries(tailhttp PRIVATE pthread)
 
 set(TR_WOL_SOURCES
@@ -145,6 +140,8 @@ set(TR_LINUX_SOURCES
   src/host/tr_host.c
   src/host/tr_host_lock.c
   src/host/tr_host_tailscale.c
+  src/host/tr_host_tls.c
+  src/tailtls/tailtls.c
   src/host/tr_host_http.c
   src/host/tr_host_access.c
   src/host/tr_tailscale_proxy_peer.c
@@ -220,6 +217,7 @@ set(TR_LINUX_SOURCES
   src/cli/tr_cli_http.c
   src/cli/tr_cli_service.c
   src/cli/tr_cli_direct_wake.c
+  src/cli/tr_cli_access.c
   "${TR_SHARED_DIR}/MiniQr.c"
   src/main.c
   ${TR_WL_GENERATED_SRCS}
@@ -240,7 +238,6 @@ endif()
 target_compile_definitions(tailremote PRIVATE
   TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
   TAILREMOTE_HAS_VAAPI=1
-  TAILREMOTE_DEVICE_APPROVAL=${TR_DEVICE_APPROVAL_VALUE}
   _GNU_SOURCE
 )
 target_compile_options(tailremote PRIVATE
@@ -336,6 +333,7 @@ if(BUILD_TESTING)
   target_include_directories(test_update_check PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
     "${TR_SHARED_DIR}"
   )
   target_compile_definitions(test_update_check PRIVATE _GNU_SOURCE)
@@ -343,7 +341,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_update_check PRIVATE pthread m)
+  target_link_libraries(test_update_check PRIVATE OpenSSL::SSL OpenSSL::Crypto pthread m)
   add_test(NAME test_update_check COMMAND test_update_check $<TARGET_FILE:tailremote>)
 
   add_executable(test_wol
@@ -370,6 +368,7 @@ if(BUILD_TESTING)
     src/tr_settings.c
     src/tr_json.c
     src/tailhttp/tailhttp_request.c
+    src/tailhttp/tailhttp_tls.c
   )
   target_include_directories(test_local_auth PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -380,6 +379,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
+  target_link_libraries(test_local_auth PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   add_test(NAME test_local_auth COMMAND test_local_auth)
 
   add_executable(test_local_http_transport
@@ -405,6 +405,43 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_local_http_transport PRIVATE pthread)
   add_test(NAME test_local_http_transport COMMAND test_local_http_transport)
+
+  add_executable(test_tailtls
+    tests/test_tailtls.c
+    src/tailtls/tailtls.c
+    src/tr_settings.c
+    src/tr_json.c
+  )
+  target_include_directories(test_tailtls PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_tailtls PRIVATE _GNU_SOURCE TAILTLS_TEST_HOOKS=1)
+  target_compile_options(test_tailtls PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_tailtls PRIVATE OpenSSL::SSL OpenSSL::Crypto pthread)
+  add_test(NAME test_tailtls COMMAND test_tailtls)
+
+  add_executable(test_tailhttp_tls
+    tests/test_tailhttp_tls.c
+    src/tailtls/tailtls.c
+    src/tr_settings.c
+    src/tr_json.c
+  )
+  target_include_directories(test_tailhttp_tls PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+  )
+  target_compile_definitions(test_tailhttp_tls PRIVATE _GNU_SOURCE)
+  target_compile_options(test_tailhttp_tls PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_tailhttp_tls PRIVATE tailhttp OpenSSL::SSL OpenSSL::Crypto pthread)
+  add_test(NAME test_tailhttp_tls COMMAND test_tailhttp_tls)
 
   add_test(NAME test_waybar_local_key
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_waybar_local_key.sh"
@@ -444,29 +481,30 @@ if(BUILD_TESTING)
   target_link_libraries(test_scroll_direction_settings PRIVATE pthread)
   add_test(NAME test_scroll_direction_settings COMMAND test_scroll_direction_settings)
 
-  add_executable(test_direct_token_persistence
-    tests/contracts/test_direct_token_persistence.c
+  add_executable(test_access_persistence
+    tests/contracts/test_access_persistence.c
     src/host/tr_host.c
+    src/host/tr_host_tls.c
     src/host/tr_host_access.c
+    src/tailtls/tailtls.c
     src/tr_settings.c
     src/tr_json.c
   )
-  target_include_directories(test_direct_token_persistence PRIVATE
+  target_include_directories(test_access_persistence PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
   )
-  target_compile_definitions(test_direct_token_persistence PRIVATE
+  target_compile_definitions(test_access_persistence PRIVATE
     TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
-    TAILREMOTE_DEVICE_APPROVAL=${TR_DEVICE_APPROVAL_VALUE}
     _GNU_SOURCE
   )
-  target_compile_options(test_direct_token_persistence PRIVATE
+  target_compile_options(test_access_persistence PRIVATE
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_direct_token_persistence PRIVATE tailhttp pthread)
-  add_test(NAME test_direct_token_persistence COMMAND test_direct_token_persistence)
+  target_link_libraries(test_access_persistence PRIVATE tailhttp pthread)
+  add_test(NAME test_access_persistence COMMAND test_access_persistence)
 
   add_executable(test_cli_subcommands
     tests/contracts/test_cli_subcommands.c
@@ -476,13 +514,14 @@ if(BUILD_TESTING)
   target_include_directories(test_cli_subcommands PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
   )
   target_compile_definitions(test_cli_subcommands PRIVATE _GNU_SOURCE)
   target_compile_options(test_cli_subcommands PRIVATE
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_cli_subcommands PRIVATE pthread)
+  target_link_libraries(test_cli_subcommands PRIVATE OpenSSL::SSL OpenSSL::Crypto pthread)
   add_test(NAME test_cli_subcommands COMMAND test_cli_subcommands $<TARGET_FILE:tailremote>)
 
   add_executable(test_vaapi_hevc_geom
@@ -694,8 +733,11 @@ if(BUILD_TESTING)
   add_executable(test_peers_auth
     tests/test_peers_auth.c
     src/host/tr_host_http.c
+    src/host/tr_host_access.c
+    src/host/tr_host_tls.c
     src/host/tr_host_peers.c
     src/host/tr_host_status.c
+    src/tailtls/tailtls.c
     src/mdns/tr_mdns.c
     ${TR_WOL_SOURCES}
     src/util/tr_curl.c
@@ -849,35 +891,31 @@ if(BUILD_TESTING)
   target_link_libraries(test_vaapi_dmabuf_import PRIVATE dl pthread)
   add_test(NAME test_vaapi_dmabuf_import COMMAND test_vaapi_dmabuf_import)
 
-  function(tr_add_host_access_test TARGET SOURCE APPROVAL_VALUE)
-    add_executable(${TARGET}
-      ${SOURCE}
-      src/host/tr_host_access.c
-      src/host/tr_host_http.c
-      src/tr_settings.c
-      src/tr_json.c
-    )
-    target_include_directories(${TARGET} PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/include"
-      "${CMAKE_CURRENT_SOURCE_DIR}/src"
-      "${TR_SHARED_DIR}"
-      "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
-    )
-    target_compile_definitions(${TARGET} PRIVATE
-      _GNU_SOURCE
-      TAILREMOTE_DEVICE_APPROVAL=${APPROVAL_VALUE}
-      TAILREMOTE_ACCESS_TEST_HOOKS=1
-    )
-    target_compile_options(${TARGET} PRIVATE
-      -Wall -Wextra -Werror
-      $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
-    )
-    target_link_libraries(${TARGET} PRIVATE tailhttp pthread m)
-    add_test(NAME ${TARGET} COMMAND ${TARGET})
-  endfunction()
-
-  tr_add_host_access_test(test_host_access tests/test_host_access.c 1)
-  tr_add_host_access_test(test_host_access_off tests/test_host_access.c 0)
+  add_executable(test_host_access
+    tests/test_host_access.c
+    src/host/tr_host_access.c
+    src/host/tr_host_http.c
+    src/host/tr_host_tls.c
+    src/tailtls/tailtls.c
+    src/tr_settings.c
+    src/tr_json.c
+  )
+  target_include_directories(test_host_access PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+  )
+  target_compile_definitions(test_host_access PRIVATE
+    _GNU_SOURCE
+    TAILREMOTE_ACCESS_TEST_HOOKS=1
+  )
+  target_compile_options(test_host_access PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_host_access PRIVATE tailhttp pthread m)
+  add_test(NAME test_host_access COMMAND test_host_access)
 
   add_executable(test_host_access_offer
     tests/test_host_access_offer.c
@@ -892,7 +930,6 @@ if(BUILD_TESTING)
   )
   target_compile_definitions(test_host_access_offer PRIVATE
     _GNU_SOURCE
-    TAILREMOTE_DEVICE_APPROVAL=1
   )
   target_compile_options(test_host_access_offer PRIVATE
     -Wall -Wextra -Werror

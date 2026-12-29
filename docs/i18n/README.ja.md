@@ -62,6 +62,8 @@ https://tailremote.com/SKILL.md を読んで、このマシンに TailRemote を
 2. **HTTPS 証明書を有効化** - [Tailscale 管理コンソール](https://login.tailscale.com/admin/dns) で HTTPS 証明書を有効にするか、TailRemote を **LAN / VPN** モードへ切り替えます（ローカル LAN、Headscale、NetBird、ZeroTier、カスタム WireGuard 対応）。
 3. **接続** - 任意のブラウザで `https://<your-machine>.ts.net:7443` を開くか、TailRemote ウィンドウの QR コードを読み取ります。TailRemote ビューアアプリは不要です（Tailscale モードでは閲覧端末が tailnet に接続済みである必要があり、LAN / VPN モードではそのまま開けます）。
 
+> **ブラウザアクセスは承認制のみ:** 初回アクセスは承認待ち（ペアリングコード付き）になり、Hub の **Access** ビュー（Windows では Access ウィンドウ）または `tailremote access pending` / `approve <id|code>` で承認します。LAN / VPN のリンクは自己署名証明書と `#cert` フィンガープリントを使う HTTPS になり、共有 Direct トークンは廃止されました。指紋の限界と移行については [SECURITY.md](../../SECURITY.md) を参照してください。
+
 > **厳格な Tailscale ACL / ファイアウォール環境:** Web UI は `tcp:7443` を、WebRTC メディアは動的な P2P UDP（`udp:*`）を使用します。ICE が `checking` で止まらないよう、ビューアからホストへの両方の通信を許可してください。
 
 <br />
@@ -131,6 +133,8 @@ macOS・Windows・Linux のすべてで、人間にも AI エージェントに�
 ```sh
 tailremote start                                           # ホストをサイレント起動して URL を表示 (Linux: tailremote up)
 tailremote status                                          # URL・ディスプレイ・権限・セッション・ピア一覧を表示
+tailremote access pending|approve <id|code>|revoke <device-id>  # ブラウザ承認を管理 (ローカル)
+tailremote access device add --label "TV" --unattended --cookie-out ./tv.cookie  # 無人デバイスの Cookie を作成 (0600)
 tailremote wake <peer|mac>                                 # LAN または Tailnet リレー経由でスリープ中のピアを起動 (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # 2x HiDPI 仮想ディスプレイを作成 (macOS)
 tailremote stop                                            # ホストを停止 (Linux: systemctl --user stop tailremote-host.service)

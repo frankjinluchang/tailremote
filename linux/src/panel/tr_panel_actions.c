@@ -1,5 +1,6 @@
 #include "tr_panel_peer_actions.h"
 #include "host/tr_update.h"
+#include "host/tr_host_access.h"
 #include <time.h>
 #include "util/tr_hypr.h"
 enum {
@@ -9,6 +10,7 @@ enum {
     TR_CLIP_OP_PEER_URL = 3,
     TR_CLIP_OP_AI_COPY = 4,
     TR_CLIP_OP_AI_TERM = 5,
+    TR_CLIP_OP_TLS = 6,
     TR_CLIP_TIMEOUT_MS = 2000,
 };
 
@@ -249,6 +251,36 @@ void tr_panel_action_copy_direct_url(tr_wl_panel_t *p) {
     }
 }
 
+static void action_copy_tls_value(tr_wl_panel_t *p, const char *value,
+                                  const char *copied_msg, const char *missing_msg) {
+    if (!value || !value[0]) {
+        tr_panel_show_toast(p, missing_msg, 1800);
+        return;
+    }
+    pid_t pid = tr_omarchy_copy_text_spawn(value);
+    if (pid > 0) {
+        panel_track_clip_copy(p, pid, TR_CLIP_OP_TLS, 0, NULL);
+        tr_panel_show_toast(p, copied_msg, 1800);
+    } else {
+        tr_panel_show_toast(p, "Install wl-clipboard to copy", 2200);
+    }
+}
+
+static void action_copy_direct_tls_sha(tr_wl_panel_t *p) {
+    action_copy_tls_value(p, p->state.direct_tls_sha256_display,
+                          "Copied SHA-256 fingerprint", "No certificate fingerprint available");
+}
+
+static void action_copy_direct_tls_code(tr_wl_panel_t *p) {
+    action_copy_tls_value(p, p->state.direct_tls_short_code,
+                          "Copied compare code", "No compare code available");
+}
+
+static void action_copy_direct_tls_path(tr_wl_panel_t *p) {
+    action_copy_tls_value(p, p->state.direct_tls_cert_path,
+                          "Copied certificate path", "No certificate path available");
+}
+
 void tr_panel_relayout(tr_wl_panel_t *p) {
     tr_panel_sync_size_limits(p);
     p->state.shadow_pad = tr_panel_compute_shadow_pad(p->compositor_sized,
@@ -342,21 +374,6 @@ static void action_cycle_direct_addr(tr_wl_panel_t *p) {
     p->state.direct_addr_index = (p->state.direct_addr_index + 1) % p->state.direct_addr_count;
     tr_panel_update_direct_url_and_qr(&p->state);
     p->dirty = true;
-}
-
-static void action_rotate_direct_token(tr_wl_panel_t *p) {
-    if (!p->state.host_running || p->state.host_port == 0) {
-        tr_panel_show_toast(p, "TailRemote host is not running", 2000);
-        return;
-    }
-    char err[128] = {0};
-    if (!tr_panel_post_local_direct(p->state.host_port, "{\"rotate\":true}", &p->state, err, sizeof(err))) {
-        tr_panel_show_toast(p, err[0] ? err : "Failed to rotate Direct Network token", 2000);
-        return;
-    }
-    tr_panel_invalidate_refresh(p);
-    tr_panel_update_direct_url_and_qr(&p->state);
-    tr_panel_show_toast(p, "Direct Network token rotated", 1600);
 }
 
 typedef struct {
@@ -953,19 +970,46 @@ static void access_url_encode(const char *in, char *out, size_t cap) {
     out[o] = '\0';
 }
 
+/* Validate the secret-free loopback enrollment URL returned by the host.
+ * Only http://127.0.0.1:<port>/enroll is ever opened: no userinfo, query,
+ * fragment, or alternate path is accepted. */
+static bool access_enroll_url_valid(const char *url) {
+    static const char prefix[] = "http://127.0.0.1:";
+    if (!url || strncmp(url, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char *p = url + sizeof(prefix) - 1;
+    unsigned long port = 0;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (++digits > 5) return false;
+        port = port * 10UL + (unsigned long)(*p - '0');
+        if (port > 65535UL) return false;
+        p++;
+    }
+    return digits > 0 && port > 0 && strcmp(p, TR_HOST_ACCESS_ENROLL_PAGE_PATH) == 0;
+}
+
 static void *access_worker_main(void *arg) {
     tr_access_job_t *job = (tr_access_job_t *)arg;
     tr_wl_panel_t *p = job->panel;
+    bool enroll = job->kind == TR_ACCESS_ACT_ENROLL_START ||
+                  job->kind == TR_ACCESS_ACT_ENROLL_CANCEL;
 
-    char enc[512];
-    access_url_encode(job->id, enc, sizeof(enc));
-    const char *prefix = job->kind == TR_ACCESS_ACT_REVOKE
-                             ? "/api/access/devices/" : "/api/access/pending/";
-    const char *action = job->kind == TR_ACCESS_ACT_APPROVE ? "approve"
-                       : job->kind == TR_ACCESS_ACT_DENY    ? "deny"
-                                                            : "revoke";
     char path[640];
-    snprintf(path, sizeof(path), "%s%s/%s", prefix, enc, action);
+    if (enroll) {
+        snprintf(path, sizeof(path), "%s",
+                 job->kind == TR_ACCESS_ACT_ENROLL_START
+                     ? TR_HOST_ACCESS_SELF_ENROLL_START_PATH
+                     : TR_HOST_ACCESS_SELF_ENROLL_CANCEL_PATH);
+    } else {
+        char enc[512];
+        access_url_encode(job->id, enc, sizeof(enc));
+        const char *prefix = job->kind == TR_ACCESS_ACT_REVOKE
+                                 ? "/api/access/devices/" : "/api/access/pending/";
+        const char *action = job->kind == TR_ACCESS_ACT_APPROVE ? "approve"
+                           : job->kind == TR_ACCESS_ACT_DENY    ? "deny"
+                                                                : "revoke";
+        snprintf(path, sizeof(path), "%s%s/%s", prefix, enc, action);
+    }
 
     char resp_buf[4096];
     const char *rbody = NULL;
@@ -976,8 +1020,27 @@ static void *access_worker_main(void *arg) {
     tr_jv_t *root = (ok && rbody && rlen > 0) ? tr_json_parse(rbody, rlen) : NULL;
     int sessions = 0;
     char err[160] = {0};
+    char url[300] = {0};
+    int64_t expires_at = 0;
+    bool success = false;
     if (ok && rstatus == 200) {
-        if (tr_jv_is_obj(root)) {
+        success = true;
+        if (enroll) {
+            if (job->kind == TR_ACCESS_ACT_ENROLL_START) {
+                const char *u = tr_jv_is_obj(root)
+                                    ? tr_jv_str(tr_jv_get(root, "url"), "") : "";
+                expires_at = tr_jv_is_obj(root)
+                                 ? tr_jv_i64(tr_jv_get(root, "expiresAt"), 0) : 0;
+                if (expires_at < 0) expires_at = 0;
+                if (access_enroll_url_valid(u)) {
+                    snprintf(url, sizeof(url), "%s", u);
+                } else {
+                    success = false;
+                    snprintf(err, sizeof(err), "%s",
+                             "Host returned an invalid enrollment URL");
+                }
+            }
+        } else if (tr_jv_is_obj(root)) {
             sessions = (int)tr_jv_i64(tr_jv_get(root, "sessionsClosed"), 0);
             if (sessions < 0) sessions = 0;
         }
@@ -987,6 +1050,16 @@ static void *access_worker_main(void *arg) {
             snprintf(err, sizeof(err), "%s", e);
         } else if (!ok) {
             snprintf(err, sizeof(err), "%s", "Could not reach TailRemote host");
+        } else if (enroll) {
+            if (rstatus == 409) {
+                snprintf(err, sizeof(err), "%s", "Enrollment is unavailable");
+            } else if (rstatus == 403) {
+                snprintf(err, sizeof(err), "%s", "Host rejected the action");
+            } else if (rstatus == 401) {
+                snprintf(err, sizeof(err), "%s", "Host rejected the local key");
+            } else {
+                snprintf(err, sizeof(err), "%s", "Browser enrollment failed");
+            }
         } else if (rstatus == 404) {
             snprintf(err, sizeof(err), "%s", "Request is no longer available");
         } else if (rstatus == 409) {
@@ -1001,6 +1074,13 @@ static void *access_worker_main(void *arg) {
         rstatus = ok ? rstatus : 0;
     }
     tr_json_free(root);
+    if (!success) {
+        if (!err[0]) {
+            snprintf(err, sizeof(err), "%s",
+                     enroll ? "Browser enrollment failed" : "Device request failed");
+        }
+        if (rstatus == 200 || !ok) rstatus = 0;
+    }
 
     if (p->access_mu_init) {
         pthread_mutex_lock(&p->access_mu);
@@ -1010,6 +1090,12 @@ static void *access_worker_main(void *arg) {
         snprintf(p->access_result_id, sizeof(p->access_result_id), "%s", job->id);
         snprintf(p->access_result_label, sizeof(p->access_result_label), "%s", job->label);
         snprintf(p->access_result_error, sizeof(p->access_result_error), "%s", err);
+        p->access_result_url[0] = '\0';
+        p->access_result_expires_at = 0;
+        if (success && enroll && job->kind == TR_ACCESS_ACT_ENROLL_START) {
+            snprintf(p->access_result_url, sizeof(p->access_result_url), "%s", url);
+            p->access_result_expires_at = expires_at;
+        }
         p->access_done = true;
         pthread_mutex_unlock(&p->access_mu);
     }
@@ -1033,6 +1119,8 @@ void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now) {
     char id[128] = {0};
     char label[96] = {0};
     char err[160] = {0};
+    char url[300] = {0};
+    int64_t expires = 0;
     pthread_mutex_lock(&p->access_mu);
     if (p->access_done) {
         done = true;
@@ -1042,6 +1130,8 @@ void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now) {
         snprintf(id, sizeof(id), "%s", p->access_result_id);
         snprintf(label, sizeof(label), "%s", p->access_result_label);
         snprintf(err, sizeof(err), "%s", p->access_result_error);
+        snprintf(url, sizeof(url), "%s", p->access_result_url);
+        expires = p->access_result_expires_at;
         p->access_done = false;
     }
     pthread_mutex_unlock(&p->access_mu);
@@ -1057,7 +1147,20 @@ void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now) {
 
     char toast[160];
     toast[0] = '\0';
-    if (status == 200) {
+    if (status == 200 && kind == TR_ACCESS_ACT_ENROLL_START) {
+        if (access_enroll_url_valid(url)) {
+            tr_panel_open_default_browser(url);
+            p->state.access_self_enroll_active = true;
+            p->state.access_self_enroll_expires_at = expires;
+            tr_panel_show_toast(p, "Opened this browser for enrollment", 2400);
+        } else {
+            tr_panel_show_toast(p, "Host returned an invalid enrollment URL", 2600);
+        }
+    } else if (status == 200 && kind == TR_ACCESS_ACT_ENROLL_CANCEL) {
+        p->state.access_self_enroll_active = false;
+        p->state.access_self_enroll_expires_at = 0;
+        tr_panel_show_toast(p, "Canceled browser enrollment", 2200);
+    } else if (status == 200) {
         const char *who = label[0] ? label : "device";
         if (kind == TR_ACCESS_ACT_APPROVE) {
             snprintf(toast, sizeof(toast), "Approved %s", who);
@@ -1215,6 +1318,74 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
     }
 }
 
+/* Start or cancel same-host Tailscale Serve enrollment from the "This Browser"
+ * card. The host returns a secret-free loopback URL that is opened in the
+ * default browser; the verifier never passes through the panel, argv, or a
+ * URL. */
+static void action_access_self_enroll(tr_wl_panel_t *p) {
+    if (!p || !p->state.access_enabled) return;
+    if (p->state.access_busy_id[0]) return;
+    if (!p->state.host_running) {
+        tr_panel_show_toast(p, "TailRemote host is not running", 2000);
+        return;
+    }
+    bool active = p->state.access_self_enroll_active;
+    bool serve_ok = p->state.url[0] && strncmp(p->state.url, "https://", 8) == 0;
+    if (!active && !serve_ok) {
+        tr_panel_show_toast(p, "Tailscale Serve is not available on this host", 2400);
+        return;
+    }
+
+    if (p->cfg.fuzz_steps > 0) {
+        if (active) {
+            p->state.access_self_enroll_active = false;
+            p->state.access_self_enroll_expires_at = 0;
+            tr_panel_show_toast(p, "Canceled browser enrollment", 2000);
+        } else {
+            p->state.access_self_enroll_active = true;
+            p->state.access_self_enroll_expires_at = (int64_t)time(NULL) + 120;
+            tr_panel_show_toast(p, "Opened this browser for enrollment", 2000);
+        }
+        tr_panel_relayout(p);
+        p->dirty = true;
+        return;
+    }
+
+    if (!p->access_mu_init || p->access_thread_active) return;
+    tr_access_job_t *job = (tr_access_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        tr_panel_show_toast(p, "Out of memory", 2000);
+        return;
+    }
+    tr_access_action_t kind = active ? TR_ACCESS_ACT_ENROLL_CANCEL
+                                     : TR_ACCESS_ACT_ENROLL_START;
+    job->panel = p;
+    job->host_port = p->state.host_port;
+    job->kind = kind;
+    snprintf(job->id, sizeof(job->id), "%s", TR_PANEL_SELF_ENROLL_BUSY_ID);
+    snprintf(job->label, sizeof(job->label), "%s", "this browser");
+
+    snprintf(p->state.access_busy_id, sizeof(p->state.access_busy_id), "%s",
+             TR_PANEL_SELF_ENROLL_BUSY_ID);
+    p->state.access_busy_kind = kind;
+    p->state.access_busy_until_ms = tr_panel_monotonic_ms() + 6000;
+    pthread_mutex_lock(&p->access_mu);
+    p->access_done = false;
+    pthread_mutex_unlock(&p->access_mu);
+
+    if (pthread_create(&p->access_thread, NULL, access_worker_main, job) == 0) {
+        p->access_thread_active = true;
+        p->dirty = true;
+    } else {
+        free(job);
+        p->state.access_busy_id[0] = '\0';
+        p->state.access_busy_kind = TR_ACCESS_ACT_NONE;
+        p->state.access_busy_until_ms = 0;
+        p->dirty = true;
+        tr_panel_show_toast(p, "Could not start browser enrollment", 2000);
+    }
+}
+
 static void action_peer_copy_url(tr_wl_panel_t *p, int idx) {
     if (idx < 0 || (size_t)idx >= p->state.peer_count) return;
     tr_panel_peer_t *peer = &p->state.peers[idx];
@@ -1285,8 +1456,14 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     case TR_HIT_DIRECT_QR:
         tr_panel_action_copy_direct_url(p);
         break;
-    case TR_HIT_DIRECT_ROTATE:
-        action_rotate_direct_token(p);
+    case TR_HIT_DIRECT_TLS_SHA:
+        action_copy_direct_tls_sha(p);
+        break;
+    case TR_HIT_DIRECT_TLS_CODE:
+        action_copy_direct_tls_code(p);
+        break;
+    case TR_HIT_DIRECT_TLS_PATH:
+        action_copy_direct_tls_path(p);
         break;
     case TR_HIT_FOOTER_UPDATE:
         if (p->state.update_available && p->state.update_latest[0]) {
@@ -1339,6 +1516,9 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         break;
     case TR_HIT_ACCESS_REVOKE:
         action_access_click(p, TR_ACCESS_ACT_REVOKE, hit.peer_index);
+        break;
+    case TR_HIT_ACCESS_SELF_ENROLL:
+        action_access_self_enroll(p);
         break;
     default:
         break;

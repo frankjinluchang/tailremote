@@ -5,6 +5,7 @@
 #include "tr_json.h"
 #include "tr_proc.h"
 #include "tr_settings.h"
+#include "tailtls/tailtls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -51,47 +52,74 @@ static void update_qr_cache(tr_panel_state_t *st) {
     }
 }
 
-enum {
-    TR_PANEL_DIRECT_TOKEN_MIN_LEN = 32,
-    TR_PANEL_DIRECT_TOKEN_MAX_LEN = 64,
-};
-
-/* Mirrors tr_settings_is_valid_direct_token() from the Direct-token
- * contract: 32-64 ASCII RFC3986 unreserved bytes, exact case, no legacy
- * short tokens or Crockford normalization. */
-static bool panel_direct_token_is_valid(const char *tok) {
-    if (!tok) return false;
-    size_t len = strlen(tok);
-    if (len < TR_PANEL_DIRECT_TOKEN_MIN_LEN || len > TR_PANEL_DIRECT_TOKEN_MAX_LEN) {
-        return false;
-    }
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)tok[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~')) {
-            return false;
-        }
+static bool panel_tls_sha_is_valid(const char *sha) {
+    if (!sha || strlen(sha) != TAILTLS_SHA256_HEX_LEN) return false;
+    for (size_t i = 0; i < TAILTLS_SHA256_HEX_LEN; ++i) {
+        char c = sha[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
     }
     return true;
 }
 
-static void panel_set_direct_token(tr_panel_state_t *st, const char *tok) {
-    if (!tok) return;
-    if (!panel_direct_token_is_valid(tok)) {
-        st->direct_token[0] = '\0';
-        st->direct_url[0] = '\0';
-        st->direct_qr_valid = false;
-        st->direct_qr_url[0] = '\0';
-        return;
+/* Parse self-signed certificate metadata from a status "tls" object (or a
+ * direct object carrying TLS fields directly, for older payloads/tests). */
+static void panel_parse_direct_tls(tr_panel_state_t *st, const tr_jv_t *holder) {
+    st->direct_tls_ready = false;
+    st->direct_tls_sha256[0] = '\0';
+    st->direct_tls_sha256_display[0] = '\0';
+    st->direct_tls_short_code[0] = '\0';
+    st->direct_tls_not_after[0] = '\0';
+    st->direct_tls_cert_path[0] = '\0';
+    st->direct_tls_rotated = false;
+
+    if (!tr_jv_is_obj(holder)) return;
+    const tr_jv_t *tls = tr_jv_get(holder, "tls");
+    if (!tr_jv_is_obj(tls)) {
+        const char *direct_sha = tr_jv_str(tr_jv_get(holder, "certSha256"), NULL);
+        if (!direct_sha || !direct_sha[0]) {
+            direct_sha = tr_jv_str(tr_jv_get(holder, "sha256"), NULL);
+        }
+        tls = (direct_sha && direct_sha[0]) ? holder : NULL;
     }
-    snprintf(st->direct_token, sizeof(st->direct_token), "%s", tok);
+    if (!tr_jv_is_obj(tls)) return;
+
+    const char *sha = tr_jv_str(tr_jv_get(tls, "certSha256"), NULL);
+    if (!sha || !sha[0]) sha = tr_jv_str(tr_jv_get(tls, "sha256"), NULL);
+    if (!panel_tls_sha_is_valid(sha)) return;
+    st->direct_tls_ready = true;
+    snprintf(st->direct_tls_sha256, sizeof(st->direct_tls_sha256), "%s", sha);
+
+    const char *display = tr_jv_str(tr_jv_get(tls, "sha256Display"), NULL);
+    if (display && display[0]) {
+        snprintf(st->direct_tls_sha256_display,
+                 sizeof(st->direct_tls_sha256_display), "%s", display);
+    } else {
+        (void)tailtls_display_from_hex(sha, st->direct_tls_sha256_display);
+    }
+    const char *code = tr_jv_str(tr_jv_get(tls, "shortCode"), NULL);
+    if (code && code[0]) {
+        snprintf(st->direct_tls_short_code, sizeof(st->direct_tls_short_code),
+                 "%s", code);
+    } else {
+        (void)tailtls_short_code_from_hex(sha, st->direct_tls_short_code);
+    }
+    const char *not_after = tr_jv_str(tr_jv_get(tls, "notAfter"), NULL);
+    if (not_after && not_after[0]) {
+        snprintf(st->direct_tls_not_after, sizeof(st->direct_tls_not_after),
+                 "%s", not_after);
+    }
+    const char *path = tr_jv_str(tr_jv_get(tls, "certPath"), NULL);
+    if (path && path[0]) {
+        snprintf(st->direct_tls_cert_path, sizeof(st->direct_tls_cert_path),
+                 "%s", path);
+    }
+    st->direct_tls_rotated = tr_jv_bool(tr_jv_get(tls, "rotated"), false);
 }
 
 void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
     if (st->direct_port == 0) st->direct_port = 7444;
 
-    if (!st->direct_enabled || !panel_direct_token_is_valid(st->direct_token) ||
-        st->direct_addr_count == 0) {
+    if (!st->direct_enabled || st->direct_addr_count == 0) {
         st->direct_url[0] = '\0';
         st->direct_qr_valid = false;
         st->direct_qr_url[0] = '\0';
@@ -101,11 +129,16 @@ void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
         st->direct_addr_index = 0;
     }
     const char *addr = st->direct_addrs[st->direct_addr_index];
-    /* Every valid direct token (auto 32-hex or 32-64 char custom) uses the
-     * long-form query URL; the legacy /t/<token> and /T/<token> paths are
-     * intentionally no longer produced. */
-    snprintf(st->direct_url, sizeof(st->direct_url), "http://%s:%u/?token=%s",
-             addr, (unsigned)st->direct_port, st->direct_token);
+    /* Browser access is approval-only; direct links are base HTTPS URLs plus
+     * the non-secret certificate fingerprint fragment. */
+    char base[220];
+    snprintf(base, sizeof(base), "https://%s:%u/", addr, (unsigned)st->direct_port);
+    if (st->direct_tls_ready && panel_tls_sha_is_valid(st->direct_tls_sha256)) {
+        snprintf(st->direct_url, sizeof(st->direct_url), "%s#cert=%s",
+                 base, st->direct_tls_sha256);
+    } else {
+        snprintf(st->direct_url, sizeof(st->direct_url), "%s", base);
+    }
 
     if (st->direct_qr_valid && strcmp(st->direct_qr_url, st->direct_url) == 0) {
         return;
@@ -458,11 +491,13 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         st->direct_enabled = tr_jv_bool(tr_jv_get(dn, "enabled"), false);
         int64_t dp = tr_jv_i64(tr_jv_get(dn, "port"), 7444);
         if (dp > 0 && dp <= 65535) st->direct_port = (uint16_t)dp;
-        const char *dtok = tr_jv_str(tr_jv_get(dn, "token"), NULL);
-        panel_set_direct_token(st, dtok);
+        st->direct_approval = tr_jv_bool(tr_jv_get(dn, "approvalRequired"),
+                                         tr_jv_bool(tr_jv_get(dn, "approval"), false));
         const char *derr = tr_jv_str(tr_jv_get(dn, "error"), NULL);
         snprintf(st->direct_error, sizeof(st->direct_error), "%s", derr ? derr : "");
     }
+    panel_parse_direct_tls(st, dn);
+    if (!st->direct_tls_ready) panel_parse_direct_tls(st, root);
 
     const tr_jv_t *embedded_cursor = tr_jv_get(root, "embeddedCursor");
     if (tr_jv_is_bool(embedded_cursor)) {
@@ -544,8 +579,8 @@ bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_s
     st->direct_enabled = tr_jv_bool(tr_jv_get(root, "enabled"), false);
     int64_t dp = tr_jv_i64(tr_jv_get(root, "port"), TR_DIRECT_DEFAULT_PORT);
     if (dp > 0 && dp <= 65535) st->direct_port = (uint16_t)dp;
-    const char *dtok = tr_jv_str(tr_jv_get(root, "token"), NULL);
-    panel_set_direct_token(st, dtok);
+    st->direct_approval = tr_jv_bool(tr_jv_get(root, "approvalRequired"),
+                                     tr_jv_bool(tr_jv_get(root, "approval"), false));
     st->direct_error[0] = '\0';
     tr_json_free(root);
     return true;
@@ -589,6 +624,8 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
     st->access_error[0] = '\0';
     st->access_pending_count = 0;
     st->access_device_count = 0;
+    st->access_self_enroll_active = false;
+    st->access_self_enroll_expires_at = 0;
     if (st->access_enabled) {
         const tr_jv_t *pending = tr_jv_get(root, "pending");
         if (tr_jv_is_arr(pending)) {
@@ -630,8 +667,16 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                 rec.last_seen = tr_jv_i64(tr_jv_get(item, "lastSeen"), 0);
                 int64_t sessions = tr_jv_i64(tr_jv_get(item, "activeSessions"), 0);
                 rec.active_sessions = sessions > 0 ? (int)sessions : 0;
+                rec.unattended = tr_jv_bool(tr_jv_get(item, "unattended"), false);
                 st->access_devices[st->access_device_count++] = rec;
             }
+        }
+        const tr_jv_t *self_enroll = tr_jv_get(root, "selfEnroll");
+        if (tr_jv_is_obj(self_enroll)) {
+            st->access_self_enroll_active =
+                tr_jv_bool(tr_jv_get(self_enroll, "active"), false);
+            st->access_self_enroll_expires_at =
+                tr_jv_i64(tr_jv_get(self_enroll, "expiresAt"), 0);
         }
     }
     st->access_loaded = true;
@@ -853,9 +898,31 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
             changed = true;
         }
         if (dst->direct_enabled != src->direct_enabled) { dst->direct_enabled = src->direct_enabled; changed = true; }
+        if (dst->direct_approval != src->direct_approval) { dst->direct_approval = src->direct_approval; changed = true; }
         if (dst->direct_port != src->direct_port) { dst->direct_port = src->direct_port; changed = true; }
-        changed |= copy_str_changed(dst->direct_token, sizeof(dst->direct_token), src->direct_token);
         changed |= copy_str_changed(dst->direct_error, sizeof(dst->direct_error), src->direct_error);
+        if (dst->direct_tls_ready != src->direct_tls_ready) {
+            dst->direct_tls_ready = src->direct_tls_ready;
+            changed = true;
+        }
+        changed |= copy_str_changed(dst->direct_tls_sha256,
+                                    sizeof(dst->direct_tls_sha256), src->direct_tls_sha256);
+        changed |= copy_str_changed(dst->direct_tls_sha256_display,
+                                    sizeof(dst->direct_tls_sha256_display),
+                                    src->direct_tls_sha256_display);
+        changed |= copy_str_changed(dst->direct_tls_short_code,
+                                    sizeof(dst->direct_tls_short_code),
+                                    src->direct_tls_short_code);
+        changed |= copy_str_changed(dst->direct_tls_not_after,
+                                    sizeof(dst->direct_tls_not_after),
+                                    src->direct_tls_not_after);
+        changed |= copy_str_changed(dst->direct_tls_cert_path,
+                                    sizeof(dst->direct_tls_cert_path),
+                                    src->direct_tls_cert_path);
+        if (dst->direct_tls_rotated != src->direct_tls_rotated) {
+            dst->direct_tls_rotated = src->direct_tls_rotated;
+            changed = true;
+        }
 
         if (dst->incoming_ip_count != src->incoming_ip_count) {
             dst->incoming_ip_count = src->incoming_ip_count;
@@ -920,6 +987,14 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
                 dst->access_device_count = 0;
                 changed = true;
             }
+        }
+        if (dst->access_self_enroll_active != src->access_self_enroll_active) {
+            dst->access_self_enroll_active = src->access_self_enroll_active;
+            changed = true;
+        }
+        if (dst->access_self_enroll_expires_at != src->access_self_enroll_expires_at) {
+            dst->access_self_enroll_expires_at = src->access_self_enroll_expires_at;
+            changed = true;
         }
         if (!dst->access_loaded) {
             dst->access_loaded = true;
@@ -1016,19 +1091,30 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     st->share_tab = TR_TAB_TAILSCALE;
     st->direct_enabled = false;
     st->direct_port = 7444;
-    panel_set_direct_token(st, "a8f3c92e1b4d7065c3e2b1a9f4d60718");
     snprintf(st->direct_addrs[0], sizeof(st->direct_addrs[0]), "192.168.1.42");
     st->direct_addr_count = 1;
     st->direct_addr_index = 0;
-    /* Preview-only Direct fixtures for long-token QR screenshots; live state
-     * still comes exclusively from /api/status and /api/direct. */
+    /* Preview-only Direct fixtures for TLS/QR screenshots; live state still
+     * comes exclusively from /api/status and /api/direct. */
     const char *preview_direct = getenv("TAILREMOTE_PREVIEW_DIRECT");
     if (preview_direct && preview_direct[0] == '1') {
         st->direct_enabled = true;
     }
-    const char *preview_direct_token = getenv("TAILREMOTE_PREVIEW_DIRECT_TOKEN");
-    if (preview_direct_token && preview_direct_token[0]) {
-        panel_set_direct_token(st, preview_direct_token);
+    const char *preview_direct_tls = getenv("TAILREMOTE_PREVIEW_DIRECT_TLS");
+    if (preview_direct && preview_direct[0] == '1' &&
+        preview_direct_tls && preview_direct_tls[0] == '1') {
+        static const char fixture_sha[] =
+            "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41";
+        st->direct_tls_ready = true;
+        snprintf(st->direct_tls_sha256, sizeof(st->direct_tls_sha256), "%s", fixture_sha);
+        (void)tailtls_display_from_hex(fixture_sha, st->direct_tls_sha256_display);
+        (void)tailtls_short_code_from_hex(fixture_sha, st->direct_tls_short_code);
+        snprintf(st->direct_tls_not_after, sizeof(st->direct_tls_not_after),
+                 "2028-01-30T06:22:47Z");
+        snprintf(st->direct_tls_cert_path, sizeof(st->direct_tls_cert_path),
+                 "~/.config/tailremote/tls/cert.pem");
+        const char *preview_rotated = getenv("TAILREMOTE_PREVIEW_DIRECT_TLS_ROTATED");
+        st->direct_tls_rotated = preview_rotated && preview_rotated[0] == '1';
     }
 
     st->peer_count = 3;

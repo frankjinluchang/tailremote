@@ -216,6 +216,8 @@ enum {
     TR_ACCESS_APPROVE_W = 66,
     TR_ACCESS_DENY_W   = 50,
     TR_ACCESS_REVOKE_W = 62,
+    TR_ACCESS_BROWSER_H     = 68,
+    TR_ACCESS_BROWSER_BTN_W = 132,
 };
 
 typedef struct {
@@ -240,8 +242,10 @@ typedef enum {
     TR_HIT_DIRECT_PORT,
     TR_HIT_DIRECT_ADDR,
     TR_HIT_DIRECT_COPY,
-    TR_HIT_DIRECT_ROTATE,
     TR_HIT_DIRECT_QR,
+    TR_HIT_DIRECT_TLS_SHA,
+    TR_HIT_DIRECT_TLS_CODE,
+    TR_HIT_DIRECT_TLS_PATH,
     TR_HIT_FOOTER_VERSION,
     TR_HIT_FOOTER_UPDATE,
     TR_HIT_LAUNCH_LOGIN,
@@ -254,6 +258,7 @@ typedef enum {
     TR_HIT_ACCESS_APPROVE, /* peer_index = pending index */
     TR_HIT_ACCESS_DENY,    /* peer_index = pending index */
     TR_HIT_ACCESS_REVOKE,  /* peer_index = device index */
+    TR_HIT_ACCESS_SELF_ENROLL, /* same-host Serve enrollment start/cancel */
     TR_HIT_UPDATE_SHEET_BACKDROP,
     TR_HIT_UPDATE_SHEET_CARD,
     TR_HIT_UPDATE_SHEET_NOW,
@@ -292,8 +297,11 @@ typedef struct {
     tr_rect_t direct_port_pill;
     tr_rect_t direct_addr;
     tr_rect_t direct_copy;
-    tr_rect_t direct_rotate;
     tr_rect_t direct_qr;
+    tr_rect_t direct_tls_card;
+    tr_rect_t direct_tls_sha;
+    tr_rect_t direct_tls_code;
+    tr_rect_t direct_tls_path;
 
     double peers_title_y;
     tr_rect_t peers_card;
@@ -303,6 +311,9 @@ typedef struct {
     tr_rect_t access_pending_card;
     double access_devices_title_y;
     tr_rect_t access_devices_card;
+    double access_browser_title_y;
+    tr_rect_t access_browser_card;
+    tr_rect_t access_self_enroll_btn;
     double body_content_bottom;
 
     tr_rect_t footer;
@@ -344,6 +355,7 @@ tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, doub
 tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row);
+bool tr_panel_access_self_enroll_ready(const tr_panel_state_t *st);
 double tr_panel_max_content_scroll(const tr_layout_t *l);
 bool tr_panel_scrollbar(const tr_layout_t *l, double scroll_y, tr_rect_t *track, tr_rect_t *thumb);
 tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,

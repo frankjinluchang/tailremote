@@ -73,7 +73,10 @@ let package = Package(
             ]
         ),
         .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
-        .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
+        .executableTarget(
+            name: "TailRemote",
+            dependencies: ["CTailRTC", "VirtualDisplay"]
+        ),
         .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
     ]
 )

@@ -1,4 +1,4 @@
-import { api, readStorage, writeStorage } from './api.js';
+import { api, readStorage, setStatusListener, writeStorage } from './api.js';
 import { setAudioOffer } from './codec.js';
 import { resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget } from './display-mode.js';
 import { installDisplaySwitcher } from './display-switcher.js';
@@ -10,6 +10,8 @@ import { installMobileUI } from './mobile-ui.js';
 import { installPanels } from './panels.js';
 import { $, initOverlay } from './overlay.js';
 import { initSession } from './session.js';
+import { clearApprovalReload } from './device-approval.js';
+import { initTlsInfo } from './tls-info.js';
 
 function measureViewerHz() {
   return new Promise((resolve) => {
@@ -52,6 +54,8 @@ startViewer();
 
 function startViewer() {
   initLanguage();
+  const tlsInfo = initTlsInfo();
+  setStatusListener((status) => tlsInfo.update(status?.tls));
   const codecQuery = new URLSearchParams(location.search).get('codec')?.toLowerCase();
   const debugCodec = codecQuery === 'h264' ? 'H264' : codecQuery === 'h265' ? 'H265' : 'auto';
   document.body.classList.add('view-mode');
@@ -320,6 +324,7 @@ function startViewer() {
     session.setSuppressAutoReconnect(true);
     try {
       const status = await api('/api/status');
+      clearApprovalReload();
       if (!isSelectionCurrent(generation)) return;
       host = status;
       if (overlay.completedUpdateVersion && status.update?.current !== overlay.completedUpdateVersion) {
@@ -348,13 +353,13 @@ function startViewer() {
         return;
       }
       if (fellBackFromRoute) {
-        history.replaceState(null, '', '/display/' + encodeURIComponent(next.id));
+        history.replaceState(null, '', '/display/' + encodeURIComponent(next.id) + location.hash);
       }
       await selectDisplay(next, false, generation);
     } catch (error) {
       if (!isSelectionCurrent(generation)) return;
       if (error.status === 401 || error.authRequired) {
-        overlay.showAuth();
+        overlay.handleAuthError(error);
         return;
       }
       const isPrereq = error.message === t('conn.needScreenPerm') || error.message === t('conn.displayGone');
@@ -402,9 +407,9 @@ function startViewer() {
     if (prefs.codec !== 'auto' && !hostCodecs.includes(prefs.codec)) prefs.codec = 'auto';
     save();
     writeStorage('localStorage', 'tailremote.lastDisplay', display.id);
-    const path = '/display/' + encodeURIComponent(display.id) + location.search;
+    const path = '/display/' + encodeURIComponent(display.id) + location.search + location.hash;
     if (push) history.pushState(null, '', path);
-    else if (location.pathname !== path) history.replaceState(null, '', path);
+    else if (location.pathname + location.search + location.hash !== path) history.replaceState(null, '', path);
     document.title =
       host.displays.length > 1
         ? host.name + ' · ' + display.name + ' · TailRemote'
@@ -475,7 +480,7 @@ function startViewer() {
         } else {
           const fallback = status.displays.find((d) => d.primary) || status.displays[0];
           if (fallback) {
-            history.replaceState(null, '', '/display/' + encodeURIComponent(fallback.id));
+            history.replaceState(null, '', '/display/' + encodeURIComponent(fallback.id) + location.hash);
             await selectDisplay(fallback, false, beginSelection(), false);
           } else {
             panels?.closePanel();
@@ -490,7 +495,8 @@ function startViewer() {
         }
       } catch (err) {
         if (getCurrent() === activeSession && isSelectionCurrent(gen)) {
-          overlay.showConnection(t('conn.failed'), true, { context: 'Display refresh', error: err.detail || err.message || String(err) });
+          if (err.status === 401 || err.authRequired) overlay.handleAuthError(err);
+          else overlay.showConnection(t('conn.failed'), true, { context: 'Display refresh', error: err.detail || err.message || String(err) });
         }
       }
     };
@@ -535,7 +541,12 @@ function startViewer() {
   };
   $('switchDirection').onclick = () => session.connect(true);
   $('keepDirection').onclick = () => overlay.showConnection(t('conn.kept'), true);
-  $('reconnect').onclick = load;
+  $('reconnect').onclick = () => {
+    // An explicit retry may navigate to the host page again after the reload
+    // guard stopped an automatic approval redirect loop.
+    clearApprovalReload();
+    load();
+  };
   $('dataSaverButton').onclick = () => {
     if (overlay.hostUpdating || !display || !prefs) return;
     session.resetStartupRecovery();
@@ -563,7 +574,8 @@ function startViewer() {
       await selectDisplay(created, true, generation);
     } catch (error) {
       if (!isSelectionCurrent(generation)) return;
-      if (error.code === 'vdd-not-installed') overlay.showConnection(error.message, true);
+      if (error.status === 401 || error.authRequired) overlay.handleAuthError(error);
+      else if (error.code === 'vdd-not-installed') overlay.showConnection(error.message, true);
       else overlay.showConnection(t('conn.failed'), true, { context: 'Add virtual display', error: error.detail || error.message || String(error) });
       button.hidden = false;
     } finally {

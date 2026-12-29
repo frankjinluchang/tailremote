@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include "HostInternal.h"
 #include "SettingsStore.h"
+#include "WinFs.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -122,12 +123,26 @@ struct SlowPeer {
 } // namespace
 
 int main() {
+    wchar_t tempBase[MAX_PATH]{};
+    CHECK(GetTempPathW(ARRAYSIZE(tempBase), tempBase) > 0);
+    const std::wstring testDir =
+        fs::join(tempBase, L"tr-peers-auth-test-" + std::to_wstring(GetCurrentProcessId()));
+    (void)fs::removePath(testDir);
+    CHECK(fs::createDirectories(testDir));
+    struct Cleanup {
+        std::wstring dir;
+        ~Cleanup() { (void)fs::removePath(dir); }
+    } cleanup{testDir};
+
     HostState state;
     state.test = false;
     state.peerCache.setTtl(std::chrono::milliseconds(100));
     state.localKey = settings::generateLocalKey();
+    CHECK(!state.localKey.empty());
+    state.accessFile = fs::join(testDir, L"access.json");
     state.net.authority = "win.ts.net:7443";
     state.net.selfIps = {"100.64.0.10"};
+    CHECK(accessInit(state));
     TailnetPeer viewerPeer;
     viewerPeer.id = "viewer-phone";
     viewerPeer.name = "Phone";
@@ -138,10 +153,13 @@ int main() {
     state.net.peers.push_back(viewerPeer);
 
     state.directCfg.enabled = true;
-    state.directCfg.token = "A3K9M7";
 
     std::atomic<bool> trustedProxy{true};
     state.tailscaleProxyVerifier = [&](int, int) { return trustedProxy.load(); };
+    state.liveSelfIpsProvider = [](std::vector<std::string>& out) {
+        out = {"100.64.0.10"};
+        return true;
+    };
 
     http::Server mainSrv;
     CHECK(mainSrv.wsaOk());
@@ -155,6 +173,7 @@ int main() {
     };
 
     registerTailnetAuth(mainSrv, state);
+    registerAccessRoutes(mainSrv, state);
     registerPeersRoute(mainSrv, state);
     mainSrv.Post("/api/settings", [&](const Req& r, Res& res) {
         if (!state.local(r)) return replyError(res, "Local settings required", 403);
@@ -189,6 +208,25 @@ int main() {
 
     std::thread mainThread([&] { mainSrv.listen_after_bind(); });
     std::thread directThread([&] { directSrv.listen_after_bind(); });
+    Sleep(100);
+
+    const std::string localOrigin = "http://" + state.localHost;
+    auto addDevice = rawRequest(mainPort, "POST", "/api/access/devices", state.localHost,
+                                {{"X-TailRemote-Local", state.localKey},
+                                 {"Origin", localOrigin},
+                                 {"Content-Type", "application/json"}},
+                                "{\"label\":\"Peers test\",\"unattended\":true}");
+    if (addDevice.status != 201) {
+        std::fprintf(stderr, "FAIL: add unattended device status=%d body=%s\n",
+                     addDevice.status, addDevice.body.c_str());
+        mainSrv.stop(); directSrv.stop();
+        mainThread.join(); directThread.join();
+        return 1;
+    }
+    JsonDoc addDoc = JsonDoc::parse(addDevice.body);
+    const std::string deviceCookie = "tr_device=" + addDoc.root()["cookie"].str("value");
+    CHECK(deviceCookie.size() == std::string("tr_device=").size() + kAccessTokenHexLen);
+    const std::string directHost = "127.0.0.1:" + std::to_string(directPort);
 
     int rc = 0;
     do {
@@ -247,64 +285,107 @@ int main() {
             rc = 1; break;
         }
 
-        // 2. Tailscale-authenticated remote request -> 200
+        // 2. Approved Tailscale Serve viewer -> 200; unapproved viewer -> 401.
         auto rTailnet = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
-                                   {{"X-Forwarded-For", "100.64.0.99"}});
+                                   {{"X-Forwarded-For", "100.64.0.99"},
+                                    {"Cookie", deviceCookie}});
         auto tailnetJson = JsonDoc::parse(rTailnet.body);
         if (rTailnet.status != 200 || !tailnetJson || !tailnetJson.root().isArray() || rTailnet.body != rLocal.body) {
             std::fprintf(stderr, "FAIL: tailnet /api/peers status=%d body=%s\n", rTailnet.status, rTailnet.body.c_str());
             rc = 1;
             break;
         }
+        auto rServeUnauth = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                       {{"X-Forwarded-For", "100.64.0.99"}});
+        auto serveUnauthJson = JsonDoc::parse(rServeUnauth.body);
+        if (rServeUnauth.status != 401 || !serveUnauthJson ||
+            !serveUnauthJson.root().boolean("approvalRequired", false)) {
+            std::fprintf(stderr, "FAIL: unapproved Serve /api/peers status=%d body=%s\n",
+                         rServeUnauth.status, rServeUnauth.body.c_str());
+            rc = 1;
+            break;
+        }
 
-        // 3. Direct Network authenticated request -> 403
+        // 3. Direct Network authenticated request -> 403 (local-only route).
         auto rDirectAuth = rawRequest(directPort, "GET", "/api/peers",
-                                      "127.0.0.1:" + std::to_string(directPort),
-                                      {{"Cookie", "tr_direct=" + state.directCfg.token}});
+                                      directHost, {{"Cookie", deviceCookie}});
         if (rDirectAuth.status != 403) {
             std::fprintf(stderr, "FAIL: direct auth /api/peers status=%d\n", rDirectAuth.status);
             rc = 1;
             break;
         }
 
-        // 4. Direct Network unauthenticated request -> 401/403
-        auto rDirectUnauth = rawRequest(directPort, "GET", "/api/peers",
-                                        "127.0.0.1:" + std::to_string(directPort));
-        if (rDirectUnauth.status != 401 && rDirectUnauth.status != 403) {
+        // 4. Direct Network unauthenticated request -> 403.
+        auto rDirectUnauth = rawRequest(directPort, "GET", "/api/peers", directHost);
+        if (rDirectUnauth.status != 403) {
             std::fprintf(stderr, "FAIL: direct unauth /api/peers status=%d\n", rDirectUnauth.status);
             rc = 1;
             break;
         }
 
-        // 5. Unauthenticated / untrusted remote requests on main listener -> 403
+        // 5. Unauthenticated / untrusted / self Serve requests on main listener.
         auto rNoXff = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443");
         auto rWrongHost = rawRequest(mainPort, "GET", "/api/peers", "other.ts.net:7443",
                                      {{"X-Forwarded-For", "100.64.0.99"}});
         auto rUnknownIp = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
-                                     {{"X-Forwarded-For", "100.64.0.200"}});
+                                     {{"X-Forwarded-For", "203.0.113.5"}});
+        auto rUnknownTailnet = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                          {{"X-Forwarded-For", "100.64.0.200"}});
         auto rFunnel = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
                                   {{"X-Forwarded-For", "100.64.0.99"}, {"Tailscale-Funnel-Request", "?1"}});
         trustedProxy.store(false);
         auto rUntrustedProxy = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
                                           {{"X-Forwarded-For", "100.64.0.99"}});
         trustedProxy.store(true);
+        auto rSelfUnauth = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                      {{"X-Forwarded-For", "100.64.0.10"}});
+        auto rSelfApproved = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                        {{"X-Forwarded-For", "100.64.0.10"},
+                                         {"Cookie", deviceCookie}});
+        auto rSelfClaim = rawRequest(mainPort, "GET", "/api/access/claim", "win.ts.net:7443",
+                                     {{"X-Forwarded-For", "100.64.0.10"},
+                                      {"Cookie", deviceCookie}});
+        auto rServeAdmin = rawRequest(mainPort, "GET", "/api/access", "win.ts.net:7443",
+                                      {{"X-Forwarded-For", "100.64.0.99"},
+                                       {"Cookie", deviceCookie}});
         if (rNoXff.status != 403 || rWrongHost.status != 403 || rUnknownIp.status != 403 ||
-            rFunnel.status != 403 || rUntrustedProxy.status != 403) {
-            std::fprintf(stderr, "FAIL: unauth checks %d %d %d %d %d\n",
+            rUnknownTailnet.status != 401 || rFunnel.status != 403 ||
+            rUntrustedProxy.status != 403 || rSelfUnauth.status != 403 ||
+            rSelfApproved.status != 200 ||
+            rSelfClaim.status != 403 || rServeAdmin.status != 403) {
+            std::fprintf(stderr,
+                         "FAIL: unauth checks noxff=%d wronghost=%d nontailnet=%d "
+                         "tailnet=%d funnel=%d proxy=%d self=%d selfok=%d claim=%d admin=%d\n",
                          rNoXff.status, rWrongHost.status, rUnknownIp.status,
-                         rFunnel.status, rUntrustedProxy.status);
+                         rUnknownTailnet.status, rFunnel.status, rUntrustedProxy.status,
+                         rSelfUnauth.status, rSelfApproved.status,
+                         rSelfClaim.status, rServeAdmin.status);
             rc = 1;
             break;
         }
 
-        // 6. Local-only admin route remains 403 for Tailscale remote viewer
+        // 6. Local-only settings route stays local for remote/local requests.
         auto rRemoteSettings = rawRequest(mainPort, "POST", "/api/settings", "win.ts.net:7443",
                                           {{"X-Forwarded-For", "100.64.0.99"},
                                            {"Origin", "https://win.ts.net:7443"},
                                            {"Content-Type", "application/json"}},
                                           "{}");
-        if (rRemoteSettings.status != 403) {
-            std::fprintf(stderr, "FAIL: remote /api/settings status=%d\n", rRemoteSettings.status);
+        auto rRemoteSettingsApproved = rawRequest(mainPort, "POST", "/api/settings", "win.ts.net:7443",
+                                                  {{"X-Forwarded-For", "100.64.0.99"},
+                                                   {"Cookie", deviceCookie},
+                                                   {"Origin", "https://win.ts.net:7443"},
+                                                   {"Content-Type", "application/json"}},
+                                                  "{}");
+        auto rLocalSettings = rawRequest(mainPort, "POST", "/api/settings", state.localHost,
+                                         {{"X-TailRemote-Local", state.localKey},
+                                          {"Origin", localOrigin},
+                                          {"Content-Type", "application/json"}},
+                                         "{}");
+        if (rRemoteSettings.status != 401 || rRemoteSettingsApproved.status != 403 ||
+            rLocalSettings.status != 200) {
+            std::fprintf(stderr, "FAIL: settings remote=%d approved=%d local=%d\n",
+                         rRemoteSettings.status, rRemoteSettingsApproved.status,
+                         rLocalSettings.status);
             rc = 1;
             break;
         }

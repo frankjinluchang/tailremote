@@ -13,7 +13,12 @@ extension HostController {
     func authorizeSessionAccess(_ req: HostRequest, sessionID: String) throws {
         if req.local { return }
         let callerIP = Self.normalizeClientIP(req.clientIP)
-        if media.sessionAccess(sessionID: sessionID, callerIP: callerIP, direct: req.direct) == .forbidden {
+        if media.sessionAccess(
+            sessionID: sessionID,
+            callerIP: callerIP,
+            direct: req.direct,
+            deviceID: req.deviceID
+        ) == .forbidden {
             throw PlatformError("Session access denied.", status: 403)
         }
     }
@@ -22,11 +27,13 @@ extension HostController {
     func handleSyncRoute(_ req: HostRequest) throws -> Any? {
         switch (req.method, req.path) {
         case ("GET", "/api/device"):
+            let viewing = req.deviceID.map { media.hasDeviceViewer(deviceID: $0) }
+                ?? media.hasViewer(address: req.clientIP)
             var devicePayload: [String: Any] = [
                 "service": "tailremote",
                 "name": deviceName,
                 "deviceType": Self.localDeviceType,
-                "viewing": media.hasViewer(address: req.clientIP),
+                "viewing": viewing,
             ]
             if let deviceId = Self.localDeviceID {
                 devicePayload["deviceId"] = deviceId
@@ -36,9 +43,15 @@ extension HostController {
             }
             return devicePayload
         case ("GET", "/api/control-state"):
-            return ["viewing": media.hasViewer(address: req.clientIP)]
+            let viewing = req.deviceID.map { media.hasDeviceViewer(deviceID: $0) }
+                ?? media.hasViewer(address: req.clientIP)
+            return ["viewing": viewing]
         case ("POST", "/api/control-state"):
-            media.endViewers(address: req.clientIP)
+            if let deviceID = req.deviceID {
+                media.endDeviceSessions(deviceID: deviceID)
+            } else {
+                media.endViewers(address: req.clientIP)
+            }
             return ["viewing": false]
         case ("POST", "/api/update/install"):
             guard AppUpdater.shared.installAvailableForRemote() else {
@@ -74,7 +87,8 @@ extension HostController {
             "displays": displays.list(),
             "codecs": media.supportedCodecs, "localSettings": req.local,
             "update": AppUpdater.shared.remoteStatusPayload(),
-            "direct": directStatusPayload(includeToken: req.local),
+            "direct": directStatusPayload(includeURLs: req.local),
+            "tls": tlsStatusPayload(for: req),
             "lan": localLANs.map(\.dictionary)
         ]
         if let deviceId = Self.localDeviceID {
@@ -128,11 +142,10 @@ extension HostController {
     }
 
     @inline(never)
-    func parseDirectPost(_ req: HostRequest) throws -> (enabled: Bool?, port: UInt16?, rotateToken: Bool) {
+    func parseDirectPost(_ req: HostRequest) throws -> (enabled: Bool?, port: UInt16?) {
         guard req.local else { throw PlatformError("Local access required.", status: 403) }
         let body = try JSONObject.decode(req.body)
         let enabled = try JSONObject.optBool(body, "enabled")
-        let rotateToken = try JSONObject.optBool(body, "rotateToken") == true
         var portValue: UInt16?
         if let p = try JSONObject.optInt(body, "port") {
             guard (1024...65535).contains(p) else {
@@ -140,7 +153,7 @@ extension HostController {
             }
             portValue = UInt16(p)
         }
-        return (enabled, portValue, rotateToken)
+        return (enabled, portValue)
     }
 
     private struct ParsedOffer {
@@ -206,9 +219,11 @@ extension HostController {
 
     @inline(never)
     func handleOffer(_ req: HostRequest) async throws -> Any {
-        if req.direct {
-            guard directConfig.enabled, req.directToken == directConfig.token else {
-                throw PlatformError("Direct access has expired.", status: 401)
+        if req.direct || req.deviceID != nil {
+            guard let accessStore,
+                  let deviceID = req.deviceID,
+                  await accessStore.isValidDevice(deviceID) else {
+                throw PlatformError("Device approval required.", status: 401)
             }
         }
         guard !isSameDeviceRequest(req) else {
@@ -243,8 +258,15 @@ extension HostController {
                 maxCaptureSize: parsed.maxCaptureSize, audio: parsed.audio,
                 hostIPs: hostIPs, viewer: viewer, direct: req.direct,
                 ownerClientIP: Self.normalizeClientIP(req.clientIP),
+                ownerDeviceID: req.local ? nil : req.deviceID,
                 switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )
+            if !req.local, let deviceID = req.deviceID, let accessStore {
+                guard await accessStore.isValidDevice(deviceID) else {
+                    media.close(sessionID: result.sessionID)
+                    throw PlatformError("Device approval required.", status: 401)
+                }
+            }
             return ["sessionID": result.sessionID, "sdp": result.sdp]
         } catch {
             media.lastSessionError = error.localizedDescription

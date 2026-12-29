@@ -1,78 +1,122 @@
-"""Direct Network access token checks in headless Chrome."""
+"""Approval-only browser auth checks in headless Chrome."""
 
-import base64
 import json
-import os
-import threading
 import time
 import urllib.parse
-from pathlib import Path
 
 from .cdp import CDPClient
 from .web_harness import Diagnostics, SmokeHTTPHandler
 
-
-AUTO_TOKEN = 'abcdef0123456789' * 2
-CUSTOM_TOKEN = 'AbCdEfOoIiLl0123456789._~-XyZoOIiLl'
-MAX_TOKEN = ('AbCdEf0123456789._~-' * 4)[:64]
-LEGACY_RAW = 'a-ob-i cl'
-LEGACY_TOKEN = 'A0B1C1'
-WRONG_TOKEN = 'f' * 32
-ACCEPTED_TOKENS = frozenset((AUTO_TOKEN, CUSTOM_TOKEN, MAX_TOKEN, LEGACY_TOKEN, 'ABCDEF'))
+LEGACY_TOKEN = '0123456789abcdef' * 2
+WAITING_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TailRemote - Device approval</title></head>
+<body><main>
+<h1>Device approval required</h1>
+<p id="msg">Waiting for this device to be approved on the host...</p>
+<p>Pairing code: <strong id="pairing-code">ABCDEF</strong></p>
+</main></body></html>
+"""
+APPROVAL_ERROR = {
+    'error': 'Device approval required.',
+    'authRequired': True,
+    'approvalRequired': True,
+}
 
 
 class AuthSmokeHTTPHandler(SmokeHTTPHandler):
-    auth_active = False
-    auth_accepted = False
-    auth_requests = []
-    auth_gate = threading.Event()
-    auth_seen = threading.Event()
-    auth_rate_limit = False
-    auth_retry_after = 30
+    approval_active = False
+    approval_accepted = False
+    approval_spa_budget = 0
+    approval_spa_served = 0
+    approval_reject_offer_once = False
+    approval_empty_displays = False
+    request_paths = []
+
+    def end_headers(self):
+        # The host serves the viewer entry points with Cache-Control: no-cache;
+        # this test uses no-store so a reload during approval always reaches
+        # the handler instead of reusing a cached SPA document.
+        headers = getattr(self, '_headers_buffer', [])
+        is_html = any(
+            line.lower().startswith(b'content-type:') and b'text/html' in line.lower()
+            for line in headers
+        )
+        has_cache = any(line.lower().startswith(b'cache-control:') for line in headers)
+        if is_html and not has_cache:
+            self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+
+    def _send_waiting_page(self):
+        body = WAITING_PAGE.encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
-        if path == '/api/status' and self.auth_active and not self.auth_accepted:
-            self._send_json({'authRequired': True}, 401)
-            return
-        if path.startswith('/T/') or path.startswith('/t/'):
-            self.path = '/index.html'
+        type(self).request_paths.append(path)
+        if type(self).approval_active:
+            if path == '/api/status':
+                if not type(self).approval_accepted:
+                    self._send_json(dict(APPROVAL_ERROR), 401)
+                    return
+                if type(self).approval_empty_displays:
+                    self._send_json({**self.status_state, 'displays': []})
+                    return
+            is_navigation = (
+                path in ('/', '/index.html')
+                or path.startswith('/display/')
+                or path.startswith('/T/')
+                or path.startswith('/t/')
+            )
+            if not type(self).approval_accepted and is_navigation:
+                budget = type(self).approval_spa_budget
+                if budget == 0:
+                    self._send_waiting_page()
+                    return
+                if budget > 0:
+                    type(self).approval_spa_budget = budget - 1
+                type(self).approval_spa_served += 1
+                self.path = '/index.html'
         super().do_GET()
 
     def do_POST(self):
-        if self.path == '/api/auth':
-            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-            token = body['token']
-            self.auth_requests.append(token)
-            self.auth_seen.set()
-            self.auth_gate.wait(10)
-            if type(self).auth_rate_limit:
-                payload = json.dumps({
-                    'error': 'Too many failed attempts. Try again in a minute.',
-                    'authRequired': True,
-                }).encode('utf-8')
-                self.send_response(429)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Retry-After', str(type(self).auth_retry_after))
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-            type(self).auth_accepted = token in ACCEPTED_TOKENS
-            self._send_json({} if self.auth_accepted else {'error': 'Invalid access token.'},
-                            200 if self.auth_accepted else 401)
+        path = urllib.parse.urlsplit(self.path).path
+        type(self).request_paths.append(path)
+        if path == '/api/auth':
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > 0:
+                self.rfile.read(length)
+            self._send_json({'error': 'Not found.'}, 404)
+            return
+        if path == '/api/offer' and type(self).approval_active and type(self).approval_reject_offer_once:
+            type(self).approval_reject_offer_once = False
+            type(self).approval_accepted = False
+            length = int(self.headers.get('Content-Length') or 0)
+            raw = self.rfile.read(length) if length > 0 else b''
+            try:
+                type(self).offer_requests.append(json.loads(raw.decode('utf-8')) if raw else {})
+            except ValueError:
+                type(self).offer_requests.append({})
+            self._send_json(dict(APPROVAL_ERROR), 401)
             return
         super().do_POST()
 
 
 def run_auth_checks(ws_url, url, handler):
-    handler.auth_active = True
-    handler.auth_accepted = False
-    handler.auth_rate_limit = False
-    handler.auth_gate.clear()
-    handler.auth_seen.clear()
-    handler.auth_requests.clear()
+    handler.approval_active = True
+    handler.approval_accepted = False
+    handler.approval_spa_budget = 0
+    handler.approval_spa_served = 0
+    handler.approval_reject_offer_once = False
+    handler.approval_empty_displays = False
+    handler.request_paths.clear()
+
     cdp = CDPClient(ws_url, timeout=15, handshake_timeout=15)
     target = cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
     session = cdp.call('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
@@ -85,300 +129,151 @@ def run_auth_checks(ws_url, url, handler):
     def js(expression):
         return cdp.evaluate(expression, session)
 
-    def wait(expression):
+    def wait(expression, message='Approval timeout'):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if js(expression):
                 return
             time.sleep(.03)
-        raise AssertionError(f'Access token timeout: {expression}')
+        raise AssertionError(f'{message}: {expression}')
 
-    def type_text(text):
-        for char in text:
-            cdp.call('Input.insertText', {'text': char}, session_id=session)
+    host_name = json.dumps(str(handler.status_state.get('name') or 'smoke-host'))
 
-    def paste(text):
-        js("(() => { const data = new DataTransfer(); data.setData('text/plain', " + json.dumps(text) +
-           "); document.activeElement.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true})); })()")
+    def wait_for_offer(offers_before, message):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if len(handler.offer_requests) > offers_before:
+                return
+            time.sleep(.03)
+        raise AssertionError(message)
 
-    def press_enter():
-        for kind in ('keyDown', 'keyUp'):
-            cdp.call('Input.dispatchKeyEvent', {
-                'type': kind, 'key': 'Enter', 'code': 'Enter',
-                'windowsVirtualKeyCode': 13, 'nativeVirtualKeyCode': 13,
-                'text': '\r' if kind == 'keyDown' else '',
-            }, session_id=session)
+    no_token_form = (
+        "!document.getElementById('authForm') && "
+        "!document.getElementById('authToken') && "
+        "!document.getElementById('authSubmit') && "
+        "!document.getElementById('authHelp')"
+    )
 
-    def auth_design():
-        assert js("""(() => {
-          const title = document.getElementById('connectionTitle');
-          const card = document.querySelector('.connectionCard');
-          const form = document.getElementById('authForm');
-          const input = document.getElementById('authToken');
-          return title.textContent === 'Enter access token to connect' &&
-            [...card.querySelectorAll('*')].filter(e => e.checkVisibility() && e.textContent.trim() === 'Enter access token to connect').length === 1 &&
-            !document.querySelector('.connectionBadge').checkVisibility() &&
-            !document.querySelector('.alertIcon').checkVisibility() &&
-            getComputedStyle(card).borderColor === 'rgba(255, 255, 255, 0.16)' &&
-            form.getAttribute('aria-labelledby') === title.id &&
-            input.getAttribute('aria-label') === 'Access token' &&
-            input.getAttribute('aria-describedby') === 'connectionTitle authHelp authError' &&
-            document.getElementById('authHelp').textContent.trim() === 'Paste a 32–64 character access token, or a 6-character code for older hosts. Long tokens are case-sensitive; codes are not.' &&
-            document.getElementById('authSubmit').textContent.trim() === 'Connect';
-        })()"""), 'Access token title, badge, card, or accessible label'
+    def require_waiting_page():
+        wait("document.querySelector('h1')?.textContent === 'Device approval required' && "
+             + no_token_form, 'Host waiting page did not load')
 
-    def screen(name, width=1280, height=800):
-        cdp.call('Emulation.setDeviceMetricsOverride', {
-            'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': width < 500,
-        }, session_id=session)
-        cdp.call('Emulation.setEmulatedMedia', {'features': [
-            {'name': 'prefers-color-scheme', 'value': 'dark'},
-            {'name': 'prefers-reduced-motion', 'value': 'reduce'},
-        ]}, session_id=session)
-        js('document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))')
-        assert js("""(() => {
-          const card = document.querySelector('.connectionCard').getBoundingClientRect();
-          const input = document.getElementById('authToken').getBoundingClientRect();
-          const submit = document.getElementById('authSubmit').getBoundingClientRect();
-          return card.x >= 0 && card.right <= innerWidth && card.y >= 0 && card.bottom <= innerHeight &&
-            input.x >= card.x && input.right <= card.right && input.width >= 240 && input.height >= 44 &&
-            submit.x >= card.x && submit.right <= card.right && submit.height >= 44;
-        })()"""), name
-        assert js("getComputedStyle(document.querySelector('.authTokenField')).animationName === 'none'")
-        auth_design()
-        folder = os.environ.get('WEB_SMOKE_SCREEN_DIR')
-        if folder and name in ('desktop-dark', 'desktop-dark-error', 'mobile-dark'):
-            path = Path(folder)
-            path.mkdir(parents=True, exist_ok=True)
-            data = cdp.call('Page.captureScreenshot', {'format': 'png'}, session_id=session)['data']
-            (path / (name + '.png')).write_bytes(base64.b64decode(data))
+    def require_approved_viewer():
+        expression = """(() => {
+          const viewer = document.getElementById('viewer');
+          const add = document.getElementById('addVirtualButton');
+          return Boolean(viewer && !viewer.hidden &&
+            (document.title.includes(__HOST__) || (add && !add.hidden)) &&
+            !document.getElementById('authForm') &&
+            !document.getElementById('authToken') &&
+            !document.getElementById('authSubmit') &&
+            !document.getElementById('authHelp'));
+        })()""".replace('__HOST__', host_name)
+        wait(expression, 'Approved viewer did not load')
 
-    def open_auth(navigate_url=None):
-        handler.auth_accepted = False
-        handler.auth_rate_limit = False
-        handler.auth_gate.clear()
-        handler.auth_seen.clear()
-        cdp.call('Page.navigate', {'url': navigate_url or url}, session_id=session)
-        wait("document.getElementById('authForm')?.hidden === false && document.activeElement.id === 'authToken'")
-
-    def submit_expect(expected, trigger='click'):
-        handler.auth_gate.clear()
-        handler.auth_seen.clear()
-        before = len(handler.auth_requests)
-        if trigger == 'enter':
-            press_enter()
-        else:
-            js("document.getElementById('authSubmit').click()")
-        wait("document.getElementById('authForm').classList.contains('pending')")
-        assert handler.auth_seen.wait(5), 'Missing auth request'
-        assert handler.auth_requests[before:] == [expected], handler.auth_requests[before:]
-        assert js("document.getElementById('authSubmit').disabled && document.getElementById('authToken').readOnly")
-        assert js("document.getElementById('authToken').value === " + json.dumps(expected)), 'submitted token was not normalized'
-        handler.auth_gate.set()
+    def storage_lacks(value):
+        return js("""(() => {
+          let stored = '';
+          try { stored += JSON.stringify(localStorage) + JSON.stringify(sessionStorage); }
+          catch (error) { return false; }
+          return !stored.includes(""" + json.dumps(value) + """);
+        })()""")
 
     try:
-        # The long ?token= handoff is stripped without losing unrelated URL parts.
-        open_auth(url + '?token=' + AUTO_TOKEN + '&keep=1#frag')
-        assert js("location.pathname === '/' && location.search === '?keep=1' && location.hash === '#frag'"), 'query token not stripped'
+        approval_text = 'Device approval required. Approve this browser in TailRemote Hub on the host, then reconnect.'
+        # Establish the page origin before touching per-tab storage.
+        cdp.call('Page.navigate', {'url': url}, session_id=session)
+        require_waiting_page()
+        js('sessionStorage.clear()')
+
+        # 1) Old ?token= links do not authenticate and never reach /api/auth.
+        # The host approval gate applies; the page has no credential form and
+        # stores nothing from the legacy URL.
+        cdp.call('Page.navigate', {'url': url + '?token=' + LEGACY_TOKEN}, session_id=session)
+        require_waiting_page()
+        assert '/api/auth' not in handler.request_paths
+        assert storage_lacks(LEGACY_TOKEN), 'Legacy token URL value was stored by the browser page'
+
+        # 2) A legacy /T/<token> path gets the same approval gate.
+        cdp.call('Page.navigate', {'url': url + 'T/' + LEGACY_TOKEN}, session_id=session)
+        require_waiting_page()
+        assert '/api/auth' not in handler.request_paths
+        assert storage_lacks(LEGACY_TOKEN), 'Legacy token path value was stored by the browser page'
+
+        # 3) Startup 401 while the tab still has a viewer document: one reload
+        # lands on the host waiting page, which has no credential form.
+        handler.approval_accepted = False
+        handler.approval_spa_budget = 1
+        handler.approval_spa_served = 0
+        handler.approval_reject_offer_once = False
+        handler.approval_empty_displays = False
+        js('sessionStorage.clear()')
+        cdp.call('Page.navigate', {'url': url}, session_id=session)
+        require_waiting_page()
+        assert handler.approval_spa_served == 1, handler.approval_spa_served
+
+        # 4) Approved status, then a 401 on the session offer: the session path
+        # routes to the waiting page instead of showing any credential form.
+        handler.approval_accepted = True
+        handler.approval_reject_offer_once = True
+        handler.approval_spa_budget = 0
+        offers_before = len(handler.offer_requests)
+        cdp.call('Page.navigate', {'url': url}, session_id=session)
+        require_waiting_page()
+        wait_for_offer(offers_before, 'Session offer was not attempted')
+        assert handler.approval_accepted is False
+
+        # 5) A later /api/status 401 while the viewer is open also reloads to
+        # the waiting page (empty displays avoid a parallel offer retry loop).
+        handler.approval_accepted = True
+        handler.approval_reject_offer_once = False
+        handler.approval_empty_displays = True
+        cdp.call('Page.navigate', {'url': url}, session_id=session)
+        require_approved_viewer()
+        handler.approval_accepted = False
+        js("window.dispatchEvent(new Event('popstate'))")
+        require_waiting_page()
+        handler.approval_empty_displays = False
+
+        # 6) If the host keeps serving the SPA while approval is pending, at
+        # most one reload happens; the viewer then shows a clear approval
+        # message with manual Reconnect and no credential form.
+        handler.approval_accepted = False
+        handler.approval_spa_budget = -1
+        handler.approval_spa_served = 0
+        handler.approval_reject_offer_once = False
+        js('sessionStorage.clear()')
+        cdp.call('Page.navigate', {'url': url}, session_id=session)
+        wait("document.getElementById('connectionTitle')?.textContent === " + json.dumps(approval_text) +
+             " && " + no_token_form,
+             'Approval fallback message did not appear')
+        time.sleep(.3)
+        assert handler.approval_spa_served == 2, handler.approval_spa_served
         assert js("""(() => {
-          const form = document.getElementById('authForm');
-          const input = document.getElementById('authToken');
-          const submit = document.getElementById('authSubmit');
-          return input.type === 'text' &&
-            input.maxLength === 64 &&
-            input.getAttribute('maxlength') === '64' &&
-            input.getAttribute('autocapitalize') === 'none' &&
-            input.getAttribute('autocomplete') === 'off' &&
-            input.getAttribute('autocorrect') === 'off' &&
-            input.getAttribute('spellcheck') === 'false' &&
-            input.getAttribute('aria-label') === 'Access token' &&
-            input.getAttribute('aria-describedby') === 'connectionTitle authHelp authError' &&
-            input.placeholder === 'Access token' &&
-            form.getAttribute('aria-labelledby') === 'connectionTitle' &&
-            form.hasAttribute('novalidate') &&
-            submit.getAttribute('type') === 'submit' &&
-            document.querySelectorAll('#authForm input').length === 1 &&
-            !document.getElementById('authDigit2') &&
-            !document.querySelector('.authCode');
-        })()"""), 'long access token field attributes'
-        screen('desktop-dark-empty')
+          const reconnect = document.getElementById('reconnect');
+          return reconnect && !reconnect.hidden && """ + no_token_form + """;
+        })()"""), 'Approval fallback must keep manual retry and no credential form'
 
-        # A single legacy /T/ path segment is also removed from the address bar.
-        open_auth(url + 'T/' + AUTO_TOKEN)
-        assert js("location.pathname === '/' && location.search === '' && location.hash === ''"), 'path token not stripped'
+        # 7) An explicit reconnect retry is allowed to navigate to the host page.
+        handler.approval_spa_budget = 0
+        js("document.getElementById('reconnect').click()")
+        require_waiting_page()
+        assert handler.approval_spa_served == 2, handler.approval_spa_served
 
-        # Typed lowercase token preserves case; six characters must not auto-submit.
-        handler.auth_gate.clear()
-        handler.auth_seen.clear()
-        before = len(handler.auth_requests)
-        type_text(AUTO_TOKEN[:6])
-        assert js("document.getElementById('authToken').value === 'abcdef'" ), 'typed prefix changed'
-        assert js("!document.getElementById('authForm').classList.contains('pending') && !document.getElementById('authSubmit').disabled")
-        assert not handler.auth_seen.is_set() and len(handler.auth_requests) == before
-        screen('desktop-dark-partial')
-        type_text(AUTO_TOKEN[6:])
-        assert js("document.getElementById('authToken').value === " + json.dumps(AUTO_TOKEN)), 'typed token did not preserve lowercase'
-        assert js("!document.getElementById('authForm').classList.contains('pending')")
-        screen('desktop-dark-full')
-        submit_expect(AUTO_TOKEN)
-        wait("document.getElementById('authForm').hidden")
+        assert '/api/auth' not in handler.request_paths, handler.request_paths
+        assert '/auth-token.js' not in handler.request_paths, handler.request_paths
 
-        # Pasted mixed-case custom token with URL-safe punctuation submits exactly.
-        open_auth()
-        before = len(handler.auth_requests)
-        paste(CUSTOM_TOKEN)
-        assert js("document.getElementById('authToken').value === " + json.dumps(CUSTOM_TOKEN)), 'pasted token changed'
-        assert js("!document.getElementById('authForm').classList.contains('pending') && !document.getElementById('authSubmit').disabled")
-        assert not handler.auth_seen.is_set() and len(handler.auth_requests) == before
-        submit_expect(CUSTOM_TOKEN, trigger='enter')
-        wait("document.getElementById('authForm').hidden")
-
-        # Pasted surrounding whitespace is removed; 64 characters is the accepted maximum.
-        open_auth()
-        paste('  ' + AUTO_TOKEN + '\n')
-        assert js("document.getElementById('authToken').value === " + json.dumps(AUTO_TOKEN)), 'padded paste not normalized'
-        submit_expect(AUTO_TOKEN)
-        wait("document.getElementById('authForm').hidden")
-
-        open_auth()
-        paste(MAX_TOKEN + 'ZZ')
-        assert js("document.getElementById('authToken').value === " + json.dumps(MAX_TOKEN)), 'paste was not capped at 64 characters'
-        assert len(MAX_TOKEN) == 64
-        submit_expect(MAX_TOKEN)
-        wait("document.getElementById('authForm').hidden")
-
-        # A legacy six-character code is kept raw while typing and normalized only on submit.
-        open_auth()
-        before = len(handler.auth_requests)
-        type_text(LEGACY_RAW)
-        assert js("document.getElementById('authToken').value === " + json.dumps(LEGACY_RAW)), 'legacy code changed while typing'
-        assert js("!document.getElementById('authForm').classList.contains('pending') && !document.getElementById('authSubmit').disabled")
-        assert not handler.auth_seen.is_set() and len(handler.auth_requests) == before
-        submit_expect(LEGACY_TOKEN)
-        wait("document.getElementById('authForm').hidden")
-
-        # IME composition does not auto-submit and commits case-preserved text.
-        open_auth()
-        before = len(handler.auth_requests)
-        for text in ('A', 'Ab'):
-            cdp.call('Input.imeSetComposition', {
-                'text': text, 'selectionStart': len(text), 'selectionEnd': len(text),
-            }, session_id=session)
-            assert js("document.activeElement.id === 'authToken' && document.querySelectorAll('#authForm input').length === 1")
-            assert len(handler.auth_requests) == before
-        cdp.call('Input.insertText', {'text': 'Ab'}, session_id=session)
-        wait("document.getElementById('authToken').value === 'Ab'")
-        type_text(CUSTOM_TOKEN[2:])
-        wait("document.getElementById('authToken').value === " + json.dumps(CUSTOM_TOKEN))
-        submit_expect(CUSTOM_TOKEN)
-        wait("document.getElementById('authForm').hidden")
-
-        # Invalid legacy codes, lengths, and characters are rejected locally; no auth request is sent.
-        for bad in ('ABCDEU', 'ABCDE', 'ABCDEFG', 'A' * 31, '!' * 32):
-            open_auth()
-            before = len(handler.auth_requests)
-            paste(bad)
-            js("document.getElementById('authSubmit').click()")
-            wait("!document.getElementById('authError').hidden")
-            assert js("""(() => {
-              const form = document.getElementById('authForm');
-              const input = document.getElementById('authToken');
-              return document.getElementById('authError').textContent === 'Enter a 6-character code or a 32–64 character access token.' &&
-                form.classList.contains('invalid') &&
-                input.getAttribute('aria-invalid') === 'true' &&
-                !input.readOnly &&
-                !form.classList.contains('pending') &&
-                document.activeElement === input;
-            })()"""), f'invalid token error state for {bad!r}'
-            assert len(handler.auth_requests) == before
-
-        open_auth()
-        paste('ABCDEU')
-        js("document.getElementById('authSubmit').click()")
-        wait("!document.getElementById('authError').hidden")
-        js("document.getElementById('authToken').focus(); document.getElementById('authToken').select();")
-        type_text('x')
-        wait("document.getElementById('authToken').value === 'x' && document.getElementById('authError').hidden && !document.getElementById('authForm').classList.contains('invalid')")
-
-        # A valid-shaped but incorrect token gets the host's 401 and keeps the typed value.
-        open_auth()
-        handler.auth_gate.clear()
-        handler.auth_seen.clear()
-        before = len(handler.auth_requests)
-        paste(WRONG_TOKEN)
-        js("document.getElementById('authSubmit').click()")
-        wait("document.getElementById('authForm').classList.contains('pending')")
-        assert handler.auth_seen.wait(5), 'Missing rejected auth request'
-        assert handler.auth_requests[before:] == [WRONG_TOKEN]
-        assert js("document.getElementById('authSubmit').disabled && document.getElementById('authToken').readOnly")
-        handler.auth_gate.set()
-        wait("document.getElementById('authError').textContent === 'Incorrect access token.'")
-        assert js("""(() => {
-          const form = document.getElementById('authForm');
-          const input = document.getElementById('authToken');
-          return form.classList.contains('invalid') &&
-            input.getAttribute('aria-invalid') === 'true' &&
-            input.value === 'ffffffffffffffffffffffffffffffff' &&
-            !input.readOnly &&
-            !form.classList.contains('pending') &&
-            document.activeElement === input;
-        })()"""), '401 error state'
-        cdp.call('Emulation.setEmulatedMedia', {'features': [
-            {'name': 'prefers-reduced-motion', 'value': 'no-preference'},
-        ]}, session_id=session)
-        assert js("getComputedStyle(document.querySelector('.authTokenField')).animationName === 'authShake'")
-        screen('desktop-dark-error')
-        js("(() => { const i = document.getElementById('authToken'); i.value = " + json.dumps(AUTO_TOKEN) +
-           "; i.dispatchEvent(new Event('input', {bubbles: true})); })()")
-        wait("document.getElementById('authError').hidden && !document.getElementById('authForm').classList.contains('invalid')")
-        submit_expect(AUTO_TOKEN)
-        wait("document.getElementById('authForm').hidden")
-
-        # Authenticated throttle responses surface the retry window and allow a later retry.
-        open_auth()
-        handler.auth_rate_limit = True
-        handler.auth_retry_after = 30
-        paste(AUTO_TOKEN)
-        handler.auth_gate.clear()
-        handler.auth_seen.clear()
-        js("document.getElementById('authSubmit').click()")
-        wait("document.getElementById('authForm').classList.contains('pending')")
-        assert handler.auth_seen.wait(5), 'Missing throttled auth request'
-        assert handler.auth_requests[-1] == AUTO_TOKEN
-        handler.auth_gate.set()
-        wait("!document.getElementById('authError').hidden")
-        assert js("""(() => {
-          const form = document.getElementById('authForm');
-          const input = document.getElementById('authToken');
-          return document.getElementById('authError').textContent === 'Too many attempts. Try again in 30s.' &&
-            form.classList.contains('invalid') &&
-            input.getAttribute('aria-invalid') === 'true' &&
-            input.value === """ + json.dumps(AUTO_TOKEN) + """ &&
-            !input.readOnly &&
-            !form.classList.contains('pending') &&
-            document.activeElement === input;
-        })()"""), '429 error state'
-        js("(() => { const i = document.getElementById('authToken'); i.dispatchEvent(new Event('input', {bubbles: true})); })()")
-        wait("document.getElementById('authError').hidden && !document.getElementById('authForm').classList.contains('invalid')")
-        handler.auth_rate_limit = False
-        submit_expect(AUTO_TOKEN)
-        wait("document.getElementById('authForm').hidden")
-
-        # Final responsive screenshots show the long field and explicit submit.
-        open_auth()
-        type_text(AUTO_TOKEN[:8])
-        screen('desktop-dark')
-        screen('mobile-dark', 390, 844)
         with diag.lock:
             unexpected = [error for error in diag.http_errors
-                          if error not in (f'HTTP 401 {url}api/status', f'HTTP 401 {url}api/auth',
-                                           f'HTTP 429 {url}api/auth')]
+                          if error not in (f'HTTP 401 {url}api/status', f'HTTP 401 {url}api/offer')]
             assert not (diag.console_errors or diag.page_errors or unexpected), (
                 diag.console_errors, diag.page_errors, unexpected)
-        print('web_smoke.py: access token typing, legacy code, case, paste, maxlength, submit, rejection, throttle, IME, bootstrap, design, layout PASS')
+        print('web_smoke.py: approval-only browser auth (legacy token URLs ignored, waiting page, reload guard, reconnect, no credential form) PASS')
     finally:
-        handler.auth_active = False
-        handler.auth_rate_limit = False
-        handler.auth_gate.set()
+        handler.approval_active = False
+        handler.approval_accepted = False
+        handler.approval_reject_offer_once = False
+        handler.approval_empty_displays = False
+        handler.approval_spa_budget = 0
         cdp.call('Target.closeTarget', {'targetId': target})
         cdp.close()

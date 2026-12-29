@@ -17,6 +17,7 @@ final class HubViewController: NSViewController {
     let titlebarTabsContainer = ThemedView(style: .fill(.labelColor, alpha: 0.06))
     var tailscaleTabBtn: ShareTabButton!
     var directTabBtn: ShareTabButton!
+    var accessTabBtn: ShareTabButton!
     let statusPill = ThemedView(pill: true)
     private let statusDot = HubTheme.makeDot(size: 7, color: .systemGreen)
     let statusLabel = HubTheme.makeLabel("", size: 12, weight: .semibold)
@@ -32,6 +33,12 @@ final class HubViewController: NSViewController {
     let shareCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
     let tailscaleCard = TailscaleShareCard()
     let directCard = DirectShareCard()
+    private var shareSection: NSView!
+    private var devicesSection: NSView!
+    private let accessView = HubAccessView()
+    var isAccessSectionVisible: Bool {
+        shareSection != nil && shareSection.isHidden && !accessView.content.isHidden
+    }
 
     // Devices section
     private let devicesTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
@@ -101,9 +108,15 @@ final class HubViewController: NSViewController {
 
         tailscaleTabBtn = ShareTabButton(title: "Tailscale") { [weak self] in self?.model.shareTab = .tailscale }
         directTabBtn = ShareTabButton(title: "LAN / VPN") { [weak self] in self?.model.shareTab = .direct }
+        accessTabBtn = ShareTabButton(title: AppLanguage.shared.t("access.title")) { [weak self] in self?.model.shareTab = .access }
         titlebarTabsContainer.layer?.cornerRadius = 8
         titlebarTabsContainer.layer?.cornerCurve = .continuous
-        let tabsStack = HubTheme.makeStack([tailscaleTabBtn.control, directTabBtn.control], orientation: .horizontal, alignment: .centerY, spacing: 2)
+        let tabsStack = HubTheme.makeStack(
+            [tailscaleTabBtn.control, directTabBtn.control, accessTabBtn.control],
+            orientation: .horizontal,
+            alignment: .centerY,
+            spacing: 2
+        )
         titlebarTabsContainer.addSubview(tabsStack)
         tabsStack.pinEdges(to: titlebarTabsContainer, inset: 2)
 
@@ -155,7 +168,7 @@ final class HubViewController: NSViewController {
         shareCard.addSubview(shareCardContent)
         shareCardContent.pinEdges(to: shareCard, inset: 16)
 
-        let shareSection = HubTheme.makeStack([shareTitleLabel, permissionsBanner.view, shareCard], orientation: .vertical, alignment: .width, spacing: 9)
+        shareSection = HubTheme.makeStack([shareTitleLabel, permissionsBanner.view, shareCard], orientation: .vertical, alignment: .width, spacing: 9)
         bodyStack.addArrangedSubview(shareSection)
 
         // Devices section
@@ -184,8 +197,16 @@ final class HubViewController: NSViewController {
         peersCard.addSubview(peersStack)
         peersStack.pinEdges(to: peersCard)
 
-        let devicesSection = HubTheme.makeStack([devicesHeader, emptyCard, peersCard], orientation: .vertical, alignment: .width, spacing: 9)
+        devicesSection = HubTheme.makeStack([devicesHeader, emptyCard, peersCard], orientation: .vertical, alignment: .width, spacing: 9)
         bodyStack.addArrangedSubview(devicesSection)
+
+        // Access section (LAN / VPN device approval)
+        accessView.onApprove = { [weak self] id in self?.model.approveAccess(pendingID: id) }
+        accessView.onDeny = { [weak self] id in self?.model.denyAccess(pendingID: id) }
+        accessView.onRevoke = { [weak self] id in self?.model.revokeAccess(deviceID: id) }
+        accessView.onStartSelfEnroll = { [weak self] in self?.model.startSelfEnroll() }
+        accessView.onCancelSelfEnroll = { [weak self] in self?.model.cancelSelfEnroll() }
+        bodyStack.addArrangedSubview(accessView.content)
 
         // 3. Footer Divider & Footer Bar
         let footerDivider = HubTheme.makeDivider(alpha: 0.5)
@@ -241,7 +262,11 @@ final class HubViewController: NSViewController {
         directCard.onToggleEnabled = { [weak self] in self?.model.setDirectEnabled($0) }
         directCard.onSelectAddress = { [weak self] in self?.model.selectedDirectAddress = $0 }
         directCard.onCopyLink = { [weak self] in self?.model.copyDirectURL() }
-        directCard.onRotateToken = { [weak self] in self?.model.rotateDirectToken() }
+        directCard.onCopyTLSFingerprint = { [weak self] in self?.model.copyDirectFingerprint() }
+        directCard.onCopyTLSShortCode = { [weak self] in self?.model.copyDirectShortCode() }
+        directCard.onSaveCertificate = { [weak self] in self?.model.saveDirectCertificate() }
+        directCard.onShowTrustHelp = { [weak self] in self?.model.showDirectTrustHelp() }
+        directCard.onRotateCertificate = { [weak self] in self?.model.rotateDirectCertificate() }
         directCard.onCopyErrorForAI = { [weak self] in self?.model.copyTroubleshootingForAI(.direct) }
         directCard.onSetPort = { [weak self] port, done in
             guard let self else { done(nil); return }
@@ -277,7 +302,13 @@ final class HubViewController: NSViewController {
         let dnActive = state.directEnabled && state.directError == nil
         tailscaleTabBtn.update(selected: state.shareTab == .tailscale, active: tsActive)
         directTabBtn.update(selected: state.shareTab == .direct, active: dnActive)
-        titlebarTabsContainer.isHidden = !permissionsReady
+        accessTabBtn.update(
+            selected: state.shareTab == .access,
+            active: state.accessEnabled,
+            warning: !state.accessPending.isEmpty
+        )
+        accessTabBtn.control.isHidden = !state.accessEnabled
+        titlebarTabsContainer.isHidden = !permissionsReady && !state.accessEnabled
 
         let online = tsActive || dnActive
         let ready = online && permissionsReady
@@ -293,22 +324,32 @@ final class HubViewController: NSViewController {
         statusDot.style = .fill(statusColor)
         statusPill.style = .fill(statusColor, alpha: 0.11)
 
-        // Share section
-        shareTitleLabel.stringValue = lang.t("share.title")
-        permissionsBanner.view.isHidden = permissionsReady
-        shareCard.isHidden = !permissionsReady
-        if !permissionsReady {
+        let showAccess = state.accessEnabled && state.shareTab == .access
+        shareSection.isHidden = showAccess
+        devicesSection.isHidden = showAccess
+        accessView.content.isHidden = !showAccess
+
+        if showAccess {
             directCard.closePortPopover()
-            permissionsBanner.update(state: state, lang: lang)
+            accessView.update(state: state, lang: lang)
         } else {
-            let showTailscale = state.shareTab == .tailscale
-            tailscaleCard.view.isHidden = !showTailscale
-            directCard.view.isHidden = showTailscale
-            if showTailscale {
+            // Share section
+            shareTitleLabel.stringValue = lang.t("share.title")
+            permissionsBanner.view.isHidden = permissionsReady
+            shareCard.isHidden = !permissionsReady
+            if !permissionsReady {
                 directCard.closePortPopover()
-                tailscaleCard.update(state: state, lang: lang)
+                permissionsBanner.update(state: state, lang: lang)
             } else {
-                directCard.update(state: state, lang: lang)
+                let showTailscale = state.shareTab == .tailscale
+                tailscaleCard.view.isHidden = !showTailscale
+                directCard.view.isHidden = showTailscale
+                if showTailscale {
+                    directCard.closePortPopover()
+                    tailscaleCard.update(state: state, lang: lang)
+                } else {
+                    directCard.update(state: state, lang: lang)
+                }
             }
         }
 

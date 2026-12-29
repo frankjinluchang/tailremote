@@ -62,6 +62,8 @@ https://tailremote.com/SKILL.md 를 읽고 이 컴퓨터에 TailRemote를 설치
 2. **HTTPS 인증서 활성화** - [Tailscale 관리 콘솔](https://login.tailscale.com/admin/dns)에서 HTTPS 인증서를 켜거나, 로컬 LAN·Headscale·NetBird·ZeroTier·자체 WireGuard 환경에서는 **LAN / VPN** 모드로 전환하세요.
 3. **연결** - 아무 브라우저에서 `https://<your-machine>.ts.net:7443`을 열거나 TailRemote 창의 QR 코드를 스캔하세요. TailRemote 뷰어 앱은 필요 없습니다(Tailscale 모드에서는 기기가 tailnet에 연결되어 있어야 하며 LAN / VPN 모드에서는 바로 열 수 있습니다).
 
+> **브라우저 접근은 승인 전용:** 새 브라우저의 첫 방문은 승인 대기(페어링 코드 표시)로 멈추며, Hub의 **Access** 보기(Windows에서는 Access 창) 또는 `tailremote access pending` / `approve <id|code>`로 승인합니다. LAN / VPN 링크는 자체 서명 인증서와 `#cert` 지문을 사용하는 HTTPS이며, 공유 Direct 토큰은 제거되었습니다. 지문의 한계와 마이그레이션은 [SECURITY.md](../../SECURITY.md)를 참고하세요.
+
 > **엄격한 Tailscale 권한 / 방화벽 환경:** 웹 UI는 `tcp:7443`을, WebRTC 미디어는 임시 P2P UDP(`udp:*`)를 사용합니다. ICE가 `checking`에서 멈추지 않도록 뷰어에서 호스트로의 두 통신을 모두 허용하세요.
 
 <br />
@@ -131,6 +133,8 @@ macOS, Windows, Linux 모두 사람과 AI 에이전트가 바로 읽을 수 있�
 ```sh
 tailremote start                                           # 호스트를 조용히 시작하고 URL 출력 (Linux: tailremote up)
 tailremote status                                          # URL, 디스플레이, 권한, 세션 및 온라인 피어 조회
+tailremote access pending|approve <id|code>|revoke <device-id>  # 브라우저 승인 관리 (로컬)
+tailremote access device add --label "TV" --unattended --cookie-out ./tv.cookie  # 무인 기기 쿠키 생성 (0600)
 tailremote wake <peer|mac>                                 # LAN 또는 Tailnet 릴레이로 절전 중인 피어 깨우기 (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # 2x HiDPI 가상 디스플레이 생성 (macOS)
 tailremote stop                                            # 호스트 중지 (Linux: systemctl --user stop tailremote-host.service)

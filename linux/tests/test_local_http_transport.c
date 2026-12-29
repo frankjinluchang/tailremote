@@ -32,11 +32,11 @@ size_t tr_tailscale_local_ipv4s(char out[][64], size_t max_out) {
     return 0;
 }
 
-void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
+void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *cert_sha256,
                                      char *out, size_t cap) {
     (void)ip;
     (void)port;
-    (void)token;
+    (void)cert_sha256;
     if (out && cap > 0) out[0] = '\0';
 }
 
@@ -45,6 +45,8 @@ typedef struct {
     uint16_t server_port;
     char fixture_path[PATH_MAX];
     bool inject_mismatch;
+    bool oversized;
+    size_t oversized_body_len;
     bool accepted;
     ssize_t bytes_read;
     char request[2048];
@@ -120,13 +122,36 @@ static void *fake_server_thread(void *arg) {
     }
 
     if (!srv->inject_mismatch && srv->bytes_read > 0) {
-        static const char resp[] =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: 2\r\n"
-            "Connection: close\r\n\r\n{}";
-        ssize_t n = send(acc, resp, sizeof(resp) - 1, MSG_NOSIGNAL);
-        assert(n == (ssize_t)(sizeof(resp) - 1));
+        if (srv->oversized) {
+            char hdr[192];
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\n"
+                              "Content-Type: application/json\r\n"
+                              "Content-Length: %zu\r\n"
+                              "Connection: close\r\n\r\n",
+                              srv->oversized_body_len);
+            assert(hn > 0 && (size_t)hn < sizeof(hdr));
+            if (send(acc, hdr, (size_t)hn, MSG_NOSIGNAL) == hn) {
+                char chunk[4096];
+                memset(chunk, 'x', sizeof(chunk));
+                size_t sent = 0;
+                while (sent < srv->oversized_body_len) {
+                    size_t want = srv->oversized_body_len - sent;
+                    if (want > sizeof(chunk)) want = sizeof(chunk);
+                    ssize_t n = send(acc, chunk, want, MSG_NOSIGNAL);
+                    if (n <= 0) break;
+                    sent += (size_t)n;
+                }
+            }
+        } else {
+            static const char resp[] =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 2\r\n"
+                "Connection: close\r\n\r\n{}";
+            ssize_t n = send(acc, resp, sizeof(resp) - 1, MSG_NOSIGNAL);
+            assert(n == (ssize_t)(sizeof(resp) - 1));
+        }
     }
     close(acc);
     close(srv->listen_fd);
@@ -157,13 +182,34 @@ static void cleanup_temp_key_env(const char *root) {
 }
 
 static void test_default_host_port(void) {
+    char tmpl[] = "/tmp/tr-port-resolve-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
     unsetenv("TAILREMOTE_HOST_PORT");
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    assert(setenv("XDG_CONFIG_HOME", root, 1) == 0);
     assert(tr_cli_host_port() == 7442);
     assert(setenv("TAILREMOTE_HOST_PORT", "7443", 1) == 0);
     assert(tr_cli_host_port() == 7443);
     assert(setenv("TAILREMOTE_HOST_PORT", "not-a-port", 1) == 0);
     assert(tr_cli_host_port() == 7442);
     unsetenv("TAILREMOTE_HOST_PORT");
+    assert(tr_settings_write_local_admin_port(7557));
+    assert(tr_cli_host_port() == 7557);
+    assert(tr_cli_resolve_port(7666) == 7666);
+    assert(setenv("TAILREMOTE_HOST_PORT", "7443", 1) == 0);
+    assert(tr_cli_host_port() == 7443);
+    assert(tr_cli_resolve_port(7666) == 7666);
+    unsetenv("TAILREMOTE_HOST_PORT");
+    tr_settings_remove_local_admin_port(7557);
+    assert(tr_cli_host_port() == 7442);
+    char cfg[PATH_MAX], port_path[PATH_MAX], lock_path[PATH_MAX];
+    snprintf(cfg, sizeof(cfg), "%s/tailremote", root);
+    snprintf(port_path, sizeof(port_path), "%s/local-admin.port", cfg);
+    snprintf(lock_path, sizeof(lock_path), "%s/local-admin.port.lock", cfg);
+    unlink(lock_path);
+    rmdir(cfg);
+    rmdir(root);
 }
 
 static void test_no_listener_never_sends_key(void) {
@@ -262,50 +308,32 @@ static void test_verified_same_uid_server_receives_request(void) {
     cleanup_temp_key_env(root);
 }
 
-static void test_status_json_redaction(void) {
-    const char *tok = "0123456789abcdef0123456789abcdef";
-    char input[2048];
-    snprintf(input, sizeof(input),
-             "{\"url\":\"http://192.168.1.10:7444/?token=%s\","
-             "\"direct\":{\"enabled\":true,\"port\":7444,\"token\":\"%s\","
-             "\"url\":\"https://host/?token=%s\"},"
-             "\"token\":\"%s\","
-             "\"displays\":[{\"name\":\"Display\",\"url\":\"http://h/?foo=1&token=%s\"}],"
-             "\"other\":{\"url\":\"http://h/?keep=1\"},\"note\":\"ok\"}",
-             tok, tok, tok, tok, tok);
+static void test_oversized_response_fails_closed(void) {
+    char root[PATH_MAX];
+    make_temp_key_env(root, sizeof(root));
 
-    size_t out_len = 0;
-    char *out = tr_cli_status_json_redacted(input, strlen(input), &out_len);
-    assert(out != NULL);
-    assert(out_len == strlen(out));
-    assert(strstr(out, tok) == NULL);
-    assert(strstr(out, "?token=") == NULL);
+    fake_server_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.oversized = true;
+    srv.oversized_body_len = (512u * 1024u) + 4096u;
+    start_fake_server(&srv, NULL);
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, fake_server_thread, &srv) == 0);
 
-    tr_jv_t *root = tr_json_parse(out, out_len);
-    assert(root && tr_jv_is_obj(root));
-    assert(strcmp(tr_jv_str(tr_jv_get(root, "url"), ""), "http://192.168.1.10:7444/") == 0);
-    assert(tr_jv_get(root, "token") == NULL);
-    assert(strcmp(tr_jv_str(tr_jv_get(root, "note"), ""), "ok") == 0);
-    const tr_jv_t *direct = tr_jv_get(root, "direct");
-    assert(direct && tr_jv_is_obj(direct));
-    assert(tr_jv_bool(tr_jv_get(direct, "enabled"), false));
-    assert(tr_jv_i64(tr_jv_get(direct, "port"), 0) == 7444);
-    assert(tr_jv_get(direct, "token") == NULL);
-    assert(strcmp(tr_jv_str(tr_jv_get(direct, "url"), ""), "https://host/") == 0);
-    const tr_jv_t *displays = tr_jv_get(root, "displays");
-    assert(displays && tr_jv_is_arr(displays) && tr_jv_len(displays) == 1);
-    const tr_jv_t *display = tr_jv_at(displays, 0);
-    assert(strcmp(tr_jv_str(tr_jv_get(display, "name"), ""), "Display") == 0);
-    assert(strcmp(tr_jv_str(tr_jv_get(display, "url"), ""), "http://h/") == 0);
-    const tr_jv_t *other = tr_jv_get(root, "other");
-    assert(other && tr_jv_is_obj(other));
-    assert(strcmp(tr_jv_str(tr_jv_get(other, "url"), ""), "http://h/?keep=1") == 0);
-    tr_json_free(root);
-    free(out);
+    int status = -1;
+    char *body = (char *)0x1;
+    size_t body_len = 99;
+    tr_cli_http_err_t err = tr_cli_local_http(srv.server_port, "GET", "/api/access", NULL,
+                                              3000, &status, &body, &body_len);
+    assert(err == TR_CLI_HTTP_TOO_LARGE);
+    assert(status == 0);
+    assert(body == NULL);
+    assert(body_len == 0);
 
-    out_len = 123;
-    assert(tr_cli_status_json_redacted("{", 1, &out_len) == NULL);
-    assert(out_len == 0);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(srv.accepted);
+    assert(srv.bytes_read > 0);
+    cleanup_temp_key_env(root);
 }
 
 int main(void) {
@@ -313,7 +341,7 @@ int main(void) {
     test_no_listener_never_sends_key();
     test_uid_mismatch_aborts_without_sending_key();
     test_verified_same_uid_server_receives_request();
-    test_status_json_redaction();
+    test_oversized_response_fails_closed();
     printf("test_local_http_transport: PASS\n");
     return 0;
 }

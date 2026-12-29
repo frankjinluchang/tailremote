@@ -1,5 +1,6 @@
 #include "tr_json.h"
 #include "tr_settings.h"
+#include "test_tls_http.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -34,7 +35,7 @@ static int g_checks = 0;
 
 typedef struct {
     int exit_code;
-    char out[16384];
+    char out[262144];
     char err[8192];
 } cmd_result_t;
 
@@ -42,6 +43,8 @@ typedef struct {
     int srv_fd;
     atomic_bool stop;
     const char *body;
+    bool oversized;
+    size_t oversized_body_len;
 } http_stub_t;
 
 static struct {
@@ -102,13 +105,14 @@ static void cleanup_all(void) {
     if (g_clean.tmpdir[0]) {
         static const char *const k_files[] = {
             "cfg/settings.json", "cfg/settings.json.lock", "cfg/local.key", "cfg/local.key.lock",
+            "cfg/local-admin.port", "cfg/local-admin.port.lock",
+            "cfg/access.json", "cfg/access.json.lock",
+            "cfg/tls/cert.pem", "cfg/tls/key.pem", "cfg/tls/meta.json",
             "wol-cache.json", "systemctl.log", "sd.pid", "up", "web/index.html",
             "bin/systemctl", "bin/curl", "bin_nosd/curl",
-            "io/token-file", "io/export-file", "io/out-file", "io/err-file",
-            "io/export-stdin", "io/out-stdin", "io/err-stdin",
-            "io/export-auto", "io/out-auto", "io/err-auto",
-            "io/bad0644", "io/badshort", "io/badlong", "io/badchar", "io/badempty",
-            "io/badextra", "io/badcrlf", "io/badnul", "io/token-symlink", "io/fifo-token"
+            "io/out-file", "io/err-file", "io/cookie-main", "io/cookie-json",
+            "io/cookie-existing", "io/cookie-reject", "io/share-export",
+            "io/bogus-export"
         };
         char p[384];
         for (size_t i = 0; i < sizeof(k_files) / sizeof(k_files[0]); ++i) {
@@ -116,7 +120,7 @@ static void cleanup_all(void) {
             (void)unlink(p);
         }
         static const char *const k_dirs[] = {
-            "cfg", "web", "bin", "bin_nosd", "io/open", "io/tokendir", "io"
+            "cfg/tls", "cfg", "web", "bin", "bin_nosd", "io"
         };
         for (size_t i = 0; i < sizeof(k_dirs) / sizeof(k_dirs[0]); ++i) {
             snprintf(p, sizeof(p), "%s/%s", g_clean.tmpdir, k_dirs[i]);
@@ -132,20 +136,6 @@ static void write_file(const char *path, const char *content, mode_t mode) {
     CHECK(f != NULL);
     CHECK(fputs(content, f) >= 0);
     CHECK(fclose(f) == 0);
-    CHECK(chmod(path, mode) == 0);
-}
-
-static void write_bytes_file(const char *path, const void *data, size_t len, mode_t mode) {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    CHECK(fd >= 0);
-    size_t off = 0;
-    const char *p = (const char *)data;
-    while (off < len) {
-        ssize_t n = write(fd, p + off, len - off);
-        CHECK(n > 0);
-        off += (size_t)n;
-    }
-    CHECK(close(fd) == 0);
     CHECK(chmod(path, mode) == 0);
 }
 
@@ -210,7 +200,39 @@ static bool wait_for_port(uint16_t port) {
     return false;
 }
 
-static int http_auth_status(uint16_t port, const char *token) {
+static uint16_t read_port_file(const char *path) {
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    CHECK(S_ISREG(st.st_mode));
+    CHECK(st.st_uid == geteuid());
+    CHECK((st.st_mode & 0777) == 0600);
+    char buf[32];
+    CHECK(read_file_to_buf(path, buf, sizeof(buf)));
+    size_t n = strlen(buf);
+    CHECK(n >= 2 && n <= 6 && buf[n - 1] == '\n');
+    unsigned long v = 0;
+    for (size_t i = 0; i + 1 < n; ++i) {
+        CHECK(buf[i] >= '0' && buf[i] <= '9');
+        v = v * 10UL + (unsigned long)(buf[i] - '0');
+    }
+    CHECK(v > 0 && v <= 65535UL);
+    return (uint16_t)v;
+}
+
+static int resp_status(const char *resp) {
+    if (!resp) return -1;
+    const char *sp = strchr(resp, ' ');
+    if (!sp) return -1;
+    return atoi(sp + 1);
+}
+
+/* One plain-HTTP request (used against the headless local admin listener). */
+static int plain_http_req(uint16_t port, const char *method, const char *path,
+                          const char *host_hdr, const char *key, const char *origin,
+                          const char *xff, const char *ctype, const char *body,
+                          char *resp, size_t cap, size_t *out_len) {
+    if (resp && cap > 0) resp[0] = '\0';
+    if (out_len) *out_len = 0;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     struct sockaddr_in addr;
@@ -222,32 +244,42 @@ static int http_auth_status(uint16_t port, const char *token) {
         close(fd);
         return -1;
     }
-    char body[160];
-    snprintf(body, sizeof(body), "{\"token\":\"%s\"}", token);
-    char req[1024];
-    snprintf(req, sizeof(req),
-             "POST /api/auth HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\n"
-             "Origin: http://127.0.0.1:%u\r\n"
-             "Content-Type: application/json\r\n"
-             "Content-Length: %zu\r\n"
-             "Connection: close\r\n\r\n%s",
-             (unsigned)port, (unsigned)port, strlen(body), body);
-    size_t len = strlen(req);
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, req + off, len - off);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char default_host[64];
+    if (!host_hdr) {
+        snprintf(default_host, sizeof(default_host), "127.0.0.1:%u", (unsigned)port);
+        host_hdr = default_host;
+    }
+    char key_hdr[192] = "";
+    if (key) snprintf(key_hdr, sizeof(key_hdr), "X-TailRemote-Local: %s\r\n", key);
+    char origin_hdr[256] = "";
+    if (origin) snprintf(origin_hdr, sizeof(origin_hdr), "Origin: %s\r\n", origin);
+    char xff_hdr[192] = "";
+    if (xff) snprintf(xff_hdr, sizeof(xff_hdr), "X-Forwarded-For: %s\r\n", xff);
+    char ctype_hdr[160] = "";
+    if (ctype) snprintf(ctype_hdr, sizeof(ctype_hdr), "Content-Type: %s\r\n", ctype);
+    size_t blen = body ? strlen(body) : 0;
+    char req[8192];
+    int rn = snprintf(req, sizeof(req),
+                      "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%s%s"
+                      "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",
+                      method, path, host_hdr, key_hdr, origin_hdr, xff_hdr, ctype_hdr,
+                      blen, body ? body : "");
+    CHECK(rn > 0 && (size_t)rn < sizeof(req));
+    size_t sent = 0;
+    while (sent < (size_t)rn) {
+        ssize_t w = send(fd, req + sent, (size_t)rn - sent, 0);
+        if (w < 0) {
+            if (errno == EINTR) continue;
             close(fd);
             return -1;
         }
-        off += (size_t)n;
+        sent += (size_t)w;
     }
-    char resp[1024];
     size_t total = 0;
-    while (total + 1 < sizeof(resp)) {
-        ssize_t n = read(fd, resp + total, sizeof(resp) - 1 - total);
+    while (resp && total + 1 < cap) {
+        ssize_t n = recv(fd, resp + total, cap - 1 - total, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -256,69 +288,112 @@ static int http_auth_status(uint16_t port, const char *token) {
         total += (size_t)n;
     }
     close(fd);
-    resp[total] = '\0';
-    char *sp = strchr(resp, ' ');
-    return sp ? atoi(sp + 1) : -1;
+    if (resp && cap > 0) resp[total] = '\0';
+    if (out_len) *out_len = total;
+    return resp_status(resp);
 }
 
-static void check_cmdline_hides_secret(pid_t pid, const char *secret,
-                                       const char *token_path, const char *export_path) {
-    char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/%ld/cmdline", (long)pid);
-    int fd = open(proc_path, O_RDONLY | O_CLOEXEC);
-    CHECK(fd >= 0);
-    char raw[4096];
+/* One HTTPS request against the public headless Direct listener (self-signed,
+ * verified by test helper's handshake without chain validation). */
+static int tls_http_req(uint16_t port, const char *method, const char *path,
+                        const char *host_hdr, const char *key, const char *origin,
+                        const char *cookie, const char *xff, const char *accept,
+                        const char *body, char *resp, size_t cap, size_t *out_len) {
+    if (resp && cap > 0) resp[0] = '\0';
+    if (out_len) *out_len = 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    char default_host[64];
+    if (!host_hdr) {
+        snprintf(default_host, sizeof(default_host), "127.0.0.1:%u", (unsigned)port);
+        host_hdr = default_host;
+    }
+    char key_hdr[192] = "";
+    if (key) snprintf(key_hdr, sizeof(key_hdr), "X-TailRemote-Local: %s\r\n", key);
+    char origin_hdr[256] = "";
+    if (origin) snprintf(origin_hdr, sizeof(origin_hdr), "Origin: %s\r\n", origin);
+    char cookie_hdr[384] = "";
+    if (cookie) snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: %s\r\n", cookie);
+    char xff_hdr[192] = "";
+    if (xff) snprintf(xff_hdr, sizeof(xff_hdr), "X-Forwarded-For: %s\r\n", xff);
+    char accept_hdr[64] = "";
+    if (accept) snprintf(accept_hdr, sizeof(accept_hdr), "Accept: %s\r\n", accept);
+    char ctype_hdr[128] = "";
+    if (body) snprintf(ctype_hdr, sizeof(ctype_hdr), "Content-Type: application/json\r\n");
+    size_t blen = body ? strlen(body) : 0;
+    char req[8192];
+    int rn = snprintf(req, sizeof(req),
+                      "%s %s HTTP/1.1\r\nHost: %s\r\n%s%s%s%s%s%s"
+                      "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",
+                      method, path, host_hdr, key_hdr, origin_hdr, cookie_hdr, xff_hdr,
+                      accept_hdr, ctype_hdr, blen, body ? body : "");
+    CHECK(rn > 0 && (size_t)rn < sizeof(req));
     size_t total = 0;
-    while (total + 1 < sizeof(raw)) {
-        ssize_t n = read(fd, raw + total, sizeof(raw) - 1 - total);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        total += (size_t)n;
-    }
+    int ok = test_tls_http_exchange_fd(fd, req, resp ? resp : (char[1]){0},
+                                       resp ? cap : 1, &total);
     close(fd);
-    CHECK(total > 0);
+    if (!ok) return -1;
+    if (resp && cap > 0) resp[total] = '\0';
+    if (out_len) *out_len = total;
+    return resp_status(resp);
+}
 
-    bool saw_token_path = token_path == NULL;
-    bool saw_export_path = export_path == NULL;
-    size_t off = 0;
-    while (off < total) {
-        const char *arg = raw + off;
-        size_t len = strnlen(arg, total - off);
-        CHECK(len < 600);
-        char a[600];
-        memcpy(a, arg, len);
-        a[len] = '\0';
-        CHECK(strstr(a, secret) == NULL);
-        CHECK(strcmp(a, "--token") != 0);
-        CHECK(strncmp(a, "--token=", 8) != 0);
-        if (token_path && strcmp(a, token_path) == 0) saw_token_path = true;
-        if (export_path && strcmp(a, export_path) == 0) saw_export_path = true;
-        off += len + 1;
+static bool hex_lower(const char *s, size_t len) {
+    if (!s || strlen(s) != len) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
     }
-    CHECK(saw_token_path);
-    CHECK(saw_export_path);
+    return true;
+}
+
+static bool extract_set_cookie(const char *resp, const char *name, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    char needle[128];
+    snprintf(needle, sizeof(needle), "Set-Cookie: %s=", name);
+    const char *p = strstr(resp, needle);
+    if (!p) return false;
+    p += strlen(needle);
+    const char *end = p;
+    while (*end && *end != ';' && *end != '\r' && *end != '\n') end++;
+    size_t n = (size_t)(end - p);
+    if (n == 0 || n >= cap) return false;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return true;
+}
+
+static bool extract_pairing_code(const char *body, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    const char *p = strstr(body, "Pairing code:");
+    if (!p) return false;
+    p += strlen("Pairing code:");
+    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+    while (*p == '<') {
+        const char *close = strchr(p, '>');
+        if (!close) return false;
+        p = close + 1;
+    }
+    size_t n = 0;
+    while (n + 1 < cap && p[n] >= 'A' && p[n] <= 'Z') {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+    return n == 6;
 }
 
 static pid_t spawn_direct_host(const char *bin, const char *host_port_s,
                                const char *web_dir, const char *path_nosd,
-                               const char *token_file, const char *stdin_token,
-                               const char *export_path, const char *out_path,
-                               const char *err_path) {
-    int in_pipe[2] = {-1, -1};
-    if (stdin_token) {
-        CHECK(pipe(in_pipe) == 0);
-        size_t off = 0, len = strlen(stdin_token);
-        while (off < len) {
-            ssize_t n = write(in_pipe[1], stdin_token + off, len - off);
-            CHECK(n > 0);
-            off += (size_t)n;
-        }
-        CHECK(close(in_pipe[1]) == 0);
-        in_pipe[1] = -1;
-    }
+                               const char *out_path, const char *err_path) {
     int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     CHECK(out_fd >= 0);
     int err_fd = open(err_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -330,70 +405,66 @@ static pid_t spawn_direct_host(const char *bin, const char *host_port_s,
         if (dup2(out_fd, STDOUT_FILENO) < 0 || dup2(err_fd, STDERR_FILENO) < 0) _exit(127);
         close(out_fd);
         close(err_fd);
-        if (stdin_token) {
-            if (dup2(in_pipe[0], STDIN_FILENO) < 0) _exit(127);
-            close(in_pipe[0]);
-        } else {
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) {
-                dup2(devnull, STDIN_FILENO);
-                close(devnull);
-            }
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
         }
-        char settings_path[400];
+        char settings_path[400], access_path[400];
         snprintf(settings_path, sizeof(settings_path), "%s/cfg/settings.json", g_clean.tmpdir);
+        snprintf(access_path, sizeof(access_path), "%s/cfg/access.json", g_clean.tmpdir);
         setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+        setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
         setenv("PATH", path_nosd, 1);
         setenv("XDG_RUNTIME_DIR", g_clean.tmpdir, 1);
         unsetenv("WAYLAND_DISPLAY");
         unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
-
-        char *argv[32] = {
+        unsetenv("TAILREMOTE_HOST_PORT");
+        char *const argv[] = {
             (char *)bin, "up", "--direct", "--port", (char *)host_port_s,
-            "--no-serve", "--web-dir", (char *)web_dir
+            "--no-serve", "--web-dir", (char *)web_dir, NULL
         };
-        size_t argc = 8;
-        if (token_file) {
-            argv[argc++] = (char *)"--token-file";
-            argv[argc++] = (char *)token_file;
-        }
-        if (stdin_token) argv[argc++] = (char *)"--token-stdin";
-        if (export_path) {
-            argv[argc++] = (char *)"--token-export";
-            argv[argc++] = (char *)export_path;
-        }
-        argv[argc] = NULL;
         execv(bin, argv);
         _exit(127);
     }
     close(out_fd);
     close(err_fd);
-    if (in_pipe[0] >= 0) close(in_pipe[0]);
     g_clean.child_pid = pid;
     return pid;
 }
 
-static void check_export_file(const char *path, uint16_t port, const char *token) {
+static bool parse_cookie_file(const char *path, char raw[65]) {
+    raw[0] = '\0';
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0600) return false;
+    char buf[256];
+    if (!read_file_to_buf(path, buf, sizeof(buf))) return false;
+    if (strlen(buf) != 75) return false;
+    if (strncmp(buf, "tr_device=", 10) != 0) return false;
+    if (buf[74] != '\n') return false;
+    char value[65];
+    memcpy(value, buf + 10, 64);
+    value[64] = '\0';
+    if (!hex_lower(value, 64)) return false;
+    memcpy(raw, value, 65);
+    return true;
+}
+
+static void read_local_key_file(const char *path, char key[65]) {
+    key[0] = '\0';
     struct stat st;
     CHECK(lstat(path, &st) == 0);
     CHECK(S_ISREG(st.st_mode));
     CHECK(st.st_uid == geteuid());
     CHECK((st.st_mode & 0777) == 0600);
-    CHECK(st.st_size > 0 && st.st_size < 512);
-
-    char buf[512];
+    char buf[128];
     CHECK(read_file_to_buf(path, buf, sizeof(buf)));
-    char prefix[128];
-    snprintf(prefix, sizeof(prefix), "token=%s\nurl=http://", token);
-    CHECK(strncmp(buf, prefix, strlen(prefix)) == 0);
-    char suffix[160];
-    snprintf(suffix, sizeof(suffix), ":%u/?token=%s\n", (unsigned)port, token);
-    size_t n = strlen(buf), sn = strlen(suffix);
-    CHECK(n >= sn);
-    CHECK(strcmp(buf + n - sn, suffix) == 0);
-    const char *url = strstr(buf, "\nurl=");
-    CHECK(url != NULL);
-    CHECK(strncmp(url + 5, "http://", 7) == 0);
+    size_t n = strlen(buf);
+    CHECK(n == 65 && buf[64] == '\n');
+    memcpy(key, buf, 64);
+    key[64] = '\0';
+    CHECK(hex_lower(key, 64));
 }
 
 static void stop_child_cleanly(pid_t pid) {
@@ -507,8 +578,8 @@ static void expect_rejected_cli(const char *bin, const char *const *args,
     if (want_err) CHECK(strstr(r.err, want_err) != NULL);
     CHECK(strstr(r.out, "?token=") == NULL);
     CHECK(strstr(r.err, "?token=") == NULL);
-    CHECK(strstr(r.out, "Auth Token") == NULL);
-    CHECK(strstr(r.err, "Auth Token") == NULL);
+    CHECK(strstr(r.out, "tr_auth=") == NULL);
+    CHECK(strstr(r.err, "tr_auth=") == NULL);
     if (secret) {
         CHECK(strstr(r.out, secret) == NULL);
         CHECK(strstr(r.err, secret) == NULL);
@@ -520,23 +591,25 @@ static void assert_no_secret_output(const char *out, const char *err, const char
     CHECK(strstr(err, secret) == NULL);
     CHECK(strstr(out, "?token=") == NULL);
     CHECK(strstr(err, "?token=") == NULL);
-    CHECK(strstr(out, "Auth Token") == NULL);
-    CHECK(strstr(err, "Auth Token") == NULL);
+    CHECK(strstr(out, "tr_auth=") == NULL);
+    CHECK(strstr(err, "tr_auth=") == NULL);
 }
 
-static bool is_lower_hex32(const char *s) {
-    if (!s || strlen(s) != 32) return false;
-    for (int i = 0; i < 32; ++i) {
-        if (!strchr("0123456789abcdef", s[i])) return false;
-    }
-    return true;
+static void assert_file_lacks_secret(const char *path, const char *secret) {
+    char buf[65536];
+    CHECK(read_file_to_buf(path, buf, sizeof(buf)));
+    CHECK(strstr(buf, secret) == NULL);
 }
 
 static void assert_settings_0600(const char *settings_path, bool expected_enabled,
-                                 uint16_t expected_port, char tok_out[65]) {
+                                 uint16_t expected_port) {
     struct stat st;
     CHECK(lstat(settings_path, &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
+    char raw[2048];
+    CHECK(read_file_to_buf(settings_path, raw, sizeof(raw)));
+    CHECK(strstr(raw, "\"token\"") == NULL);
+    CHECK(strstr(raw, "?token=") == NULL);
 
     CHECK(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
     tr_direct_settings_t ds;
@@ -546,8 +619,6 @@ static void assert_settings_0600(const char *settings_path, bool expected_enable
     CHECK(ds.has_enabled);
     CHECK(ds.enabled == expected_enabled);
     CHECK(ds.port == expected_port);
-    CHECK(tr_settings_is_valid_direct_token(ds.token));
-    if (tok_out) snprintf(tok_out, 65, "%s", ds.token);
 }
 
 static void *http_stub_thread(void *arg) {
@@ -559,13 +630,33 @@ static void *http_stub_thread(void *arg) {
         if (cfd < 0) continue;
         char req[1024];
         (void)recv(cfd, req, sizeof(req), 0);
-        const char *body = st->body ? st->body : "{}";
-        char resp[1024];
-        int n = snprintf(resp, sizeof(resp),
-                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                         "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                         strlen(body), body);
-        if (n > 0) (void)send(cfd, resp, (size_t)n, 0);
+        if (st->oversized) {
+            char hdr[192];
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                              "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                              st->oversized_body_len);
+            if (hn > 0 && send(cfd, hdr, (size_t)hn, MSG_NOSIGNAL) == (ssize_t)hn) {
+                char chunk[4096];
+                memset(chunk, 'x', sizeof(chunk));
+                size_t sent = 0;
+                while (sent < st->oversized_body_len) {
+                    size_t want = st->oversized_body_len - sent;
+                    if (want > sizeof(chunk)) want = sizeof(chunk);
+                    ssize_t n = send(cfd, chunk, want, MSG_NOSIGNAL);
+                    if (n <= 0) break;
+                    sent += (size_t)n;
+                }
+            }
+        } else {
+            const char *body = st->body ? st->body : "{}";
+            char resp[1024];
+            int n = snprintf(resp, sizeof(resp),
+                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                             "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                             strlen(body), body);
+            if (n > 0) (void)send(cfd, resp, (size_t)n, 0);
+        }
         close(cfd);
     }
     return NULL;
@@ -575,8 +666,9 @@ static void test_help_and_unknown(const char *bin) {
     cmd_result_t r;
     static const char *const k_help_tokens[] = {
         "tailremote start", "tailremote stop", "tailremote status",
-        "tailremote direct on", "tailremote direct off", "tailremote direct rotate-token",
-        "tailremote update", "tailremote wake", "tailremote panel", "tailremote up", "SKILL.md"
+        "tailremote direct on", "tailremote direct off",
+        "tailremote access <command>", "tailremote update", "tailremote wake",
+        "tailremote panel", "tailremote up", "SKILL.md", "approval-only"
     };
     const char *a_help1[] = { "--help", NULL };
     run_cli(bin, a_help1, NULL, &r);
@@ -584,21 +676,33 @@ static void test_help_and_unknown(const char *bin) {
     for (size_t i = 0; i < sizeof(k_help_tokens) / sizeof(k_help_tokens[0]); ++i) {
         CHECK(strstr(r.out, k_help_tokens[i]) != NULL);
     }
-    CHECK(strstr(r.out, "--token-file") != NULL);
-    CHECK(strstr(r.out, "--token-stdin") != NULL);
-    CHECK(strstr(r.out, "--token-export") != NULL);
-    CHECK(strstr(r.out, "--token <TOKEN>") == NULL);
+    CHECK(strstr(r.out, "--token") == NULL);
+    CHECK(strstr(r.out, "rotate-token") == NULL);
+    CHECK(strstr(r.out, "Token export") == NULL);
     CHECK(strstr(r.out, "Auth Token") == NULL);
 
     const char *a_help2[] = { "help", NULL };
     run_cli(bin, a_help2, NULL, &r);
     CHECK(r.exit_code == 0 && strstr(r.out, "Usage:") != NULL);
 
+    const char *a_acc_help[] = { "access", "--help", NULL };
+    run_cli(bin, a_acc_help, NULL, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Usage: tailremote access") != NULL);
+    CHECK(strstr(r.out, "device add --label <text> --unattended --cookie-out <path>") != NULL);
+    CHECK(strstr(r.out, "approve <id|code>") != NULL);
+    CHECK(strstr(r.out, "enroll [--cancel] [--open]") != NULL);
+
     const char *a_unk[] = { "no-such-command", NULL };
     run_cli(bin, a_unk, NULL, &r);
     CHECK(r.exit_code == 2);
     CHECK(strstr(r.err, "Unknown command: no-such-command") != NULL);
     CHECK(strstr(r.out, "Usage:") != NULL);
+
+    const char *a_unk_acc[] = { "access", "bogus", NULL };
+    run_cli(bin, a_unk_acc, NULL, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Unknown access subcommand.") != NULL);
 }
 
 static void test_direct_offline(const char *bin, const char *settings_path, const char *path_nosd) {
@@ -645,76 +749,51 @@ static void test_direct_offline(const char *bin, const char *settings_path, cons
     CHECK(strstr(r.out, "?token=") == NULL);
     CHECK(strstr(r.err, "?token=") == NULL);
 
-    char tok1[65] = {0};
-    assert_settings_0600(settings_path, true, 7544, tok1);
-    CHECK(is_lower_hex32(tok1));
-    CHECK(strstr(r.out, tok1) == NULL);
+    assert_settings_0600(settings_path, true, 7544);
 
+    /* The retired token surfaces are unknown commands. */
     const char *a_tok[] = { "direct", "token", NULL };
     run_cli(bin, a_tok, env, &r);
     CHECK(r.exit_code == 1);
-    CHECK(strstr(r.err, "Direct Network tokens are not printed") != NULL);
-    CHECK(strstr(r.out, tok1) == NULL);
-    CHECK(strstr(r.err, tok1) == NULL);
+    CHECK(strstr(r.err, "Unknown direct subcommand: token") != NULL);
+    const char *a_rot[] = { "direct", "rotate-token", NULL };
+    run_cli(bin, a_rot, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Unknown direct subcommand: rotate-token") != NULL);
+    const char *a_rot_alias[] = { "direct", "rotate", NULL };
+    run_cli(bin, a_rot_alias, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Unknown direct subcommand: rotate") != NULL);
+    assert_settings_0600(settings_path, true, 7544);
 
     const char *a_st[] = { "direct", "status", NULL };
     run_cli(bin, a_st, env, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "Direct:   enabled (port 7544)") != NULL);
-    CHECK(strstr(r.out, tok1) == NULL);
     CHECK(strstr(r.out, "Token:") == NULL);
     CHECK(strstr(r.out, "?token=") == NULL);
-    CHECK(strstr(r.err, tok1) == NULL);
 
     const char *a_port[] = { "direct", "port", "7545", NULL };
     run_cli(bin, a_port, env, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "Direct:   enabled (port 7545; starts on next `tailremote start`)") != NULL);
-    CHECK(strstr(r.out, tok1) == NULL);
-    char tok_after_port[65] = {0};
-    assert_settings_0600(settings_path, true, 7545, tok_after_port);
-    CHECK(strcmp(tok_after_port, tok1) == 0);
-
-    const char *a_rot[] = { "direct", "rotate-token", NULL };
-    run_cli(bin, a_rot, env, &r);
-    CHECK(r.exit_code == 0);
-    CHECK(strstr(r.out, "Direct:   enabled (port 7545; starts on next `tailremote start`)") != NULL);
-    CHECK(strstr(r.out, tok1) == NULL);
-    char tok2[65] = {0};
-    assert_settings_0600(settings_path, true, 7545, tok2);
-    CHECK(is_lower_hex32(tok2));
-    CHECK(strcmp(tok2, tok1) != 0);
-    CHECK(strstr(r.out, tok2) == NULL);
-    CHECK(strstr(r.err, tok2) == NULL);
-
-    const char *a_rot_alias[] = { "direct", "rotate", NULL };
-    run_cli(bin, a_rot_alias, env, &r);
-    CHECK(r.exit_code == 0);
-    char tok3[65] = {0};
-    assert_settings_0600(settings_path, true, 7545, tok3);
-    CHECK(is_lower_hex32(tok3));
-    CHECK(strcmp(tok3, tok2) != 0);
-    CHECK(strstr(r.out, tok2) == NULL);
-    CHECK(strstr(r.out, tok3) == NULL);
+    assert_settings_0600(settings_path, true, 7545);
 
     const char *a_off[] = { "direct", "off", NULL };
     run_cli(bin, a_off, env, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "Direct:   disabled") != NULL);
-    CHECK(strstr(r.out, tok3) == NULL);
-    char tok_after_off[65] = {0};
-    assert_settings_0600(settings_path, false, 7545, tok_after_off);
-    CHECK(strcmp(tok_after_off, tok3) == 0);
+    assert_settings_0600(settings_path, false, 7545);
 
     const char *a_en[] = { "direct", "enable", NULL };
     run_cli(bin, a_en, env, &r);
     CHECK(r.exit_code == 0);
-    assert_settings_0600(settings_path, true, 7545, NULL);
+    assert_settings_0600(settings_path, true, 7545);
 
     const char *a_dis[] = { "direct", "disable", NULL };
     run_cli(bin, a_dis, env, &r);
     CHECK(r.exit_code == 0);
-    assert_settings_0600(settings_path, false, 7545, NULL);
+    assert_settings_0600(settings_path, false, 7545);
 }
 
 static void test_direct_live_and_stop_up(const char *bin, const char *settings_path,
@@ -726,9 +805,10 @@ static void test_direct_live_and_stop_up(const char *bin, const char *settings_p
         direct_port = pick_unused_port();
     }
 
-    char host_port_s[16], direct_port_s[16];
+    char host_port_s[16], direct_port_s[16], access_path[320];
     snprintf(host_port_s, sizeof(host_port_s), "%u", (unsigned)host_port);
     snprintf(direct_port_s, sizeof(direct_port_s), "%u", (unsigned)direct_port);
+    snprintf(access_path, sizeof(access_path), "%s/cfg/access.json", g_clean.tmpdir);
 
     pid_t pid = fork();
     CHECK(pid >= 0);
@@ -741,6 +821,7 @@ static void test_direct_live_and_stop_up(const char *bin, const char *settings_p
             close(devnull);
         }
         setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+        setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
         setenv("PATH", path_nosd, 1);
         setenv("XDG_RUNTIME_DIR", g_clean.tmpdir, 1);
         unsetenv("WAYLAND_DISPLAY");
@@ -779,45 +860,52 @@ static void test_direct_live_and_stop_up(const char *bin, const char *settings_p
     CHECK(strstr(r.out, "?token=") == NULL);
     CHECK(strstr(r.err, "?token=") == NULL);
     CHECK(tcp_port_open(direct_port));
-
-    char tok1[65] = {0};
-    assert_settings_0600(settings_path, true, direct_port, tok1);
-    CHECK(is_lower_hex32(tok1));
-    CHECK(strstr(r.out, tok1) == NULL);
+    assert_settings_0600(settings_path, true, direct_port);
 
     const char *a_sjson[] = { "status", "--json", "--port", host_port_s, NULL };
     run_cli(bin, a_sjson, env, &r);
     CHECK(r.exit_code == 0);
-    CHECK(strstr(r.out, tok1) == NULL);
     CHECK(strstr(r.out, "?token=") == NULL);
     tr_jv_t *sj = tr_json_parse(r.out, strlen(r.out));
     CHECK(sj && tr_jv_is_obj(sj));
     const tr_jv_t *sd = tr_jv_get(sj, "direct");
     CHECK(sd && tr_jv_is_obj(sd));
     CHECK(tr_jv_bool(tr_jv_get(sd, "enabled"), false));
+    CHECK(tr_jv_bool(tr_jv_get(sd, "approvalRequired"), false));
     CHECK(tr_jv_get(sd, "token") == NULL);
     CHECK(strstr(tr_jv_str(tr_jv_get(sj, "url"), ""), "?token=") == NULL);
+    const char *sd_url = tr_jv_str(tr_jv_get(sd, "url"), "");
+    CHECK(strncmp(sd_url, "https://", 8) == 0);
+    CHECK(strstr(sd_url, "#cert=") != NULL);
+    CHECK(strstr(sd_url, "?token=") == NULL);
+    const tr_jv_t *sd_tls = tr_jv_get(sd, "tls");
+    CHECK(sd_tls && tr_jv_is_obj(sd_tls));
+    CHECK(strlen(tr_jv_str(tr_jv_get(sd_tls, "certSha256"), "")) == 64);
+    CHECK(strlen(tr_jv_str(tr_jv_get(sd_tls, "shortCode"), "")) == 9);
     tr_json_free(sj);
+
+    const char *a_splain[] = { "status", "--port", host_port_s, NULL };
+    run_cli(bin, a_splain, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Direct URL: https://") != NULL);
+    CHECK(strstr(r.out, "#cert=") != NULL);
+    CHECK(strstr(r.out, "Certificate: self-signed; SHA-256 ") != NULL);
+    CHECK(strstr(r.out, "Certificate path: ") != NULL);
+    CHECK(strstr(r.out, "?token=") == NULL);
+    CHECK(strstr(r.out, "Token:") == NULL);
 
     const char *a_rot[] = { "direct", "rotate-token", NULL };
     run_cli(bin, a_rot, env, &r);
-    CHECK(r.exit_code == 0);
-    CHECK(strstr(r.out, "Direct:   enabled") != NULL);
-    CHECK(strstr(r.out, tok1) == NULL);
-    CHECK(strstr(r.err, tok1) == NULL);
-    char tok2[65] = {0};
-    assert_settings_0600(settings_path, true, direct_port, tok2);
-    CHECK(is_lower_hex32(tok2));
-    CHECK(strcmp(tok2, tok1) != 0);
-    CHECK(strstr(r.out, tok2) == NULL);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Unknown direct subcommand: rotate-token") != NULL);
+    assert_settings_0600(settings_path, true, direct_port);
 
     const char *a_off[] = { "direct", "off", NULL };
     run_cli(bin, a_off, env, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "Direct:   disabled") != NULL);
-    CHECK(strstr(r.out, tok2) == NULL);
     CHECK(!tcp_port_open(direct_port));
-    assert_settings_0600(settings_path, false, direct_port, NULL);
+    assert_settings_0600(settings_path, false, direct_port);
 
     const char *a_stop[] = { "stop", NULL };
     run_cli(bin, a_stop, env, &r);
@@ -870,6 +958,7 @@ static void test_direct_live_and_stop_up(const char *bin, const char *settings_p
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); close(dn); }
             setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+            setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
             setenv("PATH", path_nosd, 1);
             setenv("XDG_RUNTIME_DIR", g_clean.tmpdir, 1);
             unsetenv("WAYLAND_DISPLAY");
@@ -896,6 +985,747 @@ static void test_direct_live_and_stop_up(const char *bin, const char *settings_p
     }
 }
 
+static void test_headless_access_cli(const char *bin, const char *web_dir,
+                                     const char *path_nosd) {
+    static const char kLegacyToken[] = "0123456789abcdef0123456789abcdef";
+    static const char kSpaMarker[] = "window.__trInitialStatus=";
+    char cfg_dir[300], settings_path[340], access_path[340], port_file[360], key_file[360];
+    char out_path[360], err_path[360], cookie_main[360], cookie_json[360];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", g_clean.tmpdir);
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
+    snprintf(access_path, sizeof(access_path), "%s/access.json", cfg_dir);
+    snprintf(port_file, sizeof(port_file), "%s/local-admin.port", cfg_dir);
+    snprintf(key_file, sizeof(key_file), "%s/local.key", cfg_dir);
+    snprintf(out_path, sizeof(out_path), "%s/io/out-file", g_clean.tmpdir);
+    snprintf(err_path, sizeof(err_path), "%s/io/err-file", g_clean.tmpdir);
+    snprintf(cookie_main, sizeof(cookie_main), "%s/io/cookie-main", g_clean.tmpdir);
+    snprintf(cookie_json, sizeof(cookie_json), "%s/io/cookie-json", g_clean.tmpdir);
+
+    char io_dir[300];
+    snprintf(io_dir, sizeof(io_dir), "%s/io", g_clean.tmpdir);
+    (void)mkdir(io_dir, 0700);
+    char env_settings[400], env_access[400], env_path[400];
+    snprintf(env_settings, sizeof(env_settings), "TAILREMOTE_SETTINGS_PATH=%s", settings_path);
+    snprintf(env_access, sizeof(env_access), "TAILREMOTE_ACCESS_PATH=%s", access_path);
+    snprintf(env_path, sizeof(env_path), "PATH=%s", path_nosd);
+    const char *env[] = { env_settings, env_access, env_path, "TAILREMOTE_HOST_PORT", NULL };
+
+    cmd_result_t r;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "7556");
+
+    /* Legacy token flags are gone and never echo a supplied secret. */
+    const char *a_legacy[] = {
+        "up", "--direct", "--token", kLegacyToken, "--no-serve", "--web-dir", web_dir,
+        "--port", port_str, NULL
+    };
+    expect_rejected_cli(bin, a_legacy, env, kLegacyToken,
+                        "shared Direct token option was removed");
+    char token_eq[128];
+    snprintf(token_eq, sizeof(token_eq), "--token=%s", kLegacyToken);
+    const char *a_legacy_eq[] = {
+        "up", "--direct", token_eq, "--no-serve", "--web-dir", web_dir,
+        "--port", port_str, NULL
+    };
+    expect_rejected_cli(bin, a_legacy_eq, env, kLegacyToken,
+                        "shared Direct token option was removed");
+    const char *a_token_file[] = {
+        "up", "--direct", "--token-file", "/tmp/irrelevant-token", "--no-serve",
+        "--web-dir", web_dir, "--port", port_str, NULL
+    };
+    expect_rejected_cli(bin, a_token_file, env, NULL, "Unknown option: --token-file");
+    const char *a_token_stdin[] = {
+        "up", "--direct", "--token-stdin", "--no-serve", "--web-dir", web_dir,
+        "--port", port_str, NULL
+    };
+    expect_rejected_cli(bin, a_token_stdin, env, NULL, "Unknown option: --token-stdin");
+    char bogus_export[360];
+    snprintf(bogus_export, sizeof(bogus_export), "%s/io/bogus-export", g_clean.tmpdir);
+    const char *a_token_export[] = {
+        "up", "--direct", "--token-export", bogus_export, "--no-serve", "--web-dir", web_dir,
+        "--port", port_str, NULL
+    };
+    expect_rejected_cli(bin, a_token_export, env, NULL, "Unknown option: --token-export");
+    CHECK(access(bogus_export, F_OK) != 0);
+
+    /* Start the headless Direct host: public HTTPS listener + loopback admin. */
+    uint16_t port = pick_unused_port();
+    while (port < 1024 || port == 7442 || port == 7443 || port == 17581) port = pick_unused_port();
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+    (void)unlink(port_file);
+    pid_t pid = spawn_direct_host(bin, port_s, web_dir, path_nosd, out_path, err_path);
+    CHECK(wait_for_port(port));
+    CHECK(wait_file_contains(out_path, "Press Ctrl+C to stop."));
+    uint16_t admin_port = read_port_file(port_file);
+    CHECK(admin_port != 0 && admin_port != port);
+    char local_key[65];
+    read_local_key_file(key_file, local_key);
+
+    char outbuf[16384], errbuf[4096];
+    CHECK(read_file_to_buf(out_path, outbuf, sizeof(outbuf)));
+    CHECK(read_file_to_buf(err_path, errbuf, sizeof(errbuf)));
+    char expect_line[512];
+    snprintf(expect_line, sizeof(expect_line), "Local HTTPS: https://0.0.0.0:%u\n", (unsigned)port);
+    CHECK(strstr(outbuf, expect_line) != NULL);
+    snprintf(expect_line, sizeof(expect_line), "Local admin: http://127.0.0.1:%u\n",
+             (unsigned)admin_port);
+    CHECK(strstr(outbuf, expect_line) != NULL);
+    snprintf(expect_line, sizeof(expect_line), "Admin port file: %s\n", port_file);
+    CHECK(strstr(outbuf, expect_line) != NULL);
+    CHECK(strstr(outbuf, "Viewer URL: https://") != NULL);
+    CHECK(strstr(outbuf, "Certificate: self-signed; SHA-256 ") != NULL);
+    CHECK(strstr(outbuf, "Certificate path: ") != NULL);
+    CHECK(strstr(outbuf, "?token=") == NULL);
+    CHECK(strstr(outbuf, "Token") == NULL);
+    CHECK(strstr(errbuf, "Token") == NULL);
+
+    /* status --json resolves the published admin port and reports the base
+     * HTTPS URL plus certificate fingerprint, with no shared token. */
+    const char *a_sjson[] = { "status", "--json", NULL };
+    run_cli(bin, a_sjson, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "\"token\"") == NULL);
+    CHECK(strstr(r.out, "?token=") == NULL);
+    tr_jv_t *sj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(sj && tr_jv_is_obj(sj));
+    const tr_jv_t *direct = tr_jv_get(sj, "direct");
+    CHECK(direct && tr_jv_is_obj(direct));
+    CHECK(tr_jv_bool(tr_jv_get(direct, "enabled"), false));
+    CHECK(tr_jv_i64(tr_jv_get(direct, "port"), 0) == (int64_t)port);
+    CHECK(tr_jv_bool(tr_jv_get(direct, "approvalRequired"), false));
+    CHECK(tr_jv_get(direct, "token") == NULL);
+    const tr_jv_t *dtls = tr_jv_get(direct, "tls");
+    CHECK(dtls && tr_jv_is_obj(dtls));
+    const char *cert_sha = tr_jv_str(tr_jv_get(dtls, "certSha256"), "");
+    CHECK(hex_lower(cert_sha, 64));
+    char cert_sha_copy[65];
+    snprintf(cert_sha_copy, sizeof(cert_sha_copy), "%s", cert_sha);
+    char expect_url[256];
+    snprintf(expect_url, sizeof(expect_url), "%s", tr_jv_str(tr_jv_get(direct, "url"), ""));
+    CHECK(strncmp(expect_url, "https://", 8) == 0);
+    const char *url_port = strstr(expect_url, ":#");
+    (void)url_port;
+    char expect_suffix[256];
+    snprintf(expect_suffix, sizeof(expect_suffix), ":%u/#cert=%s", (unsigned)port, cert_sha_copy);
+    CHECK(strlen(expect_url) > strlen(expect_suffix) &&
+          strcmp(expect_url + strlen(expect_url) - strlen(expect_suffix), expect_suffix) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(sj, "url"), ""), expect_url) == 0);
+    CHECK(strstr(outbuf, "?token=") == NULL);
+    {
+        char banner_url[320];
+        snprintf(banner_url, sizeof(banner_url), "Viewer URL: %s\n", expect_url);
+        CHECK(strstr(outbuf, banner_url) != NULL);
+    }
+    const tr_jv_t *stls = tr_jv_get(sj, "tls");
+    CHECK(stls && tr_jv_is_obj(stls));
+    CHECK(strcmp(tr_jv_str(tr_jv_get(stls, "transport"), ""), "https-direct") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(stls, "certSha256"), ""), cert_sha_copy) == 0);
+    tr_json_free(sj);
+
+    const char *a_splain[] = { "status", NULL };
+    run_cli(bin, a_splain, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Status:     Running") != NULL);
+    snprintf(expect_line, sizeof(expect_line), "Direct URL: %s\n", expect_url);
+    CHECK(strstr(r.out, expect_line) != NULL);
+    snprintf(expect_line, sizeof(expect_line), "Direct:     enabled (port %u)\n", (unsigned)port);
+    CHECK(strstr(r.out, expect_line) != NULL);
+    CHECK(strstr(r.out, "Certificate: self-signed; SHA-256 ") != NULL);
+    CHECK(strstr(r.out, "Certificate path: ") != NULL);
+    CHECK(strstr(r.out, "?token=") == NULL);
+    CHECK(strstr(r.out, "Token:") == NULL);
+
+    char resp[65536];
+    size_t rlen = 0;
+
+    /* Unapproved browser navigation gets the waiting page and a pre-issued
+     * Secure device cookie; unapproved APIs get 401 approvalRequired. */
+    int st = tls_http_req(port, "GET", "/", NULL, NULL, NULL, NULL, NULL, "text/html",
+                          NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, "Device approval required") != NULL);
+    CHECK(strstr(resp, kSpaMarker) == NULL);
+    char device_token[65] = {0};
+    CHECK(extract_set_cookie(resp, "tr_device", device_token, sizeof(device_token)));
+    CHECK(hex_lower(device_token, 64));
+    char expect_cookie[300];
+    snprintf(expect_cookie, sizeof(expect_cookie),
+             "Set-Cookie: tr_device=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000",
+             device_token);
+    CHECK(strstr(resp, expect_cookie) != NULL);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+    char page_code[16] = {0};
+    CHECK(extract_pairing_code(resp, page_code, sizeof(page_code)));
+    char device_cookie[128];
+    snprintf(device_cookie, sizeof(device_cookie), "tr_device=%s", device_token);
+    char tr_auth_cookie[128];
+    snprintf(tr_auth_cookie, sizeof(tr_auth_cookie), "tr_auth=%s", kLegacyToken);
+
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                      resp, sizeof(resp), &rlen);
+    CHECK(st == 401);
+    CHECK(strstr(resp, "\"approvalRequired\":true") != NULL);
+    CHECK(strstr(resp, "\"service\":\"tailremote\"") == NULL);
+
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, device_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 401);
+    CHECK(strstr(resp, "\"service\":\"tailremote\"") == NULL);
+
+    /* Legacy shared-token URLs, routes and tr_auth cookies never authenticate. */
+    char legacy_path[256];
+    snprintf(legacy_path, sizeof(legacy_path), "/?token=%s", kLegacyToken);
+    st = tls_http_req(port, "GET", legacy_path, NULL, NULL, NULL, device_cookie, NULL,
+                      "text/html", NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, "Device approval required") != NULL);
+    CHECK(strstr(resp, kSpaMarker) == NULL);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+    snprintf(legacy_path, sizeof(legacy_path), "/T/%s", kLegacyToken);
+    st = tls_http_req(port, "GET", legacy_path, NULL, NULL, NULL, device_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 401 || st == 403 || st == 404);
+    CHECK(strstr(resp, kSpaMarker) == NULL);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+    snprintf(legacy_path, sizeof(legacy_path), "/t/%s", kLegacyToken);
+    st = tls_http_req(port, "GET", legacy_path, NULL, NULL, NULL, device_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 401 || st == 403 || st == 404);
+    CHECK(strstr(resp, kSpaMarker) == NULL);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+    char auth_body[128];
+    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", kLegacyToken);
+    char origin_self[96];
+    snprintf(origin_self, sizeof(origin_self), "https://127.0.0.1:%u", (unsigned)port);
+    st = tls_http_req(port, "POST", "/api/auth", NULL, NULL, origin_self, NULL, NULL, NULL,
+                      auth_body, resp, sizeof(resp), &rlen);
+    CHECK(st == 401 || st == 403 || st == 404 || st == 405);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+    CHECK(strstr(resp, "\"authRequired\":true") != NULL || strstr(resp, "Not found") != NULL);
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, tr_auth_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 401);
+    CHECK(strstr(resp, "\"service\":\"tailremote\"") == NULL);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+
+    /* Public Direct listener rejects local-key admin routes and Serve enroll. */
+    st = tls_http_req(port, "GET", "/api/access", NULL, local_key, NULL, NULL, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    CHECK(strstr(resp, "Local access required.") != NULL);
+    const char *admin_body = "{\"label\":\"Forbidden device\",\"unattended\":true}";
+    st = tls_http_req(port, "POST", "/api/access/devices", NULL, local_key, origin_self, NULL,
+                      NULL, NULL, admin_body, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    CHECK(strstr(resp, "Local access required.") != NULL);
+    st = tls_http_req(port, "GET", "/enroll", NULL, NULL, NULL, NULL, NULL, "text/html",
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    CHECK(strstr(resp, "Enrollment is only available on this host.") != NULL);
+    st = tls_http_req(port, "POST", "/api/enroll/arm", NULL, NULL,
+                      "http://127.0.0.1:80", NULL, NULL, NULL, "{}", resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+
+    /* Local admin listener requires key + exact loopback Host and Origin. */
+    st = plain_http_req(admin_port, "GET", "/api/access", NULL, NULL, NULL, NULL, NULL, NULL,
+                        resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    char wrong_key[65];
+    snprintf(wrong_key, sizeof(wrong_key), "%s", local_key);
+    wrong_key[0] = wrong_key[0] == '0' ? '1' : '0';
+    st = plain_http_req(admin_port, "GET", "/api/access", NULL, wrong_key, NULL, NULL, NULL,
+                        NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    st = plain_http_req(admin_port, "GET", "/api/access", NULL, local_key, NULL, "100.64.0.5",
+                        NULL, NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    char wrong_host[64];
+    snprintf(wrong_host, sizeof(wrong_host), "127.0.0.1:%u",
+             (unsigned)(admin_port == 65535 ? admin_port - 1 : admin_port + 1));
+    st = plain_http_req(admin_port, "GET", "/api/access", wrong_host, local_key, NULL, NULL,
+                        NULL, NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+
+    st = plain_http_req(admin_port, "GET", "/api/status", NULL, local_key, NULL, NULL, NULL,
+                        NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, "\"https-direct\"") != NULL);
+    CHECK(strstr(resp, "\"approvalRequired\":true") != NULL);
+    CHECK(strstr(resp, "\"token\"") == NULL);
+    CHECK(strstr(resp, "?token=") == NULL);
+    st = plain_http_req(admin_port, "GET", "/api/tls", NULL, local_key, NULL, NULL, NULL,
+                        NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    st = plain_http_req(admin_port, "GET", "/", NULL, local_key, NULL, NULL, NULL, NULL,
+                        resp, sizeof(resp), &rlen);
+    CHECK(st == 404);
+    CHECK(strstr(resp, kSpaMarker) == NULL);
+    st = plain_http_req(admin_port, "GET", "/api/device", NULL, local_key, NULL, NULL, NULL,
+                        NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 404);
+    st = plain_http_req(admin_port, "GET", "/enroll", NULL, local_key, NULL, NULL, NULL, NULL,
+                        resp, sizeof(resp), &rlen);
+    CHECK(st == 404);
+    st = plain_http_req(admin_port, "PUT", "/api/access", NULL, local_key, NULL, NULL, NULL,
+                        NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 405);
+
+    char admin_origin[96];
+    snprintf(admin_origin, sizeof(admin_origin), "http://127.0.0.1:%u", (unsigned)admin_port);
+    st = plain_http_req(admin_port, "POST", "/api/access/devices", NULL, local_key, NULL,
+                        NULL, "application/json", admin_body, resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    CHECK(strstr(resp, "Open this action from TailRemote.") != NULL);
+    st = plain_http_req(admin_port, "POST", "/api/access/devices", NULL, local_key,
+                        "http://127.0.0.1:1", NULL, "application/json", admin_body,
+                        resp, sizeof(resp), &rlen);
+    CHECK(st == 403);
+    st = plain_http_req(admin_port, "POST", "/api/access/devices", NULL, local_key,
+                        admin_origin, NULL, "text/plain", admin_body,
+                        resp, sizeof(resp), &rlen);
+    CHECK(st == 400);
+    const char *missing_unattended = "{\"label\":\"No flag\"}";
+    st = plain_http_req(admin_port, "POST", "/api/access/devices", NULL, local_key,
+                        admin_origin, NULL, "application/json", missing_unattended,
+                        resp, sizeof(resp), &rlen);
+    CHECK(st == 400);
+    CHECK(strstr(resp, "Invalid request body.") != NULL);
+
+    /* CLI resolves the pending request, approves it using a lowercase display
+     * code, and the pre-issued browser cookie now reaches the host. */
+    const char *a_pending[] = { "access", "pending", "--json", NULL };
+    run_cli(bin, a_pending, env, &r);
+    CHECK(r.exit_code == 0);
+    tr_jv_t *pj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(pj && tr_jv_is_obj(pj));
+    const tr_jv_t *parr = tr_jv_get(pj, "pending");
+    CHECK(parr && tr_jv_is_arr(parr) && tr_jv_len(parr) == 1);
+    const tr_jv_t *p0 = tr_jv_at(parr, 0);
+    const char *pending_id = tr_jv_str(tr_jv_get(p0, "id"), "");
+    const char *pending_code = tr_jv_str(tr_jv_get(p0, "code"), "");
+    CHECK(hex_lower(pending_id, 32));
+    CHECK(strlen(pending_code) == 6 && strcmp(pending_code, page_code) == 0);
+    char lower_code[16];
+    snprintf(lower_code, sizeof(lower_code), "%s", pending_code);
+    for (size_t i = 0; lower_code[i]; ++i) {
+        lower_code[i] = (char)tolower((unsigned char)lower_code[i]);
+    }
+    char pending_id_copy[65], pending_code_copy[16];
+    snprintf(pending_id_copy, sizeof(pending_id_copy), "%s", pending_id);
+    snprintf(pending_code_copy, sizeof(pending_code_copy), "%s", pending_code);
+    tr_json_free(pj);
+
+    const char *a_approve[] = { "access", "approve", lower_code, NULL };
+    run_cli(bin, a_approve, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Approved pending request ") != NULL);
+    CHECK(strstr(r.out, pending_id_copy) != NULL);
+    CHECK(strstr(r.out, pending_code_copy) != NULL);
+
+    run_cli(bin, a_pending, env, &r);
+    CHECK(r.exit_code == 0);
+    pj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(pj && tr_jv_len(tr_jv_get(pj, "pending")) == 0);
+    tr_json_free(pj);
+
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, device_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, "\"service\":\"tailremote\"") != NULL);
+    st = tls_http_req(port, "GET", "/", NULL, NULL, NULL, device_cookie, NULL, "text/html",
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, kSpaMarker) != NULL);
+
+    const char *a_list[] = { "access", "list", NULL };
+    run_cli(bin, a_list, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Pending requests: 0") != NULL);
+    CHECK(strstr(r.out, "Approved devices: 1") != NULL);
+    CHECK(strstr(r.out, "kind: attended") != NULL);
+
+    /* Access CLI approve/deny/resolve failures are safe. */
+    const char *a_bad_approve[] = { "access", "approve", "ZZZZZZ", NULL };
+    run_cli(bin, a_bad_approve, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Pending request not found.") != NULL);
+
+    /* Self-enroll stays unavailable without Tailscale Serve. */
+    const char *a_enroll[] = { "access", "enroll", NULL };
+    run_cli(bin, a_enroll, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Tailscale Serve is not available.") != NULL);
+    const char *a_enroll_cancel[] = { "access", "enroll", "--cancel", NULL };
+    run_cli(bin, a_enroll_cancel, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Enrollment cancelled.") != NULL);
+
+    /* Unattended device via CLI: exclusive 0600 cookie file, never stdout. */
+    (void)unlink(cookie_main);
+    const char *a_add[] = {
+        "access", "device", "add", "--label", "Living room TV", "--unattended",
+        "--cookie-out", cookie_main, NULL
+    };
+    run_cli(bin, a_add, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Device created.") != NULL);
+    CHECK(strstr(r.out, "Label: Living room TV") != NULL);
+    CHECK(strstr(r.out, "Unattended: yes") != NULL);
+    CHECK(strstr(r.out, "(mode 0600)") != NULL);
+    char raw_main[65];
+    CHECK(parse_cookie_file(cookie_main, raw_main));
+    CHECK(strstr(r.out, raw_main) == NULL);
+    CHECK(strstr(r.err, raw_main) == NULL);
+    assert_no_secret_output(r.out, r.err, raw_main);
+
+    char access_raw[65536];
+    CHECK(read_file_to_buf(access_path, access_raw, sizeof(access_raw)));
+    CHECK(strstr(access_raw, raw_main) == NULL);
+    CHECK(strstr(access_raw, "\"unattended\":true") != NULL);
+
+    const char *a_dev_json[] = { "access", "devices", "--json", NULL };
+    run_cli(bin, a_dev_json, env, &r);
+    CHECK(r.exit_code == 0);
+    tr_jv_t *dj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(dj && tr_jv_is_obj(dj));
+    const tr_jv_t *darr = tr_jv_get(dj, "devices");
+    CHECK(darr && tr_jv_is_arr(darr) && tr_jv_len(darr) == 2);
+    const char *unattended_id = NULL;
+    const char *unattended_name = NULL;
+    const tr_jv_t *u0 = NULL;
+    for (size_t i = 0; i < tr_jv_len(darr); ++i) {
+        const tr_jv_t *d = tr_jv_at(darr, i);
+        if (tr_jv_bool(tr_jv_get(d, "unattended"), false)) {
+            unattended_id = tr_jv_str(tr_jv_get(d, "id"), "");
+            unattended_name = tr_jv_str(tr_jv_get(d, "name"), "");
+            u0 = d;
+        }
+    }
+    CHECK(unattended_id != NULL && hex_lower(unattended_id, 32));
+    CHECK(unattended_name && strcmp(unattended_name, "Living room TV") == 0);
+    CHECK(u0 && tr_jv_i64(tr_jv_get(u0, "lastSeen"), -1) == 0);
+    char unattended_id_copy[65];
+    snprintf(unattended_id_copy, sizeof(unattended_id_copy), "%s", unattended_id);
+    tr_json_free(dj);
+
+    char main_cookie[128];
+    snprintf(main_cookie, sizeof(main_cookie), "tr_device=%s", raw_main);
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, main_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, "\"service\":\"tailremote\"") != NULL);
+    st = tls_http_req(port, "GET", "/", NULL, NULL, NULL, main_cookie, NULL, "text/html",
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 200);
+    CHECK(strstr(resp, kSpaMarker) != NULL);
+
+    run_cli(bin, a_dev_json, env, &r);
+    CHECK(r.exit_code == 0);
+    dj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(dj && tr_jv_is_arr(tr_jv_get(dj, "devices")));
+    bool saw_seen = false;
+    for (size_t i = 0; i < tr_jv_len(tr_jv_get(dj, "devices")); ++i) {
+        const tr_jv_t *d = tr_jv_at(tr_jv_get(dj, "devices"), i);
+        if (strcmp(tr_jv_str(tr_jv_get(d, "id"), ""), unattended_id_copy) == 0) {
+            CHECK(tr_jv_bool(tr_jv_get(d, "unattended"), false));
+            CHECK(tr_jv_i64(tr_jv_get(d, "lastSeen"), 0) > 0);
+            saw_seen = true;
+        }
+    }
+    CHECK(saw_seen);
+    tr_json_free(dj);
+
+    const char *a_devices_plain[] = { "access", "devices", NULL };
+    run_cli(bin, a_devices_plain, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Approved devices: 2") != NULL);
+    CHECK(strstr(r.out, "kind: unattended") != NULL);
+    CHECK(strstr(r.out, "label: Living room TV") != NULL);
+
+    /* --json output also never reveals the raw cookie; label is trimmed. */
+    (void)unlink(cookie_json);
+    const char *a_add_json[] = {
+        "access", "device", "add", "--label", "  Caf\xc3\xa9 TV  ", "--unattended",
+        "--cookie-out", cookie_json, "--json", NULL
+    };
+    run_cli(bin, a_add_json, env, &r);
+    CHECK(r.exit_code == 0);
+    char raw_json[65];
+    CHECK(parse_cookie_file(cookie_json, raw_json));
+    CHECK(strcmp(raw_json, raw_main) != 0);
+    CHECK(strstr(r.out, raw_json) == NULL);
+    CHECK(strstr(r.err, raw_json) == NULL);
+    assert_no_secret_output(r.out, r.err, raw_json);
+    tr_jv_t *aj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(aj && tr_jv_is_obj(aj));
+    CHECK(tr_jv_bool(tr_jv_get(aj, "ok"), false));
+    const tr_jv_t *adev = tr_jv_get(aj, "device");
+    CHECK(adev && tr_jv_is_obj(adev));
+    CHECK(strcmp(tr_jv_str(tr_jv_get(adev, "name"), ""), "Caf\xc3\xa9 TV") == 0);
+    CHECK(tr_jv_bool(tr_jv_get(adev, "unattended"), false));
+    CHECK(hex_lower(tr_jv_str(tr_jv_get(adev, "id"), ""), 32));
+    CHECK(strcmp(tr_jv_str(tr_jv_get(aj, "cookieOut"), ""), cookie_json) == 0);
+    tr_json_free(aj);
+    CHECK(read_file_to_buf(access_path, access_raw, sizeof(access_raw)));
+    CHECK(strstr(access_raw, raw_json) == NULL);
+    CHECK(strstr(access_raw, "Caf\xc3\xa9 TV") != NULL);
+    /* The one-time raw cookie must exist only in the explicit cookie files,
+     * never in host logs, settings/index files, or the access registry. */
+    assert_file_lacks_secret(out_path, raw_main);
+    assert_file_lacks_secret(out_path, raw_json);
+    assert_file_lacks_secret(err_path, raw_main);
+    assert_file_lacks_secret(err_path, raw_json);
+    assert_file_lacks_secret(settings_path, raw_main);
+    assert_file_lacks_secret(settings_path, raw_json);
+    assert_file_lacks_secret(key_file, raw_main);
+    assert_file_lacks_secret(key_file, raw_json);
+    assert_file_lacks_secret(port_file, raw_main);
+    assert_file_lacks_secret(port_file, raw_json);
+    assert_file_lacks_secret(access_path, raw_main);
+    assert_file_lacks_secret(access_path, raw_json);
+
+    /* Existing targets, '-' and invalid arguments are rejected without a
+     * device or file side effect. */
+    char access_json_copy[65536];
+    CHECK(read_file_to_buf(access_path, access_json_copy, sizeof(access_json_copy)));
+    const char *a_add_existing[] = {
+        "access", "device", "add", "--label", "Overwrite attempt", "--unattended",
+        "--cookie-out", cookie_main, NULL
+    };
+    run_cli(bin, a_add_existing, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "already exists") != NULL);
+    char raw_still[65];
+    CHECK(parse_cookie_file(cookie_main, raw_still));
+    CHECK(strcmp(raw_still, raw_main) == 0);
+
+    char cookie_reject[360];
+    snprintf(cookie_reject, sizeof(cookie_reject), "%s/io/cookie-reject", g_clean.tmpdir);
+    const char *a_no_unattended[] = {
+        "access", "device", "add", "--label", "No flag", "--cookie-out", cookie_reject, NULL
+    };
+    run_cli(bin, a_no_unattended, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "--unattended is required") != NULL);
+    CHECK(access(cookie_reject, F_OK) != 0);
+    const char *a_dash_cookie[] = {
+        "access", "device", "add", "--label", "Dash", "--unattended", "--cookie-out", "-", NULL
+    };
+    run_cli(bin, a_dash_cookie, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "--cookie-out - is not supported") != NULL);
+    const char *a_empty_label[] = {
+        "access", "device", "add", "--label", "", "--unattended", "--cookie-out",
+        cookie_reject, NULL
+    };
+    run_cli(bin, a_empty_label, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Label is required.") != NULL);
+    const char *a_ctrl_label[] = {
+        "access", "device", "add", "--label", "bad\nlabel", "--unattended", "--cookie-out",
+        cookie_reject, NULL
+    };
+    run_cli(bin, a_ctrl_label, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Label must not contain control characters.") != NULL);
+    CHECK(access(cookie_reject, F_OK) != 0);
+    CHECK(read_file_to_buf(access_path, access_raw, sizeof(access_raw)));
+    CHECK(strcmp(access_raw, access_json_copy) == 0);
+
+    /* Revoking an unattended device immediately invalidates its cookie. */
+    const char *a_revoke[] = { "access", "revoke", unattended_id_copy, NULL };
+    run_cli(bin, a_revoke, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Revoked device ") != NULL);
+    CHECK(strstr(r.out, unattended_id_copy) != NULL);
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, main_cookie, NULL, NULL,
+                      NULL, resp, sizeof(resp), &rlen);
+    CHECK(st == 401);
+    CHECK(strstr(resp, "\"service\":\"tailremote\"") == NULL);
+    const char *a_bad_revoke[] = { "access", "revoke", "not-an-id!", NULL };
+    run_cli(bin, a_bad_revoke, env, &r);
+    CHECK(r.exit_code == 1);
+
+    /* A second browser request can be denied by display code. */
+    char resp2[65536];
+    size_t rlen2 = 0;
+    st = tls_http_req(port, "GET", "/", NULL, NULL, NULL, NULL, NULL, "text/html", NULL,
+                      resp2, sizeof(resp2), &rlen2);
+    CHECK(st == 200);
+    char second_token[65] = {0};
+    CHECK(extract_set_cookie(resp2, "tr_device", second_token, sizeof(second_token)));
+    CHECK(hex_lower(second_token, 64));
+    char second_code[16] = {0};
+    CHECK(extract_pairing_code(resp2, second_code, sizeof(second_code)));
+    run_cli(bin, a_pending, env, &r);
+    CHECK(r.exit_code == 0);
+    pj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(pj && tr_jv_len(tr_jv_get(pj, "pending")) == 1);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(tr_jv_at(tr_jv_get(pj, "pending"), 0), "code"), ""),
+                 second_code) == 0);
+    tr_json_free(pj);
+    char second_lower[16];
+    snprintf(second_lower, sizeof(second_lower), "%s", second_code);
+    for (size_t i = 0; second_lower[i]; ++i) {
+        second_lower[i] = (char)tolower((unsigned char)second_lower[i]);
+    }
+    const char *a_deny[] = { "access", "deny", second_lower, NULL };
+    run_cli(bin, a_deny, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Denied pending request ") != NULL);
+    char second_cookie[128];
+    snprintf(second_cookie, sizeof(second_cookie), "tr_device=%s", second_token);
+    st = tls_http_req(port, "GET", "/api/device", NULL, NULL, NULL, second_cookie, NULL, NULL,
+                      NULL, resp2, sizeof(resp2), &rlen2);
+    CHECK(st == 401);
+    CHECK(strstr(resp2, "\"service\":\"tailremote\"") == NULL);
+    run_cli(bin, a_pending, env, &r);
+    CHECK(r.exit_code == 0);
+    pj = tr_json_parse(r.out, strlen(r.out));
+    CHECK(pj && tr_jv_len(tr_jv_get(pj, "pending")) == 0);
+    tr_json_free(pj);
+
+    /* SIGTERM removes the published port file and local key. */
+    stop_child_cleanly(pid);
+    CHECK(access(port_file, F_OK) != 0);
+    CHECK(access(key_file, F_OK) != 0);
+    CHECK(!tcp_port_open(port));
+    CHECK(read_file_to_buf(out_path, outbuf, sizeof(outbuf)));
+    CHECK(read_file_to_buf(err_path, errbuf, sizeof(errbuf)));
+    assert_no_secret_output(outbuf, errbuf, raw_main);
+    assert_no_secret_output(outbuf, errbuf, raw_json);
+}
+
+static void test_large_access_state(const char *bin, const char *web_dir,
+                                    const char *path_nosd) {
+    char cfg_dir[300], settings_path[340], access_path[340], port_file[360];
+    char out_path[360], err_path[360], access_lock[380];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", g_clean.tmpdir);
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
+    snprintf(access_path, sizeof(access_path), "%s/access.json", cfg_dir);
+    snprintf(port_file, sizeof(port_file), "%s/local-admin.port", cfg_dir);
+    snprintf(out_path, sizeof(out_path), "%s/io/out-file", g_clean.tmpdir);
+    snprintf(err_path, sizeof(err_path), "%s/io/err-file", g_clean.tmpdir);
+    if (mkdir(cfg_dir, 0700) != 0) CHECK(errno == EEXIST);
+    CHECK(chmod(cfg_dir, 0700) == 0);
+
+    /* Seed the maximum registry (64 devices) with maximum-length fields that
+     * expand when JSON-escaped: the state response is well over the old
+     * 64 KiB CLI buffer. */
+    char max_login[128], max_name[129], max_peer[256], max_ip[64], max_ua[256];
+    memset(max_login, '"', sizeof(max_login) - 1);
+    max_login[sizeof(max_login) - 1] = '\0';
+    memset(max_name, '\\', sizeof(max_name) - 1);
+    max_name[sizeof(max_name) - 1] = '\0';
+    memset(max_peer, '"', sizeof(max_peer) - 1);
+    max_peer[sizeof(max_peer) - 1] = '\0';
+    memset(max_ip, '"', sizeof(max_ip) - 1);
+    max_ip[sizeof(max_ip) - 1] = '\0';
+    memset(max_ua, '"', sizeof(max_ua) - 1);
+    max_ua[sizeof(max_ua) - 1] = '\0';
+
+    tr_jb_t jb;
+    tr_jb_init(&jb, 4096);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_int(&jb, "version", 1);
+    tr_jb_kv_arr_begin(&jb, "devices");
+    for (int i = 0; i < 64; ++i) {
+        char id[33];
+        char hash[65];
+        snprintf(id, sizeof(id), "%032x", (unsigned)(i + 1));
+        snprintf(hash, sizeof(hash), "%016x%016x%016x%016x",
+                 (unsigned)(i + 1), (unsigned)(i + 101), (unsigned)(i + 201),
+                 (unsigned)(i + 301));
+        tr_jb_obj_begin(&jb);
+        tr_jb_kv_str(&jb, "id", id);
+        tr_jb_kv_str(&jb, "tokenHash", hash);
+        tr_jb_kv_str(&jb, "login", max_login);
+        tr_jb_kv_str(&jb, "name", max_name);
+        tr_jb_kv_str(&jb, "peer", max_peer);
+        tr_jb_kv_str(&jb, "ip", max_ip);
+        tr_jb_kv_str(&jb, "userAgent", max_ua);
+        tr_jb_kv_uint(&jb, "createdAt", (uint64_t)(1700000000 + i));
+        tr_jb_kv_uint(&jb, "lastSeen", (uint64_t)(1700000100 + i));
+        tr_jb_kv_bool(&jb, "unattended", true);
+        tr_jb_obj_end(&jb);
+    }
+    tr_jb_arr_end(&jb);
+    tr_jb_obj_end(&jb);
+    size_t seed_len = 0;
+    char *seed = tr_jb_take(&jb, &seed_len);
+    CHECK(seed != NULL);
+    CHECK(seed_len > 65536);
+    write_file(access_path, seed, 0600);
+    free(seed);
+
+    char io_dir[300];
+    snprintf(io_dir, sizeof(io_dir), "%s/io", g_clean.tmpdir);
+    (void)mkdir(io_dir, 0700);
+    char env_settings[400], env_access[400], env_path[400];
+    snprintf(env_settings, sizeof(env_settings), "TAILREMOTE_SETTINGS_PATH=%s", settings_path);
+    snprintf(env_access, sizeof(env_access), "TAILREMOTE_ACCESS_PATH=%s", access_path);
+    snprintf(env_path, sizeof(env_path), "PATH=%s", path_nosd);
+    const char *env[] = { env_settings, env_access, env_path, "TAILREMOTE_HOST_PORT", NULL };
+
+    uint16_t port = pick_unused_port();
+    while (port < 1024 || port == 7442 || port == 7443 || port == 17581) {
+        port = pick_unused_port();
+    }
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+    (void)unlink(port_file);
+    pid_t pid = spawn_direct_host(bin, port_s, web_dir, path_nosd, out_path, err_path);
+    CHECK(wait_for_port(port));
+    CHECK(wait_file_contains(out_path, "Press Ctrl+C to stop."));
+
+    cmd_result_t r;
+    const char *a_devices_json[] = { "access", "devices", "--json", NULL };
+    run_cli(bin, a_devices_json, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strlen(r.out) > 65536);
+    tr_jv_t *root = tr_json_parse(r.out, strlen(r.out));
+    CHECK(root && tr_jv_is_obj(root));
+    const tr_jv_t *devices = tr_jv_get(root, "devices");
+    CHECK(devices && tr_jv_is_arr(devices) && tr_jv_len(devices) == 64);
+    const tr_jv_t *d0 = tr_jv_at(devices, 0);
+    CHECK(strlen(tr_jv_str(tr_jv_get(d0, "login"), "")) == 127);
+    CHECK(strlen(tr_jv_str(tr_jv_get(d0, "name"), "")) == 128);
+    CHECK(strlen(tr_jv_str(tr_jv_get(d0, "peer"), "")) == 255);
+    CHECK(strlen(tr_jv_str(tr_jv_get(d0, "ip"), "")) == 63);
+    CHECK(strlen(tr_jv_str(tr_jv_get(d0, "userAgent"), "")) == 255);
+    tr_json_free(root);
+
+    const char *a_list_json[] = { "access", "list", "--json", NULL };
+    run_cli(bin, a_list_json, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strlen(r.out) > 65536);
+    root = tr_json_parse(r.out, strlen(r.out));
+    CHECK(root && tr_jv_is_obj(root));
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 64);
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    tr_json_free(root);
+
+    const char *a_pending_json[] = { "access", "pending", "--json", NULL };
+    run_cli(bin, a_pending_json, env, &r);
+    CHECK(r.exit_code == 0);
+    root = tr_json_parse(r.out, strlen(r.out));
+    CHECK(root && tr_jv_is_obj(root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    tr_json_free(root);
+
+    const char *a_list[] = { "access", "list", NULL };
+    run_cli(bin, a_list, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Approved devices: 64") != NULL);
+
+    stop_child_cleanly(pid);
+    (void)unlink(access_path);
+    snprintf(access_lock, sizeof(access_lock), "%s.lock", access_path);
+    (void)unlink(access_lock);
+    CHECK(access(port_file, F_OK) != 0);
+}
+
 static void test_start_stop_systemd(const char *bin, const char *settings_path,
                                     const char *web_dir, const char *bin_dir) {
     uint16_t host_port = pick_unused_port();
@@ -911,7 +1741,7 @@ static void test_start_stop_systemd(const char *bin, const char *settings_path,
              "case \"$2\" in\n"
              "  start)\n"
              "    if [ ! -f '%s' ] || ! kill -0 \"$(cat '%s')\" 2>/dev/null; then\n"
-             "      TAILREMOTE_SETTINGS_PATH='%s' XDG_RUNTIME_DIR='%s' "
+             "      TAILREMOTE_SETTINGS_PATH='%s' TAILREMOTE_ACCESS_PATH='%s/cfg/access.json' XDG_RUNTIME_DIR='%s' "
              "'%s' up --port '%u' --no-serve --web-dir '%s' </dev/null >/dev/null 2>&1 &\n"
              "      echo $! > '%s'\n"
              "    fi\n"
@@ -939,7 +1769,7 @@ static void test_start_stop_systemd(const char *bin, const char *settings_path,
              "    ;;\n"
              "esac\n"
              "exit 1\n",
-             sd_log, sd_pid, sd_pid, settings_path, g_clean.tmpdir, bin,
+             sd_log, sd_pid, sd_pid, settings_path, g_clean.tmpdir, g_clean.tmpdir, bin,
              (unsigned)host_port, web_dir, sd_pid, sd_pid, sd_pid, sd_pid, sd_pid, sd_pid);
     write_file(sd_path, script, 0755);
 
@@ -1089,268 +1919,50 @@ static void test_update_check(const char *bin, const char *path_nosd) {
     CHECK(strstr(r.out, "Release:  https://github.com/LewisOrton/tailremote/releases/tag/v9.9.9") != NULL);
 }
 
-static void test_up_token_input_and_export(const char *bin, const char *web_dir,
-                                           const char *path_nosd) {
-    static const char kFileToken[] = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789._~-";
-    static const char kStdinToken[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
-    static const char kSecret[] = "0123456789abcdef0123456789abcdef";
-    CHECK(strlen(kFileToken) == 40);
-    CHECK(strlen(kStdinToken) == 64);
-    CHECK(strlen(kSecret) == 32);
-    CHECK(tr_settings_is_valid_direct_token(kFileToken));
-    CHECK(tr_settings_is_valid_direct_token(kStdinToken));
-    CHECK(tr_settings_is_valid_direct_token(kSecret));
+static void test_access_oversized_diagnostic(const char *bin, const char *path_nosd) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    CHECK(listen(srv, 4) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0);
+    uint16_t srv_port = ntohs(addr.sin_port);
 
-    char io_dir[300];
-    snprintf(io_dir, sizeof(io_dir), "%s/io", g_clean.tmpdir);
-    CHECK(mkdir(io_dir, 0700) == 0);
-    CHECK(chmod(io_dir, 0700) == 0);
+    http_stub_t stub;
+    memset(&stub, 0, sizeof(stub));
+    stub.srv_fd = srv;
+    atomic_init(&stub.stop, false);
+    stub.oversized = true;
+    stub.oversized_body_len = (512u * 1024u) + 4096u;
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, http_stub_thread, &stub) == 0);
 
-    char token_path[400], export_path[400], out_path[400], err_path[400];
-    char export_stdin[400], out_stdin[400], err_stdin[400];
-    char export_auto[400], out_auto[400], err_auto[400];
-    snprintf(token_path, sizeof(token_path), "%s/token-file", io_dir);
-    snprintf(export_path, sizeof(export_path), "%s/export-file", io_dir);
-    snprintf(out_path, sizeof(out_path), "%s/out-file", io_dir);
-    snprintf(err_path, sizeof(err_path), "%s/err-file", io_dir);
-    snprintf(export_stdin, sizeof(export_stdin), "%s/export-stdin", io_dir);
-    snprintf(out_stdin, sizeof(out_stdin), "%s/out-stdin", io_dir);
-    snprintf(err_stdin, sizeof(err_stdin), "%s/err-stdin", io_dir);
-    snprintf(export_auto, sizeof(export_auto), "%s/export-auto", io_dir);
-    snprintf(out_auto, sizeof(out_auto), "%s/out-auto", io_dir);
-    snprintf(err_auto, sizeof(err_auto), "%s/err-auto", io_dir);
-
-    char token_content[80];
-    snprintf(token_content, sizeof(token_content), "%s\n", kFileToken);
-    write_file(token_path, token_content, 0600);
-
-    char bad0644[400], badshort[400], badlong_path[400], badchar_path[400];
-    char badempty[400], badextra_path[400], badcrlf_path[400], badnul_path[400];
-    char symlink_path[400], fifo_path[400], token_dir[400], missing_path[400];
-    char open_dir[400], open_export[400], missing_export[400];
-    snprintf(bad0644, sizeof(bad0644), "%s/bad0644", io_dir);
-    snprintf(badshort, sizeof(badshort), "%s/badshort", io_dir);
-    snprintf(badlong_path, sizeof(badlong_path), "%s/badlong", io_dir);
-    snprintf(badchar_path, sizeof(badchar_path), "%s/badchar", io_dir);
-    snprintf(badempty, sizeof(badempty), "%s/badempty", io_dir);
-    snprintf(badextra_path, sizeof(badextra_path), "%s/badextra", io_dir);
-    snprintf(badcrlf_path, sizeof(badcrlf_path), "%s/badcrlf", io_dir);
-    snprintf(badnul_path, sizeof(badnul_path), "%s/badnul", io_dir);
-    snprintf(symlink_path, sizeof(symlink_path), "%s/token-symlink", io_dir);
-    snprintf(fifo_path, sizeof(fifo_path), "%s/fifo-token", io_dir);
-    snprintf(token_dir, sizeof(token_dir), "%s/tokendir", io_dir);
-    snprintf(missing_path, sizeof(missing_path), "%s/does-not-exist", io_dir);
-    snprintf(open_dir, sizeof(open_dir), "%s/open", io_dir);
-    snprintf(open_export, sizeof(open_export), "%s/export", open_dir);
-    snprintf(missing_export, sizeof(missing_export), "%s/missing-dir/export", io_dir);
-
-    write_file(bad0644, kFileToken, 0644);
-    write_file(badshort, "short", 0600);
-    char badlong[66];
-    memset(badlong, 'a', 65);
-    badlong[65] = '\0';
-    write_file(badlong_path, badlong, 0600);
-    char badchar[33];
-    memcpy(badchar, kSecret, 32);
-    badchar[31] = '!';
-    badchar[32] = '\0';
-    write_file(badchar_path, badchar, 0600);
-    write_file(badempty, "", 0600);
-    char badextra[80];
-    snprintf(badextra, sizeof(badextra), "%s\n\n", kSecret);
-    write_file(badextra_path, badextra, 0600);
-    char badcrlf[80];
-    snprintf(badcrlf, sizeof(badcrlf), "%s\r\n", kSecret);
-    write_file(badcrlf_path, badcrlf, 0600);
-    char badnul[33];
-    memcpy(badnul, kSecret, 32);
-    badnul[32] = '\0';
-    write_bytes_file(badnul_path, badnul, sizeof(badnul), 0600);
-    CHECK(mkfifo(fifo_path, 0600) == 0);
-    CHECK(mkdir(token_dir, 0700) == 0);
-    CHECK(symlink(token_path, symlink_path) == 0);
-    CHECK(mkdir(open_dir, 0777) == 0);
-    CHECK(chmod(open_dir, 0777) == 0);
-
-    uint16_t dead_port = pick_unused_port();
-    char dead_port_s[16];
-    snprintf(dead_port_s, sizeof(dead_port_s), "%u", (unsigned)dead_port);
-    char env_settings[400], env_port[64], env_path[400];
-    snprintf(env_settings, sizeof(env_settings), "TAILREMOTE_SETTINGS_PATH=%s/cfg/settings.json",
-             g_clean.tmpdir);
-    snprintf(env_port, sizeof(env_port), "TAILREMOTE_HOST_PORT=%u", (unsigned)dead_port);
-    snprintf(env_path, sizeof(env_path), "PATH=%s", path_nosd);
-    const char *env[] = { env_settings, env_port, env_path, NULL };
-
-    /* Legacy secret-bearing flag is rejected without echoing the secret. */
-    const char *a_token[] = {
-        "up", "--direct", "--token", kFileToken, "--no-serve", "--web-dir", web_dir,
-        "--port", dead_port_s, NULL
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", (unsigned)srv_port);
+    char xdg_env[320], path_env[400];
+    snprintf(xdg_env, sizeof(xdg_env), "XDG_CONFIG_HOME=%s", g_clean.tmpdir);
+    snprintf(path_env, sizeof(path_env), "PATH=%s", path_nosd);
+    const char *env[] = {
+        xdg_env, path_env, "TAILREMOTE_SETTINGS_PATH",
+        "TAILREMOTE_HOST_PORT", NULL
     };
-    expect_rejected_cli(bin, a_token, env, kFileToken, "--token is no longer accepted");
-    char token_eq[96];
-    snprintf(token_eq, sizeof(token_eq), "--token=%s", kFileToken);
-    const char *a_token_eq[] = {
-        "up", "--direct", token_eq, "--no-serve", "--web-dir", web_dir,
-        "--port", dead_port_s, NULL
-    };
-    expect_rejected_cli(bin, a_token_eq, env, kFileToken, "--token is no longer accepted");
+    const char *a_list[] = { "access", "list", "--json", "--port", port_s, NULL };
+    cmd_result_t r;
+    run_cli(bin, a_list, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "too large") != NULL);
+    CHECK(strstr(r.err, "512") != NULL);
+    CHECK(strstr(r.err, "Local admin request") == NULL);
+    CHECK(r.out[0] == '\0');
 
-    const char *a_both[] = {
-        "up", "--direct", "--token-file", token_path, "--token-stdin",
-        "--no-serve", "--web-dir", web_dir, "--port", dead_port_s, NULL
-    };
-    expect_rejected_cli(bin, a_both, env, kFileToken, "Use either --token-file or --token-stdin");
-    const char *a_file_nodirect[] = {
-        "up", "--token-file", token_path, "--no-serve", "--web-dir", web_dir,
-        "--port", dead_port_s, NULL
-    };
-    expect_rejected_cli(bin, a_file_nodirect, env, kFileToken, "requires --direct");
-    const char *a_export_nodirect[] = {
-        "up", "--token-export", export_path, "--no-serve", "--web-dir", web_dir,
-        "--port", dead_port_s, NULL
-    };
-    expect_rejected_cli(bin, a_export_nodirect, env, kFileToken, "requires --direct");
-    const char *a_missing_file[] = { "up", "--direct", "--token-file", NULL };
-    expect_rejected_cli(bin, a_missing_file, env, NULL, "Missing path after --token-file");
-    const char *a_missing_export[] = { "up", "--direct", "--token-export", NULL };
-    expect_rejected_cli(bin, a_missing_export, env, NULL, "Missing path after --token-export");
-    const char *a_stdin_empty[] = {
-        "up", "--direct", "--token-stdin", "--no-serve", "--web-dir", web_dir,
-        "--port", dead_port_s, NULL
-    };
-    expect_rejected_cli(bin, a_stdin_empty, env, kFileToken, "Invalid Direct token");
-
-    const char *bad_files[][3] = {
-        { bad0644, kFileToken, "bad0644" },
-        { badshort, NULL, "badshort" },
-        { badlong_path, NULL, "badlong" },
-        { badchar_path, kSecret, "badchar" },
-        { badempty, NULL, "badempty" },
-        { badextra_path, kSecret, "badextra" },
-        { badcrlf_path, kSecret, "badcrlf" },
-        { badnul_path, kSecret, "badnul" },
-        { symlink_path, kFileToken, "symlink" },
-        { fifo_path, NULL, "fifo" },
-        { token_dir, NULL, "directory" },
-        { missing_path, NULL, "missing" },
-    };
-    for (size_t i = 0; i < sizeof(bad_files) / sizeof(bad_files[0]); ++i) {
-        const char *a_badfile[] = {
-            "up", "--direct", "--token-file", bad_files[i][0],
-            "--no-serve", "--web-dir", web_dir, "--port", dead_port_s, NULL
-        };
-        expect_rejected_cli(bin, a_badfile, env, bad_files[i][1], "Invalid Direct token");
-    }
-
-    /* File token (with one trailing newline) + safe export. */
-    uint16_t port1 = pick_unused_port();
-    char port1_s[16];
-    snprintf(port1_s, sizeof(port1_s), "%u", (unsigned)port1);
-    pid_t pid = spawn_direct_host(bin, port1_s, web_dir, path_nosd, token_path, NULL,
-                                  export_path, out_path, err_path);
-    CHECK(wait_for_port(port1));
-    CHECK(wait_file_contains(out_path, "Press Ctrl+C to stop."));
-    char outbuf[4096], errbuf[4096];
-    CHECK(read_file_to_buf(out_path, outbuf, sizeof(outbuf)));
-    CHECK(read_file_to_buf(err_path, errbuf, sizeof(errbuf)));
-    CHECK(strstr(outbuf, "Token export:") != NULL);
-    CHECK(strstr(outbuf, export_path) != NULL);
-    assert_no_secret_output(outbuf, errbuf, kFileToken);
-    check_cmdline_hides_secret(pid, kFileToken, token_path, export_path);
-    check_export_file(export_path, port1, kFileToken);
-    CHECK(http_auth_status(port1, kFileToken) == 200);
-    char lower_file[80];
-    snprintf(lower_file, sizeof(lower_file), "%s", kFileToken);
-    for (size_t i = 0; lower_file[i]; ++i) lower_file[i] = (char)tolower((unsigned char)lower_file[i]);
-    CHECK(http_auth_status(port1, lower_file) == 401);
-    stop_child_cleanly(pid);
-    CHECK(read_file_to_buf(out_path, outbuf, sizeof(outbuf)));
-    CHECK(read_file_to_buf(err_path, errbuf, sizeof(errbuf)));
-    assert_no_secret_output(outbuf, errbuf, kFileToken);
-
-    /* 64-char stdin token (with one trailing newline) + safe export. */
-    uint16_t port2 = pick_unused_port();
-    char port2_s[16];
-    snprintf(port2_s, sizeof(port2_s), "%u", (unsigned)port2);
-    char stdin_data[80];
-    snprintf(stdin_data, sizeof(stdin_data), "%s\n", kStdinToken);
-    pid = spawn_direct_host(bin, port2_s, web_dir, path_nosd, NULL, stdin_data,
-                            export_stdin, out_stdin, err_stdin);
-    CHECK(wait_for_port(port2));
-    CHECK(wait_file_contains(out_stdin, "Press Ctrl+C to stop."));
-    CHECK(read_file_to_buf(out_stdin, outbuf, sizeof(outbuf)));
-    CHECK(read_file_to_buf(err_stdin, errbuf, sizeof(errbuf)));
-    CHECK(strstr(outbuf, "Token export:") != NULL);
-    CHECK(strstr(outbuf, export_stdin) != NULL);
-    assert_no_secret_output(outbuf, errbuf, kStdinToken);
-    check_cmdline_hides_secret(pid, kStdinToken, NULL, export_stdin);
-    check_export_file(export_stdin, port2, kStdinToken);
-    CHECK(http_auth_status(port2, kStdinToken) == 200);
-    char lower_stdin[80];
-    snprintf(lower_stdin, sizeof(lower_stdin), "%s", kStdinToken);
-    for (size_t i = 0; lower_stdin[i]; ++i) {
-        lower_stdin[i] = (char)tolower((unsigned char)lower_stdin[i]);
-    }
-    CHECK(http_auth_status(port2, lower_stdin) == 401);
-    stop_child_cleanly(pid);
-    CHECK(read_file_to_buf(out_stdin, outbuf, sizeof(outbuf)));
-    CHECK(read_file_to_buf(err_stdin, errbuf, sizeof(errbuf)));
-    assert_no_secret_output(outbuf, errbuf, kStdinToken);
-
-    /* Auto-generated direct token is exported without appearing in output. */
-    uint16_t port3 = pick_unused_port();
-    char port3_s[16];
-    snprintf(port3_s, sizeof(port3_s), "%u", (unsigned)port3);
-    pid = spawn_direct_host(bin, port3_s, web_dir, path_nosd, NULL, NULL,
-                            export_auto, out_auto, err_auto);
-    CHECK(wait_for_port(port3));
-    CHECK(wait_file_contains(out_auto, "Press Ctrl+C to stop."));
-    char export_buf[512];
-    CHECK(read_file_to_buf(export_auto, export_buf, sizeof(export_buf)));
-    CHECK(strncmp(export_buf, "token=", 6) == 0);
-    const char *auto_end = strchr(export_buf, '\n');
-    CHECK(auto_end != NULL);
-    CHECK((size_t)(auto_end - (export_buf + 6)) == 32);
-    char auto_token[33] = {0};
-    memcpy(auto_token, export_buf + 6, 32);
-    CHECK(is_lower_hex32(auto_token));
-    check_export_file(export_auto, port3, auto_token);
-    CHECK(read_file_to_buf(out_auto, outbuf, sizeof(outbuf)));
-    CHECK(read_file_to_buf(err_auto, errbuf, sizeof(errbuf)));
-    CHECK(strstr(outbuf, "Token export:") != NULL);
-    CHECK(strstr(outbuf, export_auto) != NULL);
-    assert_no_secret_output(outbuf, errbuf, auto_token);
-    check_cmdline_hides_secret(pid, auto_token, NULL, export_auto);
-    CHECK(http_auth_status(port3, auto_token) == 200);
-    stop_child_cleanly(pid);
-    CHECK(read_file_to_buf(out_auto, outbuf, sizeof(outbuf)));
-    CHECK(read_file_to_buf(err_auto, errbuf, sizeof(errbuf)));
-    assert_no_secret_output(outbuf, errbuf, auto_token);
-
-    /* Export failures are secret-free and do not create the target. */
-    uint16_t port4 = pick_unused_port();
-    char port4_s[16];
-    snprintf(port4_s, sizeof(port4_s), "%u", (unsigned)port4);
-    const char *a_export_missing[] = {
-        "up", "--direct", "--token-file", token_path, "--token-export", missing_export,
-        "--port", port4_s, "--no-serve", "--web-dir", web_dir, NULL
-    };
-    expect_rejected_cli(bin, a_export_missing, env, kFileToken,
-                        "Failed to export Direct token/URL file");
-    CHECK(access(missing_export, F_OK) != 0);
-
-    uint16_t port5 = pick_unused_port();
-    char port5_s[16];
-    snprintf(port5_s, sizeof(port5_s), "%u", (unsigned)port5);
-    const char *a_export_open[] = {
-        "up", "--direct", "--token-file", token_path, "--token-export", open_export,
-        "--port", port5_s, "--no-serve", "--web-dir", web_dir, NULL
-    };
-    expect_rejected_cli(bin, a_export_open, env, kFileToken,
-                        "Failed to export Direct token/URL file");
-    CHECK(access(open_export, F_OK) != 0);
+    atomic_store(&stub.stop, true);
+    CHECK(pthread_join(th, NULL) == 0);
+    close(srv);
 }
 
 int main(int argc, char **argv) {
@@ -1377,17 +1989,29 @@ int main(int argc, char **argv) {
     CHECK(mkdir(bin_dir, 0755) == 0);
     CHECK(mkdir(bin_nosd, 0755) == 0);
     write_file(idx_path, "<!doctype html><script></script>", 0644);
-    const char *curl_real = access("/usr/bin/curl", X_OK) == 0 ? "/usr/bin/curl" : "/bin/curl";
+    const char *curl_candidates[] = {
+        "/usr/bin/curl", "/bin/curl", "/run/current-system/sw/bin/curl"
+    };
+    const char *curl_real = NULL;
+    for (size_t i = 0; i < sizeof(curl_candidates) / sizeof(curl_candidates[0]); ++i) {
+        if (access(curl_candidates[i], X_OK) == 0) {
+            curl_real = curl_candidates[i];
+            break;
+        }
+    }
+    CHECK(curl_real != NULL);
     CHECK(symlink(curl_real, curl_link1) == 0);
     CHECK(symlink(curl_real, curl_link2) == 0);
 
     test_help_and_unknown(bin);
     test_direct_offline(bin, settings_path, bin_nosd);
     test_direct_live_and_stop_up(bin, settings_path, web_dir, bin_nosd);
-    test_up_token_input_and_export(bin, web_dir, bin_nosd);
+    test_headless_access_cli(bin, web_dir, bin_nosd);
+    test_large_access_state(bin, web_dir, bin_nosd);
     test_start_stop_systemd(bin, settings_path, web_dir, bin_dir);
     test_wake_validation(bin, bin_nosd);
     test_update_check(bin, bin_nosd);
+    test_access_oversized_diagnostic(bin, bin_nosd);
 
     printf("[test_cli_subcommands] PASS (%d checks)\n", g_checks);
     return 0;

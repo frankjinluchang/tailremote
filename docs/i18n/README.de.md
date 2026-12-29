@@ -62,6 +62,8 @@ Oder auf dem traditionellen Weg:
 2. **HTTPS-Zertifikate** („HTTPS Certificates“) in deiner [Tailscale Admin Console](https://login.tailscale.com/admin/dns) aktivieren - oder TailRemote in den **LAN / VPN**-Modus für lokale Netze, Headscale, NetBird, ZeroTier oder eigenes WireGuard schalten.
 3. **Verbinden:** Öffne `https://<your-machine>.ts.net:7443` im Browser oder scanne den QR-Code in TailRemote - ohne TailRemote-Viewer-App (im Tailscale-Modus muss das Gerät im Tailnet sein; im LAN-/VPN-Modus direkt öffnen).
 
+> **Browserzugriff nur nach Freigabe:** Der erste Besuch eines neuen Browsers wartet auf eine Freigabe (Pairing-Code); bestätige sie über die **Access**-Ansicht des Hubs (unter Windows das Access-Fenster) oder `tailremote access pending` / `approve <id|code>`. LAN-/VPN-Links sind HTTPS mit selbstsigniertem Zertifikat und `#cert`-Fingerprint; gemeinsame Direct-Tokens gibt es nicht mehr. Details zu Fingerabdruck-Grenzen und Migration stehen in [SECURITY.md](../../SECURITY.md).
+
 > **Restriktive Tailscale-Grants / Firewalls:** Die Web-UI nutzt `tcp:7443`, während WebRTC-Medien dynamisches Peer-to-Peer-UDP (`udp:*`) verwenden. Erlaube beides vom Viewer zum Host, damit ICE nicht bei `checking` hängen bleibt.
 
 <br />
@@ -131,6 +133,8 @@ macOS, Windows und Linux liefern eine `tailremote`-CLI mit klarer Klartext-Ausga
 ```sh
 tailremote start                                           # Host lautlos starten & URL ausgeben (Linux: tailremote up)
 tailremote status                                          # URL, Displays, Berechtigungen, Sitzungen & Peers
+tailremote access pending|approve <id|code>|revoke <device-id>  # Browser-Freigaben verwalten (lokal)
+tailremote access device add --label "TV" --unattended --cookie-out ./tv.cookie  # Unattended-Geräte-Cookie erzeugen (0600)
 tailremote wake <peer|mac>                                 # Schlafenden Peer per LAN oder Tailnet-Relay wecken (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # 2x HiDPI virtuelles Display anlegen (macOS)
 tailremote stop                                            # Host stoppen (Linux: systemctl --user stop tailremote-host.service)

@@ -207,6 +207,14 @@ int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, 
     return TR_SHADOW_PAD;
 }
 
+static double direct_tls_card_height(const tr_panel_state_t *st) {
+    if (!st || st->share_tab != TR_TAB_DIRECT || !st->direct_enabled ||
+        !st->direct_tls_ready) {
+        return 0.0;
+    }
+    return st->direct_tls_rotated ? 204.0 : 182.0;
+}
+
 void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h) {
     int w = TR_PANEL_DEFAULT_W;
     if (st && st->share_tab == TR_TAB_ACCESS && st->access_enabled) {
@@ -218,7 +226,7 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
             ? (int)pending * TR_ACCESS_PENDING_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
         int devices_h = devices > 0
             ? (int)devices * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
-        int h = 80 + pending_h + 18 + 24 + devices_h + 14 +
+        int h = 80 + pending_h + 18 + 24 + devices_h + 18 + 24 + TR_ACCESS_BROWSER_H + 14 +
                 TR_HOST_OPTIONS_H + TR_FOOTER_H;
         if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
         if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
@@ -232,7 +240,8 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
     } else if (st && tr_panel_tailscale_action(st) == TR_HIT_GET_TAILSCALE) {
         share_h = 72;
     }
-    int peers_y = 80 + share_h + 18 + 24;
+    int tls_h = (int)direct_tls_card_height(st);
+    int peers_y = 80 + share_h + (tls_h > 0 ? 14 + tls_h + 18 : 18) + 24;
     int peers_h = 72;
     if (st && st->peer_count > 0) {
         size_t rows = st->peer_count;
@@ -417,11 +426,25 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         l->direct_addr.y + l->direct_addr.h + 10.0,
         dn_ready ? 122.0 : ai_btn_w, 32.0
     };
-    l->direct_rotate = (tr_rect_t){
-        l->direct_copy.x + l->direct_copy.w + 8.0,
-        l->direct_copy.y,
-        34.0, 32.0
-    };
+    double tls_h = direct_tls_card_height(st);
+    if (tls_h > 0.0) {
+        l->direct_tls_card = (tr_rect_t){
+            ox + m,
+            l->share_card.y + l->share_card.h + 14.0,
+            cw, tls_h
+        };
+        double tx = l->direct_tls_card.x + pad;
+        double tw = l->direct_tls_card.w - 2.0 * pad;
+        l->direct_tls_sha = (tr_rect_t){
+            tx, l->direct_tls_card.y + 44.0, tw, 46.0
+        };
+        l->direct_tls_code = (tr_rect_t){
+            tx, l->direct_tls_card.y + 94.0, tw, 18.0
+        };
+        l->direct_tls_path = (tr_rect_t){
+            tx, l->direct_tls_card.y + 132.0, tw, 18.0
+        };
+    }
 
     /* 3. Footer Bar and shared Host Options strip */
     l->footer = (tr_rect_t){ ox, oy + content_h - (double)TR_FOOTER_H, content_w, (double)TR_FOOTER_H };
@@ -480,7 +503,9 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
     };
 
     /* 4. My Devices Section */
-    l->peers_title_y = l->share_card.y + l->share_card.h + 18.0;
+    l->peers_title_y = tls_h > 0.0
+        ? l->direct_tls_card.y + l->direct_tls_card.h + 18.0
+        : l->share_card.y + l->share_card.h + 18.0;
     double peers_y = l->peers_title_y + 24.0;
     l->body_viewport = (tr_rect_t){ ox, oy + TR_HEADER_H, content_w,
                                        l->host_options.y - oy - TR_HEADER_H };
@@ -506,7 +531,17 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         double devices_h = devices > 0
             ? (double)devices * TR_ACCESS_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
         l->access_devices_card = (tr_rect_t){ ox + m, devices_y, cw, devices_h };
-        l->body_content_bottom = devices_y + devices_h;
+        l->access_browser_title_y = devices_y + devices_h + 18.0;
+        double browser_y = l->access_browser_title_y + 24.0;
+        l->access_browser_card = (tr_rect_t){ ox + m, browser_y, cw,
+                                              (double)TR_ACCESS_BROWSER_H };
+        l->access_self_enroll_btn = (tr_rect_t){
+            ox + m + cw - (double)TR_CARD_PAD - (double)TR_ACCESS_BROWSER_BTN_W,
+            browser_y + ((double)TR_ACCESS_BROWSER_H - (double)TR_ACCESS_BTN_H) * 0.5,
+            (double)TR_ACCESS_BROWSER_BTN_W,
+            (double)TR_ACCESS_BTN_H
+        };
+        l->body_content_bottom = browser_y + (double)TR_ACCESS_BROWSER_H;
     }
 
     /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
@@ -746,12 +781,20 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 h.kind = dn_ready ? TR_HIT_DIRECT_COPY : TR_HIT_AI_FIX;
                 return h;
             }
-            if (rect_contains(l->direct_rotate, x, y)) {
-                h.kind = TR_HIT_DIRECT_ROTATE;
-                return h;
-            }
             if (st->direct_qr_valid && rect_contains(l->direct_qr, x, y)) {
                 h.kind = TR_HIT_DIRECT_QR;
+                return h;
+            }
+            if (st->direct_tls_ready && rect_contains(l->direct_tls_sha, x, y)) {
+                h.kind = TR_HIT_DIRECT_TLS_SHA;
+                return h;
+            }
+            if (st->direct_tls_ready && rect_contains(l->direct_tls_code, x, y)) {
+                h.kind = TR_HIT_DIRECT_TLS_CODE;
+                return h;
+            }
+            if (st->direct_tls_ready && rect_contains(l->direct_tls_path, x, y)) {
+                h.kind = TR_HIT_DIRECT_TLS_PATH;
                 return h;
             }
         }
@@ -788,6 +831,11 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 }
                 return h;
             }
+        }
+        if (tr_panel_access_self_enroll_ready(st) &&
+            rect_contains(l->access_self_enroll_btn, x, y)) {
+            h.kind = TR_HIT_ACCESS_SELF_ENROLL;
+            return h;
         }
         return h;
     }
@@ -828,6 +876,12 @@ tr_hit_kind_t tr_panel_tailscale_action(const tr_panel_state_t *st) {
     return TR_HIT_AI_FIX;
 }
 
+bool tr_panel_access_self_enroll_ready(const tr_panel_state_t *st) {
+    if (!st || !st->access_enabled || !st->host_running || st->access_busy_id[0]) return false;
+    if (st->access_self_enroll_active) return true;
+    return st->url[0] && strncmp(st->url, "https://", 8) == 0;
+}
+
 bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int index,
                            tr_hit_t *hit, tr_rect_t *rect, bool *body) {
 #define TARGET(kind_, rect_, body_, peer_) do { \
@@ -852,8 +906,12 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
             if (st->direct_addr_count > 1) TARGET(TR_HIT_DIRECT_ADDR, l->direct_addr, true, -1);
             bool ready = st->direct_url[0] && !st->direct_error[0];
             TARGET(ready ? TR_HIT_DIRECT_COPY : TR_HIT_AI_FIX, l->direct_copy, true, -1);
-            TARGET(TR_HIT_DIRECT_ROTATE, l->direct_rotate, true, -1);
             if (st->direct_qr_valid) TARGET(TR_HIT_DIRECT_QR, l->direct_qr, true, -1);
+            if (st->direct_tls_ready) {
+                TARGET(TR_HIT_DIRECT_TLS_SHA, l->direct_tls_sha, true, -1);
+                TARGET(TR_HIT_DIRECT_TLS_CODE, l->direct_tls_code, true, -1);
+                TARGET(TR_HIT_DIRECT_TLS_PATH, l->direct_tls_path, true, -1);
+            }
         }
     } else if (st->share_tab == TR_TAB_ACCESS) {
         bool ready = st->access_enabled && st->host_running && !st->access_busy_id[0];
@@ -871,6 +929,8 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
                 tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
                 TARGET(TR_HIT_ACCESS_REVOKE, tr_panel_access_revoke_btn_rect(&row), true, (int)i);
             }
+            if (tr_panel_access_self_enroll_ready(st))
+                TARGET(TR_HIT_ACCESS_SELF_ENROLL, l->access_self_enroll_btn, true, -1);
         }
     }
     for (size_t i = 0; st->share_tab != TR_TAB_ACCESS && i < st->peer_count; ++i) {

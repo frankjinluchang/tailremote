@@ -28,6 +28,16 @@ LRESULT handlePanelTimer(HWND w, UINT_PTR timer) {
         KillTimer(w, 13);
         render();
     }
+    if (timer == 15) {
+        tlsShaCopied = false;
+        KillTimer(w, 15);
+        render();
+    }
+    if (timer == 16) {
+        tlsCodeCopied = false;
+        KillTimer(w, 16);
+        render();
+    }
     if (timer == 11) {
         KillTimer(w, 11);
         copiedPeerDns.clear();
@@ -180,6 +190,16 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
             MessageBoxW(vddWindow ? vddWindow : window, body.c_str(), T(tv::i18n::Key::VddFailedTitle).c_str(),
                         MB_ICONWARNING);
         }
+        return 0;
+    }
+    case accessFetched: {
+        std::unique_ptr<AccessSnapshot> snapshot(reinterpret_cast<AccessSnapshot *>(b));
+        accessApplySnapshot(std::move(snapshot));
+        return 0;
+    }
+    case accessActionDone: {
+        std::unique_ptr<AccessActionResult> result(reinterpret_cast<AccessActionResult *>(b));
+        accessFinishAction(std::move(result));
         return 0;
     }
     case triggerManualUpdateCheck:

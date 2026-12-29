@@ -116,7 +116,6 @@ final class PlatformStylusTests: XCTestCase {
             body: Data(),
             local: true,
             direct: false,
-            directToken: nil,
             clientIP: "127.0.0.1",
             hostHeader: "127.0.0.1:17581"
         ))

@@ -62,6 +62,8 @@
 2. **啟用 HTTPS Certificates** - 在 [Tailscale 管理主控台](https://login.tailscale.com/admin/dns) 啟用 HTTPS 憑證；或切換為**區域網路 / VPN** 模式，相容本機區網、Headscale、NetBird、ZeroTier 或自建 WireGuard。
 3. **開啟即連** - 在任意瀏覽器開啟 `https://<你的主機名稱>.ts.net:7443`，或掃描 TailRemote 視窗中的 QR Code；無需安裝 TailRemote 檢視端（Tailscale 模式需裝置已加入 tailnet，區域網路 / VPN 模式可直接開啟）。
 
+> **瀏覽器存取僅限核准通過：** 新瀏覽器首次存取會等待核准（顯示六位配對碼）；請在 Hub 的 **Access** 檢視（Windows 為 Access 視窗）核准，或執行 `tailremote access pending` / `approve <id|code>`。區域網路 / VPN 連結使用自簽憑證的 HTTPS 並附帶 `#cert` 指紋；共用 Direct 權杖已移除。指紋限制與移轉說明見 [SECURITY.md](../../SECURITY.md)。
+
 > **嚴格的 Tailscale 權限 / 防火牆：** 網頁介面使用 `tcp:7443`，WebRTC 媒體使用暫時點對點 UDP（`udp:*`）。請同時允許檢視端連往主機端的這兩條通道，避免 ICE 停在 `checking`。
 
 <br />
@@ -131,6 +133,8 @@ macOS、Windows 與 Linux 均內建純文字輸出的 `tailremote` CLI，方便�
 ```sh
 tailremote start                                           # 背景啟動主機端並輸出網址 (Linux: tailremote up)
 tailremote status                                          # 查詢網址、顯示器、權限、連線與線上節點
+tailremote access pending|approve <id|code>|revoke <device-id>  # 管理瀏覽器核准（僅本機）
+tailremote access device add --label "TV" --unattended --cookie-out ./tv.cookie  # 建立無人值守裝置 Cookie（0600）
 tailremote wake <peer|mac>                                 # 透過區域網路或 Tailnet 中繼喚醒休眠節點 (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # 建立 2x HiDPI 虛擬顯示器 (macOS)
 tailremote stop                                            # 停止主機端 (Linux: systemctl --user stop tailremote-host.service)

@@ -26,7 +26,6 @@
 
 #define TR_MAX_SESSIONS              8
 #define TR_MAX_DISPLAYS              16
-#define TR_MAX_AUTH_TRACK            64
 
 typedef struct {
     bool active;
@@ -40,10 +39,20 @@ typedef struct {
 } pending_offer_t;
 
 typedef struct {
-    char ip[64];
-    int fails;
-    uint64_t window_start_ms;
-} auth_fail_entry_t;
+    tailhttp_tls_t *ctx;
+    bool ready;
+    bool rotated;
+    char sha256[65];
+    char sha256_display[96];
+    char short_code[10];
+    char not_after[32];
+    char subject[256];
+    char issuer[256];
+    char cert_pem[8192];
+    size_t cert_pem_len;
+    char cert_path[PATH_MAX];
+    char key_path[PATH_MAX];
+} tr_host_tls_state_t;
 
 typedef struct tr_session {
     struct tr_focus_worker *focus;
@@ -125,7 +134,6 @@ struct tr_host {
     char web_dir[PATH_MAX];
     char hostname[128];
     const char *device_type;
-    char direct_token[65];
     char local_key[65];
     bool local_key_written;
     char url[320];
@@ -141,6 +149,11 @@ struct tr_host {
 
     tailhttp_server_t *http;
     tailhttp_server_t *direct_http;
+    tailhttp_server_t *admin_http;
+    uint16_t admin_port;
+    bool port_file_written;
+    uint16_t port_file_port;
+    tr_host_tls_state_t tls;
     struct tr_host_access *access;
     tr_mdns_t *direct_mdns;
     uint16_t direct_port;
@@ -166,12 +179,11 @@ struct tr_host {
     pthread_mutex_t vdisp_mu;
     pthread_mutex_t sleep_inhibit_mu;
     bool stopping;
-    uint64_t direct_auth_gen;
+    uint64_t direct_listener_gen;
     int pending_offers;
     uint64_t next_pending_offer_id;
     pending_offer_t pending_offers_list[TR_MAX_SESSIONS];
     tr_session_t *sessions[TR_MAX_SESSIONS];
-    auth_fail_entry_t auth_fails[TR_MAX_AUTH_TRACK];
     char last_session_error[256];
 
     pthread_t reaper_thread;
@@ -185,10 +197,7 @@ struct tr_host {
 /* tr_host.c */
 uint64_t tr_host_now_ms(void);
 bool tr_host_generate_random_hex(char *out, size_t nbytes);
-int tr_host_generate_direct_token(char *out, size_t cap);
-bool tr_host_is_valid_direct_token(const char *token);
-bool tr_host_direct_token_matches(const char *candidate, const char *expected);
-void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
+void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *cert_sha256,
                                      char *out, size_t cap);
 bool tr_host_refresh_tailscale_state(tr_host_t *host, bool force_query);
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host);
@@ -203,13 +212,25 @@ void tr_host_get_caller_ip(const tr_host_t *host, const tailhttp_req_t *req, boo
                            char *out, size_t cap);
 bool tr_host_is_local_request(tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req);
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port);
+int tr_host_tls_ensure(tr_host_t *host, bool force_rotate, bool *rotated,
+                       char *err, size_t err_cap);
+tailhttp_tls_t *tr_host_tls_get(tr_host_t *host);
+void tr_host_tls_free(tr_host_t *host);
+void tr_host_tls_reaper_check(tr_host_t *host);
+void tr_host_handle_tls(tr_host_t *host, tailhttp_conn_t *conn);
 void tr_host_sync_direct_mdns(tr_host_t *host);
 int tr_host_start_http(tr_host_t *host);
+/* Loopback-only plain-HTTP admin listener used in headless --direct mode.
+ * Exposes only status/TLS/access admin, requires the local key plus a
+ * same-UID loopback peer and exact 127.0.0.1:<port> Host. */
+int tr_host_start_admin_http(tr_host_t *host);
+void tr_host_stop_admin_http(tr_host_t *host);
 
 /* tr_host_status.c */
 void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d, bool hdr, tr_capture_backend_t backend);
 void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
-                           const tailhttp_req_t *req, bool is_direct_req);
+                           const tailhttp_req_t *req, bool is_direct_req,
+                           bool admin_local);
 void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn);
 void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
                                bool is_direct_req, bool inline_status, const char *extra_headers);

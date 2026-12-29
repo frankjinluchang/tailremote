@@ -9,8 +9,6 @@
 #include <vector>
 
 namespace tv::host_detail {
-using Clock = std::chrono::steady_clock;
-
 static std::string trim(std::string s) {
     auto start = s.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return {};
@@ -29,122 +27,46 @@ std::string peerIP(const Req& req) {
 std::string directPeerIP(const Req& req) {
     return req.remote_addr.empty() ? "unknown" : req.remote_addr;
 }
-static bool extractDirectCookie(const Req& req, std::string& out) {
-    if (!req.has_header("Cookie")) return false;
-    std::string header = req.get_header_value("Cookie");
-    size_t pos = 0;
-    while (pos <= header.size()) {
-        size_t semi = header.find(';', pos);
-        std::string part = trim(header.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos));
-        auto eq = part.find('=');
-        if (eq != std::string::npos && part.substr(0, eq) == "tr_direct") {
-            out = part.substr(eq + 1);
-            return true;
-        }
-        if (semi == std::string::npos) break;
-        pos = semi + 1;
-    }
-    return false;
-}
-bool isDirectCookieValid(const Req& req, const std::string& token) {
-    if (token.empty()) return false;
-    std::string val;
-    return extractDirectCookie(req, val) && constantTimeEqual(val, token);
-}
 
-namespace {
-void replyAuthError(Res& res, std::string_view msg, int status, int retryAfter = 0) {
-    if (retryAfter > 0) res.set_header("Retry-After", std::to_string(retryAfter));
-    auto doc = MutJsonDoc::object();
-    doc.root().set("error", msg).set("authRequired", true);
-    reply(res, doc, status);
-}
-constexpr size_t kMaxTrackedAuthPeers = 256;
-
-int rateLimitRetryAfterLocked(AuthFailures& authFailures, const std::string& peer, Clock::time_point now) {
-    constexpr auto kWindow = std::chrono::seconds(60);
-    auto it = authFailures.byPeer.find(peer);
-    if (it == authFailures.byPeer.end()) return 0;
-    std::erase_if(it->second, [&](const auto& t) { return now - t >= kWindow; });
-    if (it->second.empty()) {
-        authFailures.byPeer.erase(it);
-        return 0;
-    }
-    if (it->second.size() < 5) return 0;
-
-    const auto oldest = it->second.front();
-    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest).count();
-    long long remSec = (60000 - elapsedMs + 999) / 1000;
-    if (remSec < 1) remSec = 1;
-    if (remSec > 60) remSec = 60;
-    return static_cast<int>(remSec);
-}
-void recordAuthFailureLocked(AuthFailures& authFailures, const std::string& peer, Clock::time_point now) {
-    constexpr auto kWindow = std::chrono::seconds(60);
-    auto it = authFailures.byPeer.find(peer);
-    if (it == authFailures.byPeer.end() && authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
-        for (auto cur = authFailures.byPeer.begin(); cur != authFailures.byPeer.end();) {
-            std::erase_if(cur->second, [&](const auto& t) { return now - t >= kWindow; });
-            if (cur->second.empty()) cur = authFailures.byPeer.erase(cur);
-            else ++cur;
-        }
-        if (authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
-            auto oldestIt = authFailures.byPeer.begin();
-            for (auto cur = authFailures.byPeer.begin(); cur != authFailures.byPeer.end(); ++cur) {
-                if (cur->second.back() < oldestIt->second.back()) {
-                    oldestIt = cur;
-                }
-            }
-            authFailures.byPeer.erase(oldestIt);
-        }
-    }
-    auto& list = authFailures.byPeer[peer];
-    std::erase_if(list, [&](const auto& t) { return now - t >= kWindow; });
-    list.push_back(now);
-}
-void clearAuthFailuresLocked(AuthFailures& authFailures, const std::string& peer) {
-    authFailures.byPeer.erase(peer);
-}
 bool originMatches(const std::string& actual, const std::string& expected) {
     return !actual.empty() && toLowerCopy(actual) == toLowerCopy(expected);
 }
-std::string makeDirectCookie(const std::string& token, bool secure) {
-    std::string c = "tr_direct=" + token + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000";
-    if (secure) c += "; Secure";
-    return c;
-}
-std::string makeClearDirectCookie(bool secure) {
-    std::string c = "tr_direct=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0";
-    if (secure) c += "; Secure";
-    return c;
-}
-bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
-    if (clientPort <= 0 || clientPort > 65535 || serverPort <= 0 || serverPort > 65535) return false;
+
+// Find the PID owning the client side of a loopback TCP connection in the
+// IPv4 TCP table. The MIB row for the client socket has local = clientPort and
+// remote = serverPort. Returns 0 on any lookup failure.
+int loopbackPeerPid(int clientPort, int serverPort) {
+    if (clientPort <= 0 || clientPort > 65535 || serverPort <= 0 || serverPort > 65535) return 0;
     ULONG size = 0;
     if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) !=
             ERROR_INSUFFICIENT_BUFFER ||
         size == 0) {
-        return false;
+        return 0;
     }
     std::vector<BYTE> buf(size);
     if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != NO_ERROR) {
-        return false;
+        return 0;
     }
     const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
     const DWORD loopbackNet = htonl(INADDR_LOOPBACK);
     const u_short clientPortNet = htons(static_cast<u_short>(clientPort));
     const u_short serverPortNet = htons(static_cast<u_short>(serverPort));
-    DWORD peerPid = 0;
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         const auto& row = table->table[i];
         if (row.dwLocalAddr == loopbackNet && row.dwRemoteAddr == loopbackNet &&
             static_cast<u_short>(row.dwLocalPort) == clientPortNet &&
             static_cast<u_short>(row.dwRemotePort) == serverPortNet) {
-            peerPid = row.dwOwningPid;
-            break;
+            return static_cast<int>(row.dwOwningPid);
         }
     }
-    if (peerPid == 0) return false;
+    return 0;
+}
+
+namespace {
+
+bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
+    const int peerPid = loopbackPeerPid(clientPort, serverPort);
+    if (peerPid <= 0) return false;
 
     // Query SCM for the running Tailscale service PID first.
     DWORD servicePid = 0;
@@ -161,9 +83,9 @@ bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
         }
         CloseServiceHandle(scm);
     }
-    if (servicePid != 0 && servicePid == peerPid) return true;
+    if (servicePid != 0 && servicePid == static_cast<DWORD>(peerPid)) return true;
 
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, peerPid);
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(peerPid));
     if (!proc) {
         // Match LocalSystem tailscaled.exe child workers of the SCM service PID.
         if (GetLastError() != ERROR_ACCESS_DENIED || servicePid == 0) return false;
@@ -174,7 +96,7 @@ bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
         bool matchedSubproc = false;
         if (Process32FirstW(snap, &pe)) {
             do {
-                if (pe.th32ProcessID == peerPid) {
+                if (pe.th32ProcessID == static_cast<DWORD>(peerPid)) {
                     matchedSubproc = (pe.th32ParentProcessID == servicePid &&
                                       _wcsicmp(pe.szExeFile, L"tailscaled.exe") == 0);
                     break;
@@ -211,6 +133,23 @@ bool isLoopbackPeerSystemTailscaled(int clientPort, int serverPort) {
     return imageOk && isSystem;
 }
 
+bool requestIsStateChange(const Req& r) {
+    return r.method != "GET" && r.method != "HEAD";
+}
+
+bool isLegacyTokenPath(const std::string& path) {
+    return path == "/api/auth" || path.starts_with("/T/") || path.starts_with("/t/");
+}
+
+std::string lastXff(const Req& r) {
+    const std::string chain = r.get_header_value("X-Forwarded-For");
+    if (chain.empty()) return {};
+    std::string last = chain;
+    auto pos = last.find_last_of(',');
+    if (pos != std::string::npos) last.erase(0, pos + 1);
+    return trim(std::move(last));
+}
+
 bool checkBodyLimit(const Req& r, Res& res) {
     if (r.method == "GET" || r.method == "HEAD" || r.path == "/api/files/upload") return true;
     if (r.has_header("Transfer-Encoding") && !trim(r.get_header_value("Transfer-Encoding")).empty()) {
@@ -225,247 +164,176 @@ bool checkBodyLimit(const Req& r, Res& res) {
     return true;
 }
 
-enum class DirectAuthResult { Wrong, Ok, RateLimited };
-
-DirectAuthResult attemptDirectTokenAuth(std::mutex& mutex, const DirectConfig& directCfg,
-                                        AuthFailures& authFailures, const std::string& peer,
-                                        const std::string& candidate, int& retryAfterOut,
-                                        std::string& matchedTokenOut) {
-    const auto now = Clock::now();
-    std::lock_guard lock(mutex);
-    retryAfterOut = rateLimitRetryAfterLocked(authFailures, peer, now);
-    if (retryAfterOut > 0) return DirectAuthResult::RateLimited;
-    if (directTokenMatches(candidate, directCfg.token)) {
-        clearAuthFailuresLocked(authFailures, peer);
-        matchedTokenOut = directCfg.token;
-        return DirectAuthResult::Ok;
-    }
-    recordAuthFailureLocked(authFailures, peer, now);
-    return DirectAuthResult::Wrong;
-}
 } // namespace
 
+bool accessRequestIsTrustedServe(HostState& state, const Req& req, bool& selfOut,
+                                 bool* selfVerificationFailed) {
+    selfOut = false;
+    if (selfVerificationFailed) *selfVerificationFailed = false;
+    if (req.has_header("Tailscale-Funnel-Request")) return false;
+    const bool proxyOk = state.tailscaleProxyVerifier
+        ? state.tailscaleProxyVerifier(req.remote_port, state.port)
+        : (state.test ? true : isLoopbackPeerSystemTailscaled(req.remote_port, state.port));
+    if (!proxyOk) return false;
+    std::string authority;
+    {
+        std::lock_guard lock(state.mutex);
+        authority = state.net.authority;
+    }
+    const std::string host = req.get_header_value("Host");
+    if (host.empty() || authority.empty() || host != authority) return false;
+    const std::string caller = lastXff(req);
+    if (caller.empty() || !accessIsTailnetIp(caller)) return false;
+
+    bool self = false;
+    if (!accessSelfSource(state, req, self)) {
+        if (selfVerificationFailed) *selfVerificationFailed = true;
+        return false;
+    }
+    selfOut = self;
+    return true;
+}
+
 void registerTailnetAuth(http::Server& server, HostState& state) {
-    server.set_pre_routing_handler([&state](const Req& r, Res& res) {
-        bool hostLocal = state.local(r);
-        auto host = r.get_header_value("Host");
-        bool allowed = hostLocal;
-        if (!allowed && !state.test && !r.has_header("Tailscale-Funnel-Request")) {
-            const bool proxyOk = state.tailscaleProxyVerifier
-                ? state.tailscaleProxyVerifier(r.remote_port, state.port)
-                : isLoopbackPeerSystemTailscaled(r.remote_port, state.port);
-            if (proxyOk) {
-                std::lock_guard lock(state.mutex);
-                if (host == state.net.authority && !host.empty()) {
-                    auto ip = peerIP(r);
-                    if (!ip.empty()) {
-                        if (std::find(state.net.selfIps.begin(), state.net.selfIps.end(), ip) != state.net.selfIps.end()) {
-                            allowed = true;
-                        } else {
-                            for (const auto& p : state.net.peers)
-                                if (std::find(p.ips.begin(), p.ips.end(), ip) != p.ips.end()) {allowed = true; break;}
-                        }
-                    }
+    server.set_pre_routing_handler([&state](Req& r, Res& res) {
+        if (r.has_header("Tailscale-Funnel-Request")) {
+            replyError(res, "Private connection required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+        const std::string host = r.get_header_value("Host");
+        if (host.empty()) {
+            replyError(res, "Host header required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+
+        // Same-host enrollment page/arm are served only to this host's
+        // loopback owner. They do not require (and cannot carry) the local key.
+        if (accessIsLocalEnrollPath(r.path)) {
+            if (accessLocalEnrollAllowed(state, r)) {
+                if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
+                return http::Server::HandlerResponse::Unhandled;
+            }
+            replyError(res, "Enrollment is only available on this host.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+
+        const bool local = state.local && state.local(r);
+        if (local) {
+            if (requestIsStateChange(r)) {
+                if (!originMatches(r.get_header_value("Origin"), "http://" + host)) {
+                    replyError(res, "Open this action from TailRemote.", 403);
+                    return http::Server::HandlerResponse::Handled;
                 }
             }
+            if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
+            return http::Server::HandlerResponse::Unhandled;
         }
-        if (!allowed || r.has_header("Tailscale-Funnel-Request") ||
-            (r.method != "GET" && r.method != "HEAD" && r.get_header_value("Origin") != (hostLocal ? "http://" : "https://") + host)) {
-            replyError(res, "Private same-origin connection required", 403);
+
+        bool self = false;
+        bool selfVerificationFailed = false;
+        if (!accessRequestIsTrustedServe(state, r, self, &selfVerificationFailed)) {
+            replyError(res,
+                       selfVerificationFailed ? "Unable to verify Tailscale Serve source."
+                                              : "Private connection required.",
+                       403);
             return http::Server::HandlerResponse::Handled;
         }
-        if (!checkBodyLimit(r, res)) {
+
+        if (accessIsClaimPath(r)) {
+            if (self) {
+                replyError(res, "Self Tailscale Serve requests are not allowed.", 403);
+                return http::Server::HandlerResponse::Handled;
+            }
+            accessHandleClaim(state, r, res);
             return http::Server::HandlerResponse::Handled;
+        }
+        if (accessIsAdminPath(r.path)) {
+            replyError(res, "Local access required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+
+        if (self) {
+            // The exchange route re-verifies self-source and reads the body.
+            if (accessIsExchangePath(r.path) && r.method == "POST") {
+                if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
+                return http::Server::HandlerResponse::Unhandled;
+            }
+            std::string deviceId;
+            if (!accessDeviceForRequest(state, r, deviceId)) {
+                replyError(res, "Self Tailscale Serve requests are not allowed.", 403);
+                return http::Server::HandlerResponse::Handled;
+            }
+            r.accessDeviceId = std::move(deviceId);
+        } else {
+            if (accessGateServe(state, r, res)) {
+                return http::Server::HandlerResponse::Handled;
+            }
+        }
+
+        // Old shared-token paths fall through to normal routing after approval
+        // (normally a 404), without origin/body special handling and without
+        // ever minting or validating a token cookie.
+        if (isLegacyTokenPath(r.path)) return http::Server::HandlerResponse::Unhandled;
+
+        if (requestIsStateChange(r)) {
+            const std::string serveOrigin = "https://" + host;
+            if (!originMatches(r.get_header_value("Origin"), serveOrigin)) {
+                replyError(res, "Open this action from TailRemote.", 403);
+                return http::Server::HandlerResponse::Handled;
+            }
+            if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
         }
         return http::Server::HandlerResponse::Unhandled;
     });
 }
 
 void registerDirectAuth(http::Server& srv, HostState& state) {
-    auto& mutex = state.mutex;
-    auto& directCfg = state.directCfg;
-    auto& authFailures = state.authFailures;
-    srv.set_pre_routing_handler([&](const Req& r, Res& res) {
+    srv.set_pre_routing_handler([&](Req& r, Res& res) {
         DirectConfig cfgCopy;
         {
-            std::lock_guard lock(mutex);
-            cfgCopy = directCfg;
+            std::lock_guard lock(state.mutex);
+            cfgCopy = state.directCfg;
         }
-        if (!cfgCopy.enabled || cfgCopy.token.empty()) {
+        if (!cfgCopy.enabled) {
             replyError(res, "Direct Network is disabled.", 403);
             return http::Server::HandlerResponse::Handled;
         }
-        auto host = r.get_header_value("Host");
+        const std::string host = r.get_header_value("Host");
         if (r.has_header("Tailscale-Funnel-Request") || host.empty()) {
             replyError(res, "Direct connection required.", 403);
             return http::Server::HandlerResponse::Handled;
         }
-        const bool isHTTPS = false;
-        const std::string origin = "http://" + host;
-        const std::string peer = directPeerIP(r);
-
-        if (r.method == "GET" && (r.path.starts_with("/T/") || r.path.starts_with("/t/"))) {
-            const std::string pathToken = r.path.substr(3);
-            if (!pathToken.empty() && pathToken.find('/') == std::string::npos) {
-                int retryAfter = 0;
-                std::string matchedToken;
-                const auto outcome =
-                    attemptDirectTokenAuth(mutex, directCfg, authFailures, peer, pathToken, retryAfter, matchedToken);
-                if (outcome == DirectAuthResult::RateLimited) {
-                    replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
-                    return http::Server::HandlerResponse::Handled;
-                }
-                res.status = 302;
-                res.set_header("Location", "/");
-                res.set_header("Cache-Control", "no-store");
-                res.set_header("X-Frame-Options", "DENY");
-                res.set_header("X-Content-Type-Options", "nosniff");
-                if (outcome == DirectAuthResult::Ok) {
-                    res.set_header("Referrer-Policy", "no-referrer");
-                    res.set_header("Set-Cookie", makeDirectCookie(matchedToken, isHTTPS));
-                }
-                res.set_content("", "text/plain");
-                return http::Server::HandlerResponse::Handled;
-            }
+        if (accessIsLocalEnrollPath(r.path) || accessIsExchangePath(r.path)) {
+            replyError(res, "Enrollment is only available on this host.", 403);
+            return http::Server::HandlerResponse::Handled;
         }
-
-        if (r.method == "GET" && !r.path.starts_with("/api/") && r.has_param("token")) {
-            int retryAfter = 0;
-            std::string matchedToken;
-            const auto outcome = attemptDirectTokenAuth(mutex, directCfg, authFailures, peer,
-                                                        r.get_param_value("token"), retryAfter, matchedToken);
-            if (outcome == DirectAuthResult::RateLimited) {
-                replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
-                return http::Server::HandlerResponse::Handled;
-            }
-            if (outcome == DirectAuthResult::Ok) {
-                if (r.path == "/" || r.path == "/index.html" || r.path.starts_with("/display/")) {
-                    res.set_header("Cache-Control", "no-store");
-                    res.set_header("Set-Cookie", makeDirectCookie(matchedToken, isHTTPS));
-                    res.set_header("Referrer-Policy", "no-referrer");
-                    return http::Server::HandlerResponse::Unhandled;
-                }
-                std::string safeLoc = "/";
-                if (r.path.size() > 1 && r.path.starts_with("/") && !r.path.starts_with("//") &&
-                    r.path.find('\\') == std::string::npos) {
-                    safeLoc = r.path;
-                }
-                res.status = 302;
-                res.set_header("Location", safeLoc);
-                res.set_header("Cache-Control", "no-store");
-                res.set_header("Set-Cookie", makeDirectCookie(matchedToken, isHTTPS));
-                res.set_header("X-Frame-Options", "DENY");
-                res.set_content("", "text/plain");
-                return http::Server::HandlerResponse::Handled;
-            }
+        if (accessIsClaimPath(r)) {
+            accessHandleClaim(state, r, res);
+            return http::Server::HandlerResponse::Handled;
         }
-
-        if (r.path == "/api/auth" && r.method == "POST") {
-            if (!originMatches(r.get_header_value("Origin"), origin)) {
-                replyError(res, "Open this action from TailRemote.", 403);
-                return http::Server::HandlerResponse::Handled;
-            }
-            if (!checkBodyLimit(r, res)) {
-                return http::Server::HandlerResponse::Handled;
-            }
-            return http::Server::HandlerResponse::Unhandled;
+        if (accessIsAdminPath(r.path)) {
+            replyError(res, "Local access required.", 403);
+            return http::Server::HandlerResponse::Handled;
         }
-
         if (r.path == "/api/direct" || r.path == "/api/settings" || r.path == "/api/peers") {
             replyError(res, "Local access required.", 403);
             return http::Server::HandlerResponse::Handled;
         }
-
-        bool cookieAuth = false;
-        std::string cookieVal;
-        if (extractDirectCookie(r, cookieVal)) {
-            const auto now = Clock::now();
-            int retryAfter = 0;
-            bool invalidCookie = false;
-            {
-                std::lock_guard lock(mutex);
-                retryAfter = rateLimitRetryAfterLocked(authFailures, peer, now);
-                if (retryAfter == 0) {
-                    if (!directCfg.token.empty() && constantTimeEqual(cookieVal, directCfg.token)) {
-                        cookieAuth = true;
-                    } else {
-                        invalidCookie = true;
-                        recordAuthFailureLocked(authFailures, peer, now);
-                        retryAfter = rateLimitRetryAfterLocked(authFailures, peer, now);
-                    }
-                }
-            }
-            if (invalidCookie) {
-                res.set_header("Set-Cookie", makeClearDirectCookie(isHTTPS));
-            }
-            if (retryAfter > 0) {
-                replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
-                return http::Server::HandlerResponse::Handled;
-            }
+        if (accessGateDirect(state, r, res)) {
+            return http::Server::HandlerResponse::Handled;
         }
+        if (isLegacyTokenPath(r.path)) return http::Server::HandlerResponse::Unhandled;
 
-        if (r.path.starts_with("/api/")) {
-            if (!cookieAuth) {
-                replyAuthError(res, "Authentication required.", 401);
+        if (r.method != "GET" && r.method != "HEAD" && r.path.starts_with("/api/")) {
+            const std::string origin = directOriginForHost(host);
+            if (!originMatches(r.get_header_value("Origin"), origin)) {
+                replyError(res, "Open this action from TailRemote.", 403);
                 return http::Server::HandlerResponse::Handled;
             }
-            if (r.method != "GET" && r.method != "HEAD") {
-                if (!originMatches(r.get_header_value("Origin"), origin)) {
-                    replyError(res, "Open this action from TailRemote.", 403);
-                    return http::Server::HandlerResponse::Handled;
-                }
-                if (!checkBodyLimit(r, res)) {
-                    return http::Server::HandlerResponse::Handled;
-                }
-            }
+            if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
         }
         return http::Server::HandlerResponse::Unhandled;
     });
-
-    srv.Post("/api/auth", [&](const Req& r, Res& res) {
-        const std::string peer = directPeerIP(r);
-        auto bodyDoc = JsonDoc::parse(r.body);
-        auto body = bodyDoc.root();
-        const bool validBody = body.isObject() && body["token"].isString();
-        if (!validBody) {
-            int retryAfter = 0;
-            {
-                std::lock_guard lock(mutex);
-                retryAfter = rateLimitRetryAfterLocked(authFailures, peer, Clock::now());
-            }
-            if (retryAfter > 0) {
-                replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
-                return;
-            }
-            replyAuthError(res, "Enter the passcode to connect.", 400);
-            return;
-        }
-        int retryAfter = 0;
-        std::string matchedToken;
-        const auto outcome = attemptDirectTokenAuth(mutex, directCfg, authFailures, peer, trim(body.str("token")),
-                                                    retryAfter, matchedToken);
-        if (outcome == DirectAuthResult::RateLimited) {
-            replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
-            return;
-        }
-        if (outcome == DirectAuthResult::Wrong) {
-            replyAuthError(res, "Incorrect passcode.", 401);
-            return;
-        }
-        res.set_header("Set-Cookie", makeDirectCookie(matchedToken, false));
-        auto okDoc = MutJsonDoc::object();
-        okDoc.root().set("ok", true);
-        reply(res, okDoc, 200);
-    });
 }
 
-void expireAuthFailures(HostState& state) {
-    const auto now = Clock::now();
-    std::lock_guard lock(state.mutex);
-    for (auto it = state.authFailures.byPeer.begin(); it != state.authFailures.byPeer.end();) {
-        std::erase_if(it->second, [&](const auto& t) { return now - t >= std::chrono::seconds(60); });
-        if (it->second.empty()) it = state.authFailures.byPeer.erase(it);
-        else ++it;
-    }
-}
 } // namespace tv::host_detail

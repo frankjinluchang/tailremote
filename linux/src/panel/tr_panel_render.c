@@ -5,6 +5,27 @@
 #include <string.h>
 #include <time.h>
 
+static void format_cert_not_after_local(const char *iso, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!iso || !iso[0]) {
+        snprintf(out, cap, "unknown");
+        return;
+    }
+    struct tm parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    if (!strptime(iso, "%Y-%m-%dT%H:%M:%SZ", &parsed)) {
+        snprintf(out, cap, "%s", iso);
+        return;
+    }
+    time_t t = timegm(&parsed);
+    struct tm local;
+    if (!localtime_r(&t, &local) ||
+        strftime(out, cap, "%Y-%m-%d %H:%M %Z", &local) == 0) {
+        snprintf(out, cap, "%s", iso);
+    }
+}
+
 static const char *friendly_ts_subtitle(const tr_panel_state_t *st) {
     const char *e = st->network_error;
     if (e[0]) {
@@ -303,6 +324,8 @@ static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_lay
         } else if (rec->ip[0] && strcmp(label, rec->ip) != 0) {
             snprintf(line2, sizeof(line2), "%s", rec->ip);
             ip_shown = true;
+        } else if (rec->unattended) {
+            snprintf(line2, sizeof(line2), "Unattended device");
         } else {
             snprintf(line2, sizeof(line2), "Approved device");
         }
@@ -390,6 +413,75 @@ static void access_draw_devices_card(const tr_gfx_t *g, cairo_t *cr, const tr_la
     g->restore(cr);
 }
 
+static void access_draw_browser_card(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                     const tr_palette_t *pal, const tr_panel_state_t *st,
+                                     tr_hit_t hovered, tr_hit_t pressed, int64_t now_epoch) {
+    const tr_text_style_t f_peer = { "Inter, Sans", 13.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_sub = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_pbtn = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+    tr_rect_t card = l->access_browser_card;
+    tr_rect_t btn = l->access_self_enroll_btn;
+    tr_panel_draw_card(g, cr, card, pal);
+
+    bool active = st->access_self_enroll_active;
+    bool serve_ok = st->url[0] && strncmp(st->url, "https://", 8) == 0;
+    bool enroll_busy = st->access_busy_id[0] &&
+                       strcmp(st->access_busy_id, TR_PANEL_SELF_ENROLL_BUSY_ID) == 0;
+    bool starting = enroll_busy && st->access_busy_kind == TR_ACCESS_ACT_ENROLL_START;
+    bool canceling = enroll_busy && st->access_busy_kind == TR_ACCESS_ACT_ENROLL_CANCEL;
+    bool expired = active && st->access_self_enroll_expires_at > 0 &&
+                   st->access_self_enroll_expires_at <= now_epoch;
+    bool ready = tr_panel_access_self_enroll_ready(st);
+
+    double tile_x = card.x + ((double)TR_CARD_PAD - 1.0);
+    double tile_y = card.y + (card.h - 34.0) * 0.5;
+    tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
+                                      pal->accent_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
+    tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->accent_icon);
+
+    double text_x = card.x + 60.0;
+    double text_w = btn.x - text_x - 12.0;
+    if (text_w < 40.0) text_w = 40.0;
+    const char *title;
+    if (starting) title = "Starting enrollment";
+    else if (active && expired) title = "Enrollment expired";
+    else if (active) title = "Enrollment in progress";
+    else if (!serve_ok) title = "Serve unavailable";
+    else title = "Enroll this browser";
+    tr_panel_draw_text_box(g, cr, title, text_x, card.y + 9.0, text_w, 21.0, &f_peer, pal->fg);
+
+    char exp[48] = "";
+    if (active) access_format_expires(now_epoch, st->access_self_enroll_expires_at,
+                                      exp, sizeof(exp));
+    char sub[192];
+    if (starting) snprintf(sub, sizeof(sub), "Waiting for the TailRemote host...");
+    else if (canceling) snprintf(sub, sizeof(sub), "Canceling browser enrollment...");
+    else if (active) snprintf(sub, sizeof(sub), "%s", exp[0] ? exp : "Waiting for the browser");
+    else if (!serve_ok) snprintf(sub, sizeof(sub), "Tailscale Serve is not available here");
+    else snprintf(sub, sizeof(sub), "For the same user on this host only");
+    tr_panel_draw_text_box(g, cr, sub, text_x, card.y + 27.0, text_w, 16.0, &f_sub,
+                           pal->fg_secondary);
+
+    const char *meta;
+    if (active) meta = "Finish in the browser opened from this Hub";
+    else if (!serve_ok) meta = "Connect Tailscale on this host first";
+    else meta = "Link expires in 2 minutes; no secrets in the URL";
+    tr_panel_draw_text_box(g, cr, meta, text_x, card.y + 43.0, text_w, 16.0, &f_sub,
+                           pal->fg_muted);
+
+    const char *btn_label;
+    if (starting) btn_label = "Starting";
+    else if (canceling) btn_label = "Canceling";
+    else if (active) btn_label = "Cancel";
+    else if (!serve_ok) btn_label = "Unavailable";
+    else btn_label = "Use this browser";
+    bool btn_hot = ready && hovered.kind == TR_HIT_ACCESS_SELF_ENROLL;
+    bool btn_prs = ready && pressed.kind == TR_HIT_ACCESS_SELF_ENROLL;
+    access_draw_btn(g, cr, btn, btn_label,
+                    active ? TR_ACCESS_BTN_SECONDARY : TR_ACCESS_BTN_PRIMARY,
+                    !ready, btn_hot, btn_prs, &f_pbtn, pal);
+}
+
 static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
                                const tr_palette_t *pal, const tr_panel_state_t *st,
                                double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
@@ -426,6 +518,12 @@ static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t
     (void)access_draw_section_title(g, cr, title_x, l->access_devices_title_y,
                                     "Approved Devices", devices_badge, false, pal);
     access_draw_devices_card(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+
+    (void)access_draw_section_title(g, cr, title_x, l->access_browser_title_y,
+                                    "This Browser",
+                                    st->access_self_enroll_active ? "enrolling" : NULL,
+                                    st->access_self_enroll_active, pal);
+    access_draw_browser_card(g, cr, l, pal, st, hovered, pressed, now_epoch);
 }
 
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
@@ -737,22 +835,120 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
                                            has_durl && (now_ms < st->direct_copied_until_ms),
                                            st->has_ai_cli, hovered.kind == dhit, pressed.kind == dhit);
 
-            /* Rotate Token icon button */
-            bool rot_hot = (hovered.kind == TR_HIT_DIRECT_ROTATE);
-            bool rot_prs = (pressed.kind == TR_HIT_DIRECT_ROTATE);
-            tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_rotate.x, l->direct_rotate.y,
-                                              l->direct_rotate.w, l->direct_rotate.h, 8.0,
-                                              rot_prs ? pal->press : rot_hot ? pal->hover : tr_panel_rgba_with_alpha(pal->fg, 0.05),
-                                              rot_hot ? pal->border_strong : pal->border, 1.0);
-            tr_panel_draw_icon_refresh(g, cr, l->direct_rotate.x + l->direct_rotate.w * 0.5,
-                                       l->direct_rotate.y + l->direct_rotate.h * 0.5,
-                                       rot_hot ? pal->fg : pal->fg_secondary);
-
             /* Direct QR Code Badge */
             if (st->direct_qr_valid) {
                 tr_panel_draw_qr_badge(g, cr, l->direct_qr, st->direct_qr_buf, st->direct_qr_valid,
                                        hovered.kind == TR_HIT_DIRECT_QR, pal);
             }
+        }
+    }
+
+    /* Direct Network certificate (self-signed TLS) card */
+    if (l->direct_tls_card.h > 0.0) {
+        const tr_rect_t card = l->direct_tls_card;
+        tr_panel_draw_card(g, cr, card, pal);
+        double tx = l->direct_tls_sha.x + 4.0;
+        double tw = l->direct_tls_sha.w - 8.0;
+        tr_panel_draw_text_box(g, cr, "Connection security",
+                               card.x + (double)TR_CARD_PAD,
+                               card.y + 11.0, card.w - 2.0 * (double)TR_CARD_PAD,
+                               18.0, &f_section, pal->fg_secondary);
+        tr_panel_draw_text_box(g, cr,
+                               "Self-signed certificate (not issued by a public CA)",
+                               card.x + (double)TR_CARD_PAD, card.y + 29.0,
+                               card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
+                               &f_hint, pal->fg_secondary);
+
+        bool sha_hot = (hovered.kind == TR_HIT_DIRECT_TLS_SHA);
+        tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_tls_sha.x,
+                                          l->direct_tls_sha.y,
+                                          l->direct_tls_sha.w,
+                                          l->direct_tls_sha.h, 6.0,
+                                          sha_hot ? pal->hover
+                                                  : tr_panel_rgba_with_alpha(pal->fg, 0.05),
+                                          sha_hot ? pal->border_strong : pal->border, 1.0);
+        tr_panel_draw_text_box(g, cr, "SHA-256", tx, card.y + 47.0, tw, 14.0,
+                               &f_hint, pal->fg_muted);
+        {
+            char line1[80];
+            char line2[80];
+            const char *display = st->direct_tls_sha256_display;
+            const char *second = "";
+            size_t split = strlen(display);
+            if (split > 48) {
+                size_t at = 48;
+                while (at > 0 && display[at] != ':') at--;
+                if (display[at] == ':') {
+                    size_t first_len = at < sizeof(line1) - 1 ? at : sizeof(line1) - 1;
+                    memcpy(line1, display, first_len);
+                    line1[first_len] = '\0';
+                    second = display + at + 1;
+                    split = 0;
+                }
+            }
+            if (split > 0) {
+                snprintf(line1, sizeof(line1), "%s", display);
+                line2[0] = '\0';
+            } else {
+                snprintf(line2, sizeof(line2), "%s", second);
+            }
+            tr_panel_draw_text_box(g, cr, line1, tx, card.y + 61.0, tw, 14.0,
+                                   &f_mono, pal->fg);
+            if (line2[0]) {
+                tr_panel_draw_text_box(g, cr, line2, tx, card.y + 75.0, tw, 14.0,
+                                       &f_mono, pal->fg);
+            }
+        }
+
+        bool code_hot = (hovered.kind == TR_HIT_DIRECT_TLS_CODE);
+        tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_tls_code.x,
+                                          l->direct_tls_code.y,
+                                          l->direct_tls_code.w,
+                                          l->direct_tls_code.h, 6.0,
+                                          code_hot ? pal->hover
+                                                   : tr_panel_rgba_with_alpha(pal->fg, 0.05),
+                                          code_hot ? pal->border_strong : pal->border, 1.0);
+        char code_line[128];
+        snprintf(code_line, sizeof(code_line), "Compare code: %s",
+                 st->direct_tls_short_code[0] ? st->direct_tls_short_code : "unavailable");
+        tr_panel_draw_text_box(g, cr, code_line, tx, l->direct_tls_code.y, tw,
+                               l->direct_tls_code.h, &f_mono, pal->fg);
+
+        char cert_when[64];
+        format_cert_not_after_local(st->direct_tls_not_after, cert_when, sizeof(cert_when));
+        char valid_line[128];
+        snprintf(valid_line, sizeof(valid_line), "Valid until: %s",
+                 cert_when);
+        tr_panel_draw_text_box(g, cr, valid_line,
+                               card.x + (double)TR_CARD_PAD, card.y + 114.0,
+                               card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
+                               &f_hint, pal->fg_secondary);
+
+        bool path_hot = (hovered.kind == TR_HIT_DIRECT_TLS_PATH);
+        tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_tls_path.x,
+                                          l->direct_tls_path.y,
+                                          l->direct_tls_path.w,
+                                          l->direct_tls_path.h, 6.0,
+                                          path_hot ? pal->hover
+                                                   : tr_panel_rgba_with_alpha(pal->fg, 0.05),
+                                          path_hot ? pal->border_strong : pal->border, 1.0);
+        char path_line[PATH_MAX + 64];
+        snprintf(path_line, sizeof(path_line), "Certificate: %s",
+                 st->direct_tls_cert_path[0] ? st->direct_tls_cert_path : "unavailable");
+        tr_panel_draw_text_box(g, cr, path_line, tx, l->direct_tls_path.y,
+                               tw, l->direct_tls_path.h, &f_mono, pal->fg);
+
+        tr_panel_draw_text_box(g, cr,
+                               "Click a value to copy. Trust: install cert.pem in each device's trust store.",
+                               card.x + (double)TR_CARD_PAD, card.y + 152.0,
+                               card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
+                               &f_hint, pal->fg_muted);
+        if (st->direct_tls_rotated) {
+            tr_panel_draw_text_box(g, cr,
+                                   "Certificate changed — devices must trust the new certificate.",
+                                   card.x + (double)TR_CARD_PAD, card.y + 170.0,
+                                   card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
+                                   &f_hint, pal->warning);
         }
     }
 

@@ -117,6 +117,32 @@ bool tr_settings_access_path(char *out, size_t cap) {
     return n > 0 && (size_t)n < cap;
 }
 
+bool tr_settings_tls_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    const char *override = getenv("TAILREMOTE_TLS_DIR");
+    if (override && override[0]) {
+        if (!settings_path_override_is_safe(override)) return false;
+        int n = snprintf(out, cap, "%s", override);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *settings = getenv("TAILREMOTE_SETTINGS_PATH");
+    if (settings && settings[0]) {
+        if (!settings_path_override_is_safe(settings)) return false;
+        char dir[PATH_MAX];
+        int w = snprintf(dir, sizeof(dir), "%s", settings);
+        if (w <= 0 || (size_t)w >= sizeof(dir)) return false;
+        char *slash = strrchr(dir, '/');
+        if (!slash || slash == dir) return false;
+        *slash = '\0';
+        int n = snprintf(out, cap, "%s/tls", dir);
+        return n > 0 && (size_t)n < cap;
+    }
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
+    int n = snprintf(out, cap, "%s/tls", dir);
+    return n > 0 && (size_t)n < cap;
+}
+
 bool tr_settings_verify_parent_dir(const char *path) {
     if (!path || !path[0]) return false;
     return verify_or_repair_parent_dir(path, false);
@@ -324,10 +350,8 @@ static void parse_direct_from_doc(const tr_jv_t *root, tr_direct_settings_t *out
     if (tr_settings_parse_direct_port_jv(tr_jv_get(dn, "port"), 0, &p)) {
         out->port = p;
     }
-    const char *tok = tr_jv_str(tr_jv_get(dn, "token"), NULL);
-    if (tok && tok[0]) {
-        snprintf(out->token, sizeof(out->token), "%s", tok);
-    }
+    /* Legacy `directNetwork.token` values are deliberately ignored: browser
+     * access is approval-only and the next save omits the field. */
 }
 
 static bool parse_share_tab_from_doc(const tr_jv_t *root) {
@@ -421,6 +445,24 @@ static void write_jv_to_jb(tr_jb_t *jb, const tr_jv_t *v) {
     }
 }
 
+/* Legacy settings could contain directNetwork.token. The shared Direct token
+ * is retired: it is ignored on load and dropped whenever settings are
+ * rewritten, even by saves of unrelated preferences. */
+static void write_direct_network_without_token(tr_jb_t *jb, const tr_jv_t *v) {
+    if (!tr_jv_is_obj(v)) {
+        write_jv_to_jb(jb, v);
+        return;
+    }
+    tr_jb_obj_begin(jb);
+    for (size_t i = 0; i < v->u.obj.count; ++i) {
+        const tr_jv_pair_t *pair = &v->u.obj.pairs[i];
+        if (!pair->key || strcmp(pair->key, "token") == 0) continue;
+        tr_jb_key(jb, pair->key);
+        write_jv_to_jb(jb, pair->val);
+    }
+    tr_jb_obj_end(jb);
+}
+
 static void copy_other_root_keys(tr_jb_t *jb, const tr_jv_t *root,
                                  const char *skip1, const char *skip2) {
     if (!tr_jv_is_obj(root)) return;
@@ -430,7 +472,11 @@ static void copy_other_root_keys(tr_jb_t *jb, const tr_jv_t *root,
         if (skip1 && strcmp(k, skip1) == 0) continue;
         if (skip2 && strcmp(k, skip2) == 0) continue;
         tr_jb_key(jb, k);
-        write_jv_to_jb(jb, root->u.obj.pairs[i].val);
+        if (strcmp(k, "directNetwork") == 0) {
+            write_direct_network_without_token(jb, root->u.obj.pairs[i].val);
+        } else {
+            write_jv_to_jb(jb, root->u.obj.pairs[i].val);
+        }
     }
 }
 
@@ -472,7 +518,6 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg) {
     tr_jb_kv_obj_begin(&jb, "directNetwork");
     tr_jb_kv_bool(&jb, "enabled", cfg->enabled);
     tr_jb_kv_uint(&jb, "port", cfg->port ? cfg->port : TR_DIRECT_DEFAULT_PORT);
-    tr_jb_kv_str(&jb, "token", cfg->token);
     tr_jb_obj_end(&jb);
     tr_jb_kv_str(&jb, "shareTab", share_tab_direct ? "direct" : "tailscale");
     tr_jb_obj_end(&jb);
@@ -487,19 +532,6 @@ bool tr_settings_load_share_tab_is_direct(void) {
     bool is_direct = parse_share_tab_from_doc(root);
     tr_json_free(root);
     return is_direct;
-}
-
-bool tr_settings_is_valid_direct_token(const char *token) {
-    if (!token) return false;
-    size_t len = strlen(token);
-    if (len < TR_DIRECT_TOKEN_MIN_LEN || len > TR_DIRECT_TOKEN_MAX_LEN) return false;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)token[i];
-        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '~' || c == '-';
-        if (!ok) return false;
-    }
-    return true;
 }
 
 bool tr_settings_local_key_path(char *out, size_t cap) {
@@ -529,6 +561,98 @@ bool tr_settings_is_valid_local_key(const char *key) {
         if (!ok) return false;
     }
     return true;
+}
+
+
+bool tr_settings_local_admin_port_path(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    const char *override = getenv("TAILREMOTE_SETTINGS_PATH");
+    if (override && override[0]) {
+        if (!settings_path_override_is_safe(override)) return false;
+        const char *slash = strrchr(override, '/');
+        if (!slash || slash == override) return false;
+        size_t dir_len = (size_t)(slash - override);
+        int n = snprintf(out, cap, "%.*s/local-admin.port", (int)dir_len, override);
+        return n > 0 && (size_t)n < cap;
+    }
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
+    int n = snprintf(out, cap, "%s/local-admin.port", dir);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool tr_settings_write_local_admin_port(uint16_t port) {
+    if (port == 0) return false;
+    char path[PATH_MAX];
+    if (!tr_settings_local_admin_port_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    char payload[16];
+    int n = snprintf(payload, sizeof(payload), "%u\n", (unsigned)port);
+    bool ok = (n > 0 && (size_t)n < sizeof(payload)) &&
+              tr_settings_write_atomic_0600(path, payload, (size_t)n);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+bool tr_settings_read_local_admin_port(uint16_t *port_out) {
+    if (port_out) *port_out = 0;
+    char path[PATH_MAX];
+    if (!tr_settings_local_admin_port_path(path, sizeof(path))) return false;
+    if (!verify_or_repair_parent_dir(path, false)) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0777) != 0600 || st.st_size <= 0 || st.st_size > 16) {
+        close(fd);
+        return false;
+    }
+    char buf[17];
+    size_t n = 0;
+    while (n < sizeof(buf) - 1) {
+        ssize_t r = read(fd, buf + n, sizeof(buf) - 1 - n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
+                     buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+        --n;
+    }
+    buf[n] = '\0';
+    if (n == 0) return false;
+    unsigned long value = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (buf[i] < '0' || buf[i] > '9') return false;
+        value = value * 10UL + (unsigned long)(buf[i] - '0');
+        if (value > 65535UL) return false;
+    }
+    if (value == 0 || value > 65535UL) return false;
+    if (port_out) *port_out = (uint16_t)value;
+    return true;
+}
+
+void tr_settings_remove_local_admin_port(uint16_t expected_port) {
+    /* Removal is scoped to the port this instance published so a replacement
+     * instance's file is never deleted by a stale shutdown. */
+    if (expected_port == 0) return;
+    char path[PATH_MAX];
+    if (!tr_settings_local_admin_port_path(path, sizeof(path))) return;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return;
+    uint16_t current = 0;
+    if (!tr_settings_read_local_admin_port(&current) || current != expected_port) {
+        tr_settings_lock_release(lock_fd);
+        return;
+    }
+    (void)unlink(path);
+    tr_settings_lock_release(lock_fd);
 }
 
 bool tr_settings_write_local_key(const char *key) {

@@ -303,11 +303,15 @@ struct ShareTabButton {
         }
     }
 
-    func update(selected: Bool, active: Bool) {
+    func update(selected: Bool, active: Bool, warning: Bool = false) {
         control.customAccessibilityValue = selected ? 1 : 0
         label.font = NSFont.systemFont(ofSize: 11.5, weight: selected ? .semibold : .medium)
-        label.textColor = selected ? .labelColor : .secondaryLabelColor
-        dot.style = active ? .fill(.systemGreen) : .fill(.secondaryLabelColor, alpha: 0.35)
+        label.textColor = warning && !selected
+            ? .systemOrange
+            : (selected ? .labelColor : .secondaryLabelColor)
+        dot.style = warning
+            ? .fill(.systemOrange)
+            : (active ? .fill(.systemGreen) : .fill(.secondaryLabelColor, alpha: 0.35))
         control.refreshAppearance()
     }
 }

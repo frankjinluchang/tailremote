@@ -37,6 +37,8 @@ extern float toggleAnim;
 extern bool userResized;
 extern LARGE_INTEGER animLastQpc, animQpcFreq;
 extern bool tsCopied, directCopied, tsAiCopied, dirAiCopied;
+extern bool tlsShaCopied, tlsCodeCopied, directTlsRotated;
+extern std::wstring lastDirectTlsFingerprint;
 extern bool hasFetched;
 extern std::optional<bool> pending;
 extern bool discovering, stalePeers;
@@ -68,6 +70,11 @@ inline HWND &window = mainWindow;
 inline HWND &portWindow = dialogs.portWindow;
 inline HWND &vddWindow = dialogs.vddWindow, &vddStatusLbl = dialogs.vddStatusLbl,
             &vddInstallBtn = dialogs.vddInstallBtn, &vddCancelBtn = dialogs.vddCancelBtn;
+inline HWND &accessWindow = dialogs.accessWindow, &accessApproveBtn = dialogs.accessApproveBtn,
+            &accessDenyBtn = dialogs.accessDenyBtn, &accessRevokeBtn = dialogs.accessRevokeBtn,
+            &accessCloseBtn = dialogs.accessCloseBtn, &accessRefreshBtn = dialogs.accessRefreshBtn,
+            &accessEnrollBtn = dialogs.accessEnrollBtn;
+inline bool &accessBusy = dialogs.accessBusy;
 inline bool &updateCheckBusy = dialogs.updateCheckBusy, &updateApplyBusy = dialogs.updateApplyBusy;
 inline bool &vddBusy = dialogs.vddBusy, &portApplying = dialogs.portApplying;
 inline auto &fmtRegular = theme.fmtRegular, &fmtMedium = theme.fmtMedium, &fmtSemiBold = theme.fmtSemiBold,
@@ -112,8 +119,7 @@ void updateTooltipText(int target, const std::wstring &tipText);
 void apply(Snapshot next);
 
 // PanelActions.cpp
-std::wstring currentDirectShareUrl();
-std::wstring currentDirectQrUrl();
+std::wstring currentDirectUrl();
 void copyTextToClipboard(const std::wstring &text, UINT timerId = 0, UINT durationMs = 1600);
 void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, const std::wstring &status,
                   UINT timerId);

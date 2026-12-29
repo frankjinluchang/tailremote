@@ -189,7 +189,7 @@ static void prepare_names(const tr_mdns_config_t *cfg, mdns_names_t *out) {
     out->has_direct = (out->url[0] == '\0') || (trimmed_ip[0] != '\0' && trimmed_scheme[0] != '\0');
     if (out->has_direct) {
         snprintf(out->scheme, sizeof(out->scheme), "%s",
-                 trimmed_scheme[0] ? trimmed_scheme : "http");
+                 trimmed_scheme[0] ? trimmed_scheme : "https");
     }
     out->port = cfg->port;
 

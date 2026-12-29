@@ -6,6 +6,8 @@
 #include "tr_tailscale.h"
 #include "wol/tr_wol.h"
 
+#include <limits.h>
+
 #ifndef TAILREMOTE_VERSION
 #define TAILREMOTE_VERSION "2.0.0"
 #endif
@@ -24,7 +26,13 @@ typedef enum {
     TR_ACCESS_ACT_APPROVE = 1,
     TR_ACCESS_ACT_DENY = 2,
     TR_ACCESS_ACT_REVOKE = 3,
+    TR_ACCESS_ACT_ENROLL_START = 4,
+    TR_ACCESS_ACT_ENROLL_CANCEL = 5,
 } tr_access_action_t;
+
+/* Synthetic access_busy_id used while a same-host Serve enrollment action
+ * is in flight. It never collides with hex pending/device ids. */
+#define TR_PANEL_SELF_ENROLL_BUSY_ID "self-enroll"
 
 typedef struct {
     char id[128];
@@ -48,6 +56,7 @@ typedef struct {
     int64_t created_at;
     int64_t last_seen;
     int active_sessions;
+    bool unattended;
 } tr_panel_access_device_t;
 
 typedef struct {
@@ -112,11 +121,10 @@ typedef struct {
     /* Share tab & Direct Network (LAN / VPN) */
     tr_share_tab_t share_tab;
     bool direct_enabled;
+    /* Direct Network browser access is approval-only; the Hub shares the
+     * base HTTPS URL plus the non-secret certificate fingerprint. */
+    bool direct_approval;
     uint16_t direct_port;
-    /* Auto tokens are 32 lowercase hex; custom tokens are 32-64 ASCII
-     * URL-safe characters [A-Za-z0-9._~-], exact case. 65 bytes hold the
-     * maximum token plus NUL. */
-    char direct_token[65];
     char direct_addrs[8][64];
     size_t direct_addr_count;
     size_t direct_addr_index;
@@ -124,6 +132,15 @@ typedef struct {
     uint8_t direct_qr_buf[MINIQR_BUF_LEN];
     bool direct_qr_valid;
     char direct_qr_url[300];
+    /* Self-signed Direct Network certificate metadata (from status direct.tls
+     * or the top-level tls object for older/synthetic status payloads). */
+    bool direct_tls_ready;
+    char direct_tls_sha256[65];
+    char direct_tls_sha256_display[96];
+    char direct_tls_short_code[10];
+    char direct_tls_not_after[64];
+    char direct_tls_cert_path[PATH_MAX];
+    bool direct_tls_rotated;
     int64_t direct_copied_until_ms;
     char direct_error[128];
     bool port_editing;
@@ -141,6 +158,8 @@ typedef struct {
     char access_busy_id[128];
     tr_access_action_t access_busy_kind;
     int64_t access_busy_until_ms;
+    bool access_self_enroll_active;
+    int64_t access_self_enroll_expires_at;
 
     /* Cached AI CLI detection for One-Click Fix with AI */
     bool has_ai_cli;

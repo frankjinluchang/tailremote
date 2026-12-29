@@ -1,4 +1,5 @@
 #include "TailHTTP.h"
+#include "SchannelTls.h"
 #include "WinFs.h"
 #include <ws2tcpip.h>
 #include <algorithm>
@@ -58,23 +59,64 @@ bool decode(View input, std::string& out, bool query) {
     }
     return true;
 }
-bool writeAll(SOCKET socket, View data) {
-    while (!data.empty()) {
-        int n = send(socket, data.data(), int(std::min<size_t>(65536, data.size())), 0);
-        if (n <= 0) return false;
-        data.remove_prefix(n);
-    }
-    return true;
+bool writeAll(Connection& connection, View data) {
+    return connection.write(data.data(), data.size());
 }
+
+bool isLoopbackAddress(const sockaddr* addr) {
+    if (!addr) return false;
+    if (addr->sa_family == AF_INET) {
+        const auto* in = reinterpret_cast<const sockaddr_in*>(addr);
+        return (ntohl(in->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (addr->sa_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(addr);
+        return IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr) != 0;
+    }
+    return false;
+}
+
+class SocketConnection final : public Connection {
+public:
+    explicit SocketConnection(SOCKET socket) : socket_(socket) {}
+    int read(char* out, size_t len) override {
+        return recv(socket_, out, int(std::min<size_t>(len, 1u << 20)), 0);
+    }
+    bool write(const char* data, size_t len) override {
+        View rest(data, len);
+        while (!rest.empty()) {
+            int n = send(socket_, rest.data(), int(std::min<size_t>(65536, rest.size())), 0);
+            if (n <= 0) return false;
+            rest.remove_prefix(n);
+        }
+        return true;
+    }
+    bool setReceiveTimeout(unsigned long ms) override {
+        DWORD value = static_cast<DWORD>(ms);
+        return setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&value),
+                          sizeof(value)) == 0;
+    }
+    void lingerClose() override {
+        shutdown(socket_, SD_SEND);
+        DWORD ms = 100;
+        setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+        char buf[8192];
+        auto deadline = GetTickCount64() + ms;
+        while (GetTickCount64() < deadline && recv(socket_, buf, sizeof(buf), 0) > 0) {}
+    }
+
+private:
+    SOCKET socket_;
+};
 
 // A connection owns its buffer across every header, body and subsequent request.
 struct Input {
-    SOCKET socket;
+    Connection& connection;
     std::array<char, 16384> buffer;
     View pending;
     ULONGLONG headerDeadline = 0;
     bool setRecvTimeout(DWORD ms) {
-        return setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&ms), sizeof(ms)) == 0;
+        return connection.setReceiveTimeout(ms);
     }
     bool refill() {
         if (!pending.empty()) return true;
@@ -85,9 +127,9 @@ struct Input {
             if (rem == 0) rem = 1;
             setRecvTimeout(rem);
         }
-        int n = recv(socket, buffer.data(), int(buffer.size()), 0);
+        int n = connection.read(buffer.data(), buffer.size());
         if (n <= 0) return false;
-        pending = View(buffer.data(), n);
+        pending = View(buffer.data(), static_cast<size_t>(n));
         return true;
     }
     int line(std::string& out, size_t& budget) {
@@ -238,7 +280,7 @@ bool closeRequested(const Request& req) {
     while (!list.empty()) if (trim(take(list, ',')) == "close") return true;
     return false;
 }
-bool respond(SOCKET s, Response& res, bool head, bool close) {
+bool respond(Connection& s, Response& res, bool head, bool close) {
     bool hasCacheControl = false;
     for (const auto& [k, _] : res.headers) {
         if (lower(k) == "cache-control") { hasCacheControl = true; break; }
@@ -257,16 +299,8 @@ bool respond(SOCKET s, Response& res, bool head, bool close) {
     }
     if (!writeAll(s, out)) return false;
     if (head) return true;
-    if (res.provider) return res.provider([s](const char* p, size_t n){ return writeAll(s, {p, n}); });
+    if (res.provider) return res.provider([&s](const char* p, size_t n){ return writeAll(s, {p, n}); });
     return writeAll(s, res.body);
-}
-void lingerClose(SOCKET s) {
-    shutdown(s, SD_SEND);
-    DWORD ms = 100;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
-    char buf[8192];
-    auto deadline = GetTickCount64() + ms;
-    while (GetTickCount64() < deadline && recv(s, buf, sizeof(buf), 0) > 0) {}
 }
 } // namespace
 
@@ -429,7 +463,7 @@ bool Server::staticFile(const std::string& path, Response& res) const {
     return res.file(file, it == types.end() ? "application/octet-stream" : it->second);
 }
 
-void Server::serve(SOCKET s, std::string peer, int port) {
+void Server::serve(Connection& s, std::string peer, int port) {
     Input input{s, {}, {}};
     for (;;) {
         Request req;
@@ -454,7 +488,7 @@ void Server::serve(SOCKET s, std::string peer, int port) {
         else if (!pre || pre(req, res) == HandlerResponse::Unhandled) {
             auto method = req.method == "HEAD" ? "GET" : req.method;
             auto route = std::find_if(routes.begin(), routes.end(), [&](const Route& r){
-                return r.method == method && match(r.path, req);
+                return (r.method == "*" || r.method == method) && match(r.path, req);
             });
             if (route == routes.end()) {
                 if (method != "GET" || !staticFile(req.path, res)) res.status = 404;
@@ -475,7 +509,7 @@ void Server::serve(SOCKET s, std::string peer, int port) {
         }
         close |= !consumed;
         if (!respond(s, res, req.method == "HEAD", close)) break;
-        if (close) { lingerClose(s); break; }
+        if (close) { s.lingerClose(); break; }
     }
 }
 Server::Server() {
@@ -483,28 +517,88 @@ Server::Server() {
     wsaOk_ = (WSAStartup(MAKEWORD(2, 2), &data) == 0);
 }
 Server::~Server() { stop(); if (wsaOk_) WSACleanup(); }
+bool Server::setTlsIdentity(std::shared_ptr<tv::tls::Identity> identity, std::string* err) {
+    std::lock_guard lock(mutex);
+    if (listener != INVALID_SOCKET || !workers.empty()) {
+        const std::string message = "TLS identity cannot change while the listener is active.";
+        lastError_ = message;
+        if (err) *err = message;
+        return false;
+    }
+    if (!identity) {
+        tlsIdentity_.reset();
+        tlsCredential_.reset();
+        lastError_.clear();
+        return true;
+    }
+    std::string acquireError;
+    auto credential = tv::tls::acquireServerCredential(identity, &acquireError);
+    if (!credential) {
+        const std::string message =
+            acquireError.empty() ? "Could not initialize the HTTPS certificate."
+                                 : ("Could not initialize the HTTPS certificate: " + acquireError);
+        lastError_ = message;
+        if (err) *err = message;
+        return false;
+    }
+    tlsIdentity_ = std::move(identity);
+    tlsCredential_ = std::move(credential);
+    lastError_.clear();
+    return true;
+}
+std::string Server::lastError() const {
+    std::lock_guard lock(mutex);
+    return lastError_;
+}
 int Server::bind(const char* address, int port) {
-    if (!wsaOk_) return -1;
+    if (!wsaOk_) {
+        std::lock_guard lock(mutex);
+        lastError_ = "Winsock is unavailable.";
+        return -1;
+    }
     addrinfo hints{}, *ai = nullptr;
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-    if (getaddrinfo(address, std::to_string(port).c_str(), &hints, &ai)) return -1;
+    if (getaddrinfo(address, std::to_string(port).c_str(), &hints, &ai)) {
+        std::lock_guard lock(mutex);
+        lastError_ = "Could not resolve the listen address.";
+        return -1;
+    }
     std::lock_guard lock(mutex);
+    lastError_.clear();
+    if (listener != INVALID_SOCKET) {
+        lastError_ = "The listener is already active.";
+        freeaddrinfo(ai);
+        return -1;
+    }
+    if (!isLoopbackAddress(ai->ai_addr) && !tlsCredential_) {
+        lastError_ = "An HTTPS certificate is required for a non-loopback listener.";
+        freeaddrinfo(ai);
+        return -1;
+    }
     SOCKET s = socket(ai->ai_family, SOCK_STREAM, IPPROTO_TCP);
+    int error = (s == INVALID_SOCKET) ? WSAGetLastError() : 0;
     BOOL exclusive = TRUE;
     sockaddr_storage bound{};
     int len = sizeof(bound);
     int result = -1;
-    if (s != INVALID_SOCKET && listener == INVALID_SOCKET &&
-        !setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&exclusive), sizeof(exclusive)) &&
-        !::bind(s, ai->ai_addr, int(ai->ai_addrlen)) && !listen(s, SOMAXCONN) &&
-        !getsockname(s, reinterpret_cast<sockaddr*>(&bound), &len)) {
+    if (!error &&
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char*>(&exclusive), sizeof(exclusive))) {
+        error = WSAGetLastError();
+    }
+    if (!error && ::bind(s, ai->ai_addr, int(ai->ai_addrlen))) error = WSAGetLastError();
+    if (!error && listen(s, SOMAXCONN)) error = WSAGetLastError();
+    if (!error && getsockname(s, reinterpret_cast<sockaddr*>(&bound), &len)) error = WSAGetLastError();
+    if (!error) {
         listener = s;
         stopping_.store(false, std::memory_order_release);
         result = ntohs(bound.ss_family == AF_INET ? reinterpret_cast<sockaddr_in*>(&bound)->sin_port
                                                   : reinterpret_cast<sockaddr_in6*>(&bound)->sin6_port);
-    } else if (s != INVALID_SOCKET) closesocket(s);
+    } else {
+        if (s != INVALID_SOCKET) closesocket(s);
+        lastError_ = "Could not open the listener (Winsock error " + std::to_string(error) + ").";
+    }
     freeaddrinfo(ai);
     return result;
 }
@@ -536,12 +630,21 @@ void Server::listen_after_bind() {
             closesocket(s);
             continue;
         }
+        auto credential = tlsCredential_;
         insertUnique(workers, s);
-        std::thread([this, s, addr, len]{
-            char host[NI_MAXHOST], port[NI_MAXSERV];
-            if (!getnameinfo(reinterpret_cast<const sockaddr*>(&addr), len, host, sizeof(host),
-                             port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
-                serve(s, host, std::atoi(port));
+        std::thread([this, s, addr, len, credential]{
+            std::unique_ptr<Connection> connection;
+            if (credential)
+                connection = tv::tls::acceptTlsConnection(s, credential, nullptr);
+            else
+                connection = std::make_unique<SocketConnection>(s);
+            if (connection) {
+                char host[NI_MAXHOST], port[NI_MAXSERV];
+                if (!getnameinfo(reinterpret_cast<const sockaddr*>(&addr), len, host, sizeof(host),
+                                 port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
+                    serve(*connection, host, std::atoi(port));
+            }
+            connection.reset();
             std::lock_guard finished(mutex);
             closesocket(s);
             std::erase(workers, s);

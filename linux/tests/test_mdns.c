@@ -522,6 +522,35 @@ int main(void) {
     CHECK(!tr_mdns_matches(dual_mdns, &ts_id_cfg));
     tr_mdns_stop(dual_mdns);
 
+    /* An unset scheme defaults to HTTPS now that Direct is TLS-only. */
+    tr_mdns_config_t https_cfg;
+    memset(&https_cfg, 0, sizeof(https_cfg));
+    snprintf(https_cfg.display_name, sizeof(https_cfg.display_name),
+             "Omarchy HTTPS %ld", pid);
+    snprintf(https_cfg.host_ip, sizeof(https_cfg.host_ip), "192.168.1.56");
+    https_cfg.port = 7444;
+    ann_len = tr_mdns_build_announce(&https_cfg, 120, pkt, sizeof(pkt));
+    {
+        uint16_t total_rr = (uint16_t)(rd_u16(pkt + 6) + rd_u16(pkt + 10));
+        bool saw_https_txt = false;
+        size_t off = 12;
+        for (uint16_t i = 0; i < total_rr; ++i) {
+            off = skip_dns_name(pkt, ann_len, off);
+            CHECK(off + 10 <= ann_len);
+            uint16_t rtype = rd_u16(pkt + off);
+            uint16_t rdlen = rd_u16(pkt + off + 8);
+            off += 10;
+            CHECK(off + rdlen <= ann_len);
+            if (rtype == 16) {
+                saw_https_txt = true;
+                CHECK(txt_contains(pkt + off, rdlen, "scheme=https"));
+                CHECK(!txt_has_key(pkt + off, rdlen, "token="));
+            }
+            off += rdlen;
+        }
+        CHECK(saw_https_txt);
+    }
+
     printf("test_mdns: ALL PASSED\n");
     return 0;
 }

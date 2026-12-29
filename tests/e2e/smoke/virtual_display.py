@@ -217,8 +217,33 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
                 const videoFlowOk = deltaFramesDecoded >= 3;
                 const videoPortraitOk = vAfter.frameWidth > 0 && vAfter.frameHeight > vAfter.frameWidth;
 
+                // On GNOME/Mutter the real virtual output (connector Meta-N,
+                // description MetaVendor) must be suppressed while the portal
+                // virtual session is active; only the canonical VIRTUAL-1 row
+                // should be present. Guard against regressing to two rows.
+                const duplicateEntries = [];
+                if (platform === 'linux') {
+                  try {
+                    const dupResp = await fetch('/api/status', { cache: 'no-store' });
+                    if (dupResp.ok) {
+                      const dupStatus = await dupResp.json();
+                      const dupDisplays = Array.isArray(dupStatus?.displays) ? dupStatus.displays : [];
+                      for (const d of dupDisplays) {
+                        if (!d || d.id === vdispId) continue;
+                        const dupId = String(d.id || '');
+                        const dupName = String(d.name || '');
+                        if (dupId.startsWith('Meta-') || dupName === 'MetaVendor') {
+                          duplicateEntries.push(dupId || dupName);
+                        }
+                      }
+                    }
+                  } catch {}
+                }
+                const duplicateOk = duplicateEntries.length === 0;
+
                 result = {
-                  ok: portraitOk && floorOk && hzOk && sessionAlive && videoFlowOk && videoPortraitOk,
+                  ok: portraitOk && floorOk && hzOk && sessionAlive && videoFlowOk &&
+                      videoPortraitOk && duplicateOk,
                   platform,
                   requested: reqBody.width + 'x' + reqBody.height,
                   applied: w + 'x' + h,
@@ -237,6 +262,8 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
                   inputState: inputAfter,
                   errors: newErrors,
                   closes: newCloses,
+                  duplicateOk,
+                  duplicateEntries,
                 };
               }
             }
@@ -351,11 +378,16 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
             if (res.get("expectedHz") or 0) > 0
             else ""
         )
+        dup_part = (
+            f", duplicates={res.get('duplicateEntries')}"
+            if res.get("duplicateEntries")
+            else ""
+        )
         detail = (
             f"platform={res.get('platform')}, req={res.get('requested')}, "
             f"applied={res.get('applied')}{hz_part}, Δframes={res.get('deltaFramesDecoded')}, "
             f"video={res.get('videoRes')}, conn={res.get('connState')}, "
-            f"input={res.get('inputState')}, errors={res.get('errors')}"
+            f"input={res.get('inputState')}, errors={res.get('errors')}{dup_part}"
         )
     if res.get("cleanupError"):
         detail = f"{detail}; cleanup={res['cleanupError']}"

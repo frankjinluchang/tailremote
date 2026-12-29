@@ -408,6 +408,9 @@ public sealed class UiaBridge : IDisposable {
 }
 
 public sealed class MockHostServer : IDisposable {
+    private const string TlsSha = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41";
+    private const string TlsDisplay = "3F:1F:D4:B3:4F:BC:EA:D6:15:65:BD:9C:67:FF:FC:84:DA:34:76:E9:D7:DC:C9:B6:68:8C:E1:00:CD:8E:9B:41";
+    private const string TlsCode = "7WFX-9CTF";
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new CancellationTokenSource();
     private readonly Thread _acceptThread;
@@ -417,7 +420,6 @@ public sealed class MockHostServer : IDisposable {
     public bool LaunchAtLogin { get; set; }
     public bool DirectEnabled { get; set; }
     public int DirectPort { get; set; }
-    public int RotateCount { get; private set; }
     public int RequestCount { get; private set; }
     public bool Online { get; set; }
     public bool FailPeers { get; set; }
@@ -507,17 +509,43 @@ public sealed class MockHostServer : IDisposable {
                     RequestCount++;
                     if (method == "GET" && path == "/api/status") {
                         string urlVal = Online ? "https://smoke-pc.example.test:7443" : "";
-                        string tok = "tok" + RotateCount;
-                        string addrs = "[{\"label\":\"LAN (192.168.1.50)\",\"url\":\"http://192.168.1.50:" + DirectPort +
-                            "\",\"shareUrl\":\"http://192.168.1.50:" + DirectPort + "/?token=" + tok + "\"}]";
+                        string directBase = "https://192.168.1.50:" + DirectPort + "#cert=" + TlsSha;
+                        string addrs = "[{\"label\":\"LAN (192.168.1.50)\",\"url\":\"" + directBase + "\"}]";
                         json = "{\"name\":\"Smoke PC\",\"url\":\"" + urlVal + "\",\"networkError\":\"\"," +
                             "\"displays\":[{\"id\":\"disp0\",\"isVirtual\":false}],\"connections\":0," +
                             "\"launchAtLogin\":" + (LaunchAtLogin ? "true" : "false") + "," +
                             "\"remoteUnlock\":false," +
                             "\"virtualDisplayDriverInstalled\":true," +
-                            "\"direct\":{\"enabled\":" + (DirectEnabled ? "true" : "false") + ",\"port\":" + DirectPort +
+                            "\"tls\":{\"transport\":\"http-loopback\",\"selfSigned\":false}," +
+                            "\"direct\":{\"enabled\":" + (DirectEnabled ? "true" : "false") +
+                            ",\"approvalRequired\":true,\"port\":" + DirectPort +
                             ",\"error\":\"\",\"addresses\":" + addrs + "}," +
                             "\"update\":{\"current\":\"1.2.1\",\"state\":\"idle\",\"available\":\"\",\"progress\":0}}";
+                    } else if (method == "GET" && path == "/api/tls") {
+                        if (DirectEnabled) {
+                            json = "{\"tls\":{\"transport\":\"https-direct\",\"selfSigned\":true," +
+                                "\"certSha256\":\"" + TlsSha + "\",\"sha256\":\"" + TlsSha + "\"," +
+                                "\"certSha256Display\":\"" + TlsDisplay + "\",\"sha256Display\":\"" + TlsDisplay + "\"," +
+                                "\"shortCode\":\"" + TlsCode + "\",\"notAfter\":\"2028-01-30T06:22:47Z\"," +
+                                "\"subject\":\"O=TailRemote, CN=TailRemote smoke-host\"," +
+                                "\"issuer\":\"O=TailRemote, CN=TailRemote smoke-host\"}," +
+                                "\"certPem\":\"-----BEGIN CERTIFICATE-----\\nMIIBFixtureOnly\\n-----END CERTIFICATE-----\\n\"," +
+                                "\"certPath\":\"C:\\\\ProgramData\\\\TailRemote\\\\tls\\\\cert.der\"}";
+                        } else {
+                            code = 404;
+                            json = "{\"error\":\"HTTPS certificate unavailable.\"}";
+                        }
+                    } else if (method == "GET" && path == "/api/access") {
+                        json = "{\"enabled\":true,\"pending\":[{\"id\":\"11112222333344445555666677778888\",\"code\":\"ABC123\"," +
+                            "\"login\":\"\",\"name\":\"\",\"peer\":\"127.0.0.1\",\"ip\":\"192.168.1.50\",\"userAgent\":\"smoke-browser\"," +
+                            "\"createdAt\":1,\"expiresAt\":9999999999}]," +
+                            "\"devices\":[{\"id\":\"aaaabbbbccccddddeeeeffff00001111\",\"login\":\"\",\"name\":\"Smoke Device\"," +
+                            "\"peer\":\"127.0.0.1\",\"ip\":\"192.168.1.50\",\"userAgent\":\"smoke-browser\",\"createdAt\":1," +
+                            "\"lastSeen\":2,\"activeSessions\":0,\"unattended\":false}," +
+                            "{\"id\":\"bbbbccccddddeeeeffff000011112222\",\"login\":\"\",\"name\":\"Automation\"," +
+                            "\"peer\":\"\",\"ip\":\"\",\"userAgent\":\"\",\"createdAt\":1,\"lastSeen\":0," +
+                            "\"activeSessions\":0,\"unattended\":true}]," +
+                            "\"selfEnroll\":{\"active\":false,\"expiresAt\":0}}";
                     } else if (method == "GET" && path.StartsWith("/api/peers", StringComparison.Ordinal)) {
                         extraHeaders = "X-Discovery-Complete: 1\r\n";
                         if (FailPeers) {
@@ -551,7 +579,6 @@ public sealed class MockHostServer : IDisposable {
                         } else if (path == "/api/direct") {
                             if (body.Contains("\"enabled\":true")) DirectEnabled = true;
                             else if (body.Contains("\"enabled\":false")) DirectEnabled = false;
-                            if (body.Contains("\"rotateToken\":true")) RotateCount++;
                             int pIdx = body.IndexOf("\"port\":", StringComparison.Ordinal);
                             if (pIdx >= 0) {
                                 int s = pIdx + 7;
@@ -564,6 +591,12 @@ public sealed class MockHostServer : IDisposable {
                             json = "{}";
                         } else if (path == "/api/update/check") {
                             json = "{\"ok\":true,\"updateAvailable\":false,\"currentVersion\":\"1.2.1\"}";
+                        } else if (path == "/api/access/self-enroll/start") {
+                            json = "{\"url\":\"http://127.0.0.1:" + Port + "/enroll\",\"expiresAt\":9999999999}";
+                        } else if (path == "/api/access/self-enroll/cancel") {
+                            json = "{\"ok\":true}";
+                        } else if (path.StartsWith("/api/access/", StringComparison.Ordinal)) {
+                            json = "{\"ok\":true,\"sessionsClosed\":0}";
                         } else if (path == "/api/wake") {
                             json = "{\"ok\":true,\"via\":\"This PC\"}";
                         } else {
@@ -713,6 +746,11 @@ try {
     if ($snap['Login'].ToggleState -ne 0) {
         throw "Expected initial Login ToggleState=0, got $($snap['Login'].ToggleState)"
     }
+    # Direct is off in the default Serve-only configuration, but the Access
+    # window must still be reachable from the default tab (My Devices header).
+    if (-not $snap.ContainsKey('AccessBtn') -or -not $snap['AccessBtn'].Enabled) {
+        throw "AccessBtn must be present and enabled while Direct is off"
+    }
     if (-not $uia.Toggle($hwnd, 'Login')) { throw "UIA Toggle(Login) failed" }
     Wait-Until -Label 'Login toggle ON' -TimeoutMs 4000 -Condition {
         $s = $uia.Snapshot($hwnd)
@@ -734,8 +772,38 @@ try {
     if (-not $uia.Toggle($hwnd, 'DirToggle')) { throw "UIA Toggle(DirToggle) failed" }
     Wait-Until -Label 'Direct enabled controls visible' -TimeoutMs 4000 -Condition {
         $s = $uia.Snapshot($hwnd)
-        return $server.DirectEnabled -and $s.ContainsKey('DirCopyBtn') -and $s.ContainsKey('DirResetBtn') -and $s.ContainsKey('DirPortPill')
+        return $server.DirectEnabled -and $s.ContainsKey('DirCopyBtn') -and $s.ContainsKey('AccessBtn') -and
+            (-not $s.ContainsKey('DirResetBtn')) -and $s.ContainsKey('DirPortPill')
     } | Out-Null
+
+    # Direct is HTTPS-only: the Connection security card shows the current
+    # self-signed leaf fingerprint, short code, and save/trust actions.
+    Wait-Until -Label 'TLS security card visible' -TimeoutMs 6000 -Condition {
+        $s = $uia.Snapshot($hwnd)
+        return $s.ContainsKey('TlsCopyShaBtn') -and $s['TlsCopyShaBtn'].Enabled -and
+            $s.ContainsKey('TlsCopyCodeBtn') -and $s['TlsCopyCodeBtn'].Enabled -and
+            $s.ContainsKey('TlsSaveBtn') -and $s['TlsSaveBtn'].Enabled -and
+            $s.ContainsKey('TlsTrustBtn') -and $s['TlsTrustBtn'].Enabled
+    } | Out-Null
+
+    # Device approval is always on: Access is present and the retired reset control is gone.
+    Wait-Until -Label 'Access controls visible' -TimeoutMs 5000 -Condition {
+        $s = $uia.Snapshot($hwnd)
+        return $s.ContainsKey('AccessBtn') -and $s['AccessBtn'].Enabled -and $s.ContainsKey('DirCopyBtn') -and
+            (-not $s.ContainsKey('DirResetBtn'))
+    } | Out-Null
+    if (-not $uia.Invoke($hwnd, 'AccessBtn')) { throw "UIA Invoke(AccessBtn) failed" }
+    $accessHwnd = Wait-Until -Label 'TailRemote.AccessDialog open' -TimeoutMs 4000 -Condition {
+        $a = [WinGuiHarness]::FindWindowForPid($proc.Id, 'TailRemote.AccessDialog')
+        if ($a -ne [IntPtr]::Zero -and [WinGuiHarness]::IsWindowVisible($a)) { return $a }
+        return $null
+    }
+    [void][WinGuiHarness]::PingWindow($accessHwnd, 2000)
+    [void][WinGuiHarness]::PostMessageW($accessHwnd, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-Until -Label 'TailRemote.AccessDialog close' -TimeoutMs 3000 -Condition {
+        return [WinGuiHarness]::FindWindowForPid($proc.Id, 'TailRemote.AccessDialog') -eq [IntPtr]::Zero
+    } | Out-Null
+    if (-not [WinGuiHarness]::IsWindow($hwnd)) { throw "Panel died after closing Access dialog" }
 
     if (-not $uia.Invoke($hwnd, 'TabTailscale')) { throw "UIA Invoke(TabTailscale) failed" }
     Wait-Until -Label 'Tailscale tab active' -TimeoutMs 4000 -Condition {
@@ -869,7 +937,7 @@ try {
     $dpis = @(96, 120, 144, 192)
     $reopenCount = 0
     $seenActions = [System.Collections.Generic.HashSet[int]]::new()
-    $safeClickTargets = @('TabTailscale', 'TabDirect', 'Login', 'DirToggle', 'DirResetBtn')
+    $safeClickTargets = @('TabTailscale', 'TabDirect', 'Login', 'DirToggle', 'DirCopyBtn')
 
     for ($i = 1; $i -le $FuzzActions; $i++) {
         $proc = $activeSession.Proc
@@ -913,7 +981,10 @@ try {
                 }
             }
             7 {
-                [void]$uia.Invoke($hwnd, 'DirResetBtn')
+                $s = $uia.Snapshot($hwnd)
+                if ($s.ContainsKey('DirCopyBtn') -and $s['DirCopyBtn'].Enabled) {
+                    [void]$uia.Invoke($hwnd, 'DirCopyBtn')
+                }
             }
             8 {
                 $s = $uia.Snapshot($hwnd)

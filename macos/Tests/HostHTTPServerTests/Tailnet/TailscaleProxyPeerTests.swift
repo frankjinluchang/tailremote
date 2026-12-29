@@ -333,4 +333,90 @@ final class TailscaleProxyPeerTests: XCTestCase {
             )
         )
     }
+    func testSameUserLoopbackEvaluationFailsClosed() {
+        let myUID: uid_t = 501
+        let otherUID: uid_t = 502
+
+        // A found PCB socket owner is authoritative.
+        XCTAssertTrue(
+            TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                currentUID: myUID,
+                pcbLookup: { .found(myUID) },
+                findClientPID: { nil },
+                processUID: { _ in nil }
+            )
+        )
+        XCTAssertFalse(
+            TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                currentUID: myUID,
+                pcbLookup: { .found(otherUID) },
+                findClientPID: { 4242 },
+                processUID: { _ in myUID }
+            )
+        )
+        // .notFound always rejects, even if a PID lookup would succeed.
+        XCTAssertFalse(
+            TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                currentUID: myUID,
+                pcbLookup: { .notFound },
+                findClientPID: { 4242 },
+                processUID: { _ in myUID }
+            )
+        )
+        let restrictedLookups: [TailscaleProxyPeer.PCBLookupResult] = [
+            .restrictedServerEstablished,
+            .unavailable
+        ]
+        for lookup in restrictedLookups {
+            XCTAssertTrue(
+                TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                    currentUID: myUID,
+                    pcbLookup: { lookup },
+                    findClientPID: { 4242 },
+                    processUID: { _ in myUID }
+                )
+            )
+            XCTAssertFalse(
+                TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                    currentUID: myUID,
+                    pcbLookup: { lookup },
+                    findClientPID: { 4242 },
+                    processUID: { _ in otherUID }
+                )
+            )
+            XCTAssertFalse(
+                TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                    currentUID: myUID,
+                    pcbLookup: { lookup },
+                    findClientPID: { nil },
+                    processUID: { _ in myUID }
+                )
+            )
+            XCTAssertFalse(
+                TailscaleProxyPeer.evaluateSameUserLoopbackClient(
+                    currentUID: myUID,
+                    pcbLookup: { lookup },
+                    findClientPID: { 4242 },
+                    processUID: { _ in nil }
+                )
+            )
+        }
+        // Non-loopback or malformed input never reaches a lookup.
+        XCTAssertFalse(
+            TailscaleProxyPeer.isSameUserLoopbackClient(
+                clientIP: "192.168.1.20", clientPort: 62008, serverPort: 17581, currentUID: myUID
+            )
+        )
+        XCTAssertFalse(
+            TailscaleProxyPeer.isSameUserLoopbackClient(
+                clientIP: "127.0.0.1", clientPort: 0, serverPort: 17581, currentUID: myUID
+            )
+        )
+        XCTAssertFalse(
+            TailscaleProxyPeer.isSameUserLoopbackClient(
+                clientIP: "127.0.0.1", clientPort: 62008, serverPort: 0, currentUID: myUID
+            )
+        )
+    }
+
 }

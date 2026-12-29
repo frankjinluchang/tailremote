@@ -15,6 +15,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#define TR_CLI_HTTP_INITIAL_RESPONSE_CAP (64u * 1024u)
+#define TR_CLI_HTTP_MAX_RESPONSE_CAP (512u * 1024u)
+
+static void cli_wipe_http(void *ptr, size_t len) {
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0;
+}
+
 static int64_t cli_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -38,11 +46,18 @@ bool tr_cli_parse_int_strict(const char *s, int *out) {
 }
 
 uint16_t tr_cli_host_port(void) {
+    return tr_cli_resolve_port(0);
+}
+
+uint16_t tr_cli_resolve_port(int override_port) {
+    if (override_port > 0 && override_port <= 65535) return (uint16_t)override_port;
     const char *env = getenv("TAILREMOTE_HOST_PORT");
     int p = 0;
     if (env && env[0] && tr_cli_parse_int_strict(env, &p) && p > 0 && p <= 65535) {
         return (uint16_t)p;
     }
+    uint16_t file_port = 0;
+    if (tr_settings_read_local_admin_port(&file_port)) return file_port;
     return 7442;
 }
 
@@ -177,7 +192,11 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
     }
     free(req);
 
-    const size_t cap = 65536;
+    /* Access state can exceed the old 64 KiB fixed response buffer (a full
+     * 64-device registry with maximum-length escaped fields is well over
+     * 100 KiB). Grow the bounded buffer as needed instead of truncating or
+     * failing on valid, larger local admin responses. */
+    size_t cap = TR_CLI_HTTP_INITIAL_RESPONSE_CAP;
     char *buf = (char *)malloc(cap);
     if (!buf) {
         close(fd);
@@ -186,7 +205,25 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
 
     size_t total = 0;
     bool timed_out = false;
-    while (total + 1 < cap) {
+    bool too_large = false;
+    for (;;) {
+        if (total + 1 >= cap) {
+            if (cap >= TR_CLI_HTTP_MAX_RESPONSE_CAP) {
+                too_large = true;
+                break;
+            }
+            size_t next = cap * 2;
+            if (next > TR_CLI_HTTP_MAX_RESPONSE_CAP) next = TR_CLI_HTTP_MAX_RESPONSE_CAP;
+            char *grown = (char *)realloc(buf, next);
+            if (!grown) {
+                cli_wipe_http(buf, cap);
+                free(buf);
+                close(fd);
+                return TR_CLI_HTTP_ERROR;
+            }
+            buf = grown;
+            cap = next;
+        }
         int64_t rem = deadline - cli_now_ms();
         if (rem <= 0) {
             timed_out = true;
@@ -211,13 +248,20 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
         total += (size_t)n;
     }
     close(fd);
+    if (too_large) {
+        cli_wipe_http(buf, cap);
+        free(buf);
+        return TR_CLI_HTTP_TOO_LARGE;
+    }
     buf[total] = '\0';
 
     if (timed_out) {
+        cli_wipe_http(buf, cap);
         free(buf);
         return TR_CLI_HTTP_TIMEOUT;
     }
     if (strncmp(buf, "HTTP/1.", 7) != 0) {
+        cli_wipe_http(buf, cap);
         free(buf);
         return TR_CLI_HTTP_ERROR;
     }
@@ -225,6 +269,7 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
     int status = sp ? atoi(sp + 1) : 0;
     const char *sep = strstr(buf, "\r\n\r\n");
     if (status <= 0 || !sep) {
+        cli_wipe_http(buf, cap);
         free(buf);
         return TR_CLI_HTTP_ERROR;
     }
@@ -235,6 +280,7 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
     if (body_out) {
         char *copy = (char *)malloc(body_len + 1);
         if (!copy) {
+            cli_wipe_http(buf, cap);
             free(buf);
             return TR_CLI_HTTP_ERROR;
         }
@@ -243,6 +289,9 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
         *body_out = copy;
     }
     if (body_len_out) *body_len_out = body_len;
+    /* The raw local admin response is not needed once copied; in particular,
+     * a device-create response contains the one-time raw cookie value. */
+    cli_wipe_http(buf, cap);
     free(buf);
     return TR_CLI_HTTP_OK;
 }
@@ -255,11 +304,13 @@ tr_jv_t *tr_cli_fetch_status(uint16_t port, tr_cli_http_err_t *err_out) {
                                               &status, &body, &body_len);
     if (err_out) *err_out = err;
     if (err != TR_CLI_HTTP_OK || status != 200 || !body) {
+        if (body && body_len > 0) cli_wipe_http(body, body_len);
         free(body);
         if (err == TR_CLI_HTTP_OK && err_out) *err_out = TR_CLI_HTTP_ERROR;
         return NULL;
     }
     tr_jv_t *root = tr_json_parse(body, body_len);
+    if (body && body_len > 0) cli_wipe_http(body, body_len);
     free(body);
     if (!root || !tr_jv_is_obj(root)) {
         tr_json_free(root);
@@ -285,101 +336,24 @@ bool tr_cli_extract_error(const char *body, size_t body_len, char *out, size_t c
     return found;
 }
 
-static void jb_append_redacted_url(tr_jb_t *jb, const tr_jv_t *v) {
-    if (!v || v->type != TR_JV_STRING) {
-        tr_jb_null(jb);
-        return;
-    }
-    const char *s = v->u.str.s ? v->u.str.s : "";
-    size_t n = v->u.str.len ? v->u.str.len : strlen(s);
-    const char *q = memchr(s, '?', n);
-    if (q) {
-        size_t tail = n - (size_t)(q - s);
-        for (size_t i = 0; i + 6 <= tail; ++i) {
-            if (memcmp(q + i, "token=", 6) == 0) {
-                n = (size_t)(q - s);
-                break;
-            }
-        }
-    }
-    tr_jb_strn(jb, s, n);
-}
-
-static void jb_append_status_jv(tr_jb_t *jb, const tr_jv_t *v) {
-    if (!v) {
-        tr_jb_null(jb);
-        return;
-    }
-    switch (v->type) {
-    case TR_JV_NULL:
-        tr_jb_null(jb);
-        break;
-    case TR_JV_BOOL:
-        tr_jb_bool(jb, v->u.b);
-        break;
-    case TR_JV_NUMBER:
-        if (v->u.num.is_int) {
-            tr_jb_int(jb, v->u.num.i);
-        } else {
-            tr_jb_double(jb, v->u.num.d);
-        }
-        break;
-    case TR_JV_STRING:
-        tr_jb_strn(jb, v->u.str.s ? v->u.str.s : "",
-                   v->u.str.len ? v->u.str.len : strlen(v->u.str.s ? v->u.str.s : ""));
-        break;
-    case TR_JV_ARRAY:
-        tr_jb_arr_begin(jb);
-        for (size_t i = 0; i < v->u.arr.count; ++i) {
-            jb_append_status_jv(jb, v->u.arr.items[i]);
-        }
-        tr_jb_arr_end(jb);
-        break;
-    case TR_JV_OBJECT:
-        tr_jb_obj_begin(jb);
-        for (size_t i = 0; i < v->u.obj.count; ++i) {
-            const tr_jv_pair_t *pair = &v->u.obj.pairs[i];
-            const char *key = pair->key ? pair->key : "";
-            if (strcmp(key, "token") == 0) continue;
-            tr_jb_key(jb, key);
-            if (strcmp(key, "url") == 0 && pair->val && pair->val->type == TR_JV_STRING) {
-                jb_append_redacted_url(jb, pair->val);
-            } else {
-                jb_append_status_jv(jb, pair->val);
-            }
-        }
-        tr_jb_obj_end(jb);
-        break;
-    }
-}
-
-char *tr_cli_status_json_redacted(const char *body, size_t len, size_t *out_len) {
-    if (out_len) *out_len = 0;
-    if (!body || len == 0) return NULL;
-    tr_jv_t *root = tr_json_parse(body, len);
-    if (!root || !tr_jv_is_obj(root)) {
-        tr_json_free(root);
-        return NULL;
-    }
-    tr_jb_t jb;
-    tr_jb_init(&jb, len + 32);
-    jb_append_status_jv(&jb, root);
-    tr_json_free(root);
-    return tr_jb_take(&jb, out_len);
-}
-
-static void cli_strip_token_url(const char *in, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    if (!in) return;
-    size_t n = strlen(in);
-    if (strstr(in, "token=") != NULL) {
-        const char *q = strchr(in, '?');
-        if (q) n = (size_t)(q - in);
-    }
-    if (n >= cap) n = cap - 1;
-    memcpy(out, in, n);
-    out[n] = '\0';
+void tr_cli_print_direct_details(const tr_jv_t *direct) {
+    if (!tr_jv_is_obj(direct)) return;
+    const char *durl = tr_jv_str(tr_jv_get(direct, "url"), "");
+    if (durl[0]) printf("Direct URL: %s\n", durl);
+    const tr_jv_t *tls = tr_jv_get(direct, "tls");
+    if (!tr_jv_is_obj(tls)) tls = direct;
+    const char *sha = tr_jv_str(tr_jv_get(tls, "certSha256"), "");
+    if (!sha[0]) sha = tr_jv_str(tr_jv_get(tls, "sha256"), "");
+    if (!sha[0]) return;
+    const char *display = tr_jv_str(tr_jv_get(tls, "sha256Display"), "");
+    if (!display[0]) display = sha;
+    const char *code = tr_jv_str(tr_jv_get(tls, "shortCode"), "");
+    const char *not_after = tr_jv_str(tr_jv_get(tls, "notAfter"), "");
+    const char *path = tr_jv_str(tr_jv_get(tls, "certPath"), "");
+    printf("Certificate: self-signed; SHA-256 %s; code %s; valid until %s\n",
+           display, code[0] ? code : "(unknown)",
+           not_after[0] ? not_after : "(unknown)");
+    if (path[0]) printf("Certificate path: %s\n", path);
 }
 
 void tr_cli_print_status_summary(const tr_jv_t *status) {
@@ -392,12 +366,11 @@ void tr_cli_print_status_summary(const tr_jv_t *status) {
     const tr_jv_t *displays = tr_jv_get(status, "displays");
     size_t disp_count = tr_jv_is_arr(displays) ? tr_jv_len(displays) : 0;
 
-    char printable_url[320];
-    cli_strip_token_url(url, printable_url, sizeof(printable_url));
     printf("Status:     Running\n");
-    printf("URL:        %s\n", printable_url[0] ? printable_url : "(unavailable)");
+    printf("URL:        %s\n", url[0] ? url : "(unavailable)");
     if (direct_enabled) {
         printf("Direct:     enabled (port %lld)\n", (long long)direct_port);
+        tr_cli_print_direct_details(direct);
     } else {
         printf("Direct:     disabled\n");
     }

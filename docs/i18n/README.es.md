@@ -62,6 +62,8 @@ O, si prefieres el método tradicional:
 2. **Activa HTTPS Certificates** en tu [Consola de Tailscale](https://login.tailscale.com/admin/dns) - o cambia TailRemote al modo **LAN / VPN** para redes locales, Headscale, NetBird, ZeroTier o WireGuard propio.
 3. **Conéctate** abriendo `https://<your-machine>.ts.net:7443` en cualquier navegador o escaneando el código QR en TailRemote - sin instalar visor de TailRemote (en modo Tailscale, el dispositivo debe estar en tu tailnet; en modo LAN / VPN, abre el enlace directamente).
 
+> **Acceso del navegador solo con aprobación:** La primera visita de un navegador nuevo espera una aprobación (código de emparejamiento); apruébala desde la vista **Access** del Hub (o la ventana Access en Windows) o con `tailremote access pending` / `approve <id|code>`. Los enlaces LAN / VPN usan HTTPS con certificado autofirmado y huella `#cert`; ya no existen tokens Direct compartidos. Consulta la [SECURITY.md](../../SECURITY.md) para los límites de la huella y la migración.
+
 > **Grants de Tailscale / firewalls restrictivos:** la interfaz web usa `tcp:7443`, mientras que el flujo WebRTC usa UDP efímero punto a punto (`udp:*`). Permite ambos desde el visor hacia el host para que ICE no se quede en `checking`.
 
 <br />
@@ -131,6 +133,8 @@ macOS, Windows y Linux incluyen una CLI `tailremote` con salida en texto plano p
 ```sh
 tailremote start                                           # Inicia el host en segundo plano y muestra la URL (Linux: tailremote up)
 tailremote status                                          # URL, pantallas, permisos, sesiones y nodos en línea
+tailremote access pending|approve <id|code>|revoke <device-id>  # Gestiona aprobaciones de navegador (local)
+tailremote access device add --label "TV" --unattended --cookie-out ./tv.cookie  # Crea una cookie de dispositivo desatendido (0600)
 tailremote wake <peer|mac>                                 # Despierta un equipo en suspensión por LAN o relay Tailnet (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # Crea una pantalla virtual 2x HiDPI (macOS)
 tailremote stop                                            # Detiene el host (Linux: systemctl --user stop tailremote-host.service)

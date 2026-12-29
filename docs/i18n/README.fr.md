@@ -62,6 +62,8 @@ Ou, si vous préférez la méthode traditionnelle :
 2. **Activez les certificats HTTPS** (*HTTPS Certificates*) dans votre [console Tailscale](https://login.tailscale.com/admin/dns) - ou basculez TailRemote en mode **LAN / VPN** pour les réseaux locaux, Headscale, NetBird, ZeroTier ou une configuration WireGuard personnalisée.
 3. **Connectez-vous** en ouvrant `https://<your-machine>.ts.net:7443` dans n'importe quel navigateur ou en scannant le QR code affiché par TailRemote - sans installer de client TailRemote (en mode Tailscale, l'appareil doit être connecté au tailnet ; en mode LAN / VPN, ouvrez directement).
 
+> **Accès navigateur uniquement sur approbation :** la première visite d'un nouveau navigateur attend une approbation (code d'appairage) ; validez-la depuis la vue **Access** du Hub (ou la fenêtre Access sous Windows) ou avec `tailremote access pending` / `approve <id|code>`. Les liens LAN / VPN utilisent HTTPS avec un certificat auto-signé et une empreinte `#cert` ; les jetons Direct partagés n'existent plus. Voir [SECURITY.md](../../SECURITY.md) pour les limites de l'empreinte et la migration.
+
 > **Règles Tailscale / pare-feu restrictifs :** l'interface web utilise `tcp:7443`, tandis que le flux WebRTC utilise l'UDP éphémère pair-à-pair (`udp:*`). Autorisez les deux du client vers l'hôte pour éviter qu'ICE ne reste bloqué sur `checking`.
 
 <br />
@@ -131,6 +133,8 @@ macOS, Windows et Linux embarquent une CLI `tailremote` à sortie texte brute po
 ```sh
 tailremote start                                           # Démarrer l'hôte en silence et afficher l'URL (Linux : tailremote up)
 tailremote status                                          # URL, écrans, permissions, sessions et pairs en ligne
+tailremote access pending|approve <id|code>|revoke <device-id>  # Gérer les approbations de navigateur (local)
+tailremote access device add --label "TV" --unattended --cookie-out ./tv.cookie  # Créer un cookie d'appareil non assisté (0600)
 tailremote wake <peer|mac>                                 # Réveiller un pair en veille via LAN ou relais Tailnet (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # Créer un écran virtuel 2x HiDPI (macOS)
 tailremote stop                                            # Arrêter l'hôte (Linux : systemctl --user stop tailremote-host.service)

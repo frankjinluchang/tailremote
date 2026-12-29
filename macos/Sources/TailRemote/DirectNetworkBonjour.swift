@@ -29,7 +29,7 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         name: String,
         host: String?,
         port: UInt16,
-        scheme: String = "http",
+        scheme: String = "https",
         url: String? = nil,
         deviceId: String? = nil
     ) -> [String: Data] {
@@ -52,7 +52,7 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         }
         let includeDirect = trimmedURL.isEmpty || (!trimmedHost.isEmpty && !trimmedScheme.isEmpty)
         if includeDirect {
-            let resolvedScheme = trimmedScheme.isEmpty ? "http" : trimmedScheme
+            let resolvedScheme = trimmedScheme.isEmpty ? "https" : trimmedScheme
             txt["port"] = Data(String(port).utf8)
             txt["scheme"] = Data(resolvedScheme.utf8)
             if !trimmedHost.isEmpty {
@@ -76,14 +76,14 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         let validDirectPort = (directPort ?? 0) > 0 ? directPort : nil
         if let validTS {
             if let dp = validDirectPort, let lanHost = DirectNetwork.interfaces().first?.address {
-                start(host: lanHost, port: dp, scheme: "http", url: validTS.url, deviceId: deviceId)
+                start(host: lanHost, port: dp, scheme: "https", url: validTS.url, deviceId: deviceId)
             } else {
                 start(host: nil, port: validTS.port, scheme: "", url: validTS.url, deviceId: deviceId)
             }
             return
         }
         if let dp = validDirectPort {
-            start(port: dp, scheme: "http", url: nil, deviceId: deviceId)
+            start(port: dp, scheme: "https", url: nil, deviceId: deviceId)
             return
         }
         stop()
@@ -93,7 +93,7 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         name: String? = nil,
         host: String? = nil,
         port: UInt16,
-        scheme: String = "http",
+        scheme: String = "https",
         url: String? = nil,
         deviceId: String? = nil
     ) {

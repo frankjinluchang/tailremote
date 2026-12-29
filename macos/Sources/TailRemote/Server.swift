@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import Security
 
 struct HostRequest: Sendable {
     let method: String
@@ -9,10 +10,11 @@ struct HostRequest: Sendable {
     let body: Data
     let local: Bool
     let direct: Bool
-    let directToken: String?
+    let deviceID: String?
     let clientIP: String?
     let hostHeader: String?
     let query: [String: String]
+    let contentType: String?
 
     init(
         method: String,
@@ -20,20 +22,22 @@ struct HostRequest: Sendable {
         body: Data,
         local: Bool,
         direct: Bool,
-        directToken: String?,
         clientIP: String?,
         hostHeader: String?,
-        query: [String: String] = [:]
+        query: [String: String] = [:],
+        deviceID: String? = nil,
+        contentType: String? = nil
     ) {
         self.method = method
         self.path = path
         self.body = body
         self.local = local
         self.direct = direct
-        self.directToken = directToken
+        self.deviceID = deviceID
         self.clientIP = clientIP
         self.hostHeader = hostHeader
         self.query = query
+        self.contentType = contentType
     }
 }
 
@@ -72,10 +76,11 @@ struct HostResponse: Sendable {
     }
 
     @inline(never)
-    static func error(_ message: String, status: Int, code: String? = nil, authRequired: Bool = false, extraHeaders: [String: String] = [:]) -> Self {
+    static func error(_ message: String, status: Int, code: String? = nil, authRequired: Bool = false, approvalRequired: Bool = false, extraHeaders: [String: String] = [:]) -> Self {
         var fields: [String: Any] = ["error": message]
         if let code { fields["code"] = code }
         if authRequired { fields["authRequired"] = true }
+        if approvalRequired { fields["approvalRequired"] = true }
         return Self(status: status, type: "application/json", body: (try? JSONSerialization.data(withJSONObject: fields)) ?? Data(), extraHeaders: extraHeaders)
     }
 }
@@ -85,6 +90,8 @@ actor HostHTTPServer {
     typealias UploadCreator = @Sendable (String, String, String?, String?, Bool, String?) async throws -> (url: URL, handle: FileHandle?, relativePath: String, releaseLease: (@Sendable () -> Void)?)
     typealias DownloadLookup = @Sendable (String) async -> (url: URL, name: String)?
     typealias TailscaleProxyVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
+    typealias LoopbackOwnerVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
+    typealias LiveSelfIPProvider = @Sendable () -> [String]?
 
     private let listener: TailHTTPServer
     private let pacer: HTTPTransferPacer
@@ -93,8 +100,8 @@ actor HostHTTPServer {
     private let directAdvertiser = DirectNetworkAdvertiser()
     var directConfig = DirectNetworkConfig()
     private var directBoundPort: UInt16 = 0
+    private var directIdentity: HostTLSIdentity?
     private var directGeneration: UInt64 = 0
-    var authFailures: [String: [Date]] = [:]
 
     private let webRoot: URL
     private let handler: Handler
@@ -102,12 +109,18 @@ actor HostHTTPServer {
     private let downloadLookup: DownloadLookup
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
+    private let loopbackOwnerVerifier: LoopbackOwnerVerifier
+    private let liveSelfIPProvider: LiveSelfIPProvider?
+    let accessStore: HostAccessStore
+    private let tlsDirectory: URL
+    private let tlsDeviceID: String?
     nonisolated let localKey: String
     private let localKeyURL: URL?
     private var persistedLocalKey = false
     private var stopped = false
     private var remoteOrigin: String?
     private var remoteAvailable = false
+    private var cachedSelfIPs: [String] = []
 
     /// Thread-safe lazily-cached 180×180 PNG rendered once from `TailRemote.icns` in the app bundle.
     static let cachedAppleTouchIconPNG: Data? = {
@@ -157,25 +170,46 @@ actor HostHTTPServer {
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
+        loopbackOwnerVerifier: @escaping LoopbackOwnerVerifier = {
+            TailscaleProxyPeer.isSameUserLoopbackClient(clientIP: $0, clientPort: $1, serverPort: $2)
+        },
+        liveSelfIPProvider: LiveSelfIPProvider? = nil,
+        accessStore: HostAccessStore,
         localKey: String = LocalKeyStore.generateKey(),
-        localKeyURL: URL? = nil
+        localKeyURL: URL? = nil,
+        tlsDirectory: URL? = nil,
+        tlsDeviceID: String? = nil
     ) {
         self.pacer = pacer
-        self.listener = TailHTTPServer(host: "127.0.0.1", port: port, pacer: pacer)
+        self.listener = try! TailHTTPServer(host: "127.0.0.1", port: port, pacer: pacer)
         self.webRoot = webRoot
         self.handler = handler
         self.createUpload = createUpload
         self.downloadLookup = downloadLookup
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
+        self.loopbackOwnerVerifier = loopbackOwnerVerifier
+        self.liveSelfIPProvider = liveSelfIPProvider
+        self.accessStore = accessStore
         self.localKey = localKey
         self.localKeyURL = localKeyURL
+        self.tlsDirectory = tlsDirectory ?? SettingsStore.defaultTLSDirectory
+        self.tlsDeviceID = tlsDeviceID
     }
 
-    func setRemoteURL(_ url: URL?) {
+    func setRemoteURL(_ url: URL?, selfIPs: [String] = []) {
         remoteOrigin = url?.absoluteString
         remoteAvailable = url != nil
+        cachedSelfIPs = url == nil ? [] : selfIPs
         syncAdvertiser()
+    }
+
+    var serveOrigin: String? {
+        HostAccessSelfSource.validServeOrigin(remoteOrigin)
+    }
+
+    var serveAvailable: Bool {
+        remoteAvailable && serveOrigin != nil
     }
 
     func markRemoteUnavailable() {
@@ -203,6 +237,7 @@ actor HostHTTPServer {
         directConfig.enabled = false
         remoteOrigin = nil
         remoteAvailable = false
+        cachedSelfIPs = []
         await stopDirect()
         await listener.stop()
         if persistedLocalKey, let localKeyURL {
@@ -231,15 +266,27 @@ actor HostHTTPServer {
         }
     }
 
-    func configureDirect(_ config: DirectNetworkConfig) async throws {
+    func configureDirect(_ config: DirectNetworkConfig, tlsIdentity: HostTLSIdentity? = nil) async throws {
         directGeneration &+= 1
         let gen = directGeneration
 
         if !config.enabled {
             directConfig = config
-            clearAllAuthFailures()
             await stopDirect()
             return
+        }
+
+        let resolvedIdentity: HostTLSIdentity
+        if let tlsIdentity {
+            resolvedIdentity = tlsIdentity
+        } else {
+            guard let deviceID = tlsDeviceID ?? SettingsStore.localDeviceID else {
+                throw HostTLSError.missingHostID
+            }
+            resolvedIdentity = try HostTLSIdentity.ensure(
+                directory: tlsDirectory,
+                deviceID: deviceID
+            )
         }
 
         let listenerAlive: Bool
@@ -250,10 +297,13 @@ actor HostHTTPServer {
         }
         guard gen == directGeneration else { return }
 
-        let needsRestart = !listenerAlive || directConfig.port != config.port
+        let needsRestart = !listenerAlive
+            || directConfig.port != config.port
+            || directIdentity?.sha256 != resolvedIdentity.sha256
+            || directIdentity?.sanHash != resolvedIdentity.sanHash
         guard needsRestart else {
+            directIdentity = resolvedIdentity
             directConfig = config
-            clearAllAuthFailures()
             directBoundPort = await directListener?.listeningPort ?? config.port
             guard gen == directGeneration else { return }
             syncAdvertiser()
@@ -261,12 +311,23 @@ actor HostHTTPServer {
         }
 
         // Start the new listener before stopping the existing one.
-        let newServer = TailHTTPServer(host: "0.0.0.0", port: config.port, reuse: true, pacer: pacer)
+        let newServer: TailHTTPServer
+        do {
+            newServer = try TailHTTPServer(
+                host: "0.0.0.0",
+                port: config.port,
+                reuse: true,
+                pacer: pacer,
+                tlsIdentity: resolvedIdentity.secIdentity
+            )
+        } catch {
+            throw error
+        }
         let newTask = Task {
             do { try await newServer.run { request in await self.httpResponseDirect(to: request) } }
             catch is CancellationError { }
             catch {
-                NSLog("TailRemote Direct HTTP: %@", error.localizedDescription)
+                NSLog("TailRemote Direct HTTPS: %@", error.localizedDescription)
             }
         }
         do {
@@ -288,9 +349,9 @@ actor HostHTTPServer {
         let oldTask = directTask
         directListener = newServer
         directTask = newTask
+        directIdentity = resolvedIdentity
         directConfig = config
         directBoundPort = boundPort
-        clearAllAuthFailures()
         syncAdvertiser()
 
         if let oldServer {
@@ -306,6 +367,7 @@ actor HostHTTPServer {
         let task = directTask
         directListener = nil
         directTask = nil
+        directIdentity = nil
         if let server {
             await server.stop()
         }
@@ -323,13 +385,35 @@ actor HostHTTPServer {
         }
         let boundPort = await listeningPort
         let localAuthority = boundPort.map { "127.0.0.1:\($0)" }
+
+        // Same-host browser enrollment. These routes exist only on the
+        // loopback listener for a same-owner loopback client with no XFF and
+        // the exact loopback Host; they never create a pending request and are
+        // never served through Serve or Direct.
+        if Self.isLocalEnrollPath(request.path) {
+            guard let boundPort,
+                  host == localAuthority,
+                  headers["x-forwarded-for"] == nil,
+                  loopbackOwnerVerifier(request.clientIP, request.clientPort, boundPort) else {
+                return .error("Enrollment is only available on this host.", status: 403)
+            }
+            return await handleLocalEnroll(
+                request,
+                store: accessStore,
+                boundPort: boundPort
+            )
+        }
+
         let localSecretOk = !localKey.isEmpty
             && headers["x-tailremote-local"].map { DirectNetworkConfig.constantTimeEqual($0, localKey) } == true
         let local = host == localAuthority && headers["x-forwarded-for"] == nil && localSecretOk
         let origin = (local ? "http://" : "https://") + host
+        let clientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
+            .trimmingCharacters(in: .whitespaces)
         let isVerifiedRemote = !local
             && origin == remoteOrigin
             && headers["x-forwarded-for"] != nil
+            && clientIP.map { HostAccessSelfSource.isTailnetIP($0) } == true
             && boundPort.map { tailscaleProxyVerifier(request.clientIP, request.clientPort, $0) } == true
         guard local || isVerifiedRemote else {
             return .error("Unknown host.", status: 403)
@@ -346,8 +430,38 @@ actor HostHTTPServer {
             )
         }
 
-        let clientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
-            .trimmingCharacters(in: .whitespaces)
+        if !local {
+            let liveSelfIPs = liveSelfIPProvider?() ?? HostAccessSelfSource.liveInterfaceIPs()
+            let source = HostAccessSelfSource.classify(
+                callerIP: clientIP,
+                cachedSelfIPs: cachedSelfIPs,
+                liveSelfIPs: liveSelfIPs
+            )
+            guard source != .unverified else {
+                return .error("Unable to verify Tailscale Serve source.", status: 403)
+            }
+            let loopbackOrigin = boundPort.map { "http://127.0.0.1:\($0)" } ?? ""
+            let gate = await serveAccessResponse(
+                to: request,
+                origin: origin,
+                loopbackOrigin: loopbackOrigin,
+                selfSource: source == .selfSource,
+                peerIP: clientIP,
+                store: accessStore
+            )
+            if let gateResponse = gate.response {
+                return gateResponse
+            }
+            return await response(
+                to: request,
+                local: false,
+                direct: false,
+                origin: origin,
+                clientIP: clientIP,
+                hostHeader: host,
+                deviceID: gate.deviceID
+            )
+        }
         return await response(to: request, local: local, direct: false, origin: origin, clientIP: clientIP, hostHeader: host)
     }
 
@@ -488,7 +602,7 @@ actor HostHTTPServer {
         return inlined.data(using: .utf8)!
     }
 
-    func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true) async -> HostResponse {
+    func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true, deviceID: String? = nil) async -> HostResponse {
         if request.path == "/api/files/upload" && request.method == "POST" {
             guard originMatches(request.headers["origin"], expected: origin) else {
                 return .error("Open this action from TailRemote.", status: 403)
@@ -504,7 +618,6 @@ actor HostHTTPServer {
             }
             // JSON can encode each clipboard byte as a six-byte Unicode escape.
             let maxBytes = request.path == "/api/clipboard" ? (12 * 1024 * 1024 + 4096) : (512 * 1024)
-            let token = direct ? directConfig.token : nil
             do {
                 let input = HostRequest(
                     method: request.method,
@@ -512,10 +625,11 @@ actor HostHTTPServer {
                     body: try await request.readBodyData(maxBytes: maxBytes),
                     local: local,
                     direct: direct,
-                    directToken: token,
                     clientIP: clientIP,
                     hostHeader: hostHeader,
-                    query: request.query
+                    query: request.query,
+                    deviceID: deviceID,
+                    contentType: request.headers["content-type"]
                 )
                 return try await handler(input)
             } catch HTTPBodyError.payloadTooLarge {
@@ -540,9 +654,9 @@ actor HostHTTPServer {
                    body: Data(),
                    local: local,
                    direct: direct,
-                   directToken: direct ? directConfig.token : nil,
                    clientIP: clientIP,
-                   hostHeader: hostHeader
+                   hostHeader: hostHeader,
+                   deviceID: deviceID
                )),
                statusResp.status == 200,
                let inlined = Self.inlineStatusHTML(body, statusJSON: statusResp.body) {

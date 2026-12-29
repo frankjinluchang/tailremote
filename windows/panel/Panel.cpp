@@ -27,6 +27,8 @@ float toggleAnim = 0.0f;
 bool userResized = false;
 LARGE_INTEGER animLastQpc{}, animQpcFreq{};
 bool tsCopied = false, directCopied = false, tsAiCopied = false, dirAiCopied = false;
+bool tlsShaCopied = false, tlsCodeCopied = false, directTlsRotated = false;
+std::wstring lastDirectTlsFingerprint;
 bool hasFetched = false;
 std::optional<bool> pending;
 bool discovering = false, stalePeers = false;
@@ -46,7 +48,8 @@ std::optional<QrCode> qr;
 
 static std::vector<int> focusOrder() {
     std::vector<int> order{TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
-                           TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, DirResetBtn};
+                           TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn,
+                           AccessBtn, TlsCopyShaBtn, TlsCopyCodeBtn, TlsSaveBtn, TlsTrustBtn};
     for (int id = FirstPeer; id < int(controls.size()); ++id) order.push_back(id);
     order.insert(order.end(), {FooterVersion, RemoteUnlock, Login});
     return order;
@@ -109,7 +112,11 @@ static int hitControl(POINT pt) {
         const auto &c = controls[id];
         if (!c.visible || !PtInRect(&c.rect, pt)) continue;
         if (c.scrollable && (pt.y < px(kHeaderH) || pt.y >= px(height - kFooterH))) continue;
-        if (c.scrollable && id < FirstPeer && pt.y >= pxf(82 + currentCardH) - scrollY) continue;
+        // AccessBtn can live in the My Devices header (outside the share card)
+        // when Direct is off, so it is not limited to the card's hit region.
+        if (c.scrollable && id < FirstPeer && id != AccessBtn &&
+            pt.y >= pxf(82 + currentCardH) - scrollY)
+            continue;
         return id;
     }
     return 0;
@@ -131,7 +138,8 @@ static LRESULT onCreate(HWND w) {
     DwmExtendFrameIntoClientArea(w, &margins);
     tooltipHwnd = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
                                   0, 0, 0, 0, w, nullptr, GetModuleHandleW(nullptr), nullptr);
-    for (int id : {int(RemoteUnlock), int(DirPortPill), int(DirResetBtn), int(FooterVersion), int(kPeerNameTooltipId)}) {
+    for (int id : {int(RemoteUnlock), int(DirPortPill), int(AccessBtn), int(FooterVersion),
+                   int(kPeerNameTooltipId)}) {
         TOOLINFOW tool{sizeof tool};
         tool.uFlags = TTF_SUBCLASS;
         tool.hwnd = w;
@@ -418,12 +426,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         return handlePanelTimer(w, a);
     case WM_DESTROY:
         RemovePropW(w, L"TailRemote.ApiPort");
-        for (UINT_PTR tid : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 14u})
+        for (UINT_PTR tid : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 11u, 12u, 13u, 14u, 15u, 16u})
             KillTimer(w, tid);
         if (portWindow && IsWindow(portWindow))
             DestroyWindow(portWindow);
         if (vddWindow && IsWindow(vddWindow))
             DestroyWindow(vddWindow);
+        if (accessWindow && IsWindow(accessWindow))
+            DestroyWindow(accessWindow);
         if (tooltipHwnd && IsWindow(tooltipHwnd))
             DestroyWindow(tooltipHwnd);
         tooltipHwnd = nullptr;
@@ -487,6 +497,9 @@ int runPanel(HINSTANCE instance, std::wstring_view argStr, int show) {
     wc.lpfnWndProc = vddProc;
     wc.lpszClassName = vddClass;
     RegisterClassW(&wc);
+    wc.lpfnWndProc = accessProc;
+    wc.lpszClassName = accessClass;
+    RegisterClassW(&wc);
     dpi = GetDpiForSystem();
     readScale();
     int frameX = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
@@ -541,13 +554,19 @@ int runPanel(HINSTANCE instance, std::wstring_view argStr, int show) {
             DestroyWindow(vddWindow);
             continue;
         }
+        if (accessWindow && (msg.hwnd == accessWindow || IsChild(accessWindow, msg.hwnd)) &&
+            msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && !dialogs.accessActing) {
+            DestroyWindow(accessWindow);
+            continue;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5) {
             refresh();
             beginDiscovery();
             continue;
         }
         if (!(portWindow && IsDialogMessageW(portWindow, &msg)) &&
-            !(vddWindow && IsDialogMessageW(vddWindow, &msg))) {
+            !(vddWindow && IsDialogMessageW(vddWindow, &msg)) &&
+            !(accessWindow && IsDialogMessageW(accessWindow, &msg))) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

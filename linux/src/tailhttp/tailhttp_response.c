@@ -181,6 +181,11 @@ static ssize_t send_all(int fd, const void *buf, size_t len) {
     return (ssize_t)len;
 }
 
+static ssize_t send_all_conn(tailhttp_conn_t *conn, const void *buf, size_t len) {
+    if (conn && conn->tls) return tailhttp_tls_send_all(conn, buf, len);
+    return send_all(conn ? conn->fd : -1, buf, len);
+}
+
 const char *tailhttp_mime_for_path(const char *path) {
     if (!path) return "application/octet-stream";
     const char *dot = strrchr(path, '.');
@@ -219,7 +224,7 @@ int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_t
             "\r\n",
             status, status_text(status),
             extra_headers ? extra_headers : "");
-        if (n <= 0 || (size_t)n >= sizeof(hdr) || send_all(conn->fd, hdr, (size_t)n) < 0) {
+        if (n <= 0 || (size_t)n >= sizeof(hdr) || send_all_conn(conn, hdr, (size_t)n) < 0) {
             conn->send_failed = true;
             conn->keep_alive = false;
             return -1;
@@ -258,20 +263,20 @@ int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_t
     }
     if (!suppress_body && data && len > 0 && (size_t)n + len <= sizeof(hdr)) {
         memcpy(hdr + n, data, len);
-        if (send_all(conn->fd, hdr, (size_t)n + len) < 0) {
+        if (send_all_conn(conn, hdr, (size_t)n + len) < 0) {
             conn->send_failed = true;
             conn->keep_alive = false;
             return -1;
         }
         return 0;
     }
-    if (send_all(conn->fd, hdr, (size_t)n) < 0) {
+    if (send_all_conn(conn, hdr, (size_t)n) < 0) {
         conn->send_failed = true;
         conn->keep_alive = false;
         return -1;
     }
     if (!suppress_body && data && len > 0) {
-        if (send_all(conn->fd, data, len) < 0) {
+        if (send_all_conn(conn, data, len) < 0) {
             conn->send_failed = true;
             conn->keep_alive = false;
             return -1;
@@ -339,7 +344,7 @@ static int send_file_fallback(tailhttp_conn_t *conn, int fd, off_t offset,
                 return -1;
             }
         }
-        if (send_all(conn->fd, buf, (size_t)r) < 0) {
+        if (send_all_conn(conn, buf, (size_t)r) < 0) {
             conn->send_failed = true;
             conn->keep_alive = false;
             return -1;
@@ -378,7 +383,7 @@ int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *
         (unsigned long long)st.st_size,
         keep ? "keep-alive" : "close",
         extra_headers ? extra_headers : "");
-    if (n <= 0 || (size_t)n >= sizeof(hdr) || send_all(conn->fd, hdr, (size_t)n) < 0) {
+    if (n <= 0 || (size_t)n >= sizeof(hdr) || send_all_conn(conn, hdr, (size_t)n) < 0) {
         conn->send_failed = true;
         conn->keep_alive = false;
         close(fd);
@@ -394,6 +399,7 @@ int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *
     bool pace_transfer = (st.st_size >= (256 * 1024));
 
 #ifdef __linux__
+    if (!conn->tls) {
     while (remaining > 0) {
         if (conn->srv && !atomic_load_explicit(&conn->srv->running, memory_order_relaxed)) {
             conn->send_failed = true;
@@ -437,11 +443,11 @@ int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *
     }
     close(fd);
     return 0;
-#else
+    }
+#endif
     int rc = send_file_fallback(conn, fd, offset, remaining, pace_transfer);
     close(fd);
     return rc;
-#endif
 }
 
 int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path) {

@@ -2,6 +2,7 @@ import CTailRTC
 import Darwin
 import Foundation
 import Network
+import Security
 import os
 
 /// Dynamic congestion-aware token-bucket pacer for bulk HTTP file transfers.
@@ -194,6 +195,7 @@ actor TailHTTPServer {
     private let reuse: Bool
     private let timeout: TimeInterval
     private let pacer: HTTPTransferPacer
+    private let tlsIdentity: SecIdentity?
     private var listener: NWListener?
     private var startup: Result<Void, Error>?
     private var waiters: [CheckedContinuation<Void, Error>] = []
@@ -204,8 +206,36 @@ actor TailHTTPServer {
     private var transfers: [UUID: Task<Void, Never>] = [:]
     private(set) var listeningPort: UInt16?
 
-    init(host: String, port: UInt16, reuse: Bool = false, timeout: TimeInterval = 300, pacer: HTTPTransferPacer = .shared) {
-        self.host = host; self.port = port; self.reuse = reuse; self.timeout = timeout; self.pacer = pacer
+    init(
+        host: String,
+        port: UInt16,
+        reuse: Bool = false,
+        timeout: TimeInterval = 300,
+        pacer: HTTPTransferPacer = .shared,
+        tlsIdentity: SecIdentity? = nil
+    ) throws {
+        if !Self.isLoopbackHost(host), tlsIdentity == nil {
+            throw TailHTTPServerError.tlsIdentityRequired(host)
+        }
+        self.host = host
+        self.port = port
+        self.reuse = reuse
+        self.timeout = timeout
+        self.pacer = pacer
+        self.tlsIdentity = tlsIdentity
+    }
+
+    static func isLoopbackHost(_ host: String) -> Bool {
+        let value = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value == "localhost" || value == "::1" || value == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+        if value.hasPrefix("127.") {
+            return value.split(separator: ".").allSatisfy { part in
+                Int(part).map { (0...255).contains($0) } ?? false
+            }
+        }
+        return false
     }
     func waitUntilListening() async throws {
         if let startup { return try startup.get() }
@@ -214,7 +244,22 @@ actor TailHTTPServer {
     func run(onListening: @escaping @Sendable () async throws -> Void = {}, handler: @escaping Handler) async throws {
         do {
             let parameters = NWParameters.tcp
-            parameters.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: HTTPStream.definition), at: 0)
+            var applicationProtocols: [NWProtocolOptions] = []
+            // Network.framework orders applicationProtocols from closest to
+            // the application to closest to the transport. HTTPStream parses
+            // application bytes and must sit above TLS; TLS sits above TCP.
+            applicationProtocols.append(NWProtocolFramer.Options(definition: HTTPStream.definition))
+            if let tlsIdentity {
+                let tlsOptions = NWProtocolTLS.Options()
+                guard let identity = sec_identity_create(tlsIdentity) else {
+                    throw TailHTTPServerError.tlsIdentityUnavailable
+                }
+                sec_protocol_options_set_local_identity(tlsOptions.securityProtocolOptions, identity)
+                sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+                sec_protocol_options_add_tls_application_protocol(tlsOptions.securityProtocolOptions, "http/1.1")
+                applicationProtocols.append(tlsOptions)
+            }
+            parameters.defaultProtocolStack.applicationProtocols = applicationProtocols
             parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!)
             parameters.allowLocalEndpointReuse = reuse
             let listener = try NWListener(using: parameters)
@@ -310,6 +355,20 @@ actor TailHTTPServer {
         connections.removeAll()
         finishStartup(.failure(CancellationError()))
         running?.resume(); running = nil
+    }
+}
+
+enum TailHTTPServerError: LocalizedError, Equatable {
+    case tlsIdentityRequired(String)
+    case tlsIdentityUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .tlsIdentityRequired(let host):
+            return "Refusing to open a plaintext non-loopback listener on \(host)."
+        case .tlsIdentityUnavailable:
+            return "Could not attach the Direct HTTPS identity to the listener."
+        }
     }
 }
 

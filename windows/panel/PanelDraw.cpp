@@ -14,7 +14,19 @@ static void drawControl(int id) {
     bool hot = (hovered == id) && enabled;
     bool pressed = (pressedControl == id) && hot;
 
-    if (id == SectionLabel || id == HostLabel || id == HintLabel ||
+    if (id == TlsTitle || id == TlsNotice || id == TlsRotation || id == TlsSha || id == TlsCode ||
+        id == TlsValid || id == TlsPath) {
+        IDWriteTextFormat *fmt = id == TlsTitle         ? fmtMedium.Get()
+                                 : id == TlsSha         ? (fmtMono ? fmtMono.Get() : fmtSmall.Get())
+                                                        : fmtSmall.Get();
+        COLORREF col = id == TlsTitle      ? ink
+                       : id == TlsRotation ? warnOrange
+                       : id == TlsSha      ? ink
+                                           : muted;
+        const bool wrap = (id == TlsRotation);
+        drawText(controls[id].text, fmt, 0.0f, 0.0f, float(bw), float(bh), col,
+                 DWRITE_TEXT_ALIGNMENT_LEADING, false, wrap);
+    } else if (id == SectionLabel || id == HostLabel || id == HintLabel ||
         id == DirectTitle || id == DirectSubtitle || id == NoInterface ||
         id == PeersTitle || id == EmptyLabel) {
         IDWriteTextFormat *fmt = id == HostLabel || id == DirectTitle         ? fmtHost.Get()
@@ -115,11 +127,6 @@ static void drawControl(int id) {
             drawText(name, fmtSemiBold.Get(), pxf(8.0f), 0.0f, float(bw) - pxf(16.0f), float(bh), fg,
                      DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-    } else if (id == DirResetBtn) {
-        COLORREF fill = !enabled ? bg : pressed ? tint : hot ? btnHover : card;
-        COLORREF edge = !enabled ? line : hot ? muted : line;
-        fillRoundRect(0.0f, 0.0f, float(bw), float(bh), pxf(8.0f), fill, edge, 1.0f, 1.0f);
-        drawRotateIcon(float(bw) * 0.5f, float(bh) * 0.5f, enabled ? ink : muted);
     } else if (id == StatusLabel) {
         auto text = controls[StatusLabel].text;
         float tw = measureTextWidth(text, fmtSemiBold.Get());
@@ -459,8 +466,10 @@ static void drawControl(int id) {
             }
         } else {
             auto name = controls[id].text;
-            bool copied = (id == Copy && tsCopied) || (id == DirCopyBtn && directCopied);
-            COLORREF fg = !enabled ? muted : primary ? accentText : ink;
+            bool copied = (id == Copy && tsCopied) || (id == DirCopyBtn && directCopied) ||
+                          (id == TlsCopyShaBtn && tlsShaCopied) ||
+                          (id == TlsCopyCodeBtn && tlsCodeCopied);
+            COLORREF fg = !enabled ? muted : copied ? goodText : primary ? accentText : ink;
             if (primary && enabled) {
                 ensureShadows();
                 drawNineSliceShadow(copied ? greenGlowBmp.Get() : btnGlowBmp.Get(), 0.0f, 0.0f, float(bw), float(bh),
@@ -475,8 +484,8 @@ static void drawControl(int id) {
                                          : RGB(58, 130, 246);
                 fillGradientButton(0.0f, 0.0f, float(bw), float(bh), pxf(9.0f), topC, botC, pressed ? 0.08f : 0.16f);
             } else {
-                COLORREF fill = !enabled ? bg : pressed ? tint : hot ? btnHover : card;
-                COLORREF edge = !enabled ? line : hot ? muted : line;
+                COLORREF fill = !enabled ? bg : copied ? goodPill : pressed ? tint : hot ? btnHover : card;
+                COLORREF edge = !enabled ? line : copied ? good : hot ? muted : line;
                 fillRoundRect(0.0f, 0.0f, float(bw), float(bh), pxf(9.0f), fill, edge, 1.0f, 1.0f);
             }
             if (primary) {
@@ -605,6 +614,11 @@ void paint() {
             const float divY = cardTopF + (model.directError.empty() ? 61.0f : 103.0f);
             rt->DrawLine(D2D1::Point2F(pxf(36.0f), pxf(divY)),
                             D2D1::Point2F(pxf(float(width - 36)), pxf(divY)), divBr.Get(), 1.0f);
+            if (model.directTls.available) {
+                const float tlsDivY = cardTopF + (model.directError.empty() ? 182.0f : 224.0f);
+                rt->DrawLine(D2D1::Point2F(pxf(36.0f), pxf(tlsDivY)),
+                             D2D1::Point2F(pxf(float(width - 36)), pxf(tlsDivY)), divBr.Get(), 1.0f);
+            }
         }
 
         // My Devices grouped inset card with true Gaussian soft shadow
@@ -618,11 +632,16 @@ void paint() {
         rt->PushAxisAlignedClip(D2D1::RectF(0, float(px(82)-scrollY), float(client.right),
                                             pxf(82 + cardH)-scrollY), D2D1_ANTIALIAS_MODE_ALIASED);
         for (int id : {HostLabel, HintLabel, Copy, QR, TsOpenConsole, TsGetTailscale, TsCopyAiBtn, DirectTitle, DirToggle,
-                       DirectSubtitle, DirCopyAiBtn, DirPortPill, DirAddrCombo, NoInterface, DirCopyBtn, DirResetBtn,
-                       DirQrBtn})
+                       DirectSubtitle, DirCopyAiBtn, DirPortPill, DirAddrCombo, NoInterface, DirCopyBtn,
+                       AccessBtn, DirQrBtn, TlsTitle, TlsNotice, TlsRotation, TlsSha, TlsCode, TlsValid, TlsPath,
+                       TlsCopyShaBtn, TlsCopyCodeBtn, TlsSaveBtn, TlsTrustBtn}) {
+            if (id == AccessBtn && !model.directEnabled) continue;
             drawControl(id);
+        }
         rt->PopAxisAlignedClip();
         drawControl(PeersTitle);
+        if (!model.directEnabled)
+            drawControl(AccessBtn);
         drawControl(EmptyLabel);
         for (int id = FirstPeer; id < int(controls.size()); ++id) drawControl(id);
         rt->SetTransform(D2D1::Matrix3x2F::Identity());

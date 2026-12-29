@@ -197,8 +197,16 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
     };
     srv.Get("/api/device", [&, ownerOf, isDirect, writeLanList](const Req& r, Res& res){
         const std::string caller = ownerOf(r);
+        const bool directApproval = isDirect;
         bool viewing = false;
-        if (!caller.empty()) {
+        if (directApproval) {
+            std::lock_guard lock(mutex);
+            if (!r.accessDeviceId.empty()) {
+                for (const auto& [sid, active] : sessions) {
+                    if (active.direct && active.deviceId == r.accessDeviceId) { viewing = true; break; }
+                }
+            }
+        } else if (!caller.empty()) {
             std::lock_guard lock(mutex);
             for (const auto& [sid, active] : sessions) {
                 if (active.owner == caller) { viewing = true; break; }
@@ -239,6 +247,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::string vddInstallErr;
         DirectConfig directCfgSnap;
         std::string directErrSnap;
+        DirectTlsInfo tlsSnap;
         std::vector<TailnetPeer> peersSnap;
         struct SessionRow {
             std::string id;
@@ -278,13 +287,14 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
             directCfgSnap = directCfg;
             directErrSnap = directError;
+            tlsSnap = state.directTls;
             if (!cachedPeers.empty()) {
                 peersSnap = net.peers;
             }
         }
 
         if (const std::string devId = settings::loadOrCreateDeviceId(); !devId.empty()) {
-            payload.set("deviceId", devId);
+        payload.set("deviceId", devId);
         }
         payload.set("name", deviceName())
                .set("platform", "windows")
@@ -317,6 +327,26 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("virtualDisplays", physicalModes)
                .set("virtualDisplayDriverInstalled", vddState != vdd::DriverState::NotInstalled)
                .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled);
+        {
+            auto tlsOut = payload.addObj("tls");
+            if (isDirect) {
+                tlsOut.set("transport", "https-direct").set("selfSigned", true);
+                if (!tlsSnap.certSha256.empty()) {
+                    tlsOut.set("certSha256", tlsSnap.certSha256)
+                          .set("sha256", tlsSnap.certSha256)
+                          .set("certSha256Display", tlsSnap.certSha256Display)
+                          .set("sha256Display", tlsSnap.certSha256Display)
+                          .set("shortCode", tlsSnap.shortCode)
+                          .set("notAfter", tlsSnap.notAfter);
+                    if (!tlsSnap.subject.empty()) tlsOut.set("subject", tlsSnap.subject);
+                    if (!tlsSnap.issuer.empty()) tlsOut.set("issuer", tlsSnap.issuer);
+                }
+            } else if (hostLocal) {
+                tlsOut.set("transport", "http-loopback").set("selfSigned", false);
+            } else {
+                tlsOut.set("transport", "https-serve").set("selfSigned", false);
+            }
+        }
         auto sessArr = payload.addArr("sessions");
         for (const auto& row : sessionRows) {
             const auto& d = row.diag;
@@ -349,7 +379,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (!childExit.at.empty()) payload.set("lastServiceChildExitAt", childExit.at);
         }
         writeUpdateStatus(payload.addObj("update"), updateSnap);
-        writeDirectStatus(payload.addObj("direct"), directCfgSnap, directErrSnap, hostLocal);
+        writeDirectStatus(payload.addObj("direct"), directCfgSnap, directErrSnap,
+                          tlsSnap.certSha256);
         writeLanList(payload.addArr("lan"), localLans);
         if (!cachedPeers.empty()) {
             struct WakeableRow {
@@ -400,6 +431,33 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         return doc;
     };
+    srv.Get("/api/tls", [&, isDirect](const Req& r, Res& res) {
+        if (isDirect || !local(r) || r.has_header("X-Forwarded-For")) {
+            return replyError(res, "Local access required.", 403);
+        }
+        DirectTlsInfo tlsSnap;
+        {
+            std::lock_guard lock(mutex);
+            tlsSnap = state.directTls;
+        }
+        if (!tlsSnap.available || tlsSnap.certSha256.empty()) {
+            return replyError(res, "HTTPS certificate unavailable.", 404);
+        }
+        auto doc = MutJsonDoc::object();
+        auto tlsOut = doc.root().addObj("tls");
+        tlsOut.set("transport", "https-direct")
+              .set("selfSigned", true)
+              .set("certSha256", tlsSnap.certSha256)
+              .set("sha256", tlsSnap.certSha256)
+              .set("certSha256Display", tlsSnap.certSha256Display)
+              .set("sha256Display", tlsSnap.certSha256Display)
+              .set("shortCode", tlsSnap.shortCode)
+              .set("notAfter", tlsSnap.notAfter);
+        if (!tlsSnap.subject.empty()) tlsOut.set("subject", tlsSnap.subject);
+        if (!tlsSnap.issuer.empty()) tlsOut.set("issuer", tlsSnap.issuer);
+        doc.root().set("certPem", tlsSnap.certPem).set("certPath", tlsSnap.certPath);
+        reply(res, doc);
+    });
     srv.Get("/api/status", [&, buildStatusDoc](const Req& r, Res& res){
         if (!test) updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
         auto doc = buildStatusDoc(r);
@@ -583,6 +641,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         const auto initiator = body.str("sessionID");
         const auto reqOwner = ownerOf(r);
+        const bool directApproval = isDirect;
         std::vector<std::shared_ptr<Session>> toNotify;
         std::shared_ptr<Session> initiatorToSwitch;
         std::string expectedDisplayId;
@@ -596,7 +655,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 const auto activeDisplayId = active.session->currentDisplayId();
                 auto matches = [&](auto& disp){ return disp.id == activeDisplayId; };
                 auto old = std::find_if(before.begin(), before.end(), matches);
-                if (key == initiator && active.owner == reqOwner &&
+                if (key == initiator &&
+                    (directApproval ? (!r.accessDeviceId.empty() && active.deviceId == r.accessDeviceId)
+                                    : active.owner == reqOwner) &&
                     (activeDisplayId == d->id || activeDisplayId == beforeId)) {
                     const bool idChanged = activeDisplayId != d->id;
                     if (idChanged || old == before.end() ||
@@ -726,14 +787,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         res.set_header("Cache-Control", "public, max-age=86400");
     });
     auto serveIndexHtml = [&, web, isDirect, buildStatusDoc](const Req& r, Res& res) {
-        bool allowInline = !isDirect;
-        if (isDirect) {
-            std::string tok;
-            { std::lock_guard lock(mutex); tok = directCfg.token; }
-            auto sc = res.headers.find("Set-Cookie");
-            bool bootstrapped = (sc != res.headers.end() && sc->second.find("Max-Age=0") == std::string::npos);
-            allowInline = bootstrapped || isDirectCookieValid(r, tok);
-        }
+        const bool allowInline = !isDirect || !r.accessDeviceId.empty();
         if (allowInline && r.method == "GET") {
             std::string html = readSmallFile(fs::join(web, L"index.html"));
             auto pos = html.find("<script");

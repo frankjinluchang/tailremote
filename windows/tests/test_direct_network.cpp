@@ -66,6 +66,80 @@ int main() {
     CHECK(resolveDirectHostIP("192.168.1.20:7444", "192.168.1.55", active, linkLocal) == "192.168.1.20");
     CHECK(resolveDirectHostIP("host.local:7444", "192.168.1.55", emptyActive, linkLocal).empty());
 
+    // 2b. Direct Network is HTTPS-only: origins, base URLs and #cert fragment.
+    const std::string fixtureSha = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41";
+    const std::string shortSha = "7WFX-9CTF";
+    CHECK(directUsesHttps());
+    CHECK(directScheme() == "https://");
+    CHECK(directOriginForHost("192.168.1.20:7444") == "https://192.168.1.20:7444");
+    CHECK(directOriginForHost("[::ffff:192.168.1.20]:7444") == "https://[::ffff:192.168.1.20]:7444");
+    CHECK(directOriginForHost("127.0.0.1:7444") == "https://127.0.0.1:7444");
+    CHECK(directBaseURL("192.168.1.20", 7444).find("https://192.168.1.20:7444") == 0);
+    CHECK(directBaseURL("192.168.1.20", 7444) == "https://192.168.1.20:7444");
+    CHECK(directBaseURL("192.168.1.20", 7444, fixtureSha) ==
+          "https://192.168.1.20:7444#cert=" + fixtureSha);
+    CHECK(directBaseURL("192.168.1.20", 7444, fixtureSha).find('#') ==
+          directBaseURL("192.168.1.20", 7444, fixtureSha).find("#cert="));
+    CHECK(!constantTimeEqual("", ""));
+    CHECK(!constantTimeEqual("", "a"));
+    CHECK(constantTimeEqual(fixtureSha, fixtureSha));
+    CHECK(!constantTimeEqual(fixtureSha, shortSha));
+    CHECK(!constantTimeEqual(fixtureSha, fixtureSha.substr(0, 63)));
+
+    // /api/status direct payload: approval-only, https base URLs with #cert fragment.
+    DirectConfig statusCfg;
+    statusCfg.enabled = true;
+    statusCfg.port = 7444;
+    auto statusDoc = directStatusDoc(statusCfg, {}, fixtureSha);
+    auto root = statusDoc.root();
+    CHECK(root.boolean("enabled", false));
+    CHECK(root.i32("port", 0) == 7444);
+    CHECK(root.boolean("approvalRequired", false));
+    CHECK(!root.contains("token"));
+    CHECK(!root.contains("shareUrl"));
+    CHECK(!root.contains("qrUrl"));
+    bool sawAddress = false;
+    bool statusUrlsOk = true;
+    int addressCount = 0;
+    root["addresses"].forEachArray([&](JsonVal row) {
+        if (!row.isObject()) {
+            statusUrlsOk = false;
+            return;
+        }
+        ++addressCount;
+        if (row.contains("shareUrl") || row.contains("qrUrl") || row.contains("token")) {
+            statusUrlsOk = false;
+        }
+        const std::string address = row.str("address");
+        if (address.empty()) return;
+        sawAddress = true;
+        if (row.str("url") != "https://" + address + ":7444#cert=" + fixtureSha ||
+            row.str("label").empty()) {
+            statusUrlsOk = false;
+        }
+    });
+    CHECK(statusUrlsOk);
+    (void)sawAddress; // Interface enumeration may legitimately be empty on a build host.
+    auto urls = root["urls"];
+    CHECK(urls.isArray() && urls.size() == static_cast<size_t>(addressCount));
+    bool urlsOk = true;
+    urls.forEachArray([&](JsonVal u) {
+        if (!u.isString() || !u.str().starts_with("https://") ||
+            u.str().find("#cert=" + fixtureSha) == std::string::npos) {
+            urlsOk = false;
+        }
+    });
+    CHECK(urlsOk);
+    auto withError = directStatusDoc(statusCfg, "driver error", fixtureSha);
+    CHECK(withError.root().str("error") == "driver error");
+    CHECK(withError.root().boolean("approvalRequired", false));
+    DirectConfig disabledCfg;
+    disabledCfg.enabled = false;
+    auto disabledDoc = directStatusDoc(disabledCfg, {});
+    CHECK(!disabledDoc.root().boolean("enabled", true));
+    CHECK(disabledDoc.root().boolean("approvalRequired", false));
+    CHECK(!disabledDoc.root().contains("token"));
+
     // 3. Per-boot local management key persistence & safe removal
     {
         wchar_t tempRoot[MAX_PATH]{};
@@ -123,13 +197,13 @@ int main() {
 
     // 4. Direct Network mDNS TXT contract and live Windows DNS-SD publish/resolve/withdraw
     {
-        auto props = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "http");
+        auto props = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, {});
         CHECK(props.size() == 5);
         CHECK(props[0].first == "name" && props[0].second == "Workstation");
         CHECK(props[1].first == "os" && props[1].second == "Windows");
         CHECK(props[2].first == "host" && props[2].second == "192.168.1.42");
         CHECK(props[3].first == "port" && props[3].second == "7444");
-        CHECK(props[4].first == "scheme" && props[4].second == "http");
+        CHECK(props[4].first == "scheme" && props[4].second == "https");
         for (const auto& [k, v] : props) {
             CHECK(k != "token");
         }
@@ -140,7 +214,7 @@ int main() {
 
         DirectMdnsAdvertiser adv;
         CHECK(!adv.isAdvertising());
-        const bool started = adv.start(instanceLabel, "192.168.1.42", 17444, "http");
+        const bool started = adv.start(instanceLabel, "192.168.1.42", 17444, {});
         CHECK(started);
         CHECK(adv.isAdvertising());
 
@@ -265,14 +339,14 @@ int main() {
             CHECK(k != "host" && k != "port" && k != "scheme" && k != "token");
         }
 
-        auto dualProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "http", serveUrl, "dev-win-0123456789");
+        auto dualProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "https", serveUrl, "dev-win-0123456789");
         CHECK(dualProps.size() == 7);
         bool sawDualUrl = false, sawDualHost = false, sawDualPort = false, sawDualScheme = false, sawDualId = false;
         for (const auto& [k, v] : dualProps) {
             if (k == "url" && v == serveUrl) sawDualUrl = true;
             if (k == "host" && v == "192.168.1.42") sawDualHost = true;
             if (k == "port" && v == "7444") sawDualPort = true;
-            if (k == "scheme" && v == "http") sawDualScheme = true;
+            if (k == "scheme" && v == "https") sawDualScheme = true;
             if (k == "id" && v == "dev-win-0123456789") sawDualId = true;
             CHECK(k != "token");
         }
@@ -391,7 +465,7 @@ int main() {
         auto explicitFalseDoc = JsonDoc::parse(R"({"directNetwork":{"enabled":false,"port":7444,"token":"A3K9M7"}})");
         auto explicitFalseNoTS = parseDirectConfig(explicitFalseDoc.root(), false);
         CHECK(!explicitFalseNoTS.enabled);
-        CHECK(explicitFalseNoTS.token == "A3K9M7");
+        CHECK(explicitFalseNoTS.port == 7444);
 
         auto partialFalseDoc = JsonDoc::parse(R"({"directNetwork":{"enabled":false}})");
         auto partialFalseNoTS = parseDirectConfig(partialFalseDoc.root(), false);
@@ -402,7 +476,6 @@ int main() {
         auto explicitTrueWithTS = parseDirectConfig(explicitTrueDoc.root(), true);
         CHECK(explicitTrueWithTS.enabled);
         CHECK(explicitTrueWithTS.port == 8444);
-        CHECK(explicitTrueWithTS.token == "B4M7N9");
     }
 
     std::puts("test_direct_network: ALL PASSED");

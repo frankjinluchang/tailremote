@@ -1,5 +1,4 @@
 import { api, readStorage, removeStorage, writeStorage } from './api.js';
-import { redactToken } from './auth-token.js';
 import { copyTextToClipboard } from './clipboard-data.js';
 import { getLanguage, localizeError, t } from './i18n.js';
 import { formatNetworkPath, initConnectionAuth } from './panels.js';
@@ -536,12 +535,13 @@ export function initOverlay({
     const prefs = getPrefs();
     const platform = `Web Viewer (${navigator.userAgent})`;
     const version = host?.update?.current || host?.version || 'unknown';
-    const ctx = redactToken(diag.context || 'Web Viewer');
-    const err = redactToken(diag.error || 'Unknown error');
+    const ctx = diag.context || 'Web Viewer';
+    const err = diag.error || 'Unknown error';
+    const currentURL = location.origin + location.pathname + location.hash;
     const session = getCurrent();
     const { ice, conn } = getConnStates();
     const statusParts = [
-      `url=${redactToken(location.href)}`,
+      `url=${currentURL}`,
       `hostPlatform=${host?.platform || 'unknown'}`,
       `ice=${session?.pc?.iceConnectionState || ice}`,
       `conn=${session?.pc?.connectionState || conn}`,
@@ -552,7 +552,7 @@ export function initOverlay({
     if (diag.hostErrorCode) statusParts.push(`hostCause=${diag.hostErrorCode}`);
     if (diag.hostError) statusParts.push(`hostError=${diag.hostError}`);
     if (rtcStats) statusParts.push(rtcStats);
-    const status = redactToken(statusParts.join(', '));
+    const status = statusParts.join(', ');
     if (isZh) {
       return `参考 https://tailremote.com/SKILL.md 排查以下问题：\n平台: ${platform}\n版本: ${version}\n场景: ${ctx}\n错误: ${err}\n状态: ${status}`;
     }
@@ -569,8 +569,6 @@ export function initOverlay({
     $('connectionTitle').textContent = title;
     $('unlockForm').reset();
     $('unlockForm').hidden = true;
-    $('authForm').hidden = true;
-    $('authError').hidden = true;
     $('switchDirection').hidden = true;
     $('keepDirection').hidden = true;
     $('addVirtualButton').hidden = true;
@@ -677,7 +675,7 @@ export function initOverlay({
     }, 4000);
   };
 
-  const { showAuth, showLocked } = initConnectionAuth({ showConnection, getHost, load });
+  const { showLocked, handleAuthError } = initConnectionAuth({ showConnection, getHost, load });
 
   $('copyForAI').onclick = async () => {
     const diag = lastAIDiag;
@@ -720,8 +718,8 @@ export function initOverlay({
     showConnection,
     clearSlowConnect,
     startSlowConnectDiag,
-    showAuth,
     showLocked,
+    handleAuthError,
     subscribeRtcStats,
     getLatestRtcStats,
   };

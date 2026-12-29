@@ -104,16 +104,21 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& lastSessionError = state.lastSessionError;
     auto& lastSessionErrorAtMs = state.lastSessionErrorAtMs;
     auto& idleSince = state.idleSince;
+    const bool directApproval = isDirect;
     auto ownerOf = [isDirect](const Req& r) { return isDirect ? directPeerIP(r) : peerIP(r); };
     auto control = [&, ownerOf](const Req& r, Res& res){
         std::vector<std::shared_ptr<Session>> kicked;
         bool active = false;
         auto owner = ownerOf(r);
+        auto matchesCaller = [&](const Active& a) {
+            if (directApproval) return !r.accessDeviceId.empty() && a.deviceId == r.accessDeviceId;
+            return a.owner == owner;
+        };
         {
             std::lock_guard lock(mutex);
             if (r.method == "POST") {
                 for (auto it = sessions.begin(); it != sessions.end(); ) {
-                    if (it->second.owner == owner) {
+                    if (matchesCaller(it->second)) {
                         kicked.push_back(std::move(it->second.session));
                         it = sessions.erase(it);
                     } else {
@@ -121,7 +126,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                     }
                 }
             }
-            active = std::any_of(sessions.begin(),sessions.end(),[&](auto& i){return i.second.owner == owner;});
+            active = std::any_of(sessions.begin(),sessions.end(),[&](auto& i){return matchesCaller(i.second);});
         }
         if (!kicked.empty()) {
             const std::string msg = "direction-switched";
@@ -179,7 +184,9 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             std::lock_guard lock(mutex);
             if (survivingSessions() >= 8) return replyError(res, "Host session limit reached", 429);
             if (isDirect) {
-                if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)) {
+                const bool authorized = directCfg.enabled && !r.accessDeviceId.empty() &&
+                                        accessDeviceValid(state, r.accessDeviceId);
+                if (!authorized) {
                     return replyError(res, "Authentication required.", 401);
                 }
                 auto directIp = resolveDirectHostIP(r.get_header_value("Host"), owner);
@@ -210,11 +217,16 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (survivingSessions() >= 8) {
                 rejectStatus = 429;
                 rejectMsg = "Host session limit reached";
-            } else if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
-                rejectStatus = 401;
-                rejectMsg = "Authentication required.";
-            } else {
-                sessions.emplace(key, Active{owner, clientId, hostIPs, isDirect, session});
+            } else if (isDirect) {
+                const bool authorized = directCfg.enabled && !r.accessDeviceId.empty() &&
+                                        accessDeviceValid(state, r.accessDeviceId);
+                if (!authorized) {
+                    rejectStatus = 401;
+                    rejectMsg = "Authentication required.";
+                }
+            }
+            if (rejectStatus == 0) {
+                sessions.emplace(key, Active{owner, clientId, r.accessDeviceId, hostIPs, isDirect, session});
                 idleSince.reset();
             }
         }
@@ -270,9 +282,13 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::vector<std::shared_ptr<Session>> displaced;
         {
             std::lock_guard lock(mutex);
-            if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
-                sessions.erase(key);
-                return replyError(res, "Authentication required.", 401);
+            if (isDirect) {
+                const bool authorized = directCfg.enabled && !r.accessDeviceId.empty() &&
+                                        accessDeviceValid(state, r.accessDeviceId);
+                if (!authorized) {
+                    sessions.erase(key);
+                    return replyError(res, "Authentication required.", 401);
+                }
             }
             if (sessions.find(key) == sessions.end()) {
                 return replyError(res, isDirect ? "Authentication required." : "Session closed", isDirect ? 401 : 404);
@@ -306,7 +322,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         {
             std::lock_guard lock(mutex);
             auto i = sessions.find(r.segment);
-            if (i == sessions.end() || i->second.owner != ownerOf(r)) return replyError(res, "Session closed", 404);
+            if (i == sessions.end()) return replyError(res, "Session closed", 404);
+            const bool authorized = directApproval
+                ? (!r.accessDeviceId.empty() && i->second.deviceId == r.accessDeviceId &&
+                   accessDeviceValid(state, r.accessDeviceId))
+                : (i->second.owner == ownerOf(r));
+            if (!authorized) return replyError(res, "Session closed", 404);
             session = i->second.session;
             sessDirect = i->second.direct;
             if (!i->second.hostIPs.empty()) {

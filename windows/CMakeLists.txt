@@ -129,10 +129,13 @@ add_library(host STATIC
   host/DisplayModes.cpp
   host/transfer/DropTargetProbe.cpp
   host/Host.cpp
+  host/HostAccess.cpp
   host/HostAuth.cpp
   host/HostRoutes.cpp
   host/HostSessionRoutes.cpp
   host/TailHTTP.cpp
+  host/TlsIdentity.cpp
+  host/SchannelTls.cpp
   host/Tailnet.cpp
   host/SettingsStore.cpp
   host/HttpClient.cpp
@@ -140,6 +143,7 @@ add_library(host STATIC
   host/Peer.cpp
   host/Service.cpp
   host/cli/Cli.cpp
+  host/cli/CliAccess.cpp
   host/cli/CliStatus.cpp
   host/cli/CliService.cpp
   host/transfer/Transfer.cpp
@@ -155,7 +159,7 @@ add_library(host STATIC
   host/VirtualDisplay.cpp
   host/VirtualDisplayPackage.cpp
 )
-target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof)
+target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof secur32 ncrypt crypt32 bcrypt)
 
 add_executable(TailRemote WIN32
   host/Main.cpp
@@ -168,6 +172,7 @@ add_executable(TailRemote WIN32
   panel/PanelActions.cpp
   panel/PanelRender.cpp
   panel/PanelDialogs.cpp
+  panel/PanelAccess.cpp
   panel/PanelPopupMenu.cpp
   panel/PanelUia.cpp
   ../shared/MiniQr.c
@@ -181,7 +186,7 @@ add_executable(TailRemote WIN32
 )
 tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
-target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore userenv)
+target_link_libraries(TailRemote PRIVATE host comctl32 comdlg32 d2d1 dwrite uiautomationcore userenv)
 
 add_executable(tailremote-cli host/cli/CliMain.c)
 tv_add_version_rc(tailremote-cli "TailRemote CLI" "tailremote" "tailremote.com")
@@ -311,6 +316,22 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_peers_auth PRIVATE host)
   add_test(NAME test_peers_auth COMMAND test_peers_auth)
 
+  add_executable(test_host_access tests/test_host_access.cpp)
+  target_link_libraries(test_host_access PRIVATE host)
+  add_test(NAME test_host_access COMMAND test_host_access)
+
+  add_executable(test_cli_access tests/test_cli_access.cpp)
+  target_link_libraries(test_cli_access PRIVATE host)
+  add_test(NAME test_cli_access COMMAND test_cli_access)
+
+  add_executable(test_tls_identity tests/test_tls_identity.cpp)
+  target_link_libraries(test_tls_identity PRIVATE host)
+  add_test(NAME test_tls_identity COMMAND test_tls_identity)
+
+  add_executable(test_tls_transport tests/test_tls_transport.cpp)
+  target_link_libraries(test_tls_transport PRIVATE host)
+  add_test(NAME test_tls_transport COMMAND test_tls_transport)
+
   add_executable(test_peer_discovery tests/test_peer_discovery.cpp host/Peer.cpp)
   target_compile_definitions(test_peer_discovery PRIVATE readTailnet=fixtureReadTailnet)
   target_link_libraries(test_peer_discovery PRIVATE host)
@@ -324,7 +345,7 @@ if(TAILREMOTE_BUILD_TESTS)
   add_test(NAME test_wgc_seh COMMAND test_wgc_seh)
 
   if(MSVC)
-    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_peers_auth test_peer_discovery test_wgc_seh)
+    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_peers_auth test_host_access test_tls_identity test_tls_transport test_peer_discovery test_wgc_seh)
       target_compile_options(${_tv_test} PRIVATE /utf-8)
     endforeach()
   endif()

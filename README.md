@@ -73,10 +73,76 @@ Or, if you prefer the traditional way:
 | **Linux** · Wayland ([Support Matrix](linux/README.md)) | [Arch `.pkg.tar.zst` & Ubuntu/Debian `.deb`](https://github.com/LewisOrton/tailremote/releases/latest) (~0.33 MB) |
 
 1. **Install the host** on the machine you want to control - on macOS, drag **TailRemote.app** to `/Applications` and grant **Screen Recording** & **Accessibility**; on Windows, run the single-file installer (see [windows/README.md](windows/README.md)); on Linux (Wayland), install the `.pkg.tar.zst` or `.deb` package and enable `tailremote-host.service` (see [linux/README.md](linux/README.md) for the full support matrix).
-2. **Enable HTTPS Certificates** in your [Tailscale Admin Console](https://login.tailscale.com/admin/dns) - or switch TailRemote to **LAN / VPN** mode for local networks, Headscale, NetBird, ZeroTier, or custom WireGuard.
-3. **Connect** by opening `https://<your-machine>.ts.net:7443` in any browser or scanning the QR code in TailRemote - no TailRemote viewer app needed (in Tailscale mode, your viewing device needs tailnet access; in LAN / VPN mode, open directly).
+2. **Enable HTTPS Certificates** in your [Tailscale Admin Console](https://login.tailscale.com/admin/dns) - or switch TailRemote to **LAN / VPN** mode for local networks, Headscale, NetBird, ZeroTier, or custom WireGuard. LAN / VPN Direct Network serves its own self-signed HTTPS certificate (no plain HTTP listener).
+3. **Connect and approve** by opening `https://<your-machine>.ts.net:7443` in any browser or scanning the QR code in TailRemote - no TailRemote viewer app needed (in Tailscale mode, your viewing device needs tailnet access; in LAN / VPN mode, open directly). The first browser visit waits for device approval: approve it from the TailRemote Hub/panel **Access** view or `tailremote access pending` / `approve <id|code>`.
 
 > **Restrictive Tailscale grants / firewalls:** the web UI uses `tcp:7443`, while WebRTC media uses ephemeral peer-to-peer UDP (`udp:*`). Allow both from viewer to host so ICE does not stall at `checking`.
+
+<br />
+
+## Browser Access, HTTPS & Headless
+
+**Browser access is approval-only on Linux, macOS, and Windows** - for Tailscale Serve, LAN / VPN (Direct Network), and Linux headless `--direct`. There is no shared Direct token, token URL or QR secret, invite system, or approval-off build.
+
+- **First visit:** a new browser waits on a pairing page showing a six-letter pairing code (APIs return `401` with `approvalRequired: true`). Approve or deny it from the Hub/panel **Access** view or `tailremote access pending` / `approve <id|code>` / `deny <id|code>`. The CLI resolves a pairing code to the pending request locally; the code is display-only and never authenticates.
+- **Approved browsers** hold an opaque `tr_device` cookie (`HttpOnly; Secure; SameSite=Lax; Path=/`; one year). Only its SHA-256 hash is stored in `access.json` - the raw value never appears in status, logs, or `access` output. Up to 64 devices are kept; `tailremote access devices` lists them, and `tailremote access revoke <device-id>` revokes one and closes its active sessions immediately.
+- **This host's own browser** reaches its own Serve URL as a self-source request and is refused (`403`) until enrolled. Use the Hub/panel **Access > Use this browser** card or `tailremote access enroll [--open]`. Enrollment is single-use, lasts 120 seconds, and is served only to the local owner on loopback (the same OS user; on Windows the authorized interactive user or an elevated Administrator); the verifier stays in browser memory and only its SHA-256 challenge is armed. It creates a normal revocable device, not a pending request or pairing code. Headless `--direct` has no Serve listener, so self-enroll is unavailable there.
+- **Management is local-only:** the admin API and `tailremote access` live on a loopback listener guarded by the per-user local key (`0600` file, private ACL on Windows), an exact loopback `Host`, and no `X-Forwarded-For`. Linux verifies the loopback socket belongs to the host user (normal and headless admin); macOS relies on the `0600` `local.key` for admin and applies a same-owner loopback check to the `/enroll` page; Windows relies on the private `local.key` ACL and applies a same-owner SID check to `/enroll` and `/api/enroll/arm`. There is no network admin endpoint; admin routes are rejected on Serve and Direct even for approved devices. On Linux run access commands as the exact host user (`sudo -u <host-user> tailremote access ...`); on macOS run as the user owning `local.key`; on Windows run as the authorized interactive user or an elevated Administrator.
+
+### LAN / VPN (Direct Network) HTTPS
+
+Direct Network and headless `--direct` are **HTTPS-only and fail closed**: there is no plaintext LAN listener, no HTTP-to-HTTPS redirect, and no plaintext fallback. Each host generates one self-signed ECDSA P-256 certificate (397-day leaf, `CA:FALSE`, `serverAuth`, SANs for the advertised Direct IPv4 addresses, `127.0.0.1`, and local hostnames), bound to the host's device ID and stored privately in `tls/` next to the host config: `<config>/tls/` (`cert.pem`, `key.pem`, `meta.json`) on Linux, `~/Library/Application Support/TailRemote/tls/` (`cert.der`, `key.x963`, `meta.json`) on macOS, and `%ProgramData%\TailRemote\tls\` (`cert.der`, `key.pkcs8`, `meta.json`) on Windows, with `0700`/`0600` permissions or a private ACL. It rotates when the SAN set changes, when it is near expiry, or on demand where exposed (`tailremote tls rotate` on macOS, `tailremote direct rotate-cert` on Windows).
+
+Direct URLs and QR codes are `https://<advertised-ip>:<port>/#cert=<64 lowercase hex>` and carry no secret. The `#cert` fragment is the SHA-256 of the certificate DER: it is public, is never sent to the server, and is an out-of-band expectation for you to compare. `/api/status` reports `tls.certSha256`; certificate PEM and paths are local-only metadata (PEM comes from the local-key `/api/tls` endpoint or `tailremote tls export <path>` on macOS; local `/api/status` on Linux or `/api/tls` may include the certificate path, while Serve/Direct status omits PEM and path). The Hub/panel certificate card (titled **Connection security** on Linux and Windows, **Self-signed certificate** on macOS) shows the full SHA-256, the 8-symbol Crockford short code (`XXXX-XXXX`), validity, certificate path, and save/trust guidance; `tailremote status` (plus `tailremote tls show` on macOS) prints the full SHA-256, short code, validity, and certificate path. TailRemote never installs or trusts the certificate automatically. See [SECURITY.md](SECURITY.md) and the platform READMEs ([Linux](linux/README.md), [macOS](macos/README.md), [Windows](windows/README.md)) for trust-store steps.
+
+> **Fingerprint limits:** a self-signed certificate plus a browser warning click-through only encrypts you against passive observers. It does not authenticate the host against an active man-in-the-middle, who can also relay traffic and tamper with the page or its displayed fingerprint. The page cannot verify TLS. Authoritative checks are installing/trusting the certificate, or comparing the browser's own certificate viewer with the host's Hub/CLI out of band. A `#cert` fragment from a QR/link is an expectation to compare, not a secret. Certificate rotation changes the fingerprint; re-trust and re-scan afterward.
+
+### Headless Linux (`--direct`) and unattended devices
+
+`tailremote up --direct --web-dir /usr/share/tailremote/web` runs headless with the public HTTPS Direct listener on `0.0.0.0` (approval-gated, no Hub) plus a separate loopback-only plain-HTTP admin listener on an ephemeral port. Linux publishes the admin/host port `0600` at `<config>/local-admin.port` and the local key at `<config>/local.key`: in normal mode the port file holds the bound loopback host port (default 7442), and in `--direct` it holds the ephemeral loopback admin port. Linux `<config>` is `$XDG_CONFIG_HOME/tailremote` or `~/.config/tailremote`; the CLI discovers the port (after the `--port`/`TAILREMOTE_HOST_PORT` override) and verifies that the loopback server socket belongs to the current user before sending the key. No Serve listener runs in `--direct`, so Serve self-enroll is unavailable; Linux Serve self-enroll remains in normal mode.
+
+```sh
+tailremote up --direct --web-dir /usr/share/tailremote/web
+
+# In another shell, as the same user that runs the host:
+tailremote access pending                 # pending requests show a pairing code
+tailremote access approve <id|code>       # codes resolve locally
+tailremote access deny <id|code>
+tailremote access devices
+tailremote access revoke <device-id>
+tailremote access enroll                  # reports Serve unavailable under --direct
+```
+
+For automation, create an **unattended** approved device instead of a token. The host generates the device id and bearer cookie, stores only the SHA-256 hash, and returns the raw value once; the CLI pre-creates an exclusive `0600` (owner-only ACL on Windows) file and writes exactly `tr_device=<64 lowercase hex>\n`. The raw cookie is never printed to stdout/stderr, placed in argv, logged, or included in `--json`; the file is removed or rolled back if the command fails.
+
+```sh
+tailremote access device add --label "Living room TV" --unattended --cookie-out ./tv.cookie
+# file mode 0600, content: tr_device=<64hex>
+```
+
+Provision that cookie into the target browser context for each host HTTPS origin the device will use (for example with a browser profile or cookie-store tool); `tailremote access` does not modify browsers. Treat the file as a long-lived bearer password. Unattended devices are ordinary approved devices (`unattended: true` is registry metadata only, with the same gate); per-device `revoke` plus a new `device add` is the rotation unit. There is no invite link or QR credential.
+
+### Migration from shared-token Direct access
+
+Shared Direct token authentication is fully retired on all platforms: `tr_auth`/`tr_direct` cookies, `?token=`, `/T/`, `/t/`, `POST /api/auth`, token URLs/QRs/status/settings, `--token-export`, `direct rotate-token`, and approval-off builds or flags are gone. Paths that still carry `?token=` or `/T/` are ignored and get the normal approval gate (or `404` after approval); they never authenticate.
+
+- **Existing devices survive:** approved `tr_device` cookies keep working across the upgrade. There is no `tr_auth` to `tr_device` conversion and no automatic device-registry reset. A legacy Direct token setting is ignored and omitted on the next save.
+- **Regenerate links:** old `http://` Direct links and QR codes fail closed. Get the current `https://...#cert=<sha256>` link/QR from the Hub; `tailremote status` prints the current Direct URL and certificate details.
+- **Rotate where exposure is possible:** pre-TLS Direct tokens and token cookies (`tr_auth`/`tr_direct`) may have been exposed on untrusted LANs; they no longer authenticate. Review/revoke approved devices you no longer trust (`tailremote access devices`, then `revoke <device-id>`), and re-approve browsers or re-provision unattended devices as appropriate.
+- **Move automation:** replace token URLs/QRs with `tailremote access device add --label <text> --unattended --cookie-out <path>` and provision the `tr_device` cookie into the target browser context for each host HTTPS origin.
+
+### Access troubleshooting
+
+| Symptom | Resolution |
+| :--- | :--- |
+| Browser waits on the pairing page or APIs return `401 approvalRequired` | Approve the pending request: `tailremote access pending`, then `approve <id|code>` (or Hub/panel **Access** view). |
+| `tailremote access` reports the local host is not owned or returns `403` | Run as the exact host user: `sudo -u <host-user> tailremote access ...` on Linux/macOS; on Windows as the authorized interactive user or elevated Administrator. |
+| `access device add` fails | `--unattended` and `--cookie-out <path>` are required; the target must not already exist and `--cookie-out -` is rejected. On interrupt, run `access devices` and revoke the newest device if needed. |
+| Browser shows a certificate warning | Compare the full SHA-256 and short code with the Hub / `tailremote status` / `tailremote tls show`; install/trust the certificate or accept the warning only on a trusted network. |
+| `#cert` mismatch or "site changed" | The certificate rotated (SAN/interface change or expiry) or the connection is being intercepted. Verify with the host's Hub/CLI, then re-scan the current link. |
+| Old `http://` or `?token=` link fails | Retired; open the current `https://...#cert=<sha256>` link from the Hub. |
+| Host's own browser gets `403` on Serve ("Self Tailscale Serve requests are not allowed") | Use Hub/panel **Access > Use this browser** or `tailremote access enroll`, or connect from another tailnet device. |
+| Linux `--direct` CLI cannot find the host | Confirm `<config>/local-admin.port` and `local.key` exist, run as the host user, and retry (the CLI verifies the loopback server owner). |
 
 <br />
 
@@ -138,6 +204,7 @@ Or, if you prefer the traditional way:
 
 - **Custom pure-C WebRTC engine (`TailRTC`)** - Replaces Google's multi-megabyte `libwebrtc` with a small C11 stack ([`tailrtc/`](tailrtc/README.md)) supporting hardware HEVC/H.264 video (`VideoToolbox`, NVENC, AMF, QuickSync, VA-API), Opus audio (Apple `AudioToolbox` on macOS, in-tree `TailOpus` on Windows & Linux), congestion control, and data channels. Brings the signed macOS `.dmg` down to **`0.51 MB`**.
 - **Zero-framework native hosts** - Written directly against OS APIs: pure AppKit and `Network.framework` on macOS, pure Win32/Direct2D and Winsock2 on Windows (`0.53 MB` installer), and pure C11 Wayland Hub UI, PipeWire audio, Wayland/portal capture & input, clipboard, automatic display wake & sleep inhibit, and Wake-on-LAN on Linux ([linux/README.md](linux/README.md)). No WebView, no FFmpeg, and no bundled runtime DLLs.
+- **Native HTTPS for LAN / VPN** - All three hosts terminate their own Direct Network TLS in-process (OpenSSL 3 on Linux, Network.framework/Security on macOS, SChannel/CNG/Crypt32 on Windows) with a per-host self-signed P-256 leaf, fingerprint display, and a fail-closed HTTPS-only listener; no reverse proxy or plaintext LAN fallback.
 - **Built for desktop and touch** - Opens as a frameless desktop app window on macOS and Windows, or a native Wayland Hub UI on Linux; on phones and tablets, adds a smooth local cursor, floating touch controls with one-handed hold-and-slide drag, OS-aware modifier keys (`⌘ ⌃ ⌥ ⇧` / `Ctrl Win Alt`), **`Maxxing`** / **`Data Saver`** stream modes, and drag-and-drop file transfer (**Downloads**, **Desktop**, **Clipboard**).
 - **Virtual displays & remote unlock** - Creates native HiDPI virtual displays on headless Macs, offers a 1-click signed virtual display driver on Windows, supports native virtual displays on Linux (Hyprland, Sway, GNOME, and KDE Plasma 6), and includes an optional local background helper so you can unlock the Lock Screen (Ctrl+Alt+Del), answer UAC prompts, and control elevated apps like Task Manager remotely.
 - **Built for real-world edge cases** - Bidirectional clipboard and streaming drag-and-drop file transfer directly over P2P with no cloud relay, mixed-DPI multi-monitor coordinate mapping, full CJK IME and cross-OS modifier/keymap support, automatic software H.264 fallback on legacy or GPU-less hosts, and TWCC congestion adaptation with automatic reconnection on lossy Wi-Fi and cellular networks.
@@ -215,10 +282,18 @@ macOS, Windows, and Linux ship a clean `tailremote` CLI with plain-text output f
 ```sh
 tailremote start                                           # Start host silently & print URL (Linux: tailremote up)
 tailremote status                                          # URL, displays, permissions, active sessions & peers
+tailremote access pending                                  # Pending browser approval requests & pairing codes
+tailremote access approve <id|code>                        # Approve a browser (codes resolve locally)
+tailremote access devices                                  # Approved devices (and unattended metadata)
+tailremote access revoke <device-id>                       # Revoke a device and close its sessions
+tailremote access device add --label "Living room TV" --unattended --cookie-out ./tv.cookie
+tailremote access enroll [--open]                          # Approve this host's own browser via Serve
 tailremote wake <peer|mac>                                 # Wake a sleeping peer over LAN or Tailnet relay (macOS / Windows)
 tailremote display add --width 1920 --height 1080 --hidpi  # Create a 2x HiDPI virtual display (macOS)
 tailremote stop                                            # Stop host (Linux: systemctl --user stop tailremote-host.service)
 ```
+
+Run `tailremote access` as the host user (see [Browser Access, HTTPS & Headless](#browser-access-https--headless)). macOS additionally exposes `tailremote tls show`, `tailremote tls export <path>`, and `tailremote tls rotate`; Windows exposes `tailremote direct rotate-cert`.
 
 <details>
 <summary><b>Build from source &amp; development</b></summary>
@@ -239,6 +314,8 @@ cmake --build linux/build
 ```
 
 See **[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)** for Apple notarization (`macos/release.sh`), benchmark harness, and E2E test instructions.
+
+**Verification status:** the Linux approval-only/TLS/headless changes passed native builds, the CTest unit/contract suites (only pre-existing environment-dependent tests still fail here: `test_proc` and `test_encoder_sw`), the Direct HTTPS end-to-end test, panel smoke/fuzz, and independent verification; the shared web viewer passed its unit tests and Chromium smoke. The macOS and Windows implementations are source-complete and statically reviewed, but native macOS/Windows builds and tests have not been run in this environment and remain for native CI - see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the commands.
 
 </details>
 

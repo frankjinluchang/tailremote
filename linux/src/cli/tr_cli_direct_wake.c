@@ -62,12 +62,12 @@ static void print_direct_summary(bool enabled, uint16_t port, bool offline) {
 }
 
 static void print_direct_usage(FILE *stream) {
-    fprintf(stream, "Usage: tailremote direct on [--port N] | off | rotate-token | port <N> | status\n");
+    fprintf(stream, "Usage: tailremote direct on [--port N] | off | port <N> | status\n");
 }
 
 int tr_cli_cmd_direct(int argc, char **argv) {
     if (argc < 1) {
-        return tr_cli_fail("Usage: tailremote direct on [--port N] | off | rotate-token | port <N> | status");
+        return tr_cli_fail("Usage: tailremote direct on [--port N] | off | port <N> | status");
     }
 
     const char *action = argv[0];
@@ -89,16 +89,10 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         return 0;
     }
 
-    if (strcmp(action, "token") == 0) {
-        if (argc > 1) return tr_cli_fail("Unexpected argument for `tailremote direct token`.");
-        return tr_cli_fail("Direct Network tokens are not printed. Open the TailRemote Hub to view or copy the Direct URL/QR, or use `tailremote up --direct --token-export <path>`.");
-    }
-
     bool has_enabled = false;
     bool set_enabled = false;
     bool has_port = false;
     int set_port = 0;
-    bool rotate_token = false;
 
     if (strcmp(action, "on") == 0 || strcmp(action, "enable") == 0) {
         has_enabled = true;
@@ -119,9 +113,6 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         if (argc > 1) return tr_cli_fail("Unexpected argument for `tailremote direct off`.");
         has_enabled = true;
         set_enabled = false;
-    } else if (strcmp(action, "rotate-token") == 0 || strcmp(action, "rotate") == 0) {
-        if (argc > 1) return tr_cli_fail("Unexpected argument for `tailremote direct rotate-token`.");
-        rotate_token = true;
     } else if (strcmp(action, "port") == 0) {
         if (argc != 2 || !tr_cli_parse_int_strict(argv[1], &set_port)) {
             return tr_cli_fail("Usage: tailremote direct port <N>");
@@ -142,7 +133,6 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     tr_jb_obj_begin(&jb);
     if (has_enabled) tr_jb_kv_bool(&jb, "enabled", set_enabled);
     if (has_port) tr_jb_kv_int(&jb, "port", set_port);
-    if (rotate_token) tr_jb_kv_bool(&jb, "rotateToken", true);
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
     char *payload = tr_jb_take(&jb, &jlen);
@@ -165,26 +155,9 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         if (cfg.port == 0) cfg.port = TR_DIRECT_DEFAULT_PORT;
         if (has_enabled) cfg.enabled = set_enabled;
         if (has_port) cfg.port = (uint16_t)set_port;
-        bool token_invalid = cfg.token[0] && !tr_settings_is_valid_direct_token(cfg.token);
-        if (rotate_token || token_invalid || (cfg.enabled && !cfg.token[0])) {
-            char prev_tok[65];
-            snprintf(prev_tok, sizeof(prev_tok), "%s", cfg.token);
-            bool generated = false;
-            for (int attempt = 0; attempt < 4; ++attempt) {
-                if (tr_host_generate_direct_token(cfg.token, sizeof(cfg.token)) == 0) {
-                    generated = true;
-                    if (!rotate_token || strcmp(cfg.token, prev_tok) != 0) break;
-                }
-            }
-            memset(prev_tok, 0, sizeof(prev_tok));
-            if (!generated) {
-                return tr_cli_fail("Failed to generate Direct Network token.");
-            }
-        }
         if (!tr_settings_save_direct(&cfg)) {
             return tr_cli_fail("Could not save Direct Network settings.");
         }
-        memset(cfg.token, 0, sizeof(cfg.token));
         print_direct_summary(cfg.enabled, cfg.port, true);
         return 0;
     }
@@ -196,6 +169,10 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     if (herr == TR_CLI_HTTP_UNVERIFIED) {
         free(resp_body);
         return fail_unverified_local_host(host_port);
+    }
+    if (herr == TR_CLI_HTTP_TOO_LARGE) {
+        free(resp_body);
+        return tr_cli_fail("The local TailRemote host response is too large to read.");
     }
     if (herr != TR_CLI_HTTP_OK) {
         free(resp_body);

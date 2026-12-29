@@ -7,6 +7,9 @@ static int64_t monotonic_ms(void) {
 }
 
 ssize_t tailhttp_recv_interruptible(tailhttp_conn_t *conn, void *buf, size_t len, int timeout_ms) {
+    if (conn->tls) {
+        return tailhttp_tls_recv_interruptible(conn, buf, len, timeout_ms);
+    }
     if (conn->srv && !atomic_load_explicit(&conn->srv->running, memory_order_relaxed)) {
         return -1;
     }

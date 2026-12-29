@@ -26,11 +26,15 @@ enum TailRemoteApp {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let host = HostController()
+    private let host: HostController
+    private let accessStore: HostAccessStore
     private let updater: AppUpdater
     var statusItem: NSStatusItem!
 
     init(updater: AppUpdater? = nil) {
+        let store = HostAccessStore(path: SettingsStore.defaultAccessURL)
+        self.accessStore = store
+        self.host = HostController(accessStore: store)
         self.updater = updater ?? .shared
         super.init()
     }
@@ -123,19 +127,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
-            localKeyURL: localKeyURL
+            accessStore: accessStore,
+            localKeyURL: localKeyURL,
+            tlsDirectory: host.tlsDirectory
         )
-        host.onDirectConfigChanged = { [server] config, done in
+        host.onDirectConfigChanged = { [server] config, tlsIdentity, done in
             guard let server else { done(nil); return }
             Task {
                 do {
-                    try await server.configureDirect(config)
+                    try await server.configureDirect(config, tlsIdentity: tlsIdentity)
                     await MainActor.run { done(nil) }
                 } catch {
                     await MainActor.run { done(error) }
                 }
             }
         }
+        host.startDirectTLSReaper()
         Task {
             do { try await server.run() }
             catch {
@@ -164,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     fputs("[ui-test] server failed\n", stderr)
                     exit(1)
                 }
+                self.host.localPort = (await self.server.listeningPort) ?? TSAccess.localPort
                 RunLoop.main.perform(inModes: [.default]) {
                     MainActor.assumeIsolated {
                         UITestHarness.run(delegate: self, args: CommandLine.arguments)
@@ -178,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             do {
                 try await self.server.waitUntilListening()
+                self.host.localPort = (await self.server.listeningPort) ?? TSAccess.localPort
                 if self.host.directConfig.enabled {
                     self.host.updateDirect(enabled: true) { [weak self] result in
                         if case .failure(let error) = result {
@@ -255,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         #endif
         tailnetRecovery.stop()
+        host.stopDirectTLSReaper()
         menuDiscoveryGen &+= 1
         pathMonitor?.cancel()
         pathMonitor = nil
@@ -284,9 +294,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let access = try await TSAccess.connectWithGrace(wasConnected: wasConnected)
             guard !Task.isCancelled else { return isTailnetOnline }
-            await server.setRemoteURL(access.url)
+            await server.setRemoteURL(access.url, selfIPs: access.addresses)
             host.access = access
             host.networkError = access.online ? nil : TSAccess.AccessError.reconnecting.errorDescription
+            if host.directConfig.enabled {
+                _ = await host.refreshDirectTLS()
+            }
         } catch is CancellationError {
             return isTailnetOnline
         } catch {
@@ -298,6 +311,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             host.access = nil
             host.networkError = error.localizedDescription
+            if host.directConfig.enabled {
+                _ = await host.refreshDirectTLS()
+            }
             if logErrors {
                 NSLog("TailRemote Tailscale: %@", error.localizedDescription)
             }
@@ -685,6 +701,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.connectingPeerIDs = openingPeerIDs
             hubModel = model
             mainWindow = MainWindowController(model: model)
+            host.onDirectTLSChanged = { [weak self] in
+                self?.mainWindow?.model.refreshLocal()
+            }
         }
         mainWindow?.show(refreshPeers: refreshPeers)
     }

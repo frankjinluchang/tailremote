@@ -15,71 +15,21 @@ struct DirectNetworkConfig: Equatable, Sendable {
 
     var enabled: Bool = false
     var port: UInt16 = defaultPort
-    var token: String = ""
 
     var dictionary: [String: Any] {
-        ["enabled": enabled, "port": Int(port), "token": token]
+        ["enabled": enabled, "port": Int(port)]
     }
 
-    init(enabled: Bool = false, port: UInt16 = defaultPort, token: String = "") {
+    init(enabled: Bool = false, port: UInt16 = defaultPort) {
         self.enabled = enabled
         self.port = port
-        self.token = token
     }
 
     init?(dictionary dict: [String: Any]) {
         guard let enabled = JSONObject.bool(dict, "enabled"),
-              let port = JSONObject.int(dict, "port"), (0...65535).contains(port),
-              let token = dict["token"] as? String else { return nil }
+              let port = JSONObject.int(dict, "port"), (0...65535).contains(port) else { return nil }
         self.enabled = enabled
         self.port = UInt16(port)
-        self.token = token
-    }
-
-    private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
-    static let shortTokenLength = 6
-
-    static func generateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: shortTokenLength)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        var chars = [UInt8]()
-        chars.reserveCapacity(shortTokenLength)
-        for b in bytes {
-            chars.append(crockfordAlphabet[Int(b & 31)])
-        }
-        return String(decoding: chars, as: UTF8.self)
-    }
-
-    static func isShortToken(_ token: String) -> Bool {
-        let bytes = Array(token.utf8)
-        guard bytes.count == shortTokenLength else { return false }
-        for b in bytes {
-            if !crockfordAlphabet.contains(b) { return false }
-        }
-        return true
-    }
-
-    static func normalizeShortCandidate(_ candidate: String) -> String {
-        var out = [UInt8]()
-        out.reserveCapacity(candidate.utf8.count)
-        for raw in candidate.utf8 {
-            if raw == 0x20 || raw == 0x09 || raw == 0x0A || raw == 0x0D || raw == 0x2D {
-                continue
-            }
-            var c = raw
-            if c >= 0x61 && c <= 0x7A { c -= 32 }
-            if c == 0x4F { c = 0x30 } // O -> 0
-            else if c == 0x49 || c == 0x4C { c = 0x31 } // I, L -> 1
-            out.append(c)
-        }
-        return String(decoding: out, as: UTF8.self)
-    }
-
-    static func tokenMatches(_ candidate: String, expected: String) -> Bool {
-        if isShortToken(expected) {
-            return constantTimeEqual(normalizeShortCandidate(candidate), expected)
-        }
-        return constantTimeEqual(candidate, expected)
     }
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -229,22 +179,15 @@ enum DirectNetwork {
         return (sortedActive, sortedLinkLocal)
     }
 
-    static func shareURL(ip: String, port: UInt16, token: String) -> String {
-        if DirectNetworkConfig.isShortToken(token) {
-            return "http://\(ip):\(port)/t/\(token)"
-        }
-        return "http://\(ip):\(port)/?token=\(token)"
+    static func baseURL(ip: String, port: UInt16, certSHA256: String? = nil) -> String {
+        "https://\(ip):\(port)/" + certFragment(certSHA256)
     }
 
-    static func qrURL(ip: String, port: UInt16, token: String) -> String {
-        if DirectNetworkConfig.isShortToken(token) {
-            return "HTTP://\(ip):\(port)/T/\(token)"
-        }
-        return shareURL(ip: ip, port: port, token: token)
-    }
-
-    static func baseURL(ip: String, port: UInt16) -> String {
-        "http://\(ip):\(port)"
+    /// The fragment is public certificate metadata, never a secret. It is
+    /// advertising-only and is never sent in HTTP requests.
+    static func certFragment(_ certSHA256: String?) -> String {
+        guard let normalized = HostTLSFingerprint.normalizeSHA256(certSHA256) else { return "" }
+        return "#cert=\(normalized)"
     }
 
     static func isLinkLocalIPv4(_ ip: String) -> Bool {
@@ -348,7 +291,7 @@ enum JSONObject {
     }
 }
 
-private func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
+func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
     let dir = url.deletingLastPathComponent()
     let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
     let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -403,7 +346,7 @@ private func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
 @_silgen_name("flock")
 private func posixFlock(_ fd: Int32, _ op: Int32) -> Int32
 
-private func acquirePrivateFileLock(for url: URL, createDir: Bool) throws -> Int32 {
+func acquirePrivateFileLock(for url: URL, createDir: Bool) throws -> Int32 {
     let dir = url.deletingLastPathComponent()
     if createDir {
         try FileManager.default.createDirectory(
@@ -452,7 +395,7 @@ private func acquirePrivateFileLock(for url: URL, createDir: Bool) throws -> Int
     return fd
 }
 
-private func releasePrivateFileLock(_ fd: Int32) {
+func releasePrivateFileLock(_ fd: Int32) {
     _ = posixFlock(fd, LOCK_UN)
     _ = Darwin.close(fd)
 }
@@ -471,6 +414,38 @@ enum SettingsStore {
         }
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return support.appending(path: "TailRemote/settings.json")
+    }
+
+    /// Hash-only approved-device registry for LAN / VPN browser approval.
+    /// Derived from the settings directory so test/smoke overrides of
+    /// TAILREMOTE_SETTINGS_PATH isolate it too.
+    static var defaultAccessURL: URL {
+        if let override = ProcessInfo.processInfo.environment["TAILREMOTE_ACCESS_PATH"],
+           !override.isEmpty,
+           override.hasPrefix("/"),
+           !override.contains("/../"),
+           !override.contains("/./"),
+           !override.hasSuffix("/.."),
+           !override.hasSuffix("/.") {
+            return URL(fileURLWithPath: override)
+        }
+        return defaultURL.deletingLastPathComponent().appendingPathComponent("access.json")
+    }
+
+    /// Private storage for the self-signed Direct HTTPS leaf. The default is a
+    /// sibling of settings.json/access.json so tests and smoke runs that
+    /// override TAILREMOTE_SETTINGS_PATH never touch the real identity.
+    static var defaultTLSDirectory: URL {
+        if let override = ProcessInfo.processInfo.environment["TAILREMOTE_TLS_DIR"],
+           !override.isEmpty,
+           override.hasPrefix("/"),
+           !override.contains("/../"),
+           !override.contains("/./"),
+           !override.hasSuffix("/.."),
+           !override.hasSuffix("/.") {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        return defaultURL.deletingLastPathComponent().appendingPathComponent("tls", isDirectory: true)
     }
 
     static func isValidDeviceID(_ raw: String?) -> Bool {
@@ -538,8 +513,9 @@ enum SettingsStore {
             if let enabled = JSONObject.bool(sub, "enabled") {
                 let port = JSONObject.int(sub, "port").flatMap { (1...65535).contains($0) ? UInt16($0) : nil }
                     ?? DirectNetworkConfig.defaultPort
-                let token = (sub["token"] as? String) ?? ""
-                return DirectNetworkConfig(enabled: enabled, port: port, token: token)
+                // Legacy `directNetwork.token` is deliberately ignored. The
+                // next save omits it; there is no token-to-device migration.
+                return DirectNetworkConfig(enabled: enabled, port: port)
             }
         }
         return DirectNetworkConfig(enabled: !tailscaleInstalled())

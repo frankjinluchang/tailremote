@@ -43,6 +43,7 @@ using Microsoft::WRL::ComPtr;
 constexpr wchar_t mainClass[] = L"TailRemote.NativePanel";
 constexpr wchar_t portClass[] = L"TailRemote.PortPopover";
 constexpr wchar_t vddClass[] = L"TailRemote.VddDialog";
+constexpr wchar_t accessClass[] = L"TailRemote.AccessDialog";
 
 
 constexpr UINT fetched = WM_APP + 1, discovered = WM_APP + 2, serviceDone = WM_APP + 3, directDone = WM_APP + 4,
@@ -50,7 +51,7 @@ constexpr UINT fetched = WM_APP + 1, discovered = WM_APP + 2, serviceDone = WM_A
                directToggleStepDone = WM_APP + 8, vddStageMsg = WM_APP + 9, vddInstallDone = WM_APP + 10,
                triggerManualUpdateCheck = WM_APP + 20,
                triggerSilentUpdateCheck = WM_APP + 21, uiaActivateMsg = WM_APP + 22,
-               wakeDone = WM_APP + 23;
+               wakeDone = WM_APP + 23, accessFetched = WM_APP + 24, accessActionDone = WM_APP + 25;
 
 enum ID {
     QR = 10,
@@ -63,7 +64,6 @@ enum ID {
     DirPortPill = 23,
     DirAddrCombo = 24,
     DirCopyBtn = 25,
-    DirResetBtn = 26,
     DirQrBtn = 27,
     WinMinBtn = 28,
     WinCloseBtn = 29,
@@ -72,11 +72,25 @@ enum ID {
     TsCopyAiBtn = 32,
     DirCopyAiBtn = 33,
     TsGetTailscale = 34,
+    AccessBtn = 35,
+    TlsCopyShaBtn = 36,
+    TlsCopyCodeBtn = 37,
+    TlsSaveBtn = 38,
+    TlsTrustBtn = 39,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
+    TlsTitle, TlsNotice, TlsRotation, TlsSha, TlsCode, TlsValid, TlsPath,
     PeersTitle, EmptyLabel, FirstPeer
 };
 enum PortPopID { PortEdit = 151, PortApply = 152 };
 enum VddID { VddInstall = 301, VddCancel = 302 };
+enum AccessID {
+    AccessApprove = 401,
+    AccessDeny = 402,
+    AccessRevoke = 403,
+    AccessClose = 404,
+    AccessRefresh = 405,
+    AccessEnroll = 406
+};
 
 enum class ShareTab { Tailscale, Direct };
 
@@ -131,6 +145,22 @@ struct DialogState {
 
     HWND vddWindow = nullptr, vddStatusLbl = nullptr, vddInstallBtn = nullptr, vddCancelBtn = nullptr;
     bool vddBusy = false;
+
+    HWND accessWindow = nullptr, accessApproveBtn = nullptr, accessDenyBtn = nullptr, accessRevokeBtn = nullptr,
+         accessCloseBtn = nullptr, accessRefreshBtn = nullptr, accessEnrollBtn = nullptr;
+    bool accessBusy = false, accessActing = false, accessLoaded = false, accessError = false;
+    std::wstring accessErrorText;
+    AccessSnapshot access;
+    int accessSelectedKind = 0; // 0 = pending, 1 = device
+    int accessSelected = -1;
+    int accessScroll = 0;
+};
+
+struct AccessActionResult {
+    bool ok = false;
+    std::string error;
+    std::wstring openUrl;
+    bool enrollAction = false;
 };
 
 extern ThemeState theme;
@@ -199,6 +229,11 @@ void openPortPopover();
 void applyPortFromPopover();
 LRESULT CALLBACK vddProc(HWND w, UINT msg, WPARAM a, LPARAM b);
 void openVddDialog();
+LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b);
+void openAccessWindow();
+void accessBeginFetch();
+void accessApplySnapshot(std::unique_ptr<AccessSnapshot> snapshot);
+void accessFinishAction(std::unique_ptr<AccessActionResult> result);
 void startUpdateCheck(bool manual);
 void promptAvailableUpdate();
 void startUpdateInstall();

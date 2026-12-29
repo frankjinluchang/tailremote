@@ -114,6 +114,8 @@ jobs:
           }
           python tests/windows/test_http_contract.py --host "$httpHost"
           if ($LASTEXITCODE -ne 0) { throw 'Windows HTTP contract tests failed' }
+          python tests/windows/test_http_approval_contract.py --host "$httpHost"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows HTTP approval contract tests failed' }
 
       - name: Package unsigned Windows x64 release artifacts
         shell: pwsh

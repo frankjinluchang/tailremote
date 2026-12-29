@@ -204,7 +204,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     embedded_cursor = host->embedded_cursor;
     if (is_direct_req &&
         ((!host->cfg.direct_mode && !host->direct_http) ||
-         host->direct_auth_gen != offer_direct_gen)) {
+         host->direct_listener_gen != offer_direct_gen)) {
         direct_revoked = true;
     }
     if (!is_stopping && !direct_revoked) {
@@ -243,7 +243,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     if (is_stopping || direct_revoked || !has_slot) {
         tr_json_free(body);
         if (direct_revoked) {
-            tailhttp_send_error(conn, 401, "Direct Network token revoked", NULL, false);
+            tailhttp_send_error(conn, 401, "Direct Network listener changed", NULL, false);
         } else {
             tailhttp_send_error(conn, is_stopping ? 503 : 429,
                                 is_stopping ? "Host shutting down" : "Host session limit reached",
@@ -447,7 +447,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
                                  &offer_revoked);
     if (is_direct_req &&
         ((!host->cfg.direct_mode && !host->direct_http) ||
-         host->direct_auth_gen != offer_direct_gen)) {
+         host->direct_listener_gen != offer_direct_gen)) {
         direct_revoked = true;
     }
     if (device_id && device_id[0] && !tr_host_access_device_valid(host, device_id)) {
@@ -502,7 +502,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     if (!published) {
         tr_host_teardown_session_resources(s);
         if (direct_revoked) {
-            tailhttp_send_error(conn, 401, "Direct Network token revoked", NULL, false);
+            tailhttp_send_error(conn, 401, "Direct Network listener changed", NULL, false);
         } else if (device_revoked || offer_revoked) {
             tailhttp_send_error(conn, 401, "Device access revoked", NULL, false);
         } else if (session_locked) {

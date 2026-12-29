@@ -39,6 +39,40 @@ extension AppLanguage {
         "ai.tailscaleFailed": "Tailscale connection hit an unexpected issue.",
         "tailscale.tunRequired": "Tailscale requires TUN mode (userspace unsupported).",
         "ai.updateFailed": "Couldn’t complete the update.",
+        "access.title": "Access",
+        "access.pendingTitle": "Pending requests",
+        "access.devicesTitle": "Approved devices",
+        "access.noPending": "No pending requests",
+        "access.noDevices": "No approved devices",
+        "access.approve": "Approve",
+        "access.deny": "Deny",
+        "access.revoke": "Revoke",
+        "access.pendingMeta": "{ip} · requested {time}",
+        "access.deviceMeta": "{ip} · {sessions} active session(s) · last seen {time}",
+        "access.thisBrowserTitle": "This browser",
+        "access.thisBrowserBody": "Approve the browser on this host for the host's Tailscale Serve URL. This works only for a browser running as the same user as TailRemote.",
+        "access.thisBrowserActive": "Enrollment is active. Finish it in the browser that opened, or cancel it here.",
+        "access.thisBrowserStart": "Use this browser",
+        "access.thisBrowserCancel": "Cancel",
+        "access.unattended": "Unattended",
+        "tls.certTitle": "Self-signed certificate (not issued by a public CA)",
+        "tls.certSummary": "Encrypted with HTTPS using a self-signed certificate. Verify the SHA-256 with the host before approving this browser. Clicking through a browser warning does not prevent an active man-in-the-middle.",
+        "tls.shaValue": "SHA-256: {hash}",
+        "tls.codeValue": "Compare code: {code}",
+        "tls.validUntil": "Valid until: {date}",
+        "tls.certPathValue": "Certificate: {path}",
+        "tls.rotated": "Certificate changed (network address or renewal); devices that trusted the old certificate must trust the new one.",
+        "tls.copySHA": "Copy SHA-256",
+        "tls.copyCode": "Copy code",
+        "tls.copied": "Copied",
+        "tls.save": "Save certificate…",
+        "tls.trust": "How to trust…",
+        "tls.rotate": "Rotate certificate",
+        "tls.saveTitle": "Save TailRemote Certificate",
+        "tls.ok": "OK",
+        "tls.certPathUnavailable": "the saved certificate file",
+        "tls.trustTitle": "Trust TailRemote's self-signed certificate",
+        "tls.trustBody": "TailRemote uses a self-signed certificate for Direct LAN/VPN connections. A self-signed certificate only protects against passive eavesdropping unless you install and trust it or compare its fingerprint out-of-band. Clicking through a browser warning does not prevent an active man-in-the-middle.\n\nTo trust it on this Mac:\n1. Save the certificate, then open it in Keychain Access.\n2. Add it to the System (or login) keychain and set \"Always Trust\" for SSL.\nOr run: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{path}\"\n\nSafari and Chrome use the system trust store; Firefox may use its own certificate store. Devices that trusted an older certificate must trust the new one after the certificate changes.",
     ]
 
     private static let rawKeys = """
@@ -77,7 +111,6 @@ extension AppLanguage {
     direct.title
     direct.active
     direct.inactive
-    direct.rotateHelp
     direct.portTooltip
     direct.portTitle
     direct.portApply
@@ -154,7 +187,6 @@ extension AppLanguage {
         Direct Network
         All interfaces active · choose an address to share
         Also allow Wi-Fi, EasyTier, NetBird, or WireGuard
-        Reset access token and sign out existing browsers
         Click to change port
         Direct Network Port
         Apply
@@ -229,7 +261,6 @@ extension AppLanguage {
         直连网络
         所有网络已就绪 · 选择要共享的地址
         同时支持 Wi-Fi、EasyTier、NetBird 或 WireGuard
-        重置访问口令并断开已连接的浏览器
         点击修改端口
         直连网络端口
         应用
@@ -304,7 +335,6 @@ extension AppLanguage {
         直連網路
         所有介面已啟用 · 選擇要分享的位址
         同時支援 Wi-Fi、EasyTier、NetBird 或 WireGuard
-        重設存取權杖並登出現有瀏覽器
         點擊變更連接埠
         直連網路連接埠
         套用
@@ -379,7 +409,6 @@ extension AppLanguage {
         ダイレクト接続
         全インターフェース有効 · 共有するアドレスを選択
         Wi-Fi、EasyTier、NetBird、WireGuard にも対応
-        アクセストークンをリセットし、接続中のブラウザを切断
         クリックしてポートを変更
         ダイレクト接続ポート
         適用
@@ -454,7 +483,6 @@ extension AppLanguage {
         직접 연결
         모든 네트워크 활성 · 공유할 주소 선택
         Wi-Fi, EasyTier, NetBird, WireGuard 연결도 허용
-        액세스 토큰 재설정 및 기존 브라우저 로그아웃
         클릭하여 포트 변경
         직접 연결 포트
         적용
@@ -529,7 +557,6 @@ extension AppLanguage {
         Direktnetzwerk
         Alle Schnittstellen aktiv · Adresse zum Teilen wählen
         Auch WLAN, EasyTier, NetBird oder WireGuard zulassen
-        Zugriffstoken zurücksetzen und aktive Browser abmelden
         Zum Ändern des Ports klicken
         Direktnetzwerk-Port
         Übernehmen
@@ -604,7 +631,6 @@ extension AppLanguage {
         Réseau direct
         Toutes les interfaces actives · choisissez une adresse
         Autoriser aussi Wi-Fi, EasyTier, NetBird ou WireGuard
-        Réinitialiser le jeton et déconnecter les navigateurs
         Cliquer pour modifier le port
         Port du réseau direct
         Appliquer
@@ -679,7 +705,6 @@ extension AppLanguage {
         Red directa
         Todas las interfaces activas · elige una dirección
         Permitir también Wi-Fi, EasyTier, NetBird o WireGuard
-        Restablecer token y cerrar sesiones activas
         Haz clic para cambiar el puerto
         Puerto de red directa
         Aplicar
@@ -754,7 +779,6 @@ extension AppLanguage {
         Rede direta
         Todas as interfaces ativas · escolha um endereço
         Permitir também Wi-Fi, EasyTier, NetBird ou WireGuard
-        Redefinir token de acesso e desconectar navegadores
         Clique para alterar a porta
         Porta de rede direta
         Aplicar

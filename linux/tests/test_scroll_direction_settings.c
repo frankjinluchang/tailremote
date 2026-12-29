@@ -124,7 +124,8 @@ static void test_persistence_and_other_settings_preserved(void) {
     assert(dn && tr_jv_is_obj(dn));
     assert(tr_jv_bool(tr_jv_get(dn, "enabled"), false));
     assert(tr_jv_i64(tr_jv_get(dn, "port"), 0) == 7455);
-    assert(strcmp(tr_jv_str(tr_jv_get(dn, "token"), ""), "ABC234") == 0);
+    /* Saving unrelated preferences also retires a legacy Direct token. */
+    assert(tr_jv_get(dn, "token") == NULL);
     const tr_jv_t *future = tr_jv_get(root, "futureFeature");
     assert(future && tr_jv_is_obj(future));
     assert(tr_jv_bool(tr_jv_get(future, "flag"), false));

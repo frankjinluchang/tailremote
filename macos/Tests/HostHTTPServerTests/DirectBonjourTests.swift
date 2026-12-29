@@ -8,14 +8,14 @@ final class DirectBonjourTests: XCTestCase {
             name: "Studio Mac",
             host: "192.168.1.42",
             port: 7444,
-            scheme: "http"
+            scheme: "https"
         )
         let decoded = txt.mapValues { String(decoding: $0, as: UTF8.self) }
         XCTAssertEqual(decoded["name"], "Studio Mac")
         XCTAssertEqual(decoded["os"], "macOS")
         XCTAssertEqual(decoded["host"], "192.168.1.42")
         XCTAssertEqual(decoded["port"], "7444")
-        XCTAssertEqual(decoded["scheme"], "http")
+        XCTAssertEqual(decoded["scheme"], "https")
         XCTAssertNil(decoded["token"])
         XCTAssertEqual(decoded.count, 5)
     }
@@ -25,7 +25,7 @@ final class DirectBonjourTests: XCTestCase {
         let advertiser = DirectNetworkAdvertiser()
         XCTAssertFalse(advertiser.isAdvertising)
 
-        advertiser.start(name: serviceName, host: "192.168.1.42", port: 17444, scheme: "http")
+        advertiser.start(name: serviceName, host: "192.168.1.42", port: 17444, scheme: "https")
         defer { advertiser.stop() }
         XCTAssertTrue(advertiser.isAdvertising)
 
@@ -61,7 +61,7 @@ final class DirectBonjourTests: XCTestCase {
         XCTAssertEqual(resolver.txt["os"], "macOS")
         XCTAssertEqual(resolver.txt["host"], "192.168.1.42")
         XCTAssertEqual(resolver.txt["port"], "17444")
-        XCTAssertEqual(resolver.txt["scheme"], "http")
+        XCTAssertEqual(resolver.txt["scheme"], "https")
         XCTAssertNil(resolver.txt["token"])
 
         advertiser.stop()
@@ -93,7 +93,7 @@ final class DirectBonjourTests: XCTestCase {
             name: "Studio Mac",
             host: "192.168.1.42",
             port: 7444,
-            scheme: "http",
+            scheme: "https",
             url: serveURL,
             deviceId: "01234567-89ab-cdef-0123-456789abcdef"
         )
@@ -104,7 +104,7 @@ final class DirectBonjourTests: XCTestCase {
         XCTAssertEqual(dualDecoded["url"], serveURL)
         XCTAssertEqual(dualDecoded["host"], "192.168.1.42")
         XCTAssertEqual(dualDecoded["port"], "7444")
-        XCTAssertEqual(dualDecoded["scheme"], "http")
+        XCTAssertEqual(dualDecoded["scheme"], "https")
         XCTAssertNil(dualDecoded["token"])
         XCTAssertEqual(dualDecoded.count, 7)
     }
@@ -114,7 +114,7 @@ final class DirectBonjourTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let settingsURL = dir.appendingPathComponent("settings.json")
-        try SettingsStore.saveDirectNetwork(DirectNetworkConfig(enabled: true, port: 7446, token: "ABCD23"), to: settingsURL)
+        try SettingsStore.saveDirectNetwork(DirectNetworkConfig(enabled: true, port: 7446), to: settingsURL)
 
         let id1 = try XCTUnwrap(SettingsStore.loadOrCreateDeviceID(from: settingsURL))
         XCTAssertTrue(SettingsStore.isValidDeviceID(id1))
@@ -124,7 +124,6 @@ final class DirectBonjourTests: XCTestCase {
         let reloadedDirect = SettingsStore.loadDirectNetwork(from: settingsURL, tailscaleInstalled: { true })
         XCTAssertTrue(reloadedDirect.enabled)
         XCTAssertEqual(reloadedDirect.port, 7446)
-        XCTAssertEqual(reloadedDirect.token, "ABCD23")
 
         let blockerFile = dir.appendingPathComponent("not-a-dir")
         try Data("x".utf8).write(to: blockerFile)

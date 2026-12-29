@@ -331,11 +331,43 @@ bool tr_portal_virtual_is_id(const char *id) {
     return id && (strcmp(id, TR_PORTAL_VIRTUAL_ID) == 0 || strcmp(id, "virtual") == 0);
 }
 
-bool tr_portal_virtual_matches_output(const char *id) {
+bool tr_portal_virtual_match_output(const char *mapping_id, bool session_open,
+                                    const char *id, const char *description,
+                                    const char *make, const char *model) {
+    if (!session_open || !id || !id[0]) {
+        return false;
+    }
+    if (mapping_id && mapping_id[0] && strcmp(id, mapping_id) == 0) {
+        return true;
+    }
+    /* GNOME/Mutter creates the portal virtual monitor as connector "Meta-<n>"
+     * with vendor "MetaVendor" and product "Virtual remote monitor". Mutter's
+     * portal mapping id is a per-session UUID, not the connector, so the
+     * mapping-id check above cannot hide that output. Keep this fallback
+     * exact so physical outputs and unrelated virtual monitors stay visible. */
+    if (strncmp(id, "Meta-", 5) != 0 || id[5] == '\0') {
+        return false;
+    }
+    if (!make || strcmp(make, "MetaVendor") != 0) {
+        return false;
+    }
+    if (!model || strcmp(model, "Virtual remote monitor") != 0) {
+        return false;
+    }
+    if (description && description[0] && strcmp(description, "MetaVendor") != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool tr_portal_virtual_matches_output(const char *id, const char *description,
+                                      const char *make, const char *model) {
     pthread_mutex_lock(&g_vdisp_mu);
     tr_portal_session_t *ps = g_portal_vdisp.session;
-    bool matches = id && ps && tr_portal_session_is_open(ps) &&
-                   ps->mapping_id[0] && strcmp(id, ps->mapping_id) == 0;
+    bool active = ps && tr_portal_session_is_open(ps);
+    bool matches = tr_portal_virtual_match_output(ps ? ps->mapping_id : NULL,
+                                                  active, id, description,
+                                                  make, model);
     pthread_mutex_unlock(&g_vdisp_mu);
     return matches;
 }

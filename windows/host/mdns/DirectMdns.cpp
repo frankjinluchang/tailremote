@@ -154,7 +154,7 @@ std::vector<std::pair<std::string, std::string>> buildDirectMdnsTxtProperties(
 
     const bool includeDirect = trimmedUrl.empty() || (!ip.empty() && !proto.empty());
     if (includeDirect) {
-        if (proto.empty()) proto = "http";
+        if (proto.empty()) proto = "https";
         if (!ip.empty()) {
             props.emplace_back("host", std::move(ip));
         }

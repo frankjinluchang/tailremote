@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Suite 3: Linux Wayland Hub UI L1 (Lifecycle), L2 (Fuzzer), L3 (Direct long-token preview/QR)."""
+"""Suite 3: Linux Wayland Hub UI L1 (Lifecycle), L2 (Fuzzer), L3 (Direct approval-only preview/QR)."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import http.server
 import json
 import math
@@ -37,12 +36,9 @@ FATAL_RE = re.compile(
 )
 
 PASS_RE = re.compile(r"\[panel-fuzz\] PASS seed=(\d+) steps=(\d+) frames=(\d+)")
-DIRECT_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
-DIRECT_URL_RE = re.compile(r"^http://[^/\s]+:\d+/\?token=([A-Za-z0-9._~-]{32,64})$")
-DIRECT_URL_OR_LEGACY_RE = re.compile(r"^http://[^/\s]+:\d+/(?:\?token=|t/|T/)")
-DIRECT_INITIAL_TOKEN = "a8f3c92e1b4d7065c3e2b1a9f4d60718"
-DIRECT_MAX_TOKEN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
-DIRECT_LEGACY_TOKEN = "A3K9M7"
+DIRECT_TLS_SHA256 = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41"
+DIRECT_URL_RE = re.compile(r"^https://[^/\s]+:\d+/#cert=([0-9a-f]{64})$")
+LEGACY_DIRECT_URL_RE = re.compile(r"^https://[^/\s]+:\d+/(?:\?token=|t/|T/)")
 DIRECT_PREVIEW_QR_RECT = (338, 163, 88, 88)
 
 
@@ -51,9 +47,6 @@ class MockHostState:
         self.lock = threading.Lock()
         self.direct_enabled = False
         self.direct_port = 7444
-        self.direct_token = DIRECT_INITIAL_TOKEN
-        self.token_history = [DIRECT_INITIAL_TOKEN]
-        self.token_seq = 0
         self.status_hits = 0
         self.direct_toggles = 0
         self.direct_rotates = 0
@@ -84,7 +77,21 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
                         "direct": {
                             "enabled": state.direct_enabled,
                             "port": state.direct_port,
-                            "token": state.direct_token,
+                            "approvalRequired": True,
+                            "tls": {
+                                "transport": "https-direct",
+                                "selfSigned": True,
+                                "certSha256": DIRECT_TLS_SHA256,
+                                "sha256": DIRECT_TLS_SHA256,
+                                "sha256Display": ":".join(
+                                    DIRECT_TLS_SHA256[i : i + 2].upper()
+                                    for i in range(0, len(DIRECT_TLS_SHA256), 2)
+                                ),
+                                "shortCode": "7WFX-9CTF",
+                                "notAfter": "2028-01-30T06:22:47Z",
+                                "certPath": "~/.config/tailremote/tls/cert.pem",
+                                "rotated": False,
+                            },
                         },
                         "update": {"current": "1.3.0-dev"},
                         "displays": [{"id": "eDP-1", "isVirtual": False, "headless": False}],
@@ -102,21 +109,19 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
                 except json.JSONDecodeError:
                     self._send_json(400, {"error": "invalid json"})
                     return
+                if data.get("rotate") is True or data.get("rotateToken") is True:
+                    with state.lock:
+                        state.direct_rotates += 1
+                    self._send_json(400, {"error": "Direct token rotation is not supported."})
+                    return
                 with state.lock:
                     if isinstance(data.get("enabled"), bool):
                         state.direct_enabled = data["enabled"]
                         state.direct_toggles += 1
-                    if data.get("rotate") is True:
-                        state.token_seq += 1
-                        state.direct_token = hashlib.sha256(
-                            f"tailremote-direct-rotate-{state.token_seq}".encode("utf-8")
-                        ).hexdigest()[:32]
-                        state.token_history.append(state.direct_token)
-                        state.direct_rotates += 1
                     payload = {
                         "enabled": state.direct_enabled,
                         "port": state.direct_port,
-                        "token": state.direct_token,
+                        "approvalRequired": True,
                     }
                 self._send_json(200, payload)
                 return
@@ -413,9 +418,6 @@ def run_l2_fuzz(
     start_rss = end_rss = peak_rss = 0
     toggles_before = state.direct_toggles
     rotates_before = state.direct_rotates
-    initial_token = state.direct_token
-    if not DIRECT_TOKEN_RE.fullmatch(initial_token):
-        raise RuntimeError(f"mock initial Direct token is not 32 lowercase hex: {initial_token!r}")
 
     for s_idx, (s_seed, s_steps) in enumerate(sessions):
         if time.monotonic() >= deadline:
@@ -522,12 +524,8 @@ def run_l2_fuzz(
     ] if launch_log.is_file() else []
     if not webapp_launches or not all(u.startswith("https://") for u in webapp_launches):
         raise RuntimeError(f"L2 expected valid https:// peer Connect launches, got {webapp_launches!r}")
-    if direct_rotates <= 0:
-        raise RuntimeError("L2 did not exercise Direct Network token rotation")
-    if not DIRECT_TOKEN_RE.fullmatch(state.direct_token):
-        raise RuntimeError(f"rotated Direct token is not 32 lowercase hex: {state.direct_token!r}")
-    if state.direct_token == initial_token:
-        raise RuntimeError("Direct token rotation did not change the token")
+    if direct_rotates != 0:
+        raise RuntimeError("L2 exercised the removed Direct Network token rotation endpoint")
 
     time.sleep(0.15)  # Let short-lived wl-copy stubs finish writing their stdin capture.
     clipboard_argvs: list[str] = []
@@ -540,26 +538,28 @@ def run_l2_fuzz(
         if head.startswith("ARGV:"):
             clipboard_argvs.append(head[len("ARGV:"):].strip())
         clipboard_texts.append(stdin)
-    direct_copies: list[str] = []
+    copied_https: list[str] = []
     for text in clipboard_texts:
         for line in text.splitlines():
             line = line.strip()
-            if DIRECT_URL_OR_LEGACY_RE.match(line):
-                direct_copies.append(line)
-    if not direct_copies:
-        raise RuntimeError("L2 did not exercise a Direct URL clipboard/QR copy")
-    known_tokens = tuple(state.token_history)
+            if line.startswith("https://"):
+                copied_https.append(line)
     argv_blob = "\n".join(clipboard_argvs)
-    if "token=" in argv_blob or any(token in argv_blob for token in known_tokens):
-        raise RuntimeError("wl-copy argv leaked the Direct URL or token")
+    if "token=" in argv_blob or "cert=" in argv_blob:
+        raise RuntimeError("wl-copy argv leaked the Direct URL credential or fragment")
+    if any(url in argv_blob for url in copied_https):
+        raise RuntimeError("wl-copy argv leaked a copied URL")
+    for url in copied_https:
+        if LEGACY_DIRECT_URL_RE.match(url) or "?token=" in url or "/t/" in url or "/T/" in url:
+            raise RuntimeError(f"legacy token-bearing Direct URL copied: {url}")
+    direct_copies = [url for url in copied_https if DIRECT_URL_RE.fullmatch(url)]
+    if not direct_copies:
+        raise RuntimeError("L2 did not exercise a Direct approval-only URL clipboard/QR copy")
     for url in direct_copies:
-        if "/t/" in url or "/T/" in url:
-            raise RuntimeError(f"legacy short Direct path copied: {url}")
         match = DIRECT_URL_RE.fullmatch(url)
-        if not match:
-            raise RuntimeError(f"invalid long Direct URL copied: {url}")
-        if match.group(1) not in known_tokens:
-            raise RuntimeError(f"copied Direct token is not from the mock host: {url}")
+        assert match is not None
+        if match.group(1) != DIRECT_TLS_SHA256:
+            raise RuntimeError(f"copied Direct URL has wrong certificate fingerprint: {url}")
 
     return {
         "sessions": len(sessions),
@@ -649,7 +649,8 @@ def verify_body_scroll_images(directory: Path) -> None:
             )
 
 
-def render_direct_preview(binary: Path, env: dict[str, str], out_path: Path, token: str) -> None:
+def render_direct_preview(binary: Path, env: dict[str, str], out_path: Path,
+                          with_tls: bool) -> None:
     preview_env = env.copy()
     for key in list(preview_env):
         if key.startswith("TAILREMOTE_PREVIEW_"):
@@ -657,7 +658,8 @@ def render_direct_preview(binary: Path, env: dict[str, str], out_path: Path, tok
     preview_env["HOME"] = str(out_path.parent)
     preview_env["TAILREMOTE_PREVIEW_TAB"] = "direct"
     preview_env["TAILREMOTE_PREVIEW_DIRECT"] = "1"
-    preview_env["TAILREMOTE_PREVIEW_DIRECT_TOKEN"] = token
+    if with_tls:
+        preview_env["TAILREMOTE_PREVIEW_DIRECT_TLS"] = "1"
     result = subprocess.run(
         [str(binary), "panel", "--render-preview", str(out_path), "--scale", "1"],
         env=preview_env,
@@ -669,7 +671,7 @@ def render_direct_preview(binary: Path, env: dict[str, str], out_path: Path, tok
     )
     if result.returncode != 0:
         raise RuntimeError(
-            f"Direct preview render failed for token length {len(token)} "
+            f"Direct preview render failed (tls={with_tls}) "
             f"(rc={result.returncode}): {result.stdout.strip()}"
         )
 
@@ -692,32 +694,24 @@ def direct_qr_pixel_counts(path: Path) -> tuple[int, int]:
     return bright, dark
 
 
-def verify_direct_preview_tokens(
+def verify_direct_preview_urls(
     binary: Path, env: dict[str, str], tmp_dir: Path
 ) -> dict[str, tuple[int, int]]:
-    if len(DIRECT_MAX_TOKEN) != 64:
-        raise RuntimeError("max Direct token fixture must be 64 chars")
     fixtures = {
-        "32": (tmp_dir / "preview-direct-32.png", DIRECT_INITIAL_TOKEN),
-        "64": (tmp_dir / "preview-direct-64.png", DIRECT_MAX_TOKEN),
-        "legacy": (tmp_dir / "preview-direct-legacy.png", DIRECT_LEGACY_TOKEN),
+        "base": (tmp_dir / "preview-direct-base.png", False),
+        "cert": (tmp_dir / "preview-direct-cert.png", True),
     }
     stats: dict[str, tuple[int, int]] = {}
-    for label, (out_path, token) in fixtures.items():
-        render_direct_preview(binary, env, out_path, token)
+    for label, (out_path, with_tls) in fixtures.items():
+        render_direct_preview(binary, env, out_path, with_tls)
         stats[label] = direct_qr_pixel_counts(out_path)
-    for label in ("32", "64"):
+    for label in ("base", "cert"):
         bright, dark = stats[label]
-        if bright < 2000 or dark < 1500:
+        if bright < 1500 or dark < 1200:
             raise RuntimeError(
-                f"{label}-char Direct QR missing or too sparse in 88px badge: "
+                f"{label} Direct approval URL QR missing or too sparse in 88px badge: "
                 f"bright={bright} dark={dark}"
             )
-    legacy_bright, _ = stats["legacy"]
-    if legacy_bright >= 100:
-        raise RuntimeError(
-            f"legacy Direct token unexpectedly rendered a QR: bright={legacy_bright}"
-        )
     return stats
 
 
@@ -785,12 +779,12 @@ def main() -> int:
             )
 
         if ns.mode in ("all", "l3"):
-            print("==> L3: Direct long-token 88px preview QR checks")
-            qr_stats = verify_direct_preview_tokens(binary, env, tmp_dir)
+            print("==> L3: Direct approval-only 88px preview QR checks")
+            qr_stats = verify_direct_preview_urls(binary, env, tmp_dir)
             print(
-                f"    L3 PASS: 32-char QR bright={qr_stats['32'][0]} dark={qr_stats['32'][1]}; "
-                f"64-char QR bright={qr_stats['64'][0]} dark={qr_stats['64'][1]}; "
-                f"legacy 6-char token renders no QR (bright={qr_stats['legacy'][0]})"
+                f"    L3 PASS: base Direct URL QR bright={qr_stats['base'][0]} "
+                f"dark={qr_stats['base'][1]}; certificate-fragment URL QR "
+                f"bright={qr_stats['cert'][0]} dark={qr_stats['cert'][1]}"
             )
     except Exception as exc:
         sys.stderr.write(f"FAIL: {exc}\n")

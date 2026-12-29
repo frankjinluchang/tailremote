@@ -3,6 +3,7 @@
 #include "tr_json.h"
 #include "tr_settings.h"
 #include "wol/tr_wol.h"
+#include "test_tls_http.h"
 
 #undef NDEBUG
 #include <arpa/inet.h>
@@ -24,7 +25,9 @@ void tr_transfer_download(tr_transfer_t *t, tailhttp_conn_t *conn, const tailhtt
 }
 
 static bool g_trusted_proxy = true;
-static const char kDirectToken[] = "0123456789abcdef0123456789abcdef";
+static uint16_t g_direct_port = 0;
+static const char kLegacyToken[] = "0123456789abcdef0123456789abcdef";
+static char g_device_token[65];
 
 bool tr_tailscale_is_trusted_loopback_proxy(const char *peer_ip, uint16_t peer_port,
                                             uint16_t server_port) {
@@ -47,19 +50,6 @@ uint64_t tr_host_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
-}
-int tr_host_generate_direct_token(char *out, size_t cap) {
-    if (!out || cap < strlen(kDirectToken) + 1) return -1;
-    snprintf(out, cap, "%s", kDirectToken);
-    return 0;
-}
-bool tr_host_direct_token_matches(const char *candidate, const char *expected) {
-    if (!candidate || !expected || !tr_settings_is_valid_direct_token(expected)) return false;
-    size_t a = strlen(candidate), b = strlen(expected);
-    if (a != b) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a; ++i) diff |= (unsigned char)(candidate[i] ^ expected[i]);
-    return diff == 0;
 }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
@@ -92,41 +82,6 @@ const char *tr_update_platform_key(void) { return NULL; }
 void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
     (void)host; (void)req;
     tailhttp_send_json(conn, 200, "{}", 2, NULL);
-}
-
-/* Device approval is disabled in this auth-focused test. */
-bool tr_host_access_is_claim_path(const tailhttp_req_t *req) { (void)req; return false; }
-bool tr_host_access_is_admin_path(const char *path) { (void)path; return false; }
-bool tr_host_access_gate_applies(const tr_host_t *host, bool is_direct_req, bool local) {
-    (void)host; (void)is_direct_req; (void)local; return false;
-}
-bool tr_host_access_self_source(tr_host_t *host, const tailhttp_req_t *req, bool *self_out) {
-    (void)host; (void)req;
-    if (self_out) *self_out = false;
-    return true;
-}
-bool tr_host_access_device_for_request(tr_host_t *host, const tailhttp_req_t *req,
-                                       char *device_id, size_t device_id_cap,
-                                       bool *stale_cookie_out) {
-    (void)host; (void)req;
-    if (device_id && device_id_cap > 0) device_id[0] = '\0';
-    if (stale_cookie_out) *stale_cookie_out = false;
-    return false;
-}
-void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
-                                const tailhttp_req_t *req, bool stale_device_cookie) {
-    (void)host; (void)req; (void)stale_device_cookie;
-    tailhttp_send_error(conn, 401, "Device approval required.", NULL, true);
-}
-void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
-                                 const tailhttp_req_t *req) {
-    (void)host; (void)req;
-    tailhttp_send_error(conn, 404, "Not found", NULL, false);
-}
-void tr_host_access_handle_admin(tr_host_t *host, tailhttp_conn_t *conn,
-                                 const tailhttp_req_t *req) {
-    (void)host; (void)req;
-    tailhttp_send_error(conn, 404, "Not found", NULL, false);
 }
 
 void tr_host_handle_offer(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r, bool d, uint64_t g, const char *device_id) {
@@ -196,20 +151,23 @@ static http_reply_t send_http_to_from(uint16_t port, const char *dest_ip, const 
     }
     if (connected_out) *connected_out = true;
 
-    size_t len = strlen(raw_req);
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(fd, raw_req + off, len - off);
-        assert(n > 0);
-        off += (size_t)n;
-    }
-
     char buf[8192];
     size_t total = 0;
-    while (total + 1 < sizeof(buf)) {
-        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
-        if (n <= 0) break;
-        total += (size_t)n;
+    if (port == g_direct_port) {
+        assert(test_tls_http_exchange_fd(fd, raw_req, buf, sizeof(buf), &total));
+    } else {
+        size_t len = strlen(raw_req);
+        size_t off = 0;
+        while (off < len) {
+            ssize_t n = write(fd, raw_req + off, len - off);
+            assert(n > 0);
+            off += (size_t)n;
+        }
+        while (total + 1 < sizeof(buf)) {
+            ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+            if (n <= 0) break;
+            total += (size_t)n;
+        }
     }
     buf[total] = '\0';
     close(fd);
@@ -229,32 +187,8 @@ static http_reply_t send_http_to_from(uint16_t port, const char *dest_ip, const 
     return rep;
 }
 
-static http_reply_t send_http_from(uint16_t port, const char *source_ip, const char *raw_req) {
-    return send_http_to_from(port, "127.0.0.1", source_ip, raw_req, NULL);
-}
-
 static http_reply_t send_http(uint16_t port, const char *raw_req) {
     return send_http_to_from(port, "127.0.0.1", NULL, raw_req, NULL);
-}
-
-static bool find_lan_ipv4(char *out, size_t cap) {
-    if (!out || cap == 0) return false;
-    out[0] = '\0';
-    struct ifaddrs *ifas = NULL;
-    if (getifaddrs(&ifas) != 0) return false;
-    bool found = false;
-    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
-        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
-        uint32_t a = ntohl(sin->sin_addr.s_addr);
-        if ((a >> 24) == 0 || (a >> 24) == 127) continue;
-        if (inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)cap) == NULL) continue;
-        found = true;
-        break;
-    }
-    freeifaddrs(ifas);
-    return found;
 }
 
 static http_reply_t send_local_post(uint16_t port, const char *path, const char *local_key,
@@ -286,15 +220,15 @@ static http_reply_t send_local_post_no_origin(uint16_t port, const char *path,
     return send_http(port, req);
 }
 
-/* Direct-mode POST with optional tr_auth cookie, Origin, and Sec-Fetch-Site
- * headers. NULL omits a header; "" sends an empty header value. */
+/* Direct-mode POST with optional approved tr_device cookie, Origin, and
+ * Sec-Fetch-Site headers. NULL omits a header; "" sends an empty value. */
 static http_reply_t send_direct_post(uint16_t port, const char *path, const char *direct_cookie,
                                      const char *origin, const char *sec_fetch_site,
                                      const char *body) {
     char req[1024];
     char cookie_hdr[320] = "";
     if (direct_cookie && direct_cookie[0]) {
-        snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: tr_auth=%s\r\n", direct_cookie);
+        snprintf(cookie_hdr, sizeof(cookie_hdr), "Cookie: tr_device=%s\r\n", direct_cookie);
     }
     char origin_hdr[160] = "";
     if (origin) snprintf(origin_hdr, sizeof(origin_hdr), "Origin: %s\r\n", origin);
@@ -385,6 +319,9 @@ int main(void) {
     char settings_path[512];
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", dir);
     assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+    char access_path[512];
+    snprintf(access_path, sizeof(access_path), "%s/access.json", dir);
+    assert(setenv("TAILREMOTE_ACCESS_PATH", access_path, 1) == 0);
 
     tr_wol_cached_peer_t cached[2];
     memset(cached, 0, sizeof(cached));
@@ -423,7 +360,6 @@ int main(void) {
     snprintf(host->hostname, sizeof(host->hostname), "Omarchy-Test");
     snprintf(host->local_key, sizeof(host->local_key),
              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    snprintf(host->direct_token, sizeof(host->direct_token), "%s", kDirectToken);
     host->embedded_cursor = true;
     host->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
     host->ts.running = true;
@@ -469,6 +405,7 @@ int main(void) {
     snprintf(host->ts.peers[255].os, sizeof(host->ts.peers[255].os), "linux");
     host->ts.peers[255].online = true;
 
+    assert(tr_host_access_init(host));
     assert(tr_host_start_http(host) == 0);
     uint16_t main_port = tailhttp_port(host->http);
     assert(main_port > 0);
@@ -477,6 +414,33 @@ int main(void) {
     assert(host->direct_http != NULL);
     uint16_t direct_port = tailhttp_port(host->direct_http);
     assert(direct_port > 0);
+    host->direct_port = direct_port;
+    g_direct_port = direct_port;
+
+    /* Create one approved unattended device through the local-key-only admin
+     * route; its cookie authenticates the Tailscale Serve and Direct browser
+     * requests exercised below. */
+    char local_origin[64];
+    snprintf(local_origin, sizeof(local_origin), "http://127.0.0.1:%u", (unsigned)main_port);
+    http_reply_t device_add = send_local_post(
+        main_port, "/api/access/devices", host->local_key, local_origin,
+        "{\"label\":\"Test Browser\",\"unattended\":true}");
+    assert(device_add.status == 201);
+    tr_jv_t *dev_json = tr_json_parse(device_add.body, strlen(device_add.body));
+    assert(dev_json && tr_jv_is_obj(dev_json));
+    const tr_jv_t *cookie_obj = tr_jv_get(dev_json, "cookie");
+    assert(cookie_obj && tr_jv_is_obj(cookie_obj));
+    const char *cookie_value = tr_jv_str(tr_jv_get(cookie_obj, "value"), "");
+    assert(strlen(cookie_value) == 64);
+    memcpy(g_device_token, cookie_value, 65);
+    tr_json_free(dev_json);
+    for (size_t i = 0; i < 64; ++i) {
+        assert((g_device_token[i] >= '0' && g_device_token[i] <= '9') ||
+               (g_device_token[i] >= 'a' && g_device_token[i] <= 'f'));
+    }
+    char device_cookie_hdr[128];
+    snprintf(device_cookie_hdr, sizeof(device_cookie_hdr),
+             "Cookie: tr_device=%s\r\n", g_device_token);
 
     char req[1024];
 
@@ -555,6 +519,14 @@ int main(void) {
         assert(status_cursor && tr_jv_is_bool(status_cursor) &&
                tr_jv_bool(status_cursor, false) == true);
         assert(strcmp(tr_jv_str(tr_jv_get(st_jv, "scrollDirection"), ""), "natural") == 0);
+        const tr_jv_t *local_direct = tr_jv_get(st_jv, "direct");
+        assert(local_direct && tr_jv_is_obj(local_direct));
+        const tr_jv_t *local_direct_tls = tr_jv_get(local_direct, "tls");
+        assert(local_direct_tls && tr_jv_is_obj(local_direct_tls));
+        assert(strlen(host->tls.cert_path) > 0);
+        assert(strcmp(tr_jv_str(tr_jv_get(local_direct_tls, "certPath"), ""),
+                      host->tls.cert_path) == 0);
+        assert(tr_jv_get(local_direct_tls, "certPem") == NULL);
         tr_json_free(dev_jv);
         tr_json_free(st_jv);
 
@@ -562,12 +534,12 @@ int main(void) {
         snprintf(ephem_settings, sizeof(ephem_settings), "%s/ephemeral-settings.json", dir);
         snprintf(dev_req, sizeof(dev_req),
                  "GET /api/device HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
-                 "Cookie: tr_auth=%s\r\nConnection: close\r\n\r\n",
-                 (unsigned)main_port, host->direct_token);
+                 "Cookie: tr_device=%s\r\nConnection: close\r\n\r\n",
+                 (unsigned)main_port, g_device_token);
         snprintf(st_req, sizeof(st_req),
                  "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
-                 "Cookie: tr_auth=%s\r\nConnection: close\r\n\r\n",
-                 (unsigned)main_port, host->direct_token);
+                 "Cookie: tr_device=%s\r\nConnection: close\r\n\r\n",
+                 (unsigned)main_port, g_device_token);
         assert(setenv("TAILREMOTE_SETTINGS_PATH", ephem_settings, 1) == 0);
         host->cfg.direct_mode = true;
         dev_rep = send_http(main_port, dev_req);
@@ -672,20 +644,21 @@ int main(void) {
                  "Host: linux.ts.net:7443\r\n"
                  "X-Forwarded-For: 100.64.0.99\r\n"
                  "Origin: https://linux.ts.net:7443\r\n"
+                 "Cookie: tr_device=%s\r\n"
                  "Content-Type: application/json\r\n"
                  "Content-Length: %zu\r\n"
                  "Connection: close\r\n\r\n%s",
-                 strlen(body_false), body_false);
+                 g_device_token, strlen(body_false), body_false);
         assert(send_http(main_port, req).status == 403);
         snprintf(req, sizeof(req),
                  "POST /api/embedded-cursor HTTP/1.1\r\n"
                  "Host: 127.0.0.1:%u\r\n"
-                 "Origin: http://127.0.0.1:%u\r\n"
-                 "Cookie: tr_auth=%s\r\n"
+                 "Origin: https://127.0.0.1:%u\r\n"
+                 "Cookie: tr_device=%s\r\n"
                  "Content-Type: application/json\r\n"
                  "Content-Length: %zu\r\n"
                  "Connection: close\r\n\r\n%s",
-                 (unsigned)direct_port, (unsigned)direct_port, host->direct_token,
+                 (unsigned)direct_port, (unsigned)direct_port, g_device_token,
                  strlen(body_false), body_false);
         assert(send_http(direct_port, req).status == 403);
 
@@ -780,20 +753,21 @@ int main(void) {
                  "Host: linux.ts.net:7443\r\n"
                  "X-Forwarded-For: 100.64.0.99\r\n"
                  "Origin: https://linux.ts.net:7443\r\n"
+                 "Cookie: tr_device=%s\r\n"
                  "Content-Type: application/json\r\n"
                  "Content-Length: %zu\r\n"
                  "Connection: close\r\n\r\n%s",
-                 strlen(body_traditional), body_traditional);
+                 g_device_token, strlen(body_traditional), body_traditional);
         assert(send_http(main_port, req).status == 403);
         snprintf(req, sizeof(req),
                  "POST /api/scroll-direction HTTP/1.1\r\n"
                  "Host: 127.0.0.1:%u\r\n"
-                 "Origin: http://127.0.0.1:%u\r\n"
-                 "Cookie: tr_auth=%s\r\n"
+                 "Origin: https://127.0.0.1:%u\r\n"
+                 "Cookie: tr_device=%s\r\n"
                  "Content-Type: application/json\r\n"
                  "Content-Length: %zu\r\n"
                  "Connection: close\r\n\r\n%s",
-                 (unsigned)direct_port, (unsigned)direct_port, host->direct_token,
+                 (unsigned)direct_port, (unsigned)direct_port, g_device_token,
                  strlen(body_traditional), body_traditional);
         assert(send_http(direct_port, req).status == 403);
 
@@ -809,120 +783,234 @@ int main(void) {
         assert(host->scroll_direction == TR_SCROLL_DIRECTION_NATURAL);
     }
 
-    /* 2. Tailscale-authenticated remote request -> 200 */
+    /* 2. Tailscale Serve remote requests require an approved tr_device cookie. */
     snprintf(req, sizeof(req),
              "GET /api/peers HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
              "X-Forwarded-For: 100.64.0.99\r\n"
              "Connection: close\r\n\r\n");
     r = send_http(main_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    assert(strstr(r.body, "\"service\":\"tailremote\"") == NULL);
+
+    char legacy_tr_auth[128];
+    snprintf(legacy_tr_auth, sizeof(legacy_tr_auth), "tr_auth=%s", kLegacyToken);
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Cookie: %s\r\n"
+             "Connection: close\r\n\r\n",
+             legacy_tr_auth);
+    r = send_http(main_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"service\":\"tailremote\"") == NULL);
+    assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             g_device_token);
+    r = send_http(main_port, req);
     assert(r.status == 200);
     assert_peer_row_json(r.body);
 
-    snprintf(req, sizeof(req), "POST /api/unlock HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\n"
-             "Content-Length: 2\r\nConnection: close\r\n\r\n{}",
-             (unsigned)direct_port, (unsigned)direct_port);
-    assert(send_http(direct_port, req).status == 401);
-    snprintf(req, sizeof(req), "POST /api/unlock HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\nOrigin: https://other.example\r\n"
-             "Cookie: tr_auth=%s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-             (unsigned)direct_port, host->direct_token);
-    assert(send_http(direct_port, req).status == 403);
-    snprintf(req, sizeof(req), "POST /api/unlock HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\n"
-             "Cookie: tr_auth=%s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-             (unsigned)direct_port, (unsigned)direct_port, host->direct_token);
-    assert(send_http(direct_port, req).status == 200);
+    /* Direct Network (HTTPS) is approval-gated and still never permits
+     * /api/peers, even with an approved cookie. */
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)direct_port);
+    r = send_http(direct_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
 
-    /* F4: Direct tr_auth-cookie state changes require Origin (or
-     * Sec-Fetch-Site: same-origin when Origin is absent/empty). */
-    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, NULL, NULL, "{}");
+    /* Unapproved Direct status is gated and never carries cert file fields. */
+    snprintf(req, sizeof(req),
+             "GET /api/status HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)direct_port);
+    r = send_http(direct_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "certPath") == NULL);
+    assert(strstr(r.body, "certPem") == NULL);
+
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Cookie: %s\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)direct_port, legacy_tr_auth);
+    r = send_http(direct_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"service\":\"tailremote\"") == NULL);
+    assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)direct_port, g_device_token);
+    r = send_http(direct_port, req);
+    assert(r.status == 403);
+    assert(strstr(r.body, "Tailnet access required.") != NULL);
+
+    /* F4: approved-cookie state changes require Origin (or Sec-Fetch-Site:
+     * same-origin when Origin is absent/empty). */
+    r = send_direct_post(direct_port, "/api/unlock", g_device_token, NULL, NULL, "{}");
     assert(r.status == 403);
     assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
     assert(strstr(r.headers, "Set-Cookie:") == NULL);
 
-    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, "", NULL, "{}");
+    r = send_direct_post(direct_port, "/api/unlock", g_device_token, "", NULL, "{}");
     assert(r.status == 403);
     assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
 
-    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, NULL,
+    r = send_direct_post(direct_port, "/api/unlock", g_device_token, NULL,
                          "same-origin", "{}");
     assert(r.status == 200);
 
-    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, NULL,
+    r = send_direct_post(direct_port, "/api/unlock", g_device_token, NULL,
                          "cross-site", "{}");
     assert(r.status == 403);
 
     /* A valid Origin still wins over a conflicting Sec-Fetch-Site. */
     char direct_origin[64];
-    snprintf(direct_origin, sizeof(direct_origin), "http://127.0.0.1:%u",
+    snprintf(direct_origin, sizeof(direct_origin), "https://127.0.0.1:%u",
              (unsigned)direct_port);
-    r = send_direct_post(direct_port, "/api/unlock", host->direct_token, direct_origin,
+    r = send_direct_post(direct_port, "/api/unlock", g_device_token, direct_origin,
                          "cross-site", "{}");
     assert(r.status == 200);
 
-    /* Unauthenticated state changes keep the normal 401 response. */
-    r = send_direct_post(direct_port, "/api/unlock", NULL, NULL, NULL, "{}");
+    /* Unauthenticated and legacy-cookie state changes fail at the approval gate. */
+    r = send_direct_post(direct_port, "/api/unlock", NULL, direct_origin, NULL, "{}");
     assert(r.status == 401);
-    assert(strstr(r.body, "Authentication required.") != NULL);
+    assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    snprintf(req, sizeof(req),
+             "POST /api/unlock HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Origin: %s\r\n"
+             "Cookie: tr_auth=%s\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: 2\r\n"
+             "Connection: close\r\n\r\n{}",
+             (unsigned)direct_port, direct_origin, kLegacyToken);
+    r = send_http(direct_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
 
-    /* Direct /api/auth token bootstrap stays exempt from the Origin rule. */
-    char auth_body[160];
-    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", host->direct_token);
-    r = send_direct_post(direct_port, "/api/auth", NULL, NULL, NULL, auth_body);
+    /* Direct requests cannot use the local certificate export; status exposes
+     * only public TLS metadata and never a token. */
+    snprintf(req, sizeof(req),
+             "GET /api/tls HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)direct_port, g_device_token);
+    r = send_http(direct_port, req);
+    assert(r.status == 403);
+    assert(strstr(r.body, "BEGIN CERTIFICATE") == NULL);
+    assert(strstr(r.headers, "Strict-Transport-Security") == NULL);
+
+    tr_host_tls_info_t tls_info;
+    tr_host_tls_info(host, &tls_info);
+    assert(tls_info.ready && strlen(tls_info.sha256) == 64);
+    snprintf(req, sizeof(req),
+             "GET /api/status HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)direct_port, g_device_token);
+    r = send_http(direct_port, req);
     assert(r.status == 200);
-    char expected_cookie[192];
-    snprintf(expected_cookie, sizeof(expected_cookie), "Set-Cookie: tr_auth=%s;",
-             host->direct_token);
-    assert(strstr(r.headers, expected_cookie) != NULL);
+    assert(strstr(r.headers, "Strict-Transport-Security") == NULL);
+    assert(strstr(r.body, kLegacyToken) == NULL);
+    assert(strstr(r.body, "?token=") == NULL);
+    {
+        tr_jv_t *st = tr_json_parse(r.body, strlen(r.body));
+        assert(st && tr_jv_is_obj(st));
+        const tr_jv_t *tls_meta = tr_jv_get(st, "tls");
+        assert(tls_meta && tr_jv_is_obj(tls_meta));
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "transport"), ""),
+                      "https-direct") == 0);
+        assert(tr_jv_bool(tr_jv_get(tls_meta, "selfSigned"), false));
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "certSha256"), ""),
+                      tls_info.sha256) == 0);
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "sha256"), ""),
+                      tls_info.sha256) == 0);
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "sha256Display"), ""),
+                      tls_info.sha256_display) == 0);
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "shortCode"), ""),
+                      tls_info.short_code) == 0);
+        assert(strlen(tr_jv_str(tr_jv_get(tls_meta, "notAfter"), "")) > 10);
+        assert(tr_jv_get(tls_meta, "certPath") == NULL);
+        assert(tr_jv_get(tls_meta, "certPem") == NULL);
+        assert(tr_jv_get(st, "direct") == NULL);
+        tr_json_free(st);
+    }
 
-    /* 2a. Legacy short links and short tokens no longer authenticate. */
+    /* 2a. Legacy short links, token paths and /api/auth never authenticate. */
     {
         snprintf(req, sizeof(req),
                  "GET /T/A3K9M7 HTTP/1.1\r\n"
                  "Host: 127.0.0.1:%u\r\n"
+                 "Accept: text/html\r\n"
                  "Connection: close\r\n\r\n",
                  (unsigned)direct_port);
         r = send_http(direct_port, req);
-        assert(r.status == 302);
+        assert(r.status == 200);
+        assert(strstr(r.body, "Device approval required") != NULL);
         assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
 
-        const char *legacy_body = "{\"token\":\"A3K9M7\"}";
+        char legacy_path[128];
+        snprintf(legacy_path, sizeof(legacy_path), "/T/%s", kLegacyToken);
+        snprintf(req, sizeof(req),
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Accept: text/html\r\n"
+                 "Connection: close\r\n\r\n",
+                 legacy_path, (unsigned)direct_port);
+        r = send_http(direct_port, req);
+        assert(r.status == 200);
+        assert(strstr(r.body, "Device approval required") != NULL);
+        assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+
+        snprintf(legacy_path, sizeof(legacy_path), "/t/%s", kLegacyToken);
+        snprintf(req, sizeof(req),
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Accept: text/html\r\n"
+                 "Connection: close\r\n\r\n",
+                 legacy_path, (unsigned)direct_port);
+        r = send_http(direct_port, req);
+        assert(r.status == 200);
+        assert(strstr(r.body, "Device approval required") != NULL);
+        assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+
+        char auth_body[160];
+        snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", kLegacyToken);
         snprintf(req, sizeof(req),
                  "POST /api/auth HTTP/1.1\r\n"
                  "Host: 127.0.0.1:%u\r\n"
-                 "Origin: http://127.0.0.1:%u\r\n"
+                 "Origin: https://127.0.0.1:%u\r\n"
                  "Content-Type: application/json\r\n"
                  "Content-Length: %zu\r\n"
                  "Connection: close\r\n\r\n%s",
                  (unsigned)direct_port, (unsigned)direct_port,
-                 strlen(legacy_body), legacy_body);
+                 strlen(auth_body), auth_body);
         r = send_http(direct_port, req);
         assert(r.status == 401);
         assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
-        assert(strstr(r.body, kDirectToken) == NULL);
-
-        /* The bootstrap route still accepts an exact valid token (both cases). */
-        const char *bootstrap_paths[2] = { "/T/", "/t/" };
-        for (size_t i = 0; i < 2; ++i) {
-            snprintf(req, sizeof(req),
-                     "GET %s%s HTTP/1.1\r\n"
-                     "Host: 127.0.0.1:%u\r\n"
-                     "Connection: close\r\n\r\n",
-                     bootstrap_paths[i], kDirectToken, (unsigned)direct_port);
-            r = send_http(direct_port, req);
-            assert(r.status == 302);
-            char cookie[160];
-            snprintf(cookie, sizeof(cookie), "Set-Cookie: tr_auth=%s;", kDirectToken);
-            assert(strstr(r.headers, cookie) != NULL);
-            assert(strstr(r.headers, "Location: /") != NULL);
-        }
-
-        /* Discard the failures recorded by the rejected legacy attempts. */
-        pthread_mutex_lock(&host->mu);
-        memset(host->auth_fails, 0, sizeof(host->auth_fails));
-        pthread_mutex_unlock(&host->mu);
+        assert(strstr(r.body, kLegacyToken) == NULL);
+        assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
     }
 
     /* 2b. Direct-mode status exposes no token or token-bearing URL, and a
@@ -931,8 +1019,8 @@ int main(void) {
         char saved_url[sizeof(host->url)];
         snprintf(saved_url, sizeof(saved_url), "%s", host->url);
         host->cfg.direct_mode = true;
-        snprintf(host->url, sizeof(host->url), "http://127.0.0.1:%u/?token=%s",
-                 (unsigned)direct_port, kDirectToken);
+        snprintf(host->url, sizeof(host->url), "https://127.0.0.1:%u/#cert=%s",
+                 (unsigned)direct_port, tls_info.sha256);
 
         snprintf(req, sizeof(req),
                  "GET /api/status HTTP/1.1\r\n"
@@ -943,32 +1031,38 @@ int main(void) {
         r = send_http(main_port, req);
         assert(r.status == 401);
         assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
-        assert(strstr(r.body, kDirectToken) == NULL);
+        assert(strstr(r.body, kLegacyToken) == NULL);
 
         snprintf(req, sizeof(req),
                  "GET /api/status HTTP/1.1\r\n"
                  "Host: 127.0.0.1:%u\r\n"
-                 "X-TailRemote-Local: %s\r\n"
+                 "Cookie: tr_device=%s\r\n"
                  "Connection: close\r\n\r\n",
-                 (unsigned)direct_port, host->local_key);
-        r = send_http(direct_port, req);
-        assert(r.status == 401);
-        assert(strstr(r.body, kDirectToken) == NULL);
-
-        snprintf(req, sizeof(req),
-                 "GET /api/status HTTP/1.1\r\n"
-                 "Host: 127.0.0.1:%u\r\n"
-                 "Cookie: tr_auth=%s\r\n"
-                 "Connection: close\r\n\r\n",
-                 (unsigned)main_port, kDirectToken);
+                 (unsigned)main_port, g_device_token);
         r = send_http(main_port, req);
         assert(r.status == 200);
-        assert(strstr(r.body, kDirectToken) == NULL);
-        assert(strstr(r.body, "?token=") == NULL);
+        assert(strstr(r.body, kLegacyToken) == NULL);
+        assert(strstr(r.body, "\"token\"") == NULL);
         tr_jv_t *st = tr_json_parse(r.body, strlen(r.body));
         assert(st && tr_jv_is_obj(st));
         assert(strstr(tr_jv_str(tr_jv_get(st, "url"), ""), "?token=") == NULL);
-        assert(tr_jv_get(st, "direct") == NULL);
+        const tr_jv_t *dn = tr_jv_get(st, "direct");
+        assert(dn && tr_jv_is_obj(dn));
+        assert(tr_jv_bool(tr_jv_get(dn, "enabled"), false));
+        assert(tr_jv_bool(tr_jv_get(dn, "approvalRequired"), false));
+        assert(tr_jv_get(dn, "token") == NULL);
+        const tr_jv_t *direct_dtls = tr_jv_get(dn, "tls");
+        assert(direct_dtls && tr_jv_is_obj(direct_dtls));
+        assert(strcmp(tr_jv_str(tr_jv_get(direct_dtls, "certSha256"), ""),
+                      tls_info.sha256) == 0);
+        assert(strcmp(tr_jv_str(tr_jv_get(direct_dtls, "sha256Display"), ""),
+                      tls_info.sha256_display) == 0);
+        assert(strcmp(tr_jv_str(tr_jv_get(direct_dtls, "shortCode"), ""),
+                      tls_info.short_code) == 0);
+        assert(tr_jv_get(direct_dtls, "certPath") == NULL);
+        assert(tr_jv_get(direct_dtls, "certPem") == NULL);
+        assert(strstr(r.body, "certPath") == NULL);
+        assert(strstr(r.body, "certPem") == NULL);
         tr_json_free(st);
 
         host->cfg.direct_mode = false;
@@ -985,136 +1079,98 @@ int main(void) {
         assert(r.status == 200);
         st = tr_json_parse(r.body, strlen(r.body));
         assert(st && tr_jv_is_obj(st));
-        const tr_jv_t *dn = tr_jv_get(st, "direct");
+        dn = tr_jv_get(st, "direct");
         assert(dn && tr_jv_is_obj(dn));
-        assert(strcmp(tr_jv_str(tr_jv_get(dn, "token"), ""), kDirectToken) == 0);
+        assert(tr_jv_get(dn, "token") == NULL);
+        assert(tr_jv_bool(tr_jv_get(dn, "approvalRequired"), false));
+        const char *direct_url = tr_jv_str(tr_jv_get(dn, "url"), "");
+        assert(strncmp(direct_url, "https://", 8) == 0);
+        assert(strstr(direct_url, "?token=") == NULL);
+        const tr_jv_t *dtls = tr_jv_get(dn, "tls");
+        assert(dtls && tr_jv_is_obj(dtls));
+        const char *direct_sha = tr_jv_str(tr_jv_get(dtls, "certSha256"), "");
+        assert(strlen(direct_sha) == 64);
+        char expected_sha[65];
+        snprintf(expected_sha, sizeof(expected_sha), "%s", direct_sha);
+        assert(strcmp(tr_jv_str(tr_jv_get(dtls, "sha256"), ""), direct_sha) == 0);
+        assert(strlen(tr_jv_str(tr_jv_get(dtls, "sha256Display"), "")) == 95);
+        assert(strlen(tr_jv_str(tr_jv_get(dtls, "shortCode"), "")) == 9);
+        assert(strlen(tr_jv_str(tr_jv_get(dtls, "notAfter"), "")) > 10);
+        char cert_frag[96];
+        snprintf(cert_frag, sizeof(cert_frag), "#cert=%s", expected_sha);
+        assert(strstr(direct_url, cert_frag) != NULL);
+        const tr_jv_t *root_tls = tr_jv_get(st, "tls");
+        assert(root_tls && tr_jv_is_obj(root_tls));
+        assert(strcmp(tr_jv_str(tr_jv_get(root_tls, "transport"), ""),
+                      "http-loopback") == 0);
+        assert(!tr_jv_bool(tr_jv_get(root_tls, "selfSigned"), true));
+        assert(tr_jv_get(root_tls, "certSha256") == NULL);
+        assert(strstr(r.headers, "Strict-Transport-Security") == NULL);
         tr_json_free(st);
 
-        /* A tailnet viewer cannot retrieve the Direct token object. */
+        /* Loopback-only local certificate export for the Hub/CLI. */
+        snprintf(req, sizeof(req),
+                 "GET /api/tls HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)main_port, host->local_key);
+        r = send_http(main_port, req);
+        assert(r.status == 200);
+        tr_jv_t *tls_jv = tr_json_parse(r.body, strlen(r.body));
+        assert(tls_jv && tr_jv_is_obj(tls_jv));
+        const tr_jv_t *tls_meta = tr_jv_get(tls_jv, "tls");
+        assert(tls_meta && tr_jv_is_obj(tls_meta));
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "transport"), ""),
+                      "https-direct") == 0);
+        assert(tr_jv_bool(tr_jv_get(tls_meta, "selfSigned"), false) == true);
+        assert(strcmp(tr_jv_str(tr_jv_get(tls_meta, "certSha256"), ""),
+                      expected_sha) == 0);
+        const char *cert_pem = tr_jv_str(tr_jv_get(tls_jv, "certPem"), "");
+        assert(strstr(cert_pem, "-----BEGIN CERTIFICATE-----") == cert_pem);
+        assert(strstr(tr_jv_str(tr_jv_get(tls_jv, "certPath"), ""),
+                      "/cert.pem") != NULL);
+        tr_json_free(tls_jv);
+
+        /* Local key plus any X-Forwarded-For is rejected; unauthenticated
+         * loopback callers never receive certificate material. */
+        snprintf(req, sizeof(req),
+                 "GET /api/tls HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: %s\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)main_port, host->local_key);
+        r = send_http(main_port, req);
+        assert(r.status == 403);
+        assert(strstr(r.body, "BEGIN CERTIFICATE") == NULL);
+        snprintf(req, sizeof(req),
+                 "GET /api/tls HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "Connection: close\r\n\r\n",
+                 (unsigned)main_port);
+        r = send_http(main_port, req);
+        assert(r.status != 200);
+        assert(strstr(r.body, "BEGIN CERTIFICATE") == NULL);
+
+        /* An approved tailnet viewer still cannot retrieve the Direct object. */
         snprintf(req, sizeof(req),
                  "GET /api/status HTTP/1.1\r\n"
                  "Host: linux.ts.net:7443\r\n"
                  "X-Forwarded-For: 100.64.0.99\r\n"
-                 "Connection: close\r\n\r\n");
+                 "Cookie: tr_device=%s\r\n"
+                 "Connection: close\r\n\r\n",
+                 g_device_token);
         r = send_http(main_port, req);
         assert(r.status == 200);
-        assert(strstr(r.body, kDirectToken) == NULL);
+        assert(strstr(r.body, kLegacyToken) == NULL);
+        assert(strstr(r.body, "\"token\"") == NULL);
         st = tr_json_parse(r.body, strlen(r.body));
         assert(st && tr_jv_is_obj(st));
         assert(tr_jv_get(st, "direct") == NULL);
         assert(strstr(tr_jv_str(tr_jv_get(st, "url"), ""), "?token=") == NULL);
         tr_json_free(st);
     }
-
-    /* 2c. Auth throttle aggregates every loopback source into one bucket so
-     * rotating 127.0.0.0/8 cannot bypass the login limit. */
-    {
-        const char *bad_body = "{\"token\":\"ffffffffffffffffffffffffffffffff\"}";
-        const char *sources[5] = {"127.0.0.2", "127.0.0.3", "127.0.0.4",
-                                  "127.0.0.5", "127.0.0.6"};
-
-        /* Non-loopback LAN peers remain per-IP throttled. Skip cleanly when
-         * the test environment has no routable non-loopback IPv4 address. */
-        char lan_ip[INET_ADDRSTRLEN] = {0};
-        bool lan_tested = false;
-        if (find_lan_ipv4(lan_ip, sizeof(lan_ip))) {
-            bool connected = false;
-            for (size_t i = 0; i < 5; ++i) {
-                snprintf(req, sizeof(req),
-                         "POST /api/auth HTTP/1.1\r\n"
-                         "Host: 127.0.0.1:%u\r\n"
-                         "Origin: http://127.0.0.1:%u\r\n"
-                         "Content-Type: application/json\r\n"
-                         "Content-Length: %zu\r\n"
-                         "Connection: close\r\n\r\n%s",
-                         (unsigned)direct_port, (unsigned)direct_port,
-                         strlen(bad_body), bad_body);
-                r = send_http_to_from(direct_port, lan_ip, lan_ip, req, &connected);
-                if (!connected) break;
-                assert(r.status == 401);
-                assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
-                assert(strstr(r.body, kDirectToken) == NULL);
-            }
-            if (connected) {
-                r = send_http_to_from(direct_port, lan_ip, lan_ip, req, &connected);
-                if (connected) {
-                    assert(r.status == 429);
-                    assert(strstr(r.headers, "Retry-After:") != NULL);
-                    assert(strstr(r.body, "Too many failed attempts") != NULL);
-                    assert(strstr(r.body, kDirectToken) == NULL);
-                    lan_tested = true;
-                }
-            }
-        }
-
-        for (size_t i = 0; i < 5; ++i) {
-            snprintf(req, sizeof(req),
-                     "POST /api/auth HTTP/1.1\r\n"
-                     "Host: 127.0.0.1:%u\r\n"
-                     "Origin: http://127.0.0.1:%u\r\n"
-                     "Content-Type: application/json\r\n"
-                     "Content-Length: %zu\r\n"
-                     "Connection: close\r\n\r\n%s",
-                     (unsigned)direct_port, (unsigned)direct_port,
-                     strlen(bad_body), bad_body);
-            r = send_http_from(direct_port, sources[i], req);
-            assert(r.status == 401);
-            assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
-            assert(strstr(r.body, kDirectToken) == NULL);
-        }
-        r = send_http_from(direct_port, "127.0.0.7", req);
-        assert(r.status == 429);
-        assert(strstr(r.headers, "Retry-After:") != NULL);
-        assert(strstr(r.body, "Too many failed attempts") != NULL);
-        assert(strstr(r.body, kDirectToken) == NULL);
-
-        int loopback_buckets = 0;
-        bool loopback_locked = false;
-        int lan_buckets = 0;
-        bool lan_locked = false;
-        pthread_mutex_lock(&host->mu);
-        for (size_t i = 0; i < sizeof(host->auth_fails) / sizeof(host->auth_fails[0]); ++i) {
-            if (strcmp(host->auth_fails[i].ip, "loopback") == 0) {
-                loopback_buckets++;
-                loopback_locked = host->auth_fails[i].fails >= 5;
-            }
-            if (lan_tested && strcmp(host->auth_fails[i].ip, lan_ip) == 0) {
-                lan_buckets++;
-                lan_locked = host->auth_fails[i].fails >= 5;
-            }
-        }
-        pthread_mutex_unlock(&host->mu);
-        assert(loopback_buckets == 1);
-        assert(loopback_locked);
-        if (lan_tested) {
-            assert(lan_buckets == 1);
-            assert(lan_locked);
-        }
-
-        /* Clear the simulated failures so later direct-auth checks start clean. */
-        pthread_mutex_lock(&host->mu);
-        memset(host->auth_fails, 0, sizeof(host->auth_fails));
-        pthread_mutex_unlock(&host->mu);
-    }
-
-    /* 3. Direct Network authenticated remote request -> 403 */
-    snprintf(req, sizeof(req),
-             "GET /api/peers HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\n"
-             "Cookie: tr_auth=%s\r\n"
-             "Connection: close\r\n\r\n",
-             (unsigned)direct_port, host->direct_token);
-    r = send_http(direct_port, req);
-    assert(r.status == 403);
-
-    /* 4. Direct Network unauthenticated remote request -> 401 */
-    snprintf(req, sizeof(req),
-             "GET /api/peers HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\n"
-             "Connection: close\r\n\r\n",
-             (unsigned)direct_port);
-    r = send_http(direct_port, req);
-    assert(r.status == 401);
 
     /* 5. Unauthenticated / untrusted remote requests on main listener -> 403 */
     snprintf(req, sizeof(req),
@@ -1154,16 +1210,18 @@ int main(void) {
     assert(send_http(main_port, req).status == 403);
     g_trusted_proxy = true;
 
-    /* 6. Local-only admin route remains 403 for Tailscale remote viewer */
+    /* 6. Local-only admin route remains 403 for an approved tailnet viewer. */
     snprintf(req, sizeof(req),
              "POST /api/direct HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
              "X-Forwarded-For: 100.64.0.99\r\n"
              "Origin: https://linux.ts.net:7443\r\n"
+             "Cookie: tr_device=%s\r\n"
              "Content-Type: application/json\r\n"
              "Content-Length: 17\r\n"
              "Connection: close\r\n\r\n"
-             "{\"enabled\":false}");
+             "{\"enabled\":false}",
+             g_device_token);
     assert(send_http(main_port, req).status == 403);
 
     tr_host_peers_stop(host);
@@ -1200,6 +1258,7 @@ int main(void) {
     assert(stop_ms < 250);
     printf("large sweep: first response=%.3f ms, in-flight request and probe shutdown=%llu ms\n",
            large_ms, (unsigned long long)stop_ms);
+    tr_host_access_destroy(host);
     pthread_cond_destroy(&host->reaper_cv);
     pthread_mutex_destroy(&host->reaper_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);
@@ -1214,8 +1273,23 @@ int main(void) {
     snprintf(wol_path, sizeof(wol_path), "%s/wol-cache.json", dir);
     (void)unlink(wol_path);
     (void)unlink(settings_path);
+    (void)unlink(access_path);
+    char access_lock[560];
+    snprintf(access_lock, sizeof(access_lock), "%s.lock", access_path);
+    (void)unlink(access_lock);
+    char tls_dir[560];
+    snprintf(tls_dir, sizeof(tls_dir), "%s/tls", dir);
+    char tls_file[600];
+    snprintf(tls_file, sizeof(tls_file), "%s/cert.pem", tls_dir);
+    (void)unlink(tls_file);
+    snprintf(tls_file, sizeof(tls_file), "%s/key.pem", tls_dir);
+    (void)unlink(tls_file);
+    snprintf(tls_file, sizeof(tls_file), "%s/meta.json", tls_dir);
+    (void)unlink(tls_file);
+    (void)rmdir(tls_dir);
     (void)rmdir(dir);
     unsetenv("TAILREMOTE_SETTINGS_PATH");
+    unsetenv("TAILREMOTE_ACCESS_PATH");
 
     printf("test_peers_auth: PASS\n");
     return 0;

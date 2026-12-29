@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import Network
+import Security
 
 struct WireResponse {
     let status: Int
@@ -16,8 +18,25 @@ struct SocketFailure: Error, CustomStringConvertible {
     init(_ operation: String) { description = "\(operation): \(String(cString: strerror(errno)))" }
 }
 
+struct ConnectionFailure: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+protocol HTTPWireClient: AnyObject {
+    func write(_ string: String) throws
+    func write(_ data: Data) throws
+    func response(head: Bool) throws -> WireResponse
+}
+
+extension HTTPWireClient {
+    func response() throws -> WireResponse {
+        try response(head: false)
+    }
+}
+
 /// A separate HTTP client: only Darwin sockets and HTTP/1.1 wire bytes.
-final class TCPClient {
+final class TCPClient: HTTPWireClient {
     private var fd: Int32
     private var buffer = Data()
 
@@ -100,7 +119,7 @@ final class TCPClient {
         return result
     }
 
-    func response(head: Bool = false) throws -> WireResponse {
+    func response(head: Bool) throws -> WireResponse {
         let statusLine = try line()
         guard let status = Int(statusLine.split(separator: " ").dropFirst().first ?? "") else {
             throw SocketFailure("invalid HTTP status: \(statusLine)")
@@ -130,6 +149,212 @@ final class TCPClient {
                 body = try take(length)
             } else {
                 throw SocketFailure("response has no body framing")
+            }
+        }
+        return WireResponse(status: status, headers: headers, body: body)
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value?
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// HTTPS test client. It intentionally overrides TLS trust because the server
+/// presents a per-host self-signed leaf; identity tests verify the leaf DER and
+/// fingerprint separately.
+final class TLSClient: HTTPWireClient {
+    private struct HandshakeResult {
+        let failure: String?
+    }
+
+    private struct SendResult {
+        let failure: String?
+    }
+
+    private struct ReceiveResult {
+        let data: Data?
+        let complete: Bool
+        let failure: String?
+    }
+
+    private let connection: NWConnection
+    private var buffer = Data()
+    private var eof = false
+
+    init(host: String = "127.0.0.1", port: UInt16) throws {
+        let queue = DispatchQueue(label: "TailRemote.TLSTestClient")
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_verify_block(
+            tlsOptions.securityProtocolOptions,
+            { _, _, complete in complete(true) },
+            queue
+        )
+        sec_protocol_options_add_tls_application_protocol(
+            tlsOptions.securityProtocolOptions,
+            "http/1.1"
+        )
+        let parameters = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        let connection = NWConnection(
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: port)!,
+            using: parameters
+        )
+        self.connection = connection
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let result = LockedBox<HandshakeResult>()
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                result.set(HandshakeResult(failure: nil))
+                semaphore.signal()
+            case .failed(let error):
+                result.set(HandshakeResult(failure: error.localizedDescription))
+                semaphore.signal()
+            case .cancelled:
+                if result.get() == nil {
+                    result.set(HandshakeResult(failure: "cancelled"))
+                    semaphore.signal()
+                }
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        if semaphore.wait(timeout: .now() + 8) == .timedOut {
+            connection.cancel()
+            throw ConnectionFailure("TLS handshake timed out")
+        }
+        if let failure = result.get()?.failure {
+            connection.cancel()
+            throw ConnectionFailure("TLS handshake failed: \(failure)")
+        }
+    }
+
+    deinit {
+        connection.cancel()
+    }
+
+    func close() {
+        connection.cancel()
+    }
+
+    func write(_ string: String) throws {
+        try write(Data(string.utf8))
+    }
+
+    func write(_ data: Data) throws {
+        let semaphore = DispatchSemaphore(value: 0)
+        let result = LockedBox<SendResult>()
+        connection.send(content: data, completion: .contentProcessed { error in
+            result.set(SendResult(failure: error?.localizedDescription))
+            semaphore.signal()
+        })
+        if semaphore.wait(timeout: .now() + 10) == .timedOut {
+            throw ConnectionFailure("TLS send timed out")
+        }
+        if let failure = result.get()?.failure {
+            throw ConnectionFailure("TLS send failed: \(failure)")
+        }
+    }
+
+    private func receive() throws {
+        guard !eof else { throw ConnectionFailure("connection closed") }
+        let semaphore = DispatchSemaphore(value: 0)
+        let result = LockedBox<ReceiveResult>()
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, complete, error in
+            result.set(ReceiveResult(
+                data: data,
+                complete: complete,
+                failure: error?.localizedDescription
+            ))
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + 10) == .timedOut {
+            throw ConnectionFailure("TLS receive timed out")
+        }
+        guard let value = result.get() else {
+            throw ConnectionFailure("TLS receive failed")
+        }
+        if let failure = value.failure {
+            throw ConnectionFailure("TLS receive failed: \(failure)")
+        }
+        if let data = value.data, !data.isEmpty {
+            buffer.append(data)
+        }
+        if value.complete {
+            eof = true
+        }
+        if (value.data?.isEmpty ?? true) && value.complete {
+            throw ConnectionFailure("connection closed")
+        }
+    }
+
+    private func take(_ count: Int) throws -> Data {
+        while buffer.count < count { try receive() }
+        let result = Data(buffer.prefix(count))
+        buffer.removeFirst(count)
+        return result
+    }
+
+    private func line() throws -> String {
+        let delimiter = Data("\r\n".utf8)
+        while buffer.range(of: delimiter) == nil { try receive() }
+        let range = buffer.range(of: delimiter)!
+        let result = String(decoding: buffer[..<range.lowerBound], as: UTF8.self)
+        buffer.removeSubrange(..<range.upperBound)
+        return result
+    }
+
+    func response(head: Bool) throws -> WireResponse {
+        let statusLine = try line()
+        guard let status = Int(statusLine.split(separator: " ").dropFirst().first ?? "") else {
+            throw ConnectionFailure("invalid HTTP status: \(statusLine)")
+        }
+        var headers: [String: String] = [:]
+        while true {
+            let value = try line()
+            if value.isEmpty { break }
+            guard let colon = value.firstIndex(of: ":") else {
+                throw ConnectionFailure("invalid header")
+            }
+            headers[String(value[..<colon]).lowercased()] = value[value.index(after: colon)...]
+                .trimmingCharacters(in: .whitespaces)
+        }
+        var body = Data()
+        if !head && status >= 200 && status != 204 && status != 304 {
+            if headers["transfer-encoding"]?.lowercased() == "chunked" {
+                while true {
+                    let sizeLine = try line().split(separator: ";")[0]
+                    guard let size = Int(sizeLine, radix: 16) else {
+                        throw ConnectionFailure("invalid chunk size")
+                    }
+                    if size == 0 {
+                        while !(try line()).isEmpty {}
+                        break
+                    }
+                    body.append(try take(size))
+                    guard try take(2) == Data("\r\n".utf8) else {
+                        throw ConnectionFailure("invalid chunk terminator")
+                    }
+                }
+            } else if let length = headers["content-length"].flatMap(Int.init) {
+                body = try take(length)
+            } else {
+                throw ConnectionFailure("response has no body framing")
             }
         }
         return WireResponse(status: status, headers: headers, body: body)

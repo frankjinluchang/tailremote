@@ -5,7 +5,9 @@
 #include "I18n.h"
 #include "SettingsStore.h"
 #include "Tailnet.h"
+#include "TlsIdentity.h"
 #include "WakeOnLAN.h"
+#include "WinFs.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
@@ -23,6 +25,14 @@ std::string utf8(const std::wstring& w) {
     std::string out(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), n, nullptr, nullptr);
     return out;
+}
+
+std::string offlineTlsFingerprint() {
+    const std::wstring directory = settings::defaultDataPath(L"tls");
+    if (directory.empty()) return {};
+    std::string der;
+    if (!settings::readPrivateFile(fs::join(directory, L"cert.der"), der, 64 * 1024)) return {};
+    return tls::Identity::sha256Hex(reinterpret_cast<const unsigned char*>(der.data()), der.size());
 }
 
 void attachParentConsoleIfNeeded() {
@@ -90,7 +100,17 @@ void printHelp() {
         "  tailremote update                  Check for updates and install if available\n"
         "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
         "  tailremote direct off              Disable Direct Network listener\n"
-        "  tailremote direct rotate-token     Generate a new Direct Network passcode\n"
+        "  tailremote direct rotate-cert      Generate a new Direct Network HTTPS certificate\n"
+        "  tailremote access list|pending|devices [--json]\n"
+        "                                     Show device approval state\n"
+        "  tailremote access approve|deny <id|code> [--json]\n"
+        "                                     Approve or deny a pending device\n"
+        "  tailremote access revoke <device-id> [--json]\n"
+        "                                     Revoke an approved device\n"
+        "  tailremote access device add --label <text> --unattended --cookie-out <path> [--json]\n"
+        "                                     Create an unattended device cookie file\n"
+        "  tailremote access enroll [--cancel] [--open] [--json]\n"
+        "                                     Enroll this host's browser via Tailscale Serve\n"
         "  tailremote display add [--width W] [--height H] [--hidpi]\n"
         "                                     Create or resize the virtual display\n"
         "  tailremote display remove          Remove the virtual display\n"
@@ -192,13 +212,13 @@ std::optional<int> intFlag(const std::string& name, const std::vector<std::strin
 
 int runDirect(const std::vector<std::string>& args) {
     if (args.size() < 3) {
-        return fail("Usage: tailremote direct on [--port N] | off | rotate-token");
+        return fail("Usage: tailremote direct on [--port N] | off | rotate-cert");
     }
     const std::string& action = args[2];
     auto payloadDoc = MutJsonDoc::object();
     std::optional<bool> setEnabled;
     std::optional<int> setPort;
-    bool rotateToken = false;
+    bool rotateCertificate = false;
     if (action == "on") {
         setEnabled = true;
         payloadDoc.root().set("enabled", true);
@@ -209,9 +229,9 @@ int runDirect(const std::vector<std::string>& args) {
     } else if (action == "off") {
         setEnabled = false;
         payloadDoc.root().set("enabled", false);
-    } else if (action == "rotate-token") {
-        rotateToken = true;
-        payloadDoc.root().set("rotateToken", true);
+    } else if (action == "rotate-cert") {
+        rotateCertificate = true;
+        payloadDoc.root().set("rotateCertificate", true);
     } else {
         return fail("Unknown direct subcommand: " + action);
     }
@@ -224,6 +244,9 @@ int runDirect(const std::vector<std::string>& args) {
                             : ("Could not communicate with TailRemote host (WinHTTP error " +
                                std::to_string(res.winHttpError) + ")."));
         }
+        if (rotateCertificate) {
+            return fail("TailRemote is not running. Start it before rotating the Direct Network certificate.");
+        }
         DirectConfig cfg = loadDirectConfig();
         if (setEnabled) cfg.enabled = *setEnabled;
         if (setPort) {
@@ -231,23 +254,19 @@ int runDirect(const std::vector<std::string>& args) {
                 return fail("Direct port must be between 1024 and 65535 (excluding 7443 and 17581).");
             cfg.port = static_cast<uint16_t>(*setPort);
         }
-        if (rotateToken || (cfg.enabled && cfg.token.empty())) {
-            std::string tokErr;
-            cfg.token = generateDirectToken(&tokErr);
-            if (cfg.token.empty()) return fail(tokErr.empty() ? "Failed to generate random token" : tokErr);
-        }
         std::string saveErr;
         if (!saveDirectConfig(cfg, &saveErr)) {
             return fail(saveErr.empty() ? "Could not save Direct Network settings." : saveErr);
         }
         std::fprintf(stdout, "Direct:   %s (port %d; starts on next `tailremote start`)\n",
                      cfg.enabled ? "enabled" : "disabled", cfg.port);
-        if (cfg.enabled && !cfg.token.empty()) {
+        if (cfg.enabled) {
             auto ifaces = listDirectInterfaces();
             if (!ifaces.empty()) {
+                const std::string certSha = offlineTlsFingerprint();
                 std::fputs("URLs:\n", stdout);
                 for (const auto& iface : ifaces) {
-                    auto u = directShareURL(iface.address, cfg.port, cfg.token);
+                    auto u = directBaseURL(iface.address, cfg.port, certSha);
                     std::fprintf(stdout, "  - %s\n", u.c_str());
                 }
             }
@@ -416,6 +435,13 @@ std::optional<JsonDoc> fetchStatus() {
     if (!parsed.isObject()) return std::nullopt;
     return parsed;
 }
+std::optional<JsonDoc> fetchLocalTls() {
+    auto res = localApi(L"GET", L"/api/tls");
+    if (res.status != 200) return std::nullopt;
+    auto parsed = JsonDoc::parse(res.body);
+    if (!parsed.isObject()) return std::nullopt;
+    return parsed;
+}
 } // namespace cli
 
 std::vector<std::string> commandLineArgs() {
@@ -435,7 +461,7 @@ bool isCliCommand(const std::vector<std::string>& args) {
     const auto& cmd = args[1];
     return cmd == "start" || cmd == "stop" || cmd == "url" || cmd == "status" ||
            cmd == "update" || cmd == "direct" || cmd == "display" || cmd == "wake" ||
-           cmd == "help" || cmd == "--help" || cmd == "-h";
+           cmd == "access" || cmd == "help" || cmd == "--help" || cmd == "-h";
 }
 
 int runCli(const std::vector<std::string>& args, bool attachConsole) {
@@ -458,6 +484,7 @@ int runCli(const std::vector<std::string>& args, bool attachConsole) {
     if (cmd == "direct") return runDirect(args);
     if (cmd == "display") return runDisplay(args);
     if (cmd == "wake") return runWake(args);
+    if (cmd == "access") return cli::runAccess(args);
     printHelp();
     return 2;
 }

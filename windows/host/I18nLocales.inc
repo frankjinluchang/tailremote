@@ -24,7 +24,6 @@ constexpr char kZhHansBlob[] =
     "直连网络端口\0"
     "1024–65535（不含 7443 和 17581）\0"
     "应用\0"
-    "重置分享链接和口令\0"
     "端口必须在 1024 到 65535 之间（不能为 7443 或 17581）。\0"
     "我的设备\0"
     "正在查找设备…\0"
@@ -88,7 +87,6 @@ constexpr char kZhHansBlob[] =
     "{n} 小时前\0"
     "{n} 天前\0";
 
-
 constexpr char kZhHantBlob[] =
     "TailRemote\0"
     "顯示視窗\0"
@@ -115,7 +113,6 @@ constexpr char kZhHantBlob[] =
     "直連網路連接埠\0"
     "1024–65535（不含 7443 與 17581）\0"
     "套用\0"
-    "重設分享連結與密碼\0"
     "連接埠必須介於 1024 與 65535 之間（不含 7443 與 17581）。\0"
     "我的裝置\0"
     "正在尋找裝置…\0"
@@ -179,7 +176,6 @@ constexpr char kZhHantBlob[] =
     "{n} 小時前\0"
     "{n} 天前\0";
 
-
 constexpr char kJaBlob[] =
     "TailRemote\0"
     "ウィンドウを表示\0"
@@ -206,7 +202,6 @@ constexpr char kJaBlob[] =
     "ダイレクト接続ポート\0"
     "1024〜65535（7443 と 17581 を除く）\0"
     "適用\0"
-    "共有リンクとパスコードを再生成\0"
     "ポートは 1024〜65535 の範囲で指定してください（7443 と 17581 を除く）。\0"
     "マイデバイス\0"
     "デバイスを検索中…\0"
@@ -270,7 +265,6 @@ constexpr char kJaBlob[] =
     "{n}時間前\0"
     "{n}日前\0";
 
-
 constexpr char kKoBlob[] =
     "TailRemote\0"
     "창 표시\0"
@@ -297,7 +291,6 @@ constexpr char kKoBlob[] =
     "직접 연결 포트\0"
     "1024–65535 (7443, 17581 제외)\0"
     "적용\0"
-    "공유 링크 및 암호 재설정\0"
     "포트는 1024~65535 사이여야 합니다(7443 및 17581 제외).\0"
     "내 기기\0"
     "기기 검색 중…\0"
@@ -361,7 +354,6 @@ constexpr char kKoBlob[] =
     "{n}시간 전\0"
     "{n}일 전\0";
 
-
 constexpr char kDeBlob[] =
     "TailRemote\0"
     "Fenster anzeigen\0"
@@ -388,7 +380,6 @@ constexpr char kDeBlob[] =
     "Port für direktes Netzwerk\0"
     "1024–65535 (außer 7443 und 17581)\0"
     "Übernehmen\0"
-    "Link und Zugriffstoken zurücksetzen\0"
     "Port muss zwischen 1024 und 65535 liegen (außer 7443 und 17581).\0"
     "Meine Geräte\0"
     "Suche nach Geräten…\0"
@@ -452,7 +443,6 @@ constexpr char kDeBlob[] =
     "vor {n} Std.\0"
     "vor {n} T.\0";
 
-
 constexpr char kFrBlob[] =
     "TailRemote\0"
     "Afficher la fenêtre\0"
@@ -479,7 +469,6 @@ constexpr char kFrBlob[] =
     "Port du réseau direct\0"
     "1024–65535 (hors 7443 et 17581)\0"
     "Appliquer\0"
-    "Réinitialiser le lien et le code\0"
     "Le port doit être compris entre 1024 et 65535 (hors 7443 et 17581).\0"
     "Mes appareils\0"
     "Recherche d’appareils…\0"
@@ -543,7 +532,6 @@ constexpr char kFrBlob[] =
     "il y a {n} h\0"
     "il y a {n} j\0";
 
-
 constexpr char kEsBlob[] =
     "TailRemote\0"
     "Mostrar ventana\0"
@@ -570,7 +558,6 @@ constexpr char kEsBlob[] =
     "Puerto de red directa\0"
     "1024–65535 (excepto 7443 y 17581)\0"
     "Aplicar\0"
-    "Restablecer enlace y código\0"
     "El puerto debe estar entre 1024 y 65535 (excepto 7443 y 17581).\0"
     "Mis dispositivos\0"
     "Buscando dispositivos…\0"
@@ -634,7 +621,6 @@ constexpr char kEsBlob[] =
     "hace {n} h\0"
     "hace {n} d\0";
 
-
 constexpr char kPtBlob[] =
     "TailRemote\0"
     "Mostrar janela\0"
@@ -661,7 +647,6 @@ constexpr char kPtBlob[] =
     "Porta da rede direta\0"
     "1024–65535 (exceto 7443 e 17581)\0"
     "Aplicar\0"
-    "Redefinir link e código\0"
     "A porta deve estar entre 1024 e 65535 (exceto 7443 e 17581).\0"
     "Meus dispositivos\0"
     "Procurando dispositivos…\0"

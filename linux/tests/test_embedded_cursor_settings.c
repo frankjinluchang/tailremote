@@ -124,7 +124,8 @@ static void test_explicit_false_true_and_unknown_key_preservation(void) {
     assert(dn && tr_jv_is_obj(dn));
     assert(tr_jv_bool(tr_jv_get(dn, "enabled"), false));
     assert(tr_jv_i64(tr_jv_get(dn, "port"), 0) == 7455);
-    assert(strcmp(tr_jv_str(tr_jv_get(dn, "token"), ""), "ABC234") == 0);
+    /* Saving unrelated preferences also retires a legacy Direct token. */
+    assert(tr_jv_get(dn, "token") == NULL);
     tr_json_free(root);
 
     /* Saving false persists and round-trips. */

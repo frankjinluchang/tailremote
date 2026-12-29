@@ -43,7 +43,6 @@ enum class Key {
     DirectPortPopoverTitle,
     DirectPortHint,
     DirectApplyBtn,
-    DirectRotateTooltip,
     DirectInvalidPort,
 
     // My Devices section
@@ -140,6 +139,53 @@ enum class Key {
     VddFailedBodyFmt, // "Could not set up virtual display: {error}"
     AiDirectFailed,
     AiTailscaleFailed,
+
+    // Device approval / Access window (English-only technical UI)
+    AccessBtn,
+    AccessTooltip,
+    AccessWindowTitle,
+    AccessWindowSubtitle,
+    AccessPendingTitle,
+    AccessDevicesTitle,
+    AccessPendingEmpty,
+    AccessDevicesEmpty,
+    AccessApprove,
+    AccessDeny,
+    AccessRevoke,
+    AccessRefresh,
+    AccessClose,
+    AccessLoading,
+    AccessUnavailable,
+    AccessBusy,
+    AccessSelectHint,
+    AccessLoadFailed,
+    AccessActionFailed,
+    AccessSessions,
+    AccessUnknownDevice,
+    AccessPendingHint,
+
+    // Direct Network HTTPS connection security (English-only technical UI)
+    TlsSectionTitle,
+    TlsSelfSignedNotice,
+    TlsCopyShaBtn,
+    TlsCopyCodeBtn,
+    TlsCompareCodeFmt,
+    TlsValidUntilFmt,
+    TlsCertPathFmt,
+    TlsSaveBtn,
+    TlsTrustBtn,
+    TlsRotationNotice,
+    TlsTrustTitle,
+    TlsTrustHelp,
+    TlsSaveFailed,
+
+    // This-host browser enrollment ("Use this browser") and unattended devices.
+    AccessEnrollTitle,
+    AccessEnrollHint,
+    AccessEnrollBtn,
+    AccessEnrollCancelBtn,
+    AccessUnattended,
+    AccessEnrollFailed,
 
     Count
 };

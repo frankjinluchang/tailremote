@@ -1,5 +1,9 @@
 import { api } from './api.js';
-import { AUTH_TOKEN_MAX_LENGTH, isValidAuthToken, normalizeAuthToken } from './auth-token.js';
+import {
+  APPROVAL_REQUIRED_MESSAGE_KEY,
+  isApprovalRequired,
+  takeApprovalReload,
+} from './device-approval.js';
 import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { localizeError, onLanguageChange, t } from './i18n.js';
 import { el, formatNetworkPath, renderStreamPanel, segmentedField } from './panel-stream.js';
@@ -250,7 +254,7 @@ export function installPanels({
                 const fallback = refreshed.displays.find((item) => item.primary) || refreshed.displays[0];
                 if (fallback) await selectDisplay(fallback, true);
                 else {
-                  history.replaceState(null, '', '/');
+                  history.replaceState(null, '', '/' + location.hash);
                   await load();
                 }
               }
@@ -513,11 +517,10 @@ export function installPanels({
 }
 
 export function initConnectionAuth({ showConnection, getHost, load }) {
-  const authForm = $('authForm');
   const connection = $('connection');
   const syncAuthViewport = () => {
     const vv = window.visualViewport;
-    if (!vv || connection.hidden || (authForm.hidden && $('unlockForm').hidden)) {
+    if (!vv || connection.hidden || $('unlockForm').hidden) {
       connection.style.removeProperty('--auth-lift');
       return;
     }
@@ -533,110 +536,25 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
   new MutationObserver(syncAuthViewport).observe(connection, {
     attributes: true, attributeFilter: ['hidden'], subtree: true,
   });
-  const authInput = $('authToken');
-  const authSubmit = $('authSubmit');
-  let authPending = false;
-  let authErrorState = null;
-  let authFailed = false;
-  const authReady = () => {
-    authForm.classList.toggle('pending', authPending);
-    authForm.setAttribute('aria-busy', String(authPending));
-    authSubmit.disabled = authPending;
-    authInput.readOnly = authPending;
-  };
-  const renderAuthError = () => {
-    const text = !authErrorState
-      ? ''
-      : authErrorState.key
-        ? t(authErrorState.key, authErrorState.vars)
-        : authErrorState.message || '';
-    $('authError').textContent = text;
-    $('authError').hidden = !text;
-    authForm.classList.toggle('invalid', Boolean(text));
-    if (text) authInput.setAttribute('aria-invalid', 'true');
-    else authInput.removeAttribute('aria-invalid');
-  };
-  const setAuthError = (key, vars) => {
-    authErrorState = key ? { key, vars } : null;
-    renderAuthError();
-  };
-  const clearAuthError = () => setAuthError(null);
-  authInput.addEventListener('compositionstart', clearAuthError);
-  authInput.addEventListener('compositionend', clearAuthError);
-  authInput.oninput = event => {
-    if (event.isComposing) return;
-    clearAuthError();
-  };
-  authInput.onpaste = event => {
-    event.preventDefault();
-    const text = event.clipboardData?.getData('text') ?? '';
-    authInput.value = String(text).trim().slice(0, AUTH_TOKEN_MAX_LENGTH);
-    clearAuthError();
-    authInput.focus();
-  };
-  const showAuth = (invalid = false) => {
-    showConnection(t('conn.authPrompt'));
-    authForm.reset();
-    authInput.value = '';
-    authErrorState = null;
-    authForm.hidden = false;
-    authForm.classList.remove('pending');
-    authReady();
-    if (invalid) setAuthError('conn.badToken');
-    else renderAuthError();
-    setTimeout(() => {
-      authInput.focus();
-      if (invalid) authInput.select();
-    }, 0);
+  const handleAuthError = (error) => {
+    if (isApprovalRequired(error)) {
+      if (takeApprovalReload()) {
+        location.reload();
+        return;
+      }
+      showConnection(t(APPROVAL_REQUIRED_MESSAGE_KEY), true);
+      return;
+    }
+    // Browser authentication is approval-only. Without approvalRequired this
+    // is an unexpected host 401; surface the failure without a credential form.
+    showConnection(t('conn.failed'), true, {
+      context: 'Authentication',
+      error: error?.detail || error?.message || String(error),
+    });
   };
   onLanguageChange(() => {
-    if (!authForm.hidden) $('connectionTitle').textContent = t('conn.authPrompt');
     if (!$('unlockForm').hidden) $('connectionTitle').textContent = t('unlock.title');
-    renderAuthError();
   });
-  authForm.onsubmit = async (event) => {
-    event.preventDefault();
-    if (authPending) return;
-    const token = normalizeAuthToken(authInput.value);
-    if (!isValidAuthToken(token)) {
-      setAuthError('conn.authInvalid');
-      authInput.focus();
-      authInput.select();
-      return;
-    }
-    authInput.value = token;
-    authPending = true;
-    authFailed = false;
-    clearAuthError();
-    authReady();
-    try {
-      await api('/api/auth', 'POST', { token });
-    } catch (error) {
-      authFailed = true;
-      if (error.status === 429) {
-        const seconds = Number.isFinite(error.retryAfter) && error.retryAfter > 0 ? error.retryAfter : 60;
-        setAuthError('conn.authThrottled', { seconds });
-      } else if (error.status === 401 || error.authRequired) {
-        setAuthError('conn.badToken');
-      } else {
-        authErrorState = error.message ? { message: error.message } : { key: 'conn.badToken' };
-        renderAuthError();
-      }
-    } finally {
-      authPending = false;
-      authReady();
-    }
-    if (authFailed) {
-      authInput.focus();
-      authInput.select();
-      return;
-    }
-    authForm.reset();
-    authInput.value = '';
-    clearAuthError();
-    showConnection(t('conn.connecting'));
-    await load();
-  };
 
   const unlockForm = $('unlockForm');
   const unlockInput = $('unlockInput');
@@ -668,8 +586,9 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       showConnection(t('conn.connecting'));
       await load();
     } catch (error) {
-      if (error.authRequired) showAuth();
-      else {
+      if (isApprovalRequired(error) || error.authRequired) {
+        handleAuthError(error);
+      } else {
         unlockForm.classList.remove('invalid');
         void unlockForm.offsetWidth;
         unlockForm.classList.add('invalid');
@@ -683,5 +602,5 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       $('unlockSubmit').disabled = false;
     }
   };
-  return { showAuth, showLocked };
+  return { showLocked, handleAuthError };
 }

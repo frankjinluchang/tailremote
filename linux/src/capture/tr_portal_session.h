@@ -112,7 +112,14 @@ bool tr_portal_session_is_open(const tr_portal_session_t *ps);
 bool tr_portal_session_is_virtual(const tr_portal_session_t *ps);
 const tr_portal_input_ops_t *tr_portal_session_input_ops(const tr_portal_session_t *ps);
 
-bool tr_portal_virtual_matches_output(const char *id);
+/* Pure matcher for a compositor output against the active portal virtual
+ * session. mapping_id is the virtual session's portal mapping id (NULL/empty
+ * when unknown); session_open must only be true while that session is open. */
+bool tr_portal_virtual_match_output(const char *mapping_id, bool session_open,
+                                    const char *id, const char *description,
+                                    const char *make, const char *model);
+bool tr_portal_virtual_matches_output(const char *id, const char *description,
+                                      const char *make, const char *model);
 bool tr_portal_virtual_is_id(const char *id);
 int tr_portal_virtual_ensure(int width, int height, int fps, float scale,
                              char *out_name, size_t out_cap, bool *out_created,

@@ -7,6 +7,7 @@ import os
 import queue
 from pathlib import Path
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -25,8 +26,9 @@ def payload(n):
     return (bytes(range(256)) * ((n + 255) // 256))[:n]
 
 class Wire:
-    def __init__(self, port):
-        self.sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+    def __init__(self, port, tls=None):
+        raw = socket.create_connection(('127.0.0.1', port), timeout=5)
+        self.sock = tls.wrap_socket(raw, server_hostname='127.0.0.1') if tls is not None else raw
         self.sock.settimeout(5)
         self.buf = b''
     def __enter__(self): return self
@@ -83,9 +85,17 @@ class HTTPContract(unittest.TestCase):
             (self.web / name).write_bytes(('fixture:' + name).encode())
         self.log = open(self.root / 'host.log', 'w')
         self.key_path = self.root / 'local.key'
+        self.access_path = self.root / 'access.json'
+        self.tls_dir = self.root / 'tls'
+        self.ssl_context = None
+        self.cert_der = None
+        self.last_direct_cfg = None
+        env = os.environ.copy()
+        env['TAILREMOTE_HTTP_TEST_ACCESS_FILE'] = str(self.access_path)
+        env['TAILREMOTE_HTTP_TEST_TLS_DIR'] = str(self.tls_dir)
         self.proc = subprocess.Popen([str(EXE), str(self.web), str(self.files), str(self.key_path)],
                                      stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.log, text=True)
+                                     stdout=subprocess.PIPE, stderr=self.log, text=True, env=env)
         self.addCleanup(self.stop_host)
         ready = queue.Queue()
         threading.Thread(target=lambda: ready.put(self.proc.stdout.readline()), daemon=True).start()
@@ -117,6 +127,15 @@ class HTTPContract(unittest.TestCase):
             if predicate(): return
             time.sleep(.01)
         self.fail('condition did not become true within 5 seconds')
+    def direct_tls(self, refresh=False):
+        """Load the generated Direct certificate as the sole trust anchor."""
+        if refresh or self.ssl_context is None:
+            self.cert_der = (self.tls_dir / 'cert.der').read_bytes()
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(self.cert_der))
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.ssl_context = ctx
+        return self.ssl_context
     def header(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True):
         p = port or self.port
         h = {'Host': f'127.0.0.1:{p}'}
@@ -127,11 +146,13 @@ class HTTPContract(unittest.TestCase):
         if 'content-length' not in lower and 'transfer-encoding' not in lower: h['Content-Length'] = str(len(body))
         return (f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in h.items()) + '\r\n').encode()
     def request(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True):
-        with Wire(port or self.port) as c:
+        p = port or self.port
+        with Wire(p, None if p == self.port else self.direct_tls()) as c:
             c.send(self.header(path, method, headers, body, port, include_local_key=include_local_key)); c.send(body)
             return c.response(head=method == 'HEAD')
     def post(self, path, body=b'{}', **kw):
-        h = {'Origin': self.origin}; h.update(kw.pop('headers', {}))
+        h = {'Origin': self.origin, 'Content-Type': 'application/json'}
+        h.update(kw.pop('headers', {}))
         return self.request(path, 'POST', h, body, **kw)
     def direct(self, port=None, **fields):
         fields.setdefault('enabled', True)
@@ -141,8 +162,19 @@ class HTTPContract(unittest.TestCase):
         return json.loads(result[2])
     def enable(self):
         p = unused_port(); cfg = self.direct(p)
-        self.wait(lambda: self.request(port=p)[0] == 200)
-        return p, cfg['token']
+        self.tls_dir.mkdir(exist_ok=True)
+        self.wait(lambda: (self.tls_dir / 'cert.der').exists())
+        self.direct_tls(refresh=True)
+        self.wait(lambda: self.request('/api/status', port=p)[0] == 401)
+        self.last_direct_cfg = cfg
+        token, self.last_device_id = self.add_device()
+        return p, token
+    def add_device(self, label='Test unattended device'):
+        r = self.post('/api/access/devices',
+                      json.dumps({'label': label, 'unattended': True}).encode())
+        self.assertEqual(r[0], 201, r)
+        body = json.loads(r[2])
+        return body['cookie']['value'], body['device']['id']
     def upload(self, name, body, chunked=False, **kw):
         h = {'Origin': self.origin, 'X-Filename': name}; h.update(kw.pop('headers', {}))
         if chunked:
@@ -260,56 +292,239 @@ class HTTPContract(unittest.TestCase):
         for h in [{'Tailscale-Funnel-Request':'true'}, {'Host':'unknown.test'}, {'X-Forwarded-For':'100.64.0.9'}, {'Host':'unknown.test','X-Forwarded-For':'100.64.0.9'}]:
             self.assertEqual(self.request(headers=h)[0], 403)
         for path in ['/api/offer', '/api/files/upload']:
-            for h in [{}, {'Origin':'http://attacker.test'}, {'Origin':self.origin.upper()}]:
+            for h in [{}, {'Origin':'http://attacker.test'},
+                      {'Origin':'https://127.0.0.1:'+str(self.port)}]:
                 self.assertEqual(self.request(path, 'POST', h)[0], 403)
         with Wire(self.port) as c:
             c.send('GET / HTTP/1.1\r\n\r\n'); self.assertEqual(c.response()[0], 403)
-    def test_direct_bootstrap_cookie_and_auth(self):
-        p, token = self.enable(); origin = f'http://127.0.0.1:{p}'
-        r = self.request('/?token='+token+'&other=value', port=p)
-        self.assertEqual(r[0], 200); self.assertIn('text/html', r[1]['content-type'])
-        for text in ['tr_direct='+token, 'HttpOnly', 'SameSite=Lax', 'Path=/']: self.assertIn(text,r[1]['set-cookie'])
-        self.assertEqual(self.request('/api/status', port=p)[0],401)
-        r = self.request('/api/status', headers={'Cookie':'other=a; tr_direct='+token,'X-Forwarded-For':'203.0.113.5'},port=p)
-        self.assertEqual(r[0],200); self.assertFalse(json.loads(r[2])['localSettings'])
-        for path in ['/api/direct','/api/settings','/api/peers']:
-            self.assertEqual(self.request(path,port=p)[0],403)
-            self.assertEqual(self.request(path,headers={'Cookie':'tr_direct='+token},port=p)[0],403)
-        for path in ['/api/direct','/api/settings']:
-            self.assertEqual(self.post(path,b'{}',headers={'Cookie':'tr_direct='+token,'Origin':origin},port=p)[0],403)
-        self.assertEqual(self.request(headers={'Tailscale-Funnel-Request':'true'},port=p)[0],403)
-        r = self.post('/api/auth',json.dumps({'token':token}).encode(),headers={'Origin':origin},port=p)
-        self.assertEqual(r[0],200); self.assertIn('tr_direct='+token,r[1]['set-cookie'])
+    def test_direct_approval_only_bootstrap_and_auth(self):
+        p, token = self.enable()
+        origin = f'https://127.0.0.1:{p}'
+        cookie = {'Cookie': 'tr_device=' + token}
+        # An approved tr_device cookie is the only browser credential.
+        r = self.request('/api/status', headers=dict(cookie, **{'X-Forwarded-For': '203.0.113.5'}), port=p)
+        self.assertEqual(r[0], 200)
+        self.assertFalse(json.loads(r[2])['localSettings'])
+        # Legacy shared-token material is never accepted and never sets tr_direct.
+        for path in ['/T/A3K9M7', '/t/A3K9M7', '/api/auth']:
+            r = self.request(path, 'POST' if path == '/api/auth' else 'GET',
+                             dict(cookie, Origin=origin), b'{"token":"A3K9M7"}', port=p)
+            self.assertEqual(r[0], 404, (path, r))
+            self.assertNotIn('location', r[1])
+            self.assertNotIn('tr_direct=', r[1].get('set-cookie', ''))
+            self.assertNotIn('set-cookie', r[1])
+        for cookie_value in ['tr_direct=A3K9M7', 'tr_auth=A3K9M7']:
+            r = self.request('/api/status', headers={'Cookie': cookie_value}, port=p)
+            self.assertEqual(r[0], 401)
+            self.assertIs(json.loads(r[2])['approvalRequired'], True)
+        # Unapproved navigation gets a pre-issued tr_device cookie and waiting page.
+        r = self.request('/?token=A3K9M7&other=value', port=p,
+                         headers={'Accept': 'text/html'})
+        self.assertEqual(r[0], 200)
+        self.assertIn('text/html', r[1]['content-type'])
+        sc = r[1].get('set-cookie', '')
+        self.assertTrue(sc.startswith('tr_device='), sc)
+        self.assertNotIn('tr_direct=', sc)
+        for text in ['HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=31536000', 'Secure']:
+            self.assertIn(text, sc)
+        self.assertNotIn('Domain=', sc)
+        pending_cookie = sc.split(';', 1)[0]
+        r = self.request('/api/status', headers={'Cookie': pending_cookie}, port=p)
+        self.assertEqual(r[0], 401)
+        self.assertNotIn('set-cookie', r[1])
+        self.assertEqual(json.loads(r[2]),
+                         {'error': 'Device approval required.', 'authRequired': True,
+                          'approvalRequired': True})
+        # Unknown or cleared cookies are rejected and cleared, with exact attrs.
+        for bad_cookie in ['tr_device=wrong', 'tr_device=']:
+            r = self.request('/api/status', headers={'Cookie': bad_cookie}, port=p)
+            self.assertEqual(r[0], 401)
+            clear = r[1].get('set-cookie', '')
+            self.assertTrue(clear.startswith('tr_device=;'), clear)
+            for text in ['HttpOnly', 'Secure', 'SameSite=Lax', 'Path=/', 'Max-Age=0']:
+                self.assertIn(text, clear)
+        # Legacy token paths, even with an approved cookie, are 404; admin paths are 403.
+        for path in ['/api/direct', '/api/settings', '/api/peers']:
+            self.assertEqual(self.request(path, port=p)[0], 403)
+            self.assertEqual(self.request(path, headers=cookie, port=p)[0], 403)
+            self.assertEqual(self.post(path, b'{}', headers=dict(cookie, Origin=origin), port=p)[0], 403)
+        self.assertEqual(self.request('/', port=p, headers=dict(cookie, Origin=origin))[0], 200)
+        for path in ['/enroll', '/api/enroll/arm', '/api/enroll/exchange']:
+            r = self.request(path, 'POST' if path != '/enroll' else 'GET',
+                             dict(cookie, Origin=origin, **{'Content-Type': 'application/json'}),
+                             b'{}', port=p)
+            self.assertEqual(r[0], 403, (path, r))
+        self.assertEqual(self.request(headers=dict(cookie, **{'Tailscale-Funnel-Request': 'true'}),
+                                      port=p)[0], 403)
+        # Approved browser state changes require the exact Direct origin.
+        for extra in [{}, {'Origin': 'http://127.0.0.1:' + str(p)},
+                      {'Origin': 'https://wrong.test'}]:
+            self.assertEqual(self.request('/api/files/upload', 'POST',
+                                          dict(cookie, **extra), b'abc', port=p)[0], 403)
+    def test_direct_https_tls_contract(self):
+        # Direct is HTTPS-only: a fresh self-signed identity is generated,
+        # served with a #cert fragment, and `/api/tls` remains loopback-only.
+        p, token = self.enable()
+        der = (self.tls_dir / 'cert.der').read_bytes()
+        self.assertEqual((self.tls_dir / 'key.pkcs8').exists(), True)
+        sha = hashlib.sha256(der).hexdigest()
+        display = ':'.join(sha[i:i + 2] for i in range(0, len(sha), 2)).upper()
+
+        cfg = self.last_direct_cfg
+        self.assertNotIn('error', cfg)
+        for address in cfg.get('addresses', []):
+            self.assertTrue(address['url'].startswith('https://'), address)
+            self.assertTrue(address['url'].endswith('#cert=' + sha), address)
+        for u in cfg.get('urls', []):
+            self.assertTrue(u.startswith('https://'), u)
+            self.assertIn('#cert=' + sha, u)
+
+        status = json.loads(self.request('/api/status')[2])
+        self.assertEqual(status['tls'], {'transport': 'http-loopback', 'selfSigned': False})
+        self.assertTrue(all(a['url'].startswith('https://') for a in status['direct'].get('addresses', [])))
+
+        direct_resp = self.request('/api/status', headers={'Cookie': 'tr_device=' + token}, port=p)
+        direct_status = json.loads(direct_resp[2])
+        tls = direct_status['tls']
+        self.assertEqual(tls['transport'], 'https-direct')
+        self.assertIs(tls['selfSigned'], True)
+        for key in ['certSha256', 'sha256']:
+            self.assertEqual(tls[key], sha)
+        for key in ['certSha256Display', 'sha256Display']:
+            self.assertEqual(tls[key], display)
+        self.assertRegex(tls['shortCode'], r'^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$')
+        self.assertNotIn('certPem', tls)
+        self.assertNotIn('certPath', tls)
+        self.assertTrue(all(a['url'].startswith('https://') and a['url'].endswith('#cert=' + sha)
+                            for a in direct_status['direct'].get('addresses', [])))
+        self.assertNotIn('strict-transport-security', direct_resp[1])
+
+        local_tls = self.request('/api/tls')
+        self.assertEqual(local_tls[0], 200, local_tls)
+        body = json.loads(local_tls[2])
+        self.assertEqual(body['tls']['certSha256'], sha)
+        self.assertEqual(body['tls']['transport'], 'https-direct')
+        self.assertIs(body['tls']['selfSigned'], True)
+        self.assertEqual(body['tls']['shortCode'], tls['shortCode'])
+        self.assertEqual(''.join(body['certPem'].split()), ''.join(ssl.DER_cert_to_PEM_cert(der).split()))
+        self.assertEqual(Path(body['certPath']).resolve(), (self.tls_dir / 'cert.der').resolve())
+
+        self.assertEqual(self.request('/api/tls', include_local_key=False)[0], 403)
+        self.assertEqual(self.request('/api/tls', headers={'X-Forwarded-For': '203.0.113.9'})[0], 403)
+        self.assertEqual(
+            self.request('/api/tls', port=p, headers={'Cookie': 'tr_device=' + token})[0], 403)
+
+        # Direct HTTPS serves the certificate-backed listener, never plaintext HTTP.
+        with socket.create_connection(('127.0.0.1', p), timeout=5) as plain:
+            plain.sendall(self.header('/api/status', port=p, include_local_key=False))
+            try:
+                data = plain.recv(4096)
+            except ConnectionResetError:
+                data = b''
+        self.assertNotIn(b'HTTP/', data)
+        self.assertNotIn(b'200 OK', data)
+
+        # The self-signed certificate is not in the system trust store.
+        untrusted = ssl.create_default_context()
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            with untrusted.wrap_socket(socket.create_connection(('127.0.0.1', p), timeout=5),
+                                       server_hostname='127.0.0.1'):
+                pass
+    def test_direct_certificate_rotation(self):
+        p, token = self.enable()
+        old_sha = hashlib.sha256((self.tls_dir / 'cert.der').read_bytes()).hexdigest()
+        old_context = self.direct_tls()
+        cfg = self.direct(p, rotateCertificate=True)
+        new_sha = hashlib.sha256((self.tls_dir / 'cert.der').read_bytes()).hexdigest()
+        self.assertNotEqual(old_sha, new_sha)
+        for address in cfg.get('addresses', []):
+            self.assertIn('#cert=' + new_sha, address['url'])
+        for u in cfg.get('urls', []):
+            self.assertIn('#cert=' + new_sha, u)
+
+        # Old trust anchor no longer verifies; the refreshed anchor does.
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            with Wire(p, old_context):
+                pass
+        self.direct_tls(refresh=True)
+        self.assertEqual(
+            self.request('/api/status', headers={'Cookie': 'tr_device=' + token}, port=p)[0], 200)
+        status = json.loads(
+            self.request('/api/status', headers={'Cookie': 'tr_device=' + token}, port=p)[2])
+        self.assertEqual(status['tls']['certSha256'], new_sha)
+        self.assertEqual(status['direct']['port'], p)
+        self.assertNotIn('error', status['direct'])
+    def test_direct_tls_keepalive_and_pipelining(self):
+        p, token = self.enable()
+        cookie = {'Cookie': 'tr_device=' + token}
+        with Wire(p, self.direct_tls()) as c:
+            # Sequential keep-alive requests reuse one TLS stream/context.
+            for _ in range(3):
+                c.send(self.header('/api/status', port=p, headers=cookie))
+                status, headers, body = c.response()
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)['tls']['transport'], 'https-direct')
+            # Two requests coalesced into one write exercise buffered plaintext
+            # and TLS record/extra-ciphertext handling on the same connection.
+            c.send(self.header('/api/status', port=p, headers=cookie) +
+                   self.header('/api/device', port=p, headers=cookie))
+            first = c.response()
+            second = c.response()
+            self.assertEqual(first[0], 200, first)
+            self.assertEqual(second[0], 200, second)
+            self.assertEqual(json.loads(first[2])['direct']['port'], p)
+            self.assertEqual(json.loads(second[2])['service'], 'tailremote')
     def test_direct_file_auth_origin(self):
-        p, token = self.enable(); cookie = {'Cookie':'tr_direct='+token}; origin=f'http://127.0.0.1:{p}'
+        p, token = self.enable(); cookie = {'Cookie':'tr_device='+token}; origin=f'https://127.0.0.1:{p}'
         b=payload(32768); (self.files/'文件 café.png').write_bytes(b)
         for path, method in [('/api/files/upload','POST'),('/api/files/download?token=known','GET')]:
             r=self.request(path,method,{'Origin':origin},port=p); self.assertEqual(r[0],401); self.assertTrue(json.loads(r[2])['authRequired'])
-        for h in [cookie,dict(cookie,Origin='http://wrong.test')]: self.assertEqual(self.request('/api/files/upload','POST',h,port=p)[0],403)
+        for h in [cookie,dict(cookie,Origin='http://127.0.0.1:'+str(p)),
+                  dict(cookie,Origin='https://wrong.test')]:
+            self.assertEqual(self.request('/api/files/upload','POST',h,port=p)[0],403)
         self.upload('direct.bin',b,headers=dict(cookie,Origin=origin),port=p)
         self.assertEqual((self.files/'direct.bin').read_bytes(),b)
         self.assertEqual(self.request('/api/files/download?token=known',headers=cookie,port=p)[2],b)
-    def test_direct_wrong_empty_rotated_cookie(self):
-        p,token=self.enable()
-        for t in ['wrong','']: self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+t},port=p)[0],401)
-        next_token=self.direct(p,rotateToken=True)['token']; self.assertNotEqual(token,next_token)
-        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p)[0],401)
-        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+next_token},port=p)[0],200)
-    def test_direct_rate_limit_peer_ip(self):
-        p,token=self.enable()
-        for i in range(6):
-            r=self.post('/api/auth',b'{"token":"wrong"}',headers={'Origin':f'http://127.0.0.1:{p}','X-Forwarded-For':f'203.0.113.{i}'},port=p)
-            self.assertEqual(r[0],401 if i<5 else 429); self.assertTrue(json.loads(r[2])['authRequired'])
-        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p)[0],429)
+    def test_direct_device_revocation_and_invalid_cookie(self):
+        p, token = self.enable()
+        for t in ['wrong', '']:
+            r = self.request('/api/status', headers={'Cookie': 'tr_device=' + t}, port=p)
+            self.assertEqual(r[0], 401)
+            self.assertIn('tr_device=;', r[1].get('set-cookie', ''))
+            self.assertIn('Max-Age=0', r[1].get('set-cookie', ''))
+        r = self.request('/api/status', headers={'Cookie': 'tr_direct=old; tr_auth=old'}, port=p)
+        self.assertEqual(r[0], 401)
+        second, second_id = self.add_device('Second device')
+        self.assertNotEqual(second, token)
+        r = self.post('/api/access/devices/' + self.last_device_id + '/revoke')
+        self.assertEqual(r[0], 200, r)
+        self.assertEqual(json.loads(r[2]), {'ok': True, 'sessionsClosed': 0})
+        self.assertEqual(self.request('/api/status', headers={'Cookie': 'tr_device=' + token},
+                                      port=p)[0], 401)
+        self.assertEqual(self.request('/api/status', headers={'Cookie': 'tr_device=' + second},
+                                      port=p)[0], 200)
+    def test_direct_pending_cap(self):
+        p, _ = self.enable()
+        for _ in range(4):
+            r = self.request('/', headers={'Accept': 'text/html'}, port=p)
+            self.assertEqual(r[0], 200, r)
+            self.assertTrue(r[1].get('set-cookie', '').startswith('tr_device='))
+        r = self.request('/', headers={'Accept': 'text/html'}, port=p)
+        self.assertEqual(r[0], 429)
+        self.assertEqual(r[1].get('retry-after'), '60')
+        self.assertIn(b'Too many approval requests', r[2])
+        state = json.loads(self.request('/api/access')[2])
+        self.assertEqual(len(state['pending']), 4)
     def test_direct_hot_swap_rollback_disable(self):
         p,token=self.enable(); q=unused_port(); self.direct(q)
-        self.wait(lambda:self.request(port=q)[0]==200)
+        cookie = {'Cookie':'tr_device='+token}
+        self.wait(lambda:self.request('/api/status',headers=cookie,port=q)[0]==200)
         with self.assertRaises(OSError): socket.create_connection(('127.0.0.1',p),timeout=1)
         with socket.socket() as held:
             held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             held.bind(('0.0.0.0',0)); held.listen(); occupied=held.getsockname()[1]
-            r=self.post('/api/direct',json.dumps({'enabled':True,'port':occupied,'rotateToken':True}).encode()); self.assertEqual(r[0],500)
-            self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=q)[0],200)
+            r=self.post('/api/direct',json.dumps({'enabled':True,'port':occupied,'rotateCertificate':True}).encode()); self.assertEqual(r[0],500)
+            self.assertEqual(self.request('/api/status',headers=cookie,port=q)[0],200)
         self.direct(enabled=False)
         with self.assertRaises(OSError): socket.create_connection(('127.0.0.1',q),timeout=1)
         self.assertEqual(self.request()[0],200)
@@ -320,11 +535,14 @@ class HTTPContract(unittest.TestCase):
             with Wire(self.port) as c:
                 c.send(self.header(path,'POST',{'Origin':self.origin,'Content-Length':str(limit+1)}))
                 self.assertEqual(c.response()[0],413)
-    def test_chunked_api_and_malformed_auth_json(self):
+    def test_chunked_api_and_malformed_json(self):
         p,token=self.enable()
-        for path,port,origin in [('/api/offer',self.port,self.origin),('/api/auth',p,f'http://127.0.0.1:{p}')]:
-            self.assertEqual(self.request(path,'POST',{'Origin':origin,'Transfer-Encoding':'chunked'},b'2\r\n{}\r\n0\r\n\r\n',port)[0],411)
-        self.assertEqual(self.post('/api/auth',b'{',headers={'Origin':f'http://127.0.0.1:{p}'},port=p)[0],400)
+        origin=f'https://127.0.0.1:{p}'
+        r=self.request('/api/offer','POST',
+                       {'Cookie':'tr_device='+token,'Origin':origin,'Transfer-Encoding':'chunked'},
+                       b'2\r\n{}\r\n0\r\n\r\n',p)
+        self.assertEqual(r[0],411)
+        self.assertEqual(self.post('/api/wake',b'{')[0],400)
     def test_coalesced_keepalive(self):
         body = b'abc'
         upload = self.header('/api/files/upload', 'POST', {'Origin': self.origin}, body)
@@ -347,17 +565,19 @@ class HTTPContract(unittest.TestCase):
             (self.port, '/api/settings', {'Origin': self.origin, 'Content-Length': str(512*1024+1)}, 413),
             (self.port, '/api/offer', {}, 403),
         ]:
-            with self.subTest(status=status), Wire(port) as c:
+            with self.subTest(status=status), Wire(port, None if port == self.port else self.direct_tls()) as c:
                 c.send(self.header(path, 'POST', headers, b'abc', port) + b'abc' + self.header(port=port))
                 self.assert_rejected(c, status)
     def test_expect_rejection_without_body(self):
         port, token = self.enable()
+        cookie = {'Cookie':'tr_device='+token}
+        origin = f'https://127.0.0.1:{port}'
         for path, headers, status in [
             ('/api/files/upload', {}, 401),
-            ('/api/files/upload', {'Cookie':'tr_direct='+token, 'Origin':'http://wrong.test'}, 403),
-            ('/api/auth', {'Origin':f'http://127.0.0.1:{port}', 'Content-Length':str(512*1024+1)}, 413),
+            ('/api/files/upload', dict(cookie, Origin='https://wrong.test'), 403),
+            ('/api/offer', dict(cookie, Origin=origin, **{'Content-Length':str(512*1024+1)}), 413),
         ]:
-            with self.subTest(status=status), Wire(port) as c:
+            with self.subTest(status=status), Wire(port, self.direct_tls()) as c:
                 c.send(self.header(path, 'POST', dict(headers, Expect='100-continue'), b'abc', port))
                 self.assert_rejected(c, status)
     def test_oversized_header(self):
@@ -396,13 +616,17 @@ class HTTPContract(unittest.TestCase):
             self.assertEqual(c.response()[2], self.index)
             self.assertEqual((self.files/'extended.bin').read_bytes(), b'abc')
     def test_direct_api_body_limit_and_origin(self):
-        p,token=self.enable(); origin=f'http://127.0.0.1:{p}'
-        for h in [{},{'Origin':'http://wrong.test'}]:
-            self.assertEqual(self.request('/api/auth','POST',h,b'{}',p)[0],403)
-        with Wire(p) as c:
-            c.send(self.header('/api/auth','POST',{'Origin':origin,'Content-Length':str(512*1024+1),'Connection':'close'},port=p))
+        p,token=self.enable(); origin=f'https://127.0.0.1:{p}'; cookie={'Cookie':'tr_device='+token}
+        for h in [cookie,
+                  dict(cookie,Origin='https://wrong.test'),
+                  dict(cookie,Origin=f'http://127.0.0.1:{p}')]:
+            self.assertEqual(self.request('/api/files/upload','POST',h,b'abc',p)[0],403)
+        with Wire(p, self.direct_tls()) as c:
+            c.send(self.header('/api/offer','POST',dict(cookie,Origin=origin,
+                          **{'Content-Length':str(512*1024+1),'Connection':'close'}),port=p))
             self.assertEqual(c.response()[0],413)
-        r=self.post('/api/auth',json.dumps({'token':token}).encode(),headers={'Origin':origin.upper()},port=p)
+        r=self.post('/api/files/upload',b'x',headers=dict(cookie,Origin=origin.upper(),
+                   **{'X-Filename':'upper.bin'}),port=p)
         self.assertEqual(r[0],200)
     def test_upload_filename_sanitization_and_exclusive_collision(self):
         self.upload('../leaf.bin',b'first')

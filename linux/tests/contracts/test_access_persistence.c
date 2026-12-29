@@ -1,4 +1,5 @@
 #include "host/tr_host_internal.h"
+#include "host/tr_host_access.h"
 #include "tr_settings.h"
 #include "wol/tr_wol.h"
 
@@ -77,7 +78,18 @@ int tr_host_start_http(tr_host_t *host) {
     hcfg.port = host->cfg.port;
     hcfg.on_request = lifecycle_http_handler;
     hcfg.userdata = host;
+    if (host->cfg.direct_mode) {
+        /* Mirror production: a non-loopback HTTPS listener requires the host's
+         * certificate identity, which also populates host->tls for the URL. */
+        char tls_err[192] = {0};
+        if (tr_host_tls_ensure(host, false, NULL, tls_err, sizeof(tls_err)) != 0) {
+            return -1;
+        }
+        hcfg.tls = tr_host_tls_get(host);
+        if (!hcfg.tls) return -1;
+    }
     host->http = tailhttp_create(&hcfg);
+    if (hcfg.tls) tailhttp_tls_free(hcfg.tls);
     if (!host->http) return -1;
     if (tailhttp_start(host->http) != 0) {
         tailhttp_destroy(host->http);
@@ -87,9 +99,35 @@ int tr_host_start_http(tr_host_t *host) {
     return 0;
 }
 
+int tr_host_start_admin_http(tr_host_t *host) {
+    tailhttp_config_t hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.bind_addr = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.on_request = lifecycle_http_handler;
+    hcfg.userdata = host;
+    tailhttp_server_t *srv = tailhttp_create(&hcfg);
+    if (!srv || tailhttp_start(srv) != 0) {
+        if (srv) tailhttp_destroy(srv);
+        return -1;
+    }
+    host->admin_http = srv;
+    host->admin_port = tailhttp_port(srv);
+    return 0;
+}
+
+void tr_host_stop_admin_http(tr_host_t *host) {
+    if (!host || !host->admin_http) return;
+    tailhttp_stop(host->admin_http);
+    tailhttp_destroy(host->admin_http);
+    host->admin_http = NULL;
+    host->admin_port = 0;
+}
+
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port) {
     (void)host; (void)port; return NULL;
 }
+void tr_host_tls_reaper_check(tr_host_t *host) { (void)host; }
 bool tr_host_refresh_tailscale_state(tr_host_t *host, bool force) { (void)host; (void)force; return false; }
 void tr_host_teardown_session_resources(tr_session_t *s) { (void)s; }
 void tr_host_peers_cancel(tr_host_t *host) { (void)host; }
@@ -109,30 +147,67 @@ tr_mdns_t *tr_mdns_start(const tr_mdns_config_t *cfg) { (void)cfg; return NULL; 
 void tr_mdns_stop(tr_mdns_t *mdns) { (void)mdns; }
 bool tr_mdns_matches(const tr_mdns_t *mdns, const tr_mdns_config_t *cfg) { (void)mdns; (void)cfg; return false; }
 
+
 static void cleanup_settings_dir(const char *dir, const char *cfg_dir, const char *settings_path) {
+    (void)dir;
     char lock_path[PATH_MAX];
     char key_path[PATH_MAX];
     char key_lock_path[PATH_MAX];
+    char port_path[PATH_MAX];
+    char port_lock_path[PATH_MAX];
+    char access_path[PATH_MAX];
+    char access_lock_path[PATH_MAX];
+    char tls_dir_path[PATH_MAX];
+    char tls_cert_path[PATH_MAX];
+    char tls_key_path[PATH_MAX];
+    char tls_meta_path[PATH_MAX];
     snprintf(lock_path, sizeof(lock_path), "%s.lock", settings_path);
     snprintf(key_path, sizeof(key_path), "%s/local.key", cfg_dir);
     snprintf(key_lock_path, sizeof(key_lock_path), "%s/local.key.lock", cfg_dir);
+    snprintf(port_path, sizeof(port_path), "%s/local-admin.port", cfg_dir);
+    snprintf(port_lock_path, sizeof(port_lock_path), "%s/local-admin.port.lock", cfg_dir);
+    snprintf(access_path, sizeof(access_path), "%s/access.json", dir);
+    snprintf(access_lock_path, sizeof(access_lock_path), "%s/access.json.lock", dir);
+    snprintf(tls_dir_path, sizeof(tls_dir_path), "%s/tls", cfg_dir);
+    snprintf(tls_cert_path, sizeof(tls_cert_path), "%s/tls/cert.pem", cfg_dir);
+    snprintf(tls_key_path, sizeof(tls_key_path), "%s/tls/key.pem", cfg_dir);
+    snprintf(tls_meta_path, sizeof(tls_meta_path), "%s/tls/meta.json", cfg_dir);
     (void)unlink(settings_path);
     (void)unlink(lock_path);
     (void)unlink(key_path);
     (void)unlink(key_lock_path);
+    (void)unlink(port_path);
+    (void)unlink(port_lock_path);
+    (void)unlink(access_path);
+    (void)unlink(access_lock_path);
+    (void)unlink(tls_cert_path);
+    (void)unlink(tls_key_path);
+    (void)unlink(tls_meta_path);
+    (void)rmdir(tls_dir_path);
     (void)rmdir(cfg_dir);
     (void)rmdir(dir);
 }
 
 static void make_settings_dir(char *dir, size_t dir_cap, char *cfg_dir, size_t cfg_cap,
                               char *settings_path, size_t settings_cap) {
-    char tmpl[] = "/tmp/tr-local-key-XXXXXX";
+    char tmpl[] = "/tmp/tr-access-persist-XXXXXX";
     char *root = mkdtemp(tmpl);
     assert(root != NULL);
+    chmod(root, 0700);
     snprintf(dir, dir_cap, "%s", root);
     snprintf(cfg_dir, cfg_cap, "%s/cfg", root);
     snprintf(settings_path, settings_cap, "%s/settings.json", cfg_dir);
     assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+    char access_path[PATH_MAX];
+    snprintf(access_path, sizeof(access_path), "%s/access.json", root);
+    assert(setenv("TAILREMOTE_ACCESS_PATH", access_path, 1) == 0);
+    unsetenv("XDG_CONFIG_HOME");
+}
+
+static void finish_settings_dir(const char *dir, const char *cfg_dir, const char *settings_path) {
+    unsetenv("TAILREMOTE_SETTINGS_PATH");
+    unsetenv("TAILREMOTE_ACCESS_PATH");
+    cleanup_settings_dir(dir, cfg_dir, settings_path);
 }
 
 static uint16_t pick_free_loopback_port(void) {
@@ -150,15 +225,6 @@ static uint16_t pick_free_loopback_port(void) {
     assert(port != 0);
     close(fd);
     return port;
-}
-
-static bool is_lower_hex32(const char *token) {
-    if (!token || strlen(token) != 32) return false;
-    for (size_t i = 0; i < 32; ++i) {
-        unsigned char c = (unsigned char)token[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
 }
 
 static bool loopback_status_request(uint16_t port, const char *key, int *status_out) {
@@ -196,6 +262,19 @@ static bool loopback_status_request(uint16_t port, const char *key, int *status_
     return true;
 }
 
+static void assert_file_0600(const char *path) {
+    struct stat st;
+    assert(lstat(path, &st) == 0);
+    assert(S_ISREG(st.st_mode));
+    assert((st.st_mode & 0777) == 0600);
+    assert(st.st_uid == geteuid());
+}
+
+static void assert_no_path(const char *path) {
+    struct stat st;
+    assert(lstat(path, &st) != 0);
+}
+
 static void test_local_key_written_after_bind_and_removed_on_stop(void) {
     char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
     make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
@@ -219,18 +298,21 @@ static void test_local_key_written_after_bind_and_removed_on_stop(void) {
 
     char key_path[PATH_MAX];
     assert(tr_settings_local_key_path(key_path, sizeof(key_path)));
-    struct stat st;
-    assert(lstat(key_path, &st) == 0);
-    assert(S_ISREG(st.st_mode));
-    assert((st.st_mode & 0777) == 0600);
-    assert(st.st_uid == geteuid());
+    assert_file_0600(key_path);
     char key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
     assert(tr_settings_read_local_key(key, sizeof(key)));
-    /* The key published to worker threads before bind is the same key that is
-     * persisted after bind; the file is not written before the bind succeeds. */
     assert(strcmp(key, g_key_memory_snapshot_at_http_start) == 0);
     assert(strcmp(key, host->local_key) == 0);
     assert(host->local_key_written);
+
+    /* Normal mode publishes the main loopback port for CLI discovery. */
+    uint16_t port_file_port = 0;
+    assert(tr_settings_read_local_admin_port(&port_file_port));
+    assert(port_file_port == cfg.port);
+    assert(host->admin_port == cfg.port);
+    char port_path[PATH_MAX];
+    assert(tr_settings_local_admin_port_path(port_path, sizeof(port_path)));
+    assert_file_0600(port_path);
 
     int status = 0;
     assert(loopback_status_request(cfg.port, key, &status));
@@ -238,21 +320,20 @@ static void test_local_key_written_after_bind_and_removed_on_stop(void) {
 
     tr_host_stop(host);
     assert(!host->local_key_written);
-    assert(lstat(key_path, &st) != 0);
+    assert_no_path(key_path);
+    assert_no_path(port_path);
     tr_host_destroy(host);
 
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
-static void test_bind_collision_preserves_running_key(void) {
+static void test_bind_collision_preserves_running_key_and_port(void) {
     char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
     make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
                       sizeof(settings_path));
     g_tailscale_installed = false;
 
     uint16_t port = pick_free_loopback_port();
-    struct stat st;
     tr_host_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = port;
@@ -268,6 +349,9 @@ static void test_bind_collision_preserves_running_key(void) {
     char original_file[TR_LOCAL_KEY_HEX_LEN + 2] = {0};
     assert(strlen(original) == TR_LOCAL_KEY_HEX_LEN);
     snprintf(original_file, sizeof(original_file), "%s\n", original);
+    uint16_t original_port = 0;
+    assert(tr_settings_read_local_admin_port(&original_port));
+    assert(original_port == port);
 
     tr_host_t *second = tr_host_create(&cfg);
     assert(second != NULL);
@@ -292,23 +376,26 @@ static void test_bind_collision_preserves_running_key(void) {
     fclose(fp);
     assert(raw_n == strlen(original_file));
     assert(strcmp(raw, original_file) == 0);
+    uint16_t current_port = 0;
+    assert(tr_settings_read_local_admin_port(&current_port));
+    assert(current_port == original_port);
 
-    /* The loser's cleanup passes stop semantics and must leave the winner's
-     * key and listener intact. */
     tr_host_stop(second);
     assert(tr_settings_read_local_key(current, sizeof(current)));
     assert(strcmp(current, original) == 0);
+    assert(tr_settings_read_local_admin_port(&current_port));
+    assert(current_port == original_port);
     int status = 0;
     assert(loopback_status_request(port, original, &status));
     assert(status == 200);
 
     tr_host_stop(first);
+    struct stat st;
     assert(lstat(key_path, &st) != 0);
     tr_host_destroy(second);
     tr_host_destroy(first);
 
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
 static void test_bind_failure_without_key_leaves_no_key(void) {
@@ -345,17 +432,15 @@ static void test_bind_failure_without_key_leaves_no_key(void) {
     assert(!host->local_key_written);
     char key_path[PATH_MAX];
     assert(tr_settings_local_key_path(key_path, sizeof(key_path)));
-    struct stat st;
-    assert(lstat(key_path, &st) != 0);
+    assert_no_path(key_path);
 
     tr_host_stop(host);
     tr_host_destroy(host);
     close(holder);
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
-static void test_stop_removes_only_matching_key(void) {
+static void test_stop_removes_only_matching_key_and_port(void) {
     char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
     make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
                       sizeof(settings_path));
@@ -372,190 +457,111 @@ static void test_stop_removes_only_matching_key(void) {
     static const char replacement[] =
         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     assert(tr_settings_write_local_key(replacement));
+    assert(tr_settings_write_local_admin_port(65530));
     tr_host_stop(host);
     char current[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
     assert(tr_settings_read_local_key(current, sizeof(current)));
     assert(strcmp(current, replacement) == 0);
+    uint16_t current_port = 0;
+    assert(tr_settings_read_local_admin_port(&current_port));
+    assert(current_port == 65530);
     assert(!host->local_key_written);
     assert(host->local_key[0] == '\0');
     tr_host_destroy(host);
 
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
-static void test_fresh_normal_mode_persists_token_across_restarts(void) {
-    char tmpl[] = "/tmp/tr-direct-tok-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    assert(dir != NULL);
-
-    char cfg_dir[PATH_MAX];
-    char settings_path[PATH_MAX];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", dir);
-    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
-    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
-
+static void test_headless_direct_starts_admin_listener_and_port_file(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
     g_tailscale_installed = false;
 
     tr_host_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.port = 7442;
+    cfg.port = pick_free_loopback_port();
     cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    cfg.direct_mode = true;
 
-    tr_host_t *h1 = tr_host_create(&cfg);
-    assert(h1 != NULL);
-    assert(h1->embedded_cursor);
-    assert(h1->scroll_direction == TR_SCROLL_DIRECTION_NATURAL);
-    char tok1[65];
-    snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
-    assert(is_lower_hex32(tok1));
-    assert(tr_host_is_valid_direct_token(tok1));
-    tr_host_destroy(h1);
+    tr_host_t *host = tr_host_create(&cfg);
+    assert(host != NULL);
+    assert(host->access != NULL);
+    assert(tr_host_access_enabled(host));
+    assert(tr_host_access_gate_applies(host, true, false));
+    assert(!tr_host_access_gate_applies(host, true, true));
+    assert(tr_host_admin_port(host) == 0);
 
-    struct stat st;
-    assert(lstat(settings_path, &st) == 0);
-    assert((st.st_mode & 0777) == 0600);
+    assert(tr_host_start(host) == 0);
+    char key_path[PATH_MAX];
+    assert(tr_settings_local_key_path(key_path, sizeof(key_path)));
+    assert_file_0600(key_path);
+    char key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
+    assert(tr_settings_read_local_key(key, sizeof(key)));
 
-    tr_direct_settings_t ds;
-    tr_settings_load_direct(&ds);
-    assert(ds.has_enabled && ds.enabled);
-    assert(ds.port == TR_DIRECT_DEFAULT_PORT);
-    assert(strcmp(ds.token, tok1) == 0);
+    char port_path[PATH_MAX];
+    assert(tr_settings_local_admin_port_path(port_path, sizeof(port_path)));
+    assert_file_0600(port_path);
+    uint16_t admin_port = 0;
+    assert(tr_settings_read_local_admin_port(&admin_port));
+    assert(admin_port != 0);
+    assert(admin_port != cfg.port);
+    assert(host->admin_port == admin_port);
+    assert(tr_host_admin_port(host) == admin_port);
+    assert(tr_host_http_port(host) == cfg.port);
 
-    tr_host_t *h2 = tr_host_create(&cfg);
-    assert(h2 != NULL);
-    assert(strcmp(tr_host_direct_token(h2), tok1) == 0);
-    tr_host_destroy(h2);
+    /* The public URL carries no token. */
+    assert(strstr(host->url, "https://") == host->url);
+    assert(strstr(host->url, "token") == NULL);
+    assert(strstr(host->url, "?") == NULL);
 
-    /* Ephemeral --direct mode must not overwrite the saved settings.json token. */
-    tr_host_config_t direct_cfg = cfg;
-    direct_cfg.direct_mode = true;
-    tr_host_t *h3 = tr_host_create(&direct_cfg);
-    assert(h3 != NULL);
-    assert(is_lower_hex32(tr_host_direct_token(h3)));
-    tr_host_destroy(h3);
+    int status = 0;
+    assert(loopback_status_request(admin_port, key, &status));
+    assert(status == 200);
 
-    tr_settings_load_direct(&ds);
-    assert(ds.has_enabled && ds.enabled);
-    assert(strcmp(ds.token, tok1) == 0);
+    tr_host_stop(host);
+    assert_no_path(key_path);
+    assert_no_path(port_path);
+    assert(host->admin_port == 0);
+    assert(host->admin_http == NULL);
+    tr_host_destroy(host);
 
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
-static void test_enabled_without_token_preserves_port_and_persists_token(void) {
-    char tmpl[] = "/tmp/tr-direct-tok-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    assert(dir != NULL);
-
-    char cfg_dir[PATH_MAX];
-    char settings_path[PATH_MAX];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", dir);
-    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
-    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
-
-    const char *seed = "{\"directNetwork\":{\"enabled\":true,\"port\":7455},"
-                       "\"shareTab\":\"direct\",\"embeddedCursor\":false,"
-                       "\"scrollDirection\":\"traditional\"}";
+static void test_legacy_settings_token_ignored_and_omitted_on_save(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
+    const char *seed =
+        "{\"directNetwork\":{\"enabled\":true,\"port\":7455,"
+        "\"token\":\"0123456789abcdef0123456789abcdef\"},"
+        "\"shareTab\":\"direct\",\"embeddedCursor\":false,"
+        "\"scrollDirection\":\"traditional\"}";
     assert(tr_settings_write_atomic_0600(settings_path, seed, strlen(seed)));
-
     g_tailscale_installed = true;
 
     tr_host_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = 7442;
     cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
-
-    tr_host_t *h1 = tr_host_create(&cfg);
-    assert(h1 != NULL);
-    assert(!h1->embedded_cursor);
-    assert(h1->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
-    char tok1[65];
-    snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
-    assert(is_lower_hex32(tok1));
-    tr_host_destroy(h1);
+    tr_host_t *host = tr_host_create(&cfg);
+    assert(host != NULL);
+    assert(!host->embedded_cursor);
+    assert(host->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
+    assert(host->direct_want_enabled);
+    assert(host->direct_port == 7455);
+    /* No tr_device is synthesized from the legacy shared token. */
+    char access_path[PATH_MAX];
+    snprintf(access_path, sizeof(access_path), "%s/access.json", dir);
+    assert_no_path(access_path);
+    tr_host_destroy(host);
 
     tr_direct_settings_t ds;
     tr_settings_load_direct(&ds);
     assert(ds.has_enabled && ds.enabled);
     assert(ds.port == 7455);
-    assert(strcmp(ds.token, tok1) == 0);
-    assert(tr_settings_load_share_tab_is_direct());
-    /* Saving direct-network settings must preserve the cursor preference. */
-    assert(!tr_settings_load_embedded_cursor());
-    assert(tr_settings_load_scroll_direction() == TR_SCROLL_DIRECTION_TRADITIONAL);
-
-    tr_host_t *h2 = tr_host_create(&cfg);
-    assert(h2 != NULL);
-    assert(!h2->embedded_cursor);
-    assert(h2->scroll_direction == TR_SCROLL_DIRECTION_TRADITIONAL);
-    assert(strcmp(tr_host_direct_token(h2), tok1) == 0);
-    tr_host_destroy(h2);
-
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
-}
-
-static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
-    char tmpl[] = "/tmp/tr-direct-tok-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    assert(dir != NULL);
-
-    char cfg_dir[PATH_MAX];
-    char settings_path[PATH_MAX];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", dir);
-    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
-    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
-
-    /* Fresh --direct ephemeral mode must not create settings.json. */
-    g_tailscale_installed = false;
-    tr_host_config_t direct_cfg;
-    memset(&direct_cfg, 0, sizeof(direct_cfg));
-    direct_cfg.port = 7442;
-    direct_cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
-    direct_cfg.direct_mode = true;
-
-    tr_host_t *hd = tr_host_create(&direct_cfg);
-    assert(hd != NULL);
-    assert(is_lower_hex32(tr_host_direct_token(hd)));
-    tr_host_sync_direct_mdns(hd);
-    tr_host_destroy(hd);
-
-    struct stat st;
-    assert(lstat(settings_path, &st) != 0);
-
-    /* Persistent deviceId survives save_direct and save_share_tab_is_direct. */
-    char dev_id1[64] = {0}, dev_id2[64] = {0};
-    assert(tr_settings_load_or_create_device_id(dev_id1, sizeof(dev_id1)));
-    assert(tr_settings_is_valid_device_id(dev_id1));
-
-    /* A valid pre-configured token in settings.json must be preserved. */
-    const char *valid_seed = "0123456789abcdef0123456789abcdef";
-    tr_direct_settings_t seed;
-    memset(&seed, 0, sizeof(seed));
-    seed.enabled = true;
-    seed.port = 7446;
-    snprintf(seed.token, sizeof(seed.token), "%s", valid_seed);
-    assert(tr_settings_save_direct(&seed));
-
-    tr_host_config_t normal_cfg;
-    memset(&normal_cfg, 0, sizeof(normal_cfg));
-    normal_cfg.port = 7442;
-    normal_cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
-
-    tr_host_t *hn = tr_host_create(&normal_cfg);
-    assert(hn != NULL);
-    assert(strcmp(tr_host_direct_token(hn), valid_seed) == 0);
-    tr_host_destroy(hn);
-
-    tr_direct_settings_t loaded;
-    tr_settings_load_direct(&loaded);
-    assert(loaded.has_enabled && loaded.enabled);
-    assert(loaded.port == 7446);
-    assert(strcmp(loaded.token, valid_seed) == 0);
-    assert(tr_settings_save_share_tab_is_direct(true));
-    assert(tr_settings_load_or_create_device_id(dev_id2, sizeof(dev_id2)));
-    assert(strcmp(dev_id1, dev_id2) == 0);
+    assert(tr_settings_save_direct(&ds));
 
     FILE *fp = fopen(settings_path, "rb");
     assert(fp != NULL);
@@ -564,83 +570,86 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
     fclose(fp);
     tr_jv_t *on_disk = tr_json_parse(raw_json, raw_n);
     assert(tr_jv_is_obj(on_disk));
-    assert(strcmp(tr_jv_str(tr_jv_get(on_disk, "deviceId"), ""), dev_id1) == 0);
+    const tr_jv_t *dn = tr_jv_get(on_disk, "directNetwork");
+    assert(tr_jv_is_obj(dn));
+    assert(tr_jv_get(dn, "token") == NULL);
+    assert(tr_jv_bool(tr_jv_get(dn, "enabled"), false));
+    assert(tr_jv_i64(tr_jv_get(dn, "port"), 0) == 7455);
+    assert(tr_settings_load_share_tab_is_direct());
+    assert(!tr_settings_load_embedded_cursor());
+    assert(tr_settings_load_scroll_direction() == TR_SCROLL_DIRECTION_TRADITIONAL);
     tr_json_free(on_disk);
 
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
-static void test_short_persisted_token_rotates_and_matches_exact(void) {
-    char tmpl[] = "/tmp/tr-direct-rot-XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    assert(dir != NULL);
-    char cfg_dir[PATH_MAX];
-    char settings_path[PATH_MAX];
-    snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", dir);
-    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
-    assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
+static void test_headless_direct_does_not_touch_settings_or_token(void) {
+    char dir[PATH_MAX], cfg_dir[PATH_MAX], settings_path[PATH_MAX];
+    make_settings_dir(dir, sizeof(dir), cfg_dir, sizeof(cfg_dir), settings_path,
+                      sizeof(settings_path));
     g_tailscale_installed = false;
 
-    tr_direct_settings_t seed;
-    memset(&seed, 0, sizeof(seed));
-    seed.enabled = true;
-    seed.port = TR_DIRECT_DEFAULT_PORT;
-    snprintf(seed.token, sizeof(seed.token), "ABCD23");
-    assert(tr_settings_save_direct(&seed));
-
-    tr_host_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.port = 7442;
-    cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
-    tr_host_t *host = tr_host_create(&cfg);
-    assert(host != NULL);
-    const char *rotated = tr_host_direct_token(host);
-    assert(is_lower_hex32(rotated));
-    char rotated_copy[65] = {0};
-    snprintf(rotated_copy, sizeof(rotated_copy), "%s", rotated);
-    assert(strcmp(rotated, "ABCD23") != 0);
-    assert(!tr_host_direct_token_matches("ABCD23", rotated));
-    assert(!tr_host_direct_token_matches(rotated, "ABCD23"));
-    assert(tr_host_direct_token_matches(rotated, rotated));
-
-    char upper[65] = {0};
-    for (size_t i = 0; i < 32; ++i) {
-        char c = rotated[i];
-        upper[i] = (c >= 'a' && c <= 'f') ? (char)(c - 32) : c;
-    }
-    assert(!tr_host_direct_token_matches(upper, rotated));
-    assert(!tr_host_is_valid_direct_token("ABCD23"));
-    assert(!tr_host_is_valid_direct_token("0123456789abcdef"));
-
-    char share[256];
-    tr_host_format_direct_share_url("192.168.1.42", 7444, rotated, share, sizeof(share));
-    char expected[256];
-    snprintf(expected, sizeof(expected), "http://192.168.1.42:7444/?token=%s", rotated);
-    assert(strcmp(share, expected) == 0);
-    tr_host_destroy(host);
-
-    tr_direct_settings_t loaded;
-    tr_settings_load_direct(&loaded);
-    assert(loaded.has_enabled && loaded.enabled);
-    assert(strcmp(loaded.token, rotated_copy) == 0);
+    tr_host_config_t direct_cfg;
+    memset(&direct_cfg, 0, sizeof(direct_cfg));
+    direct_cfg.port = 7442;
+    direct_cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    direct_cfg.direct_mode = true;
+    tr_host_t *hd = tr_host_create(&direct_cfg);
+    assert(hd != NULL);
+    tr_host_sync_direct_mdns(hd);
+    tr_host_destroy(hd);
     struct stat st;
-    assert(lstat(settings_path, &st) == 0);
-    assert((st.st_mode & 0777) == 0600);
+    assert(lstat(settings_path, &st) != 0);
 
-    unsetenv("TAILREMOTE_SETTINGS_PATH");
-    cleanup_settings_dir(dir, cfg_dir, settings_path);
+    /* deviceId survives direct-settings saves. */
+    char dev_id1[64] = {0}, dev_id2[64] = {0};
+    assert(tr_settings_load_or_create_device_id(dev_id1, sizeof(dev_id1)));
+    assert(tr_settings_is_valid_device_id(dev_id1));
+    tr_direct_settings_t ds;
+    memset(&ds, 0, sizeof(ds));
+    ds.enabled = true;
+    ds.port = 7446;
+    assert(tr_settings_save_direct(&ds));
+    assert(tr_settings_save_share_tab_is_direct(true));
+    assert(tr_settings_load_or_create_device_id(dev_id2, sizeof(dev_id2)));
+    assert(strcmp(dev_id1, dev_id2) == 0);
+
+    const char *legacy =
+        "{\"directNetwork\":{\"enabled\":true,\"port\":7446,"
+        "\"token\":\"0123456789abcdef0123456789abcdef\"}}";
+    assert(tr_settings_write_atomic_0600(settings_path, legacy, strlen(legacy)));
+
+    tr_host_config_t normal_cfg;
+    memset(&normal_cfg, 0, sizeof(normal_cfg));
+    normal_cfg.port = 7442;
+    normal_cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    tr_host_t *hn = tr_host_create(&normal_cfg);
+    assert(hn != NULL);
+    tr_host_destroy(hn);
+
+    /* Creating a host never rewrites the settings file on its own. */
+    FILE *fp = fopen(settings_path, "rb");
+    assert(fp != NULL);
+    char raw_json[1024] = {0};
+    size_t raw_n = fread(raw_json, 1, sizeof(raw_json) - 1, fp);
+    fclose(fp);
+    tr_jv_t *on_disk = tr_json_parse(raw_json, raw_n);
+    const tr_jv_t *dn = tr_jv_get(on_disk, "directNetwork");
+    assert(tr_jv_is_obj(dn));
+    assert(tr_jv_get(dn, "token") != NULL);
+    tr_json_free(on_disk);
+
+    finish_settings_dir(dir, cfg_dir, settings_path);
 }
 
 int main(void) {
     test_local_key_written_after_bind_and_removed_on_stop();
-    test_bind_collision_preserves_running_key();
+    test_bind_collision_preserves_running_key_and_port();
     test_bind_failure_without_key_leaves_no_key();
-    test_stop_removes_only_matching_key();
-    test_fresh_normal_mode_persists_token_across_restarts();
-    test_enabled_without_token_preserves_port_and_persists_token();
-    test_preconfigured_token_and_ephemeral_fresh_setup();
-    test_short_persisted_token_rotates_and_matches_exact();
-    printf("test_direct_token_persistence: PASS\n");
+    test_stop_removes_only_matching_key_and_port();
+    test_headless_direct_starts_admin_listener_and_port_file();
+    test_legacy_settings_token_ignored_and_omitted_on_save();
+    test_headless_direct_does_not_touch_settings_or_token();
+    printf("test_access_persistence: PASS\n");
     return 0;
 }

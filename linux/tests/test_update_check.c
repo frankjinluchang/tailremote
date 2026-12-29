@@ -1,5 +1,6 @@
 #include "host/tr_update.h"
 #include "tr_json.h"
+#include "test_tls_http.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -17,7 +18,7 @@
 #include <unistd.h>
 
 static int g_checks = 0;
-static const char kDirectToken[] = "0123456789abcdef0123456789abcdef";
+static const char kLegacyToken[] = "0123456789abcdef0123456789abcdef";
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -457,18 +458,18 @@ static int http_req(uint16_t port, const char *method, const char *path,
                      "Connection: close\r\n\r\n%s",
                      method, path, (unsigned)port,
                      origin ? "Origin: " : "", origin ? origin : "", origin ? "\r\n" : "",
-                     cookie ? "Cookie: tr_auth=" : "", cookie ? cookie : "", cookie ? "\r\n" : "",
+                     cookie ? "Cookie: tr_device=" : "", cookie ? cookie : "", cookie ? "\r\n" : "",
                      body ? "Content-Type: application/json\r\nContent-Length: " : "Content-Length: ",
                      body ? strlen(body) : (size_t)0, body ? body : "");
     CHECK(n > 0 && (size_t)n < sizeof(req));
-    CHECK(send(fd, req, (size_t)n, 0) == (ssize_t)n);
+    int tls_ok = 0;
     size_t total = 0;
-    while (total + 1 < resp_cap) {
-        ssize_t r = recv(fd, resp_buf + total, resp_cap - 1 - total, 0);
-        if (r <= 0) break;
-        total += (size_t)r;
-    }
+    tls_ok = test_tls_http_exchange_fd(fd, req, resp_buf, resp_cap, &total);
     close(fd);
+    if (!tls_ok) {
+        resp_buf[0] = '\0';
+        return -1;
+    }
     resp_buf[total] = '\0';
     int status = -1;
     (void)sscanf(resp_buf, "HTTP/%*d.%*d %d", &status);
@@ -502,9 +503,12 @@ static void cleanup_http_contract(void) {
     }
     if (g_http_cleanup.tmpdir[0]) {
         static const char *const kFiles[] = {
-            "launched", "fail_term", "settings.json",
+            "launched", "fail_term", "settings.json", "settings.json.lock",
+            "local.key", "local.key.lock", "local-admin.port", "local-admin.port.lock",
+            "access.json", "access.json.lock", "cookie", "tls/cert.pem", "tls/key.pem",
+            "tls/meta.json",
             "bin/omarchy-launch-floating-terminal-with-presentation", "bin/curl",
-            "web/index.html", "token"
+            "web/index.html"
         };
         char p[384];
         for (size_t i = 0; i < sizeof(kFiles) / sizeof(kFiles[0]); ++i) {
@@ -514,6 +518,8 @@ static void cleanup_http_contract(void) {
         snprintf(p, sizeof(p), "%s/bin", g_http_cleanup.tmpdir);
         (void)rmdir(p);
         snprintf(p, sizeof(p), "%s/web", g_http_cleanup.tmpdir);
+        (void)rmdir(p);
+        snprintf(p, sizeof(p), "%s/tls", g_http_cleanup.tmpdir);
         (void)rmdir(p);
         (void)rmdir(g_http_cleanup.tmpdir);
         g_http_cleanup.tmpdir[0] = '\0';
@@ -526,13 +532,17 @@ static void test_http_update_contract(const char *host_bin) {
     snprintf(g_http_cleanup.tmpdir, sizeof(g_http_cleanup.tmpdir), "%s", tmpdir);
     atexit(cleanup_http_contract);
 
-    char bin_dir[256], web_dir[256], idx_path[300], settings_path[300], token_path[300];
+    char bin_dir[256], web_dir[256], idx_path[300], settings_path[300], access_path[300];
+    char port_file[300], key_file[300], cookie_path[300];
     char curl_link[300], term_path[320], fail_path[300], marker_path[300];
     snprintf(bin_dir, sizeof(bin_dir), "%s/bin", tmpdir);
     snprintf(web_dir, sizeof(web_dir), "%s/web", tmpdir);
     snprintf(idx_path, sizeof(idx_path), "%s/index.html", web_dir);
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", tmpdir);
-    snprintf(token_path, sizeof(token_path), "%s/token", tmpdir);
+    snprintf(access_path, sizeof(access_path), "%s/access.json", tmpdir);
+    snprintf(port_file, sizeof(port_file), "%s/local-admin.port", tmpdir);
+    snprintf(key_file, sizeof(key_file), "%s/local.key", tmpdir);
+    snprintf(cookie_path, sizeof(cookie_path), "%s/cookie", tmpdir);
     snprintf(curl_link, sizeof(curl_link), "%s/curl", bin_dir);
     snprintf(term_path, sizeof(term_path), "%s/omarchy-launch-floating-terminal-with-presentation", bin_dir);
     snprintf(fail_path, sizeof(fail_path), "%s/fail_term", tmpdir);
@@ -540,13 +550,18 @@ static void test_http_update_contract(const char *host_bin) {
 
     CHECK(mkdir(bin_dir, 0755) == 0);
     CHECK(mkdir(web_dir, 0755) == 0);
-    int token_fd = open(token_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    CHECK(token_fd >= 0);
-    CHECK(write(token_fd, kDirectToken, strlen(kDirectToken)) == (ssize_t)strlen(kDirectToken));
-    CHECK(close(token_fd) == 0);
-    CHECK(chmod(token_path, 0600) == 0);
     write_exec_script(idx_path, "<!doctype html><script></script>");
-    const char *curl_real = access("/usr/bin/curl", X_OK) == 0 ? "/usr/bin/curl" : "/bin/curl";
+    const char *curl_candidates[] = {
+        "/usr/bin/curl", "/bin/curl", "/run/current-system/sw/bin/curl"
+    };
+    const char *curl_real = NULL;
+    for (size_t i = 0; i < sizeof(curl_candidates) / sizeof(curl_candidates[0]); ++i) {
+        if (access(curl_candidates[i], X_OK) == 0) {
+            curl_real = curl_candidates[i];
+            break;
+        }
+    }
+    CHECK(curl_real != NULL);
     CHECK(symlink(curl_real, curl_link) == 0);
 
     char term_script[768];
@@ -567,7 +582,7 @@ static void test_http_update_contract(const char *host_bin) {
     char port_str[16], upd_url[128], origin[64];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)host_port);
     snprintf(upd_url, sizeof(upd_url), "http://127.0.0.1:%u/latest.json", (unsigned)manifest_port);
-    snprintf(origin, sizeof(origin), "http://127.0.0.1:%u", (unsigned)host_port);
+    snprintf(origin, sizeof(origin), "https://127.0.0.1:%u", (unsigned)host_port);
 
     pid_t pid = fork();
     CHECK(pid >= 0);
@@ -580,13 +595,14 @@ static void test_http_update_contract(const char *host_bin) {
         }
         setenv("TAILREMOTE_UPDATE_URL", upd_url, 1);
         setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+        setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
         setenv("PATH", bin_dir, 1);
         setenv("XDG_RUNTIME_DIR", tmpdir, 1);
+        unsetenv("TAILREMOTE_HOST_PORT");
         unsetenv("WAYLAND_DISPLAY");
         unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         char *const argv[] = {
-            (char *)host_bin, "up", "--direct",
-            "--port", port_str, "--token-file", token_path,
+            (char *)host_bin, "up", "--direct", "--port", port_str,
             "--no-serve", "--web-dir", web_dir, NULL
         };
         execv(host_bin, argv);
@@ -595,10 +611,17 @@ static void test_http_update_contract(const char *host_bin) {
     g_http_cleanup.host_pid = pid;
 
     char resp[8192];
-    char auth_body[128];
-    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", kDirectToken);
     const char *body = NULL;
     int st = -1;
+    bool published = false;
+    for (int i = 0; i < 100; ++i) {
+        if (access(port_file, F_OK) == 0 && access(key_file, F_OK) == 0) {
+            published = true;
+            break;
+        }
+        nap_ms(50);
+    }
+    CHECK(published);
     for (int i = 0; i < 100; ++i) {
         st = http_req(host_port, "GET", "/api/status", NULL, NULL, NULL, resp, sizeof(resp), &body);
         if (st == 401) break;
@@ -606,16 +629,62 @@ static void test_http_update_contract(const char *host_bin) {
     }
     CHECK(st == 401);
 
+    /* Provision an approved unattended device through the same CLI an
+     * administrator uses; its raw cookie is only in a 0600 file. */
+    pid_t cli_pid = fork();
+    CHECK(cli_pid >= 0);
+    if (cli_pid == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            close(dn);
+        }
+        setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+        setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
+        setenv("XDG_RUNTIME_DIR", tmpdir, 1);
+        unsetenv("TAILREMOTE_HOST_PORT");
+        char *const cargv[] = {
+            (char *)host_bin, "access", "device", "add", "--label", "Update test",
+            "--unattended", "--cookie-out", cookie_path, "--json", NULL
+        };
+        execv(host_bin, cargv);
+        _exit(127);
+    }
+    int cli_status = 0;
+    CHECK(waitpid(cli_pid, &cli_status, 0) == cli_pid);
+    CHECK(WIFEXITED(cli_status) && WEXITSTATUS(cli_status) == 0);
+    char cookie_raw[128] = {0};
+    FILE *cfp = fopen(cookie_path, "rb");
+    CHECK(cfp != NULL);
+    size_t cn = fread(cookie_raw, 1, sizeof(cookie_raw) - 1, cfp);
+    fclose(cfp);
+    CHECK(cn == 75 && strncmp(cookie_raw, "tr_device=", 10) == 0 && cookie_raw[74] == '\n');
+    cookie_raw[cn] = '\0';
+    char device_token[65];
+    memcpy(device_token, cookie_raw + 10, 64);
+    device_token[64] = '\0';
+    for (size_t i = 0; i < 64; ++i) {
+        CHECK((device_token[i] >= '0' && device_token[i] <= '9') ||
+              (device_token[i] >= 'a' && device_token[i] <= 'f'));
+    }
+
+    char auth_body[160];
+    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", kLegacyToken);
+
     /* Auth and Origin guards on POST /api/update/install */
     CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", NULL, NULL,
                    resp, sizeof(resp), &body) == 403);
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 401);
+    /* The retired token bootstrap never authenticates. */
     CHECK(http_req(host_port, "POST", "/api/auth", origin, NULL, auth_body,
-                   resp, sizeof(resp), &body) == 200);
+                   resp, sizeof(resp), &body) == 401);
+    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
 
     /* Idle /api/status omits "available" and /api/update/install returns 409 */
-    CHECK(http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
+    CHECK(http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
                    resp, sizeof(resp), &body) == 200);
     tr_jv_t *root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -625,14 +694,14 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(tr_jv_get(upd, "available") == NULL);
     tr_json_free(root);
 
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
                    resp, sizeof(resp), &body) == 409);
 
     /* Release manifest and wait for update availability */
     atomic_store(&g_http_cleanup.mctx.allow_manifest, true);
     bool got_avail = false;
     for (int i = 0; i < 80; ++i) {
-        st = http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
+        st = http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
                       resp, sizeof(resp), &body);
         if (st == 200 && body) {
             root = tr_json_parse(body, strlen(body));
@@ -652,12 +721,12 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(got_avail);
 
     /* Wrong Origin is rejected even when authenticated */
-    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", kDirectToken, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", device_token, NULL,
                    resp, sizeof(resp), &body) == 403);
 
     /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
     if (!tr_update_platform_key()) {
-        CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
+        CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
                        resp, sizeof(resp), &body) == 409);
         CHECK(access(marker_path, F_OK) != 0);
         cleanup_http_contract();
@@ -665,7 +734,7 @@ static void test_http_update_contract(const char *host_bin) {
     }
 
     /* Terminal work is queued without blocking the HTTP handler. */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -675,7 +744,7 @@ static void test_http_update_contract(const char *host_bin) {
     tr_json_free(root);
     bool failed_launch = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -689,7 +758,7 @@ static void test_http_update_contract(const char *host_bin) {
 
     /* Terminal launch success returns 200 with state "available" */
     CHECK(unlink(fail_path) == 0);
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -716,7 +785,7 @@ static void test_http_update_contract(const char *host_bin) {
     off_t first_size = mst.st_size;
     bool ready = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, kDirectToken, NULL,
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -729,7 +798,7 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(ready);
 
     /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, kDirectToken, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);

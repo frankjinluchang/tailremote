@@ -166,17 +166,21 @@ final class WakeOnLANTests: XCTestCase {
     }
 
     @MainActor
-    func testWakeEndpointRejectsDirectNetworkAndInvalidInput() async {
-        let host = HostController()
+    func testWakeEndpointRejectsDirectNetworkAndInvalidInput() async throws {
+        let root = try accessTestTempDirectory("wake-direct")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeTestAccessStore(in: root)
+        let approved = try await addTestApprovedDevice(to: store, label: "Wake Browser")
+        let host = HostController(accessStore: store)
         let directReq = HostRequest(
             method: "POST",
             path: "/api/wake",
             body: Data("{\"mac\":\"AA:BB:CC:DD:EE:01\"}".utf8),
             local: false,
             direct: true,
-            directToken: "tok",
             clientIP: "192.168.1.50",
-            hostHeader: "192.168.1.10:7444"
+            hostHeader: "192.168.1.10:7444",
+            deviceID: approved.device.id
         )
         let directResp = await host.handle(directReq)
         XCTAssertEqual(directResp.status, 403)
@@ -187,7 +191,6 @@ final class WakeOnLANTests: XCTestCase {
             body: Data("{\"mac\":\"AA-BB-CC-DD-EE-01\"}".utf8),
             local: true,
             direct: false,
-            directToken: nil,
             clientIP: nil,
             hostHeader: "127.0.0.1:17581"
         )
@@ -200,7 +203,6 @@ final class WakeOnLANTests: XCTestCase {
             body: Data("{\"mac\":\"AA:BB:CC:DD:EE:01\",\"broadcast\":\"127.0.0.1\"}".utf8),
             local: true,
             direct: false,
-            directToken: nil,
             clientIP: nil,
             hostHeader: "127.0.0.1:17581"
         )
@@ -214,7 +216,6 @@ final class WakeOnLANTests: XCTestCase {
             body: Data("{\"mac\":\"AA:BB:CC:DD:EE:01\",\"broadcast\":\"8.8.8.8\"}".utf8),
             local: false,
             direct: false,
-            directToken: nil,
             clientIP: "100.64.0.2",
             hostHeader: "host.ts.net:7443"
         )

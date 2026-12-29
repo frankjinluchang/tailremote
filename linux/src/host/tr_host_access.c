@@ -13,12 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define TR_ACCESS_LOGIN_MAX      128
-#define TR_ACCESS_NAME_MAX       128
+#define TR_ACCESS_NAME_MAX       129
 #define TR_ACCESS_PEER_MAX       256
 #define TR_ACCESS_IP_MAX         64
 #define TR_ACCESS_UA_MAX         256
@@ -50,6 +51,7 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool unattended;
     char id[TR_HOST_ACCESS_ID_MAX + 1];
     char token_hash[TR_ACCESS_HASH_LEN + 1];
     char login[TR_ACCESS_LOGIN_MAX];
@@ -61,6 +63,19 @@ typedef struct {
     int64_t last_seen;
     int64_t last_seen_persisted;
 } access_device_t;
+
+/* Same-host Serve enrollment session. Memory-only; never persisted. The
+ * browser-generated verifier is never stored: only its SHA-256 challenge is
+ * retained after the same-UID loopback arm call. */
+typedef struct {
+    bool active;
+    bool armed;
+    char id[TR_HOST_ACCESS_ID_MAX + 1];
+    char challenge[TR_ACCESS_HASH_LEN + 1];
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1];
+    int64_t created_at;
+    int64_t expires_at;
+} access_enroll_t;
 
 typedef struct {
     char ip[TR_ACCESS_IP_MAX];
@@ -74,6 +89,7 @@ struct tr_host_access {
     access_pending_t pending[TR_HOST_ACCESS_MAX_PENDING];
     access_device_t devices[TR_HOST_ACCESS_MAX_DEVICES];
     access_rate_t rate[TR_HOST_ACCESS_RATE_TRACK];
+    access_enroll_t enroll;
 };
 
 typedef struct {
@@ -332,6 +348,68 @@ static void access_copy_label(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+/* Admin-supplied unattended labels are stored verbatim as UTF-8, with outer
+ * ASCII spaces trimmed. Reject invalid UTF-8, NUL, and ASCII control chars
+ * (CR/LF/TAB etc.), and enforce the 128-byte name cap. */
+static bool access_label_valid(const char *src, size_t len, size_t *start_out,
+                               size_t *len_out) {
+    if (!src || len == 0) return false;
+    size_t start = 0;
+    size_t end = len;
+    while (start < end && src[start] == ' ') start++;
+    while (end > start && src[end - 1] == ' ') end--;
+    if (start == end) return false;
+    size_t n = end - start;
+    if (n > 128) return false;
+    size_t i = start;
+    while (i < end) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x80) {
+            if (c < 0x20 || c == 0x7f) return false;
+            i++;
+            continue;
+        }
+        size_t need = 0;
+        uint32_t cp = 0;
+        if (c >= 0xC2 && c <= 0xDF) {
+            need = 1;
+            cp = (uint32_t)(c & 0x1F);
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            need = 2;
+            cp = (uint32_t)(c & 0x0F);
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            need = 3;
+            cp = (uint32_t)(c & 0x07);
+        } else {
+            return false;
+        }
+        if (i + need >= end) return false;
+        for (size_t k = 1; k <= need; ++k) {
+            unsigned char cc = (unsigned char)src[i + k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (uint32_t)(cc & 0x3F);
+        }
+        if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) ||
+            (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return false;
+        }
+        i += need + 1;
+    }
+    if (start_out) *start_out = start;
+    if (len_out) *len_out = n;
+    return true;
+}
+
+static void access_copy_utf8_label(char *dst, size_t cap, const char *src, size_t start,
+                                   size_t len) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src || len == 0 || len + 1 > cap) return;
+    memcpy(dst, src + start, len);
+    dst[len] = '\0';
+}
+
 static bool access_is_hex_string(const char *s, size_t len) {
     if (!s || strlen(s) != len) return false;
     for (size_t i = 0; i < len; ++i) {
@@ -355,6 +433,93 @@ static bool access_is_valid_id(const char *s) {
     return true;
 }
 
+/* Validate that a Serve origin is a plain https:// authority with no path,
+ * query, fragment, quotes, or whitespace. It is embedded in the enrollment
+ * page and compared against the exchange Origin header. */
+static bool access_serve_origin_valid(const char *url) {
+    if (!url || strncmp(url, "https://", 8) != 0) return false;
+    size_t len = strlen(url);
+    if (len < 10 || len >= 320) return false;
+    for (const unsigned char *p = (const unsigned char *)(url + 8); *p; ++p) {
+        unsigned char c = *p;
+        bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') || c == '.' || c == '-' ||
+                  c == ':' || c == '[' || c == ']';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static uint16_t access_bound_port(const tr_host_t *host) {
+    if (!host) return 0;
+    return host->http ? tailhttp_port(host->http) : host->cfg.port;
+}
+
+static void access_build_loopback_origin(uint16_t port, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    snprintf(out, cap, "http://127.0.0.1:%u", (unsigned)port);
+}
+
+/* Snapshot the current Serve origin only when the host is actually publishing
+ * that exact https URL. Returns false when Tailscale Serve is unavailable or
+ * the host has fallen back to its loopback URL. */
+static bool access_serve_origin_snapshot(tr_host_t *host, char *out, size_t cap) {
+    if (!host) return false;
+    char ts_url[320] = {0};
+    char public_url[320] = {0};
+    pthread_mutex_lock(&host->mu);
+    snprintf(ts_url, sizeof(ts_url), "%s", host->ts.url);
+    snprintf(public_url, sizeof(public_url), "%s", host->url);
+    pthread_mutex_unlock(&host->mu);
+    if (!access_serve_origin_valid(ts_url)) return false;
+    if (strncmp(public_url, "https://", 8) != 0 || strcmp(public_url, ts_url) != 0) {
+        return false;
+    }
+    if (out && cap > 0) snprintf(out, cap, "%s", ts_url);
+    return true;
+}
+
+static bool access_content_type_is(const tailhttp_req_t *req, const char *prefix) {
+    if (!req || !prefix) return false;
+    const char *ct = tailhttp_header(req, "Content-Type");
+    if (!ct || !ct[0]) return false;
+    size_t n = strlen(prefix);
+    if (strncasecmp(ct, prefix, n) != 0) return false;
+    char next = ct[n];
+    return next == '\0' || next == ';' || next == ' ' || next == '\t';
+}
+
+/* Extract one field from an application/x-www-form-urlencoded body. Values are
+ * strict lowercase hex and keys are fixed ASCII; percent-decoding is
+ * intentionally not performed. Returns 1 when found once, 0 when absent, -1
+ * for malformed input, duplicate names, or an oversized value. */
+static int access_form_extract(const char *body, size_t len, const char *name,
+                               char *out, size_t cap) {
+    if (!body || !name || !out || cap == 0 || !name[0]) return -1;
+    size_t nlen = strlen(name);
+    int found = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && body[i] != '&') i++;
+        size_t end = i;
+        if (i < len) i++;
+        if (end == start) return -1;
+        size_t eq = start;
+        while (eq < end && body[eq] != '=') eq++;
+        if (eq == end) return -1;
+        size_t klen = eq - start;
+        if (klen == nlen && memcmp(body + start, name, nlen) == 0) {
+            if (++found > 1) return -1;
+            size_t vlen = end - (eq + 1);
+            if (vlen + 1 > cap) return -1;
+            memcpy(out, body + eq + 1, vlen);
+            out[vlen] = '\0';
+        }
+    }
+    return found;
+}
+
 static int64_t access_now_sec(void) {
     time_t t = time(NULL);
     return t > 0 ? (int64_t)t : 0;
@@ -374,10 +539,13 @@ static void access_extract_xff_last_ip(const tailhttp_req_t *req, char *out, siz
 }
 
 static void access_caller_ip(const tr_host_t *host, const tailhttp_req_t *req,
-                             char *out, size_t cap) {
+                             bool is_direct_req, char *out, size_t cap) {
     if (!out || cap == 0) return;
     char xff[TR_ACCESS_IP_MAX];
-    if (!host->cfg.direct_mode) {
+    /* X-Forwarded-For is only meaningful for the trusted Tailscale Serve
+     * proxy. On the Direct Network listener it is client-controlled and must
+     * never affect identity, rates, or self-source checks. */
+    if (!is_direct_req && !host->cfg.direct_mode) {
         access_extract_xff_last_ip(req, xff, sizeof(xff));
         if (xff[0]) {
             access_copy_label(out, cap, xff);
@@ -409,16 +577,22 @@ static void access_resolve_peer(const tr_host_t *host, const char *caller_ip,
 }
 
 static void access_build_identity(const tr_host_t *host, const tailhttp_req_t *req,
-                                  access_identity_t *id) {
+                                  bool is_direct_req, access_identity_t *id) {
     memset(id, 0, sizeof(*id));
     char ip[TR_ACCESS_IP_MAX];
-    access_caller_ip(host, req, ip, sizeof(ip));
+    access_caller_ip(host, req, is_direct_req, ip, sizeof(ip));
     snprintf(id->ip, sizeof(id->ip), "%s", ip);
-    access_resolve_peer(host, ip, id->peer, sizeof(id->peer));
-    access_copy_label(id->login, sizeof(id->login),
-                      tailhttp_header(req, "Tailscale-User-Login"));
-    access_copy_label(id->name, sizeof(id->name),
-                      tailhttp_header(req, "Tailscale-User-Name"));
+    if (is_direct_req) {
+        /* LAN / VPN peers have no Tailscale identity; never trust the
+         * Tailscale-User-* headers or a hostname lookup on this path. */
+        snprintf(id->peer, sizeof(id->peer), "%s", ip);
+    } else {
+        access_resolve_peer(host, ip, id->peer, sizeof(id->peer));
+        access_copy_label(id->login, sizeof(id->login),
+                          tailhttp_header(req, "Tailscale-User-Login"));
+        access_copy_label(id->name, sizeof(id->name),
+                          tailhttp_header(req, "Tailscale-User-Name"));
+    }
     access_copy_label(id->user_agent, sizeof(id->user_agent),
                       tailhttp_header(req, "User-Agent"));
 }
@@ -551,16 +725,22 @@ static bool access_self_ip_set_collect(const tr_host_t *host, access_self_ip_set
     return !set->overflow;
 }
 
-bool tr_host_access_self_source(tr_host_t *host, const tailhttp_req_t *req, bool *self_out) {
+bool tr_host_access_self_source(tr_host_t *host, const tailhttp_req_t *req,
+                                bool is_direct_req, bool *self_out) {
     if (self_out) *self_out = false;
     if (!host || !req) return false;
+    /* The self-Serve guard exists because a co-resident user can reach this
+     * node's own Serve URL. Direct Network requests arrive on a different
+     * listener with no Serve proxy and no tailnet identity, so they never
+     * consult the Serve self-IP set. */
+    if (is_direct_req) return true;
 
     access_self_ip_set_t set;
     if (!access_self_ip_set_collect(host, &set)) return false;
     if (set.count == 0) return false;
 
     char caller[TR_ACCESS_IP_MAX];
-    access_caller_ip(host, req, caller, sizeof(caller));
+    access_caller_ip(host, req, is_direct_req, caller, sizeof(caller));
     /* An empty caller address cannot be compared with the node's addresses.
      * Fail closed instead of treating an unknown source as "not self". */
     if (!caller[0]) return false;
@@ -651,6 +831,12 @@ static void access_drop_pending_locked(access_pending_t *p) {
     memset(p, 0, sizeof(*p));
 }
 
+static void access_drop_enroll_locked(access_enroll_t *e) {
+    if (!e) return;
+    access_secure_wipe(e->challenge, sizeof(e->challenge));
+    memset(e, 0, sizeof(*e));
+}
+
 static bool access_load(struct tr_host_access *a) {
     char path[PATH_MAX];
     if (!tr_settings_access_path(path, sizeof(path))) return false;
@@ -710,18 +896,34 @@ static bool access_load(struct tr_host_access *a) {
             access_device_t *d = &a->devices[slot];
             memset(d, 0, sizeof(*d));
             d->active = true;
+            d->unattended = tr_jv_bool(tr_jv_get(item, "unattended"), false);
             snprintf(d->id, sizeof(d->id), "%s", id);
             snprintf(d->token_hash, sizeof(d->token_hash), "%s", hash);
             access_copy_label(d->login, sizeof(d->login), tr_jv_str(tr_jv_get(item, "login"), ""));
-            access_copy_label(d->name, sizeof(d->name), tr_jv_str(tr_jv_get(item, "name"), ""));
+            const tr_jv_t *name_v = tr_jv_get(item, "name");
+            if (d->unattended && tr_jv_is_str(name_v) && name_v->u.str.s) {
+                size_t ls = 0, ln = 0;
+                if (name_v->u.str.len && name_v->u.str.len < TR_ACCESS_NAME_MAX &&
+                    access_label_valid(name_v->u.str.s, name_v->u.str.len, &ls, &ln)) {
+                    access_copy_utf8_label(d->name, sizeof(d->name), name_v->u.str.s, ls, ln);
+                } else {
+                    access_copy_label(d->name, sizeof(d->name),
+                                      tr_jv_str(name_v, ""));
+                }
+            } else {
+                access_copy_label(d->name, sizeof(d->name), tr_jv_str(name_v, ""));
+            }
             access_copy_label(d->peer, sizeof(d->peer), tr_jv_str(tr_jv_get(item, "peer"), ""));
             access_copy_label(d->ip, sizeof(d->ip), tr_jv_str(tr_jv_get(item, "ip"), ""));
             access_copy_label(d->user_agent, sizeof(d->user_agent),
                               tr_jv_str(tr_jv_get(item, "userAgent"), ""));
             int64_t created = tr_jv_i64(tr_jv_get(item, "createdAt"), 0);
-            int64_t last_seen = tr_jv_i64(tr_jv_get(item, "lastSeen"), 0);
+            const tr_jv_t *last_v = tr_jv_get(item, "lastSeen");
+            int64_t last_seen = tr_jv_is_num(last_v) ? tr_jv_i64(last_v, 0)
+                                                     : (d->unattended ? 0 : created);
             if (created <= 0) created = access_now_sec();
-            if (last_seen <= 0) last_seen = created;
+            if (!d->unattended && last_seen <= 0) last_seen = created;
+            if (last_seen < 0) last_seen = 0;
             d->created_at = created;
             d->last_seen = last_seen;
             d->last_seen_persisted = last_seen;
@@ -755,6 +957,7 @@ static bool access_save_locked(struct tr_host_access *a) {
         tr_jb_kv_str(&jb, "userAgent", d->user_agent);
         tr_jb_kv_uint(&jb, "createdAt", (uint64_t)d->created_at);
         tr_jb_kv_uint(&jb, "lastSeen", (uint64_t)d->last_seen);
+        if (d->unattended) tr_jb_kv_bool(&jb, "unattended", true);
         tr_jb_obj_end(&jb);
     }
     tr_jb_arr_end(&jb);
@@ -767,6 +970,53 @@ static bool access_save_locked(struct tr_host_access *a) {
     return ok;
 }
 
+/* Register a device and persist the registry. Returns 0 on success, -1 when
+ * the device table is full, and -2 for invalid input or a persistence failure.
+ * Only the token hash is stored; the caller keeps the plaintext token long
+ * enough to emit the HttpOnly cookie. */
+static int access_register_device_locked(struct tr_host_access *a, const char *id,
+                                         const char *token_hash, const char *login,
+                                         const char *name, const char *peer, const char *ip,
+                                         const char *user_agent, bool unattended,
+                                         int64_t created_at, int64_t last_seen, int64_t now) {
+    if (!a || !access_is_valid_id(id) ||
+        !access_is_hex_string(token_hash, TR_ACCESS_HASH_LEN) ||
+        access_find_device_by_id_locked(a, id) ||
+        access_find_device_by_token_hash_locked(a, token_hash)) {
+        return -2;
+    }
+    size_t label_start = 0, label_len = 0;
+    if (unattended &&
+        (!name || !access_label_valid(name, strlen(name), &label_start, &label_len))) {
+        return -2;
+    }
+    int slot = access_alloc_device_slot_locked(a);
+    if (slot < 0) return -1;
+    access_device_t *d = &a->devices[slot];
+    memset(d, 0, sizeof(*d));
+    d->active = true;
+    d->unattended = unattended;
+    snprintf(d->id, sizeof(d->id), "%s", id);
+    snprintf(d->token_hash, sizeof(d->token_hash), "%s", token_hash);
+    access_copy_label(d->login, sizeof(d->login), login);
+    if (unattended) {
+        access_copy_utf8_label(d->name, sizeof(d->name), name, label_start, label_len);
+    } else {
+        access_copy_label(d->name, sizeof(d->name), name);
+    }
+    access_copy_label(d->peer, sizeof(d->peer), peer);
+    access_copy_label(d->ip, sizeof(d->ip), ip);
+    access_copy_label(d->user_agent, sizeof(d->user_agent), user_agent);
+    d->created_at = created_at > 0 ? created_at : now;
+    d->last_seen = last_seen > 0 ? last_seen : 0;
+    d->last_seen_persisted = d->last_seen;
+    if (!access_save_locked(a)) {
+        access_drop_device_locked(d);
+        return -2;
+    }
+    return 0;
+}
+
 static void access_prune_locked(struct tr_host_access *a, int64_t now) {
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         access_pending_t *p = &a->pending[i];
@@ -774,6 +1024,9 @@ static void access_prune_locked(struct tr_host_access *a, int64_t now) {
         if (now > p->expires_at) {
             access_drop_pending_locked(p);
         }
+    }
+    if (a->enroll.active && now > a->enroll.expires_at) {
+        access_drop_enroll_locked(&a->enroll);
     }
 }
 
@@ -962,7 +1215,13 @@ static bool access_rate_allow_locked(struct tr_host_access *a, const char *ip, i
 /* Static response assets                                                    */
 /* ------------------------------------------------------------------------- */
 
-#define TR_ACCESS_COOKIE_ATTRS "; HttpOnly; Secure; SameSite=Lax; Path=/"
+/* Serve and the Direct Network listener are both HTTPS (loopback admin and
+ * local enrollment use the local key instead of a device cookie), so every
+ * device cookie is Secure. Callers must never add Domain. */
+static const char *access_cookie_attrs(bool is_direct_req) {
+    (void)is_direct_req;
+    return "; HttpOnly; Secure; SameSite=Lax; Path=/";
+}
 
 static const char access_wait_page[] =
     "<!doctype html>\n"
@@ -1044,13 +1303,20 @@ static int access_send_json_no_store(tailhttp_conn_t *conn, int status, const ch
                                json ? json : "{}", json ? len : 2, combined);
 }
 
-static void access_send_auth_required(tailhttp_conn_t *conn, bool stale_cookie) {
+static void access_send_auth_required(tailhttp_conn_t *conn, bool stale_cookie,
+                                      bool is_direct_req) {
     static const char body[] =
-        "{\"error\":\"Device approval required.\",\"authRequired\":true}";
-    const char *extra = stale_cookie
-        ? "Referrer-Policy: no-referrer\r\n"
-          "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=" TR_ACCESS_COOKIE_ATTRS "; Max-Age=0\r\n"
-        : "Referrer-Policy: no-referrer\r\n";
+        "{\"error\":\"Device approval required.\",\"authRequired\":true,"
+        "\"approvalRequired\":true}";
+    char extra[256];
+    if (stale_cookie) {
+        snprintf(extra, sizeof(extra),
+                 "Referrer-Policy: no-referrer\r\n"
+                 "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s; Max-Age=0\r\n",
+                 access_cookie_attrs(is_direct_req));
+    } else {
+        snprintf(extra, sizeof(extra), "Referrer-Policy: no-referrer\r\n");
+    }
     access_send_json_no_store(conn, 401, body, sizeof(body) - 1, extra);
 }
 
@@ -1069,10 +1335,6 @@ static void access_send_claim_state(tailhttp_conn_t *conn, int status,
 bool tr_host_access_init(tr_host_t *host) {
     if (!host) return false;
     if (host->access) return true;
-    if (!TAILREMOTE_DEVICE_APPROVAL || host->cfg.direct_mode) {
-        host->access = NULL;
-        return true;
-    }
     struct tr_host_access *a = (struct tr_host_access *)calloc(1, sizeof(*a));
     if (!a) return false;
     a->host = host;
@@ -1101,6 +1363,7 @@ void tr_host_access_destroy(tr_host_t *host) {
     for (int i = 0; i < TR_HOST_ACCESS_MAX_DEVICES; ++i) {
         access_drop_device_locked(&a->devices[i]);
     }
+    access_drop_enroll_locked(&a->enroll);
     pthread_mutex_unlock(&a->mu);
     pthread_mutex_destroy(&a->mu);
     host->access = NULL;
@@ -1108,16 +1371,14 @@ void tr_host_access_destroy(tr_host_t *host) {
 }
 
 bool tr_host_access_enabled(const tr_host_t *host) {
-#if TAILREMOTE_DEVICE_APPROVAL
-    return host && !host->cfg.direct_mode && host->access != NULL;
-#else
-    (void)host;
-    return false;
-#endif
+    return host && host->access != NULL;
 }
 
 bool tr_host_access_gate_applies(const tr_host_t *host, bool is_direct_req, bool local) {
-    if (is_direct_req || local) return false;
+    (void)is_direct_req;
+    if (local) return false;
+    /* Both Tailscale Serve traffic, the add-on Direct Network (LAN / VPN)
+     * listener, and headless --direct use the approved-device gate. */
     return tr_host_access_enabled(host);
 }
 
@@ -1198,14 +1459,14 @@ static bool access_is_navigation(const tailhttp_req_t *req) {
 
 static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
                                      const tailhttp_req_t *req, bool stale_device_cookie,
-                                     const char *token_hash) {
+                                     const char *token_hash, bool is_direct_req) {
     struct tr_host_access *a = host->access;
     if (!a) {
-        access_send_auth_required(conn, stale_device_cookie);
+        access_send_auth_required(conn, stale_device_cookie, is_direct_req);
         return;
     }
     access_identity_t id;
-    access_build_identity(host, req, &id);
+    access_build_identity(host, req, is_direct_req, &id);
     char out_token[TR_ACCESS_TOKEN_HEX + 1] = {0};
     char out_code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
     int status = 200;
@@ -1241,6 +1502,13 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
 
     if (status == 429) {
         access_secure_wipe(out_token, sizeof(out_token));
+        char clear_cookie[256];
+        clear_cookie[0] = '\0';
+        if (stale_device_cookie) {
+            snprintf(clear_cookie, sizeof(clear_cookie),
+                     "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s; Max-Age=0\r\n",
+                     access_cookie_attrs(is_direct_req));
+        }
         char hdr[512];
         snprintf(hdr, sizeof(hdr),
                  "Cache-Control: no-store\r\n"
@@ -1248,10 +1516,7 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
                  "X-Frame-Options: DENY\r\n"
                  "Retry-After: 60\r\n"
                  "%s",
-                 stale_device_cookie
-                     ? "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=" TR_ACCESS_COOKIE_ATTRS
-                       "; Max-Age=0\r\n"
-                     : "");
+                 clear_cookie);
         tailhttp_send_bytes(conn, 429, "text/html; charset=utf-8",
                             access_rate_page, sizeof(access_rate_page) - 1, hdr);
         return;
@@ -1272,9 +1537,9 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
     char cookie_hdr[256] = "";
     if (out_token[0]) {
         snprintf(cookie_hdr, sizeof(cookie_hdr),
-                 "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s" TR_ACCESS_COOKIE_ATTRS
-                 "; Max-Age=%d\r\n",
-                 out_token, TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
+                 "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s%s; Max-Age=%d\r\n",
+                 out_token, access_cookie_attrs(is_direct_req),
+                 TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
     }
     char hdr[768];
     snprintf(hdr, sizeof(hdr),
@@ -1291,14 +1556,15 @@ static void access_send_waiting_page(tr_host_t *host, tailhttp_conn_t *conn,
 }
 
 void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
-                                const tailhttp_req_t *req, bool stale_device_cookie) {
+                                const tailhttp_req_t *req, bool is_direct_req,
+                                bool stale_device_cookie) {
     if (!tr_host_access_enabled(host)) {
         /* Gate should not be called when disabled; fail closed on odd states. */
-        access_send_auth_required(conn, stale_device_cookie);
+        access_send_auth_required(conn, stale_device_cookie, is_direct_req);
         return;
     }
     bool self_source = false;
-    if (!tr_host_access_self_source(host, req, &self_source)) {
+    if (!tr_host_access_self_source(host, req, is_direct_req, &self_source)) {
         tailhttp_send_error(conn, 403, "Unable to verify Tailscale Serve source.", NULL, false);
         return;
     }
@@ -1310,7 +1576,8 @@ void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
     bool has_hash = access_request_token_hash(req, hash, NULL);
     const char *token_hash = (has_hash && hash[0]) ? hash : NULL;
     if (access_is_navigation(req)) {
-        access_send_waiting_page(host, conn, req, stale_device_cookie, token_hash);
+        access_send_waiting_page(host, conn, req, stale_device_cookie, token_hash,
+                                 is_direct_req);
         access_secure_wipe(hash, sizeof(hash));
         return;
     }
@@ -1327,7 +1594,7 @@ void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
         pthread_mutex_unlock(&a->mu);
     }
     access_secure_wipe(hash, sizeof(hash));
-    access_send_auth_required(conn, stale);
+    access_send_auth_required(conn, stale, is_direct_req);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1335,13 +1602,13 @@ void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
 /* ------------------------------------------------------------------------- */
 
 void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
-                                 const tailhttp_req_t *req) {
+                                 const tailhttp_req_t *req, bool is_direct_req) {
     if (!tr_host_access_enabled(host) || !host->access) {
         tailhttp_send_error(conn, 404, "Not found", NULL, false);
         return;
     }
     bool self_source = false;
-    if (!tr_host_access_self_source(host, req, &self_source)) {
+    if (!tr_host_access_self_source(host, req, is_direct_req, &self_source)) {
         tailhttp_send_error(conn, 403, "Unable to verify Tailscale Serve source.", NULL, false);
         return;
     }
@@ -1389,9 +1656,11 @@ void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
     }
     access_secure_wipe(hash, sizeof(hash));
 
-    static const char clear_device[] =
-        "Referrer-Policy: no-referrer\r\n"
-        "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=" TR_ACCESS_COOKIE_ATTRS "; Max-Age=0\r\n";
+    char clear_device[256];
+    snprintf(clear_device, sizeof(clear_device),
+             "Referrer-Policy: no-referrer\r\n"
+             "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s; Max-Age=0\r\n",
+             access_cookie_attrs(is_direct_req));
 
     switch (result) {
     case CLAIM_APPROVED:
@@ -1436,6 +1705,553 @@ static void access_send_disabled(tailhttp_conn_t *conn) {
     tailhttp_send_error(conn, 409, "Device approval is disabled.", NULL, false);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Same-host Serve enrollment                                                */
+/* ------------------------------------------------------------------------- */
+
+/* Secret-free page served only on the same-UID loopback listener. The
+ * 256-bit verifier is generated in this page's memory and only its SHA-256
+ * challenge is sent to /api/enroll/arm; the verifier is placed into the
+ * form body immediately before submitting to the Serve exchange endpoint. */
+static bool access_render_enroll_page(char *out, size_t cap, const char *serve_origin,
+                                      const char *heading, const char *message,
+                                      bool show_button) {
+    if (!out || cap == 0 || !serve_origin || !serve_origin[0]) return false;
+    char controls[4096];
+    controls[0] = '\0';
+    if (show_button) {
+        char action[400];
+        int an = snprintf(action, sizeof(action), "%s" TR_HOST_ACCESS_ENROLL_EXCHANGE_PATH,
+                          serve_origin);
+        if (an <= 0 || (size_t)an >= sizeof(action)) return false;
+        int cn = snprintf(controls, sizeof(controls),
+            "<form id=\"enroll-form\" method=\"post\" action=\"%s\" autocomplete=\"off\">"
+            "<input type=\"hidden\" name=\"id\" id=\"enroll-id\">"
+            "<input type=\"hidden\" name=\"verifier\" id=\"enroll-verifier\">"
+            "<button type=\"button\" id=\"enroll-go\">Approve this browser</button>"
+            "</form>"
+            "<p id=\"note\"></p>"
+            "<script>(function(){"
+            "var go=document.getElementById('enroll-go');"
+            "var note=document.getElementById('note');"
+            "var form=document.getElementById('enroll-form');"
+            "function hex(buf){var s='';for(var i=0;i<buf.length;i++){"
+            "var h=buf[i].toString(16);s+=(h.length<2?'0':'')+h;}return s;}"
+            "go.addEventListener('click',function(){"
+            "if(go.disabled)return;go.disabled=true;note.textContent='Confirming...';"
+            "var b=new Uint8Array(32);crypto.getRandomValues(b);"
+            "var verifier=hex(b);"
+            "crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier)).then(function(d){"
+            "var challenge=hex(new Uint8Array(d));"
+            "return fetch('/api/enroll/arm',{method:'POST',cache:'no-store',"
+            "credentials:'same-origin',"
+            "headers:{'Content-Type':'application/json','X-TailRemote-Bootstrap':'1'},"
+            "body:JSON.stringify({challenge:challenge})});"
+            "}).then(function(r){if(!r.ok)throw new Error('arm');return r.json();})"
+            ".then(function(j){if(!j||!j.id)throw new Error('id');"
+            "document.getElementById('enroll-id').value=j.id;"
+            "document.getElementById('enroll-verifier').value=verifier;"
+            "form.submit();"
+            "}).catch(function(){go.disabled=false;"
+            "note.textContent='Enrollment failed or expired. Start again from the TailRemote Hub.';});"
+            "});"
+            "})();</script>", action);
+        if (cn <= 0 || (size_t)cn >= sizeof(controls)) return false;
+    }
+    int n = snprintf(out, cap,
+        "<!doctype html>\n"
+        "<html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>TailRemote - Use this browser</title>"
+        "<style>"
+        "body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:32px;}"
+        "main{max-width:560px;margin:0 auto;}"
+        "h1{font-size:20px;margin:0 0 12px;}"
+        "p{font-size:14px;line-height:1.5;color:#bbb;}"
+        "button{background:#2f6fed;color:#fff;border:0;border-radius:8px;padding:10px 16px;"
+        "font-size:14px;cursor:pointer;}"
+        "button[disabled]{background:#444;color:#999;cursor:default;}"
+        "#note{min-height:20px;color:#e0a030;font-size:13px;}"
+        "</style></head><body><main>"
+        "<h1>%s</h1><p>%s</p>%s"
+        "</main></body></html>",
+        heading, message, controls);
+    return n > 0 && (size_t)n < cap;
+}
+
+static const char access_enroll_unavailable_page[] =
+    "<!doctype html>\n"
+    "<html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>TailRemote - Use this browser</title>"
+    "<style>"
+    "body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:32px;}"
+    "main{max-width:560px;margin:0 auto;}"
+    "h1{font-size:20px;margin:0 0 12px;}"
+    "p{font-size:14px;line-height:1.5;color:#bbb;}"
+    "</style></head><body><main>"
+    "<h1>Use this browser on this host</h1>"
+    "<p>Tailscale Serve is not available on this host. Connect Tailscale and try again "
+    "from the TailRemote Hub Access tab.</p>"
+    "</main></body></html>";
+
+static void access_handle_enroll_page(tr_host_t *host, tailhttp_conn_t *conn,
+                                      const tailhttp_req_t *req, uint16_t bound_port) {
+    (void)bound_port;
+    if (!host || !req) return;
+    if (!tr_host_access_enabled(host) || !host->access) {
+        tailhttp_send_error(conn, 404, "Not found", NULL, false);
+        return;
+    }
+    if (strcmp(req->method, "GET") != 0) {
+        tailhttp_send_error(conn, 405, "Method not allowed", NULL, false);
+        return;
+    }
+    char serve_origin[320] = {0};
+    bool serve_ok = access_serve_origin_snapshot(host, serve_origin, sizeof(serve_origin));
+    int mode = 0;
+    if (serve_ok) {
+        struct tr_host_access *a = host->access;
+        int64_t now = access_now_sec();
+        pthread_mutex_lock(&a->mu);
+        access_prune_locked(a, now);
+        if (!a->enroll.active) mode = 3;
+        else if (a->enroll.armed) mode = 2;
+        else mode = 1;
+        pthread_mutex_unlock(&a->mu);
+    }
+    if (mode == 0) {
+        static const char hdr[] =
+            "Cache-Control: no-store\r\n"
+            "Referrer-Policy: no-referrer\r\n"
+            "X-Frame-Options: DENY\r\n"
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
+            "frame-ancestors 'none'; base-uri 'none'\r\n";
+        tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8",
+                            access_enroll_unavailable_page,
+                            sizeof(access_enroll_unavailable_page) - 1, hdr);
+        return;
+    }
+    const char *heading = "Use this browser on this host";
+    const char *message;
+    bool show_button = false;
+    if (mode == 1) {
+        message = "Approve this browser once to open the host's Tailscale Serve URL. "
+                  "This works only for a browser on this host running as your user.";
+        show_button = true;
+    } else if (mode == 2) {
+        message = "An enrollment is already in progress. Finish it in the browser that "
+                  "opened this page, or start again from the TailRemote Hub.";
+    } else {
+        message = "No enrollment is in progress. Open the TailRemote Hub on this host, "
+                  "go to the Access tab, and choose Use this browser.";
+    }
+    char page[8192];
+    if (!access_render_enroll_page(page, sizeof(page), serve_origin, heading, message,
+                                   show_button)) {
+        tailhttp_send_error(conn, 500, "Could not render enrollment page.", NULL, false);
+        return;
+    }
+    char hdr[1024];
+    int hn;
+    if (show_button) {
+        hn = snprintf(hdr, sizeof(hdr),
+                      "Cache-Control: no-store\r\n"
+                      "Referrer-Policy: no-referrer\r\n"
+                      "X-Frame-Options: DENY\r\n"
+                      "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
+                      "style-src 'unsafe-inline'; connect-src 'self'; form-action %s; "
+                      "frame-ancestors 'none'; base-uri 'none'\r\n",
+                      serve_origin);
+    } else {
+        hn = snprintf(hdr, sizeof(hdr),
+                      "Cache-Control: no-store\r\n"
+                      "Referrer-Policy: no-referrer\r\n"
+                      "X-Frame-Options: DENY\r\n"
+                      "Content-Security-Policy: default-src 'none'; "
+                      "style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'\r\n");
+    }
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        tailhttp_send_error(conn, 500, "Could not render enrollment page.", NULL, false);
+        return;
+    }
+    tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", page, strlen(page), hdr);
+}
+
+static void access_handle_enroll_arm(tr_host_t *host, tailhttp_conn_t *conn,
+                                     const tailhttp_req_t *req, uint16_t bound_port) {
+    if (!host || !req) return;
+    struct tr_host_access *a = host->access;
+    if (!tr_host_access_enabled(host) || !a) {
+        tailhttp_send_error(conn, 404, "Not found", NULL, false);
+        return;
+    }
+    if (strcmp(req->method, "POST") != 0) {
+        tailhttp_send_error(conn, 405, "Method not allowed", NULL, false);
+        return;
+    }
+    char loopback_origin[64];
+    access_build_loopback_origin(bound_port, loopback_origin, sizeof(loopback_origin));
+    if (!tailhttp_origin_matches(tailhttp_header(req, "Origin"), loopback_origin)) {
+        tailhttp_send_error(conn, 403, "Enrollment requires this host's browser.", NULL, false);
+        return;
+    }
+    const char *boot = tailhttp_header(req, TR_HOST_ACCESS_ENROLL_BOOTSTRAP_HEADER);
+    if (!boot || strcmp(boot, "1") != 0) {
+        tailhttp_send_error(conn, 403, "Enrollment requires this host's browser.", NULL, false);
+        return;
+    }
+    if (!access_content_type_is(req, "application/json")) {
+        tailhttp_send_error(conn, 400, "Expected JSON enrollment body.", NULL, false);
+        return;
+    }
+    if (!req->body || req->body_len == 0 || req->body_len > 1024) {
+        tailhttp_send_error(conn, 400, "Expected JSON enrollment body.", NULL, false);
+        return;
+    }
+    tr_jv_t *root = tr_json_parse(req->body, req->body_len);
+    const char *challenge = tr_jv_is_obj(root)
+                                ? tr_jv_str(tr_jv_get(root, "challenge"), "")
+                                : "";
+    if (!access_is_hex_string(challenge, TR_HOST_ACCESS_ENROLL_CHALLENGE_HEX_LEN)) {
+        tr_json_free(root);
+        tailhttp_send_error(conn, 400, "Invalid enrollment challenge.", NULL, false);
+        return;
+    }
+    int64_t now = access_now_sec();
+    int err_status = 0;
+    const char *err_msg = NULL;
+    bool limited = false;
+    char id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    int64_t expires = 0;
+    pthread_mutex_lock(&a->mu);
+    access_prune_locked(a, now);
+    if (!a->enroll.active) {
+        err_status = 409;
+        err_msg = "No enrollment is in progress.";
+        limited = !access_rate_allow_locked(a, "enroll-arm-invalid", now);
+    } else if (a->enroll.armed) {
+        err_status = 409;
+        err_msg = "Enrollment is already in progress.";
+        limited = !access_rate_allow_locked(a, "enroll-arm-invalid", now);
+    } else {
+        snprintf(a->enroll.challenge, sizeof(a->enroll.challenge), "%s", challenge);
+        a->enroll.armed = true;
+        snprintf(id, sizeof(id), "%s", a->enroll.id);
+        expires = a->enroll.expires_at;
+    }
+    pthread_mutex_unlock(&a->mu);
+    tr_json_free(root);
+    if (err_status != 0) {
+        if (limited) {
+            tailhttp_send_error(conn, 429, "Too many enrollment attempts.", NULL, false);
+        } else {
+            tailhttp_send_error(conn, err_status, err_msg ? err_msg : "Enrollment failed.",
+                                NULL, false);
+        }
+        return;
+    }
+    char body[160];
+    int n = snprintf(body, sizeof(body), "{\"id\":\"%s\",\"expiresAt\":%lld}",
+                     id, (long long)expires);
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        tailhttp_send_error(conn, 500, "Could not arm enrollment.", NULL, false);
+        return;
+    }
+    access_send_json_no_store(conn, 200, body, (size_t)n, NULL);
+}
+
+void tr_host_access_handle_local_enroll(tr_host_t *host, tailhttp_conn_t *conn,
+                                        const tailhttp_req_t *req, uint16_t bound_port) {
+    if (!host || !req) return;
+    if (strcmp(req->path, TR_HOST_ACCESS_ENROLL_PAGE_PATH) == 0) {
+        access_handle_enroll_page(host, conn, req, bound_port);
+        return;
+    }
+    if (strcmp(req->path, TR_HOST_ACCESS_ENROLL_ARM_PATH) == 0) {
+        access_handle_enroll_arm(host, conn, req, bound_port);
+        return;
+    }
+    tailhttp_send_error(conn, 404, "Not found", NULL, false);
+}
+
+bool tr_host_access_is_local_enroll_path(const tailhttp_req_t *req) {
+    if (!req) return false;
+    return strcmp(req->path, TR_HOST_ACCESS_ENROLL_PAGE_PATH) == 0 ||
+           strcmp(req->path, TR_HOST_ACCESS_ENROLL_ARM_PATH) == 0;
+}
+
+bool tr_host_access_is_self_enroll_exchange_path(const tailhttp_req_t *req) {
+    return req && strcmp(req->method, "POST") == 0 &&
+           strcmp(req->path, TR_HOST_ACCESS_ENROLL_EXCHANGE_PATH) == 0;
+}
+
+static bool access_parse_exchange_body(const tailhttp_req_t *req, char *id, size_t id_cap,
+                                       char *verifier, size_t verifier_cap) {
+    if (!req || !id || !verifier || id_cap == 0 || verifier_cap == 0) return false;
+    id[0] = '\0';
+    verifier[0] = '\0';
+    if (!req->body || req->body_len == 0 || req->body_len > 2048) return false;
+    if (access_content_type_is(req, "application/json")) {
+        tr_jv_t *root = tr_json_parse(req->body, req->body_len);
+        bool ok = tr_jv_is_obj(root);
+        const char *i = ok ? tr_jv_str(tr_jv_get(root, "id"), "") : "";
+        const char *v = ok ? tr_jv_str(tr_jv_get(root, "verifier"), "") : "";
+        if (!i[0] || !v[0] || strlen(i) >= id_cap || strlen(v) >= verifier_cap) {
+            ok = false;
+        } else {
+            snprintf(id, id_cap, "%s", i);
+            snprintf(verifier, verifier_cap, "%s", v);
+        }
+        tr_json_free(root);
+        return ok;
+    }
+    if (access_content_type_is(req, "application/x-www-form-urlencoded")) {
+        if (access_form_extract(req->body, req->body_len, "id", id, id_cap) != 1) {
+            return false;
+        }
+        if (access_form_extract(req->body, req->body_len, "verifier", verifier,
+                                verifier_cap) != 1) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+void tr_host_access_handle_self_enroll_exchange(tr_host_t *host, tailhttp_conn_t *conn,
+                                                const tailhttp_req_t *req, bool is_direct_req,
+                                                uint16_t bound_port) {
+    if (!host || !req) return;
+    struct tr_host_access *a = host->access;
+    if (is_direct_req || !tr_host_access_enabled(host) || !a) {
+        tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
+                            NULL, false);
+        return;
+    }
+    if (strcmp(req->method, "POST") != 0) {
+        tailhttp_send_error(conn, 405, "Method not allowed", NULL, false);
+        return;
+    }
+    /* Defense in depth: the HTTP layer already classified this request as
+     * trusted-Serve self-source, but verify again so this handler is safe if
+     * called differently in the future. */
+    bool self_source = false;
+    if (!tr_host_access_self_source(host, req, false, &self_source) || !self_source) {
+        tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
+                            NULL, false);
+        return;
+    }
+    char serve_origin[320] = {0};
+    if (!access_serve_origin_snapshot(host, serve_origin, sizeof(serve_origin))) {
+        tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
+                            NULL, false);
+        return;
+    }
+    char loopback_origin[64];
+    access_build_loopback_origin(bound_port, loopback_origin, sizeof(loopback_origin));
+    const char *origin = tailhttp_header(req, "Origin");
+    if (!tailhttp_origin_matches(origin, serve_origin) &&
+        !tailhttp_origin_matches(origin, loopback_origin)) {
+        tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
+        return;
+    }
+    char id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    char verifier[TR_HOST_ACCESS_ENROLL_VERIFIER_HEX_LEN + 1] = {0};
+    bool parsed = access_parse_exchange_body(req, id, sizeof(id), verifier, sizeof(verifier));
+    if (!parsed || !access_is_hex_string(id, TR_HOST_ACCESS_ENROLL_ID_HEX_LEN) ||
+        !access_is_hex_string(verifier, TR_HOST_ACCESS_ENROLL_VERIFIER_HEX_LEN)) {
+        int64_t now = access_now_sec();
+        bool limited = false;
+        pthread_mutex_lock(&a->mu);
+        access_prune_locked(a, now);
+        limited = !access_rate_allow_locked(a, "enroll-exchange-invalid", now);
+        pthread_mutex_unlock(&a->mu);
+        access_secure_wipe(verifier, sizeof(verifier));
+        if (limited) {
+            tailhttp_send_error(conn, 429, "Too many enrollment attempts.", NULL, false);
+        } else {
+            tailhttp_send_error(conn, 403, "Enrollment failed or expired.", NULL, false);
+        }
+        return;
+    }
+
+    char hostname[128] = {0};
+    pthread_mutex_lock(&host->mu);
+    snprintf(hostname, sizeof(hostname), "%s", host->hostname);
+    pthread_mutex_unlock(&host->mu);
+    char raw_label[192];
+    if (hostname[0]) snprintf(raw_label, sizeof(raw_label), "%s - this browser", hostname);
+    else snprintf(raw_label, sizeof(raw_label), "Browser on this host");
+    char device_name[TR_ACCESS_NAME_MAX];
+    access_copy_label(device_name, sizeof(device_name), raw_label);
+    char user_agent[TR_ACCESS_UA_MAX];
+    access_copy_label(user_agent, sizeof(user_agent),
+                      tailhttp_header(req, "User-Agent"));
+    char caller_ip[TR_ACCESS_IP_MAX] = {0};
+    access_caller_ip(host, req, false, caller_ip, sizeof(caller_ip));
+
+    char token[TR_ACCESS_TOKEN_HEX + 1] = {0};
+    char token_hash[TR_ACCESS_HASH_LEN + 1] = {0};
+    char computed[TR_ACCESS_HASH_LEN + 1] = {0};
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    int err_status = 0;
+    const char *err_msg = NULL;
+    int64_t now = access_now_sec();
+    pthread_mutex_lock(&a->mu);
+    access_prune_locked(a, now);
+    access_enroll_t *en = &a->enroll;
+    bool match = en->active && tailhttp_const_time_eq(en->id, id);
+    if (!match) {
+        bool limited = !access_rate_allow_locked(a, "enroll-exchange-invalid", now);
+        err_status = limited ? 429 : 403;
+        err_msg = limited ? "Too many enrollment attempts."
+                          : "Enrollment failed or expired.";
+    } else if (!en->armed || now > en->expires_at) {
+        access_drop_enroll_locked(en);
+        bool limited = !access_rate_allow_locked(a, "enroll-exchange-invalid", now);
+        err_status = limited ? 429 : 403;
+        err_msg = limited ? "Too many enrollment attempts."
+                          : "Enrollment failed or expired.";
+    } else {
+        snprintf(device_id, sizeof(device_id), "%s", en->device_id);
+        bool verified = tr_host_access_sha256_hex(verifier, strlen(verifier), computed) &&
+                        tailhttp_const_time_eq(computed, en->challenge);
+        /* Single-use: any matching exchange attempt consumes the record,
+         * whether it succeeds or fails. */
+        access_drop_enroll_locked(en);
+        if (!verified) {
+            err_status = 403;
+            err_msg = "Enrollment failed or expired.";
+        } else if (access_count_devices_locked(a) >= TR_HOST_ACCESS_MAX_DEVICES) {
+            err_status = 409;
+            err_msg = "Device limit reached.";
+        } else if (!access_random_hex(token, sizeof(token), TR_LOCAL_KEY_BYTES) ||
+                   !tr_host_access_sha256_hex(token, strlen(token), token_hash)) {
+            err_status = 500;
+            err_msg = "Could not approve device.";
+        } else {
+            int reg = access_register_device_locked(a, device_id, token_hash, "",
+                                                    device_name, "this host", caller_ip,
+                                                    user_agent, false, now, now, now);
+            if (reg == -1) {
+                err_status = 409;
+                err_msg = "Device limit reached.";
+            } else if (reg != 0) {
+                err_status = 500;
+                err_msg = "Could not persist device approval.";
+            }
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+    access_secure_wipe(verifier, sizeof(verifier));
+    access_secure_wipe(computed, sizeof(computed));
+    access_secure_wipe(token_hash, sizeof(token_hash));
+
+    if (err_status != 0) {
+        access_secure_wipe(token, sizeof(token));
+        tailhttp_send_error(conn, err_status, err_msg ? err_msg : "Enrollment failed.",
+                            NULL, false);
+        return;
+    }
+    char hdr[512];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "Location: /\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "Referrer-Policy: no-referrer\r\n"
+                      "X-Frame-Options: DENY\r\n"
+                      "Set-Cookie: " TR_HOST_ACCESS_DEVICE_COOKIE "=%s%s; Max-Age=%d\r\n",
+                      token, access_cookie_attrs(false),
+                      TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) {
+        access_secure_wipe(token, sizeof(token));
+        tailhttp_send_error(conn, 500, "Could not approve device.", NULL, false);
+        return;
+    }
+    tailhttp_send_bytes(conn, 302, "text/plain", "", 0, hdr);
+    access_secure_wipe(token, sizeof(token));
+    access_secure_wipe(hdr, sizeof(hdr));
+}
+
+static void access_handle_enroll_start(tr_host_t *host, tailhttp_conn_t *conn) {
+    struct tr_host_access *a = host ? host->access : NULL;
+    if (!tr_host_access_enabled(host) || !a) {
+        access_send_disabled(conn);
+        return;
+    }
+    char serve_origin[320] = {0};
+    if (!access_serve_origin_snapshot(host, serve_origin, sizeof(serve_origin))) {
+        tailhttp_send_error(conn, 409, "Tailscale Serve is not available.", NULL, false);
+        return;
+    }
+    uint16_t port = access_bound_port(host);
+    if (port == 0) {
+        tailhttp_send_error(conn, 500, "Host listener is not available.", NULL, false);
+        return;
+    }
+    int64_t now = access_now_sec();
+    char id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    bool generated = false;
+    int64_t expires = 0;
+    pthread_mutex_lock(&a->mu);
+    access_prune_locked(a, now);
+    for (int attempt = 0; attempt < 4 && !generated; ++attempt) {
+        if (!access_random_hex(id, sizeof(id), TR_HOST_ACCESS_ENROLL_ID_BYTES) ||
+            !access_random_hex(device_id, sizeof(device_id), TR_ACCESS_DEVICE_ID_BYTES)) {
+            break;
+        }
+        if (!access_device_id_in_use_locked(a, device_id) &&
+            strcmp(id, a->enroll.id) != 0) {
+            generated = true;
+        }
+    }
+    if (!generated) {
+        pthread_mutex_unlock(&a->mu);
+        tailhttp_send_error(conn, 500, "Could not start enrollment.", NULL, false);
+        return;
+    }
+    access_drop_enroll_locked(&a->enroll);
+    a->enroll.active = true;
+    a->enroll.armed = false;
+    snprintf(a->enroll.id, sizeof(a->enroll.id), "%s", id);
+    snprintf(a->enroll.device_id, sizeof(a->enroll.device_id), "%s", device_id);
+    a->enroll.created_at = now;
+    a->enroll.expires_at = now + TR_HOST_ACCESS_ENROLL_TTL_SEC;
+    expires = a->enroll.expires_at;
+    pthread_mutex_unlock(&a->mu);
+
+    char url[128];
+    int un = snprintf(url, sizeof(url), "http://127.0.0.1:%u" TR_HOST_ACCESS_ENROLL_PAGE_PATH,
+                      (unsigned)port);
+    if (un <= 0 || (size_t)un >= sizeof(url)) {
+        tailhttp_send_error(conn, 500, "Could not start enrollment.", NULL, false);
+        return;
+    }
+    char body[256];
+    int bn = snprintf(body, sizeof(body), "{\"url\":\"%s\",\"expiresAt\":%lld}",
+                      url, (long long)expires);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) {
+        tailhttp_send_error(conn, 500, "Could not start enrollment.", NULL, false);
+        return;
+    }
+    access_send_json_no_store(conn, 200, body, (size_t)bn, NULL);
+}
+
+static void access_handle_enroll_cancel(tr_host_t *host, tailhttp_conn_t *conn) {
+    struct tr_host_access *a = host ? host->access : NULL;
+    if (!tr_host_access_enabled(host) || !a) {
+        access_send_disabled(conn);
+        return;
+    }
+    int64_t now = access_now_sec();
+    pthread_mutex_lock(&a->mu);
+    access_prune_locked(a, now);
+    access_drop_enroll_locked(&a->enroll);
+    pthread_mutex_unlock(&a->mu);
+    access_send_json_ok(conn);
+}
+
 static void access_handle_approve(tr_host_t *host, tailhttp_conn_t *conn, const char *id) {
     struct tr_host_access *a = host->access;
     if (!tr_host_access_enabled(host) || !a) {
@@ -1475,13 +2291,16 @@ static void access_handle_approve(tr_host_t *host, tailhttp_conn_t *conn, const 
             access_device_t *d = &a->devices[slot];
             memset(d, 0, sizeof(*d));
             d->active = true;
-            snprintf(d->id, sizeof(d->id), "%s", p->device_id);
-            snprintf(d->token_hash, sizeof(d->token_hash), "%s", p->token_hash);
-            snprintf(d->login, sizeof(d->login), "%s", p->login);
-            snprintf(d->name, sizeof(d->name), "%s", p->name);
-            snprintf(d->peer, sizeof(d->peer), "%s", p->peer);
-            snprintf(d->ip, sizeof(d->ip), "%s", p->ip);
-            snprintf(d->user_agent, sizeof(d->user_agent), "%s", p->user_agent);
+            /* These fixed-size fields are all NUL-terminated when populated.
+             * memcpy also avoids GCC's -Wrestrict false positive on snprintf
+             * between the pending and device registry arrays under LTO. */
+            memcpy(d->id, p->device_id, sizeof(d->id));
+            memcpy(d->token_hash, p->token_hash, sizeof(d->token_hash));
+            memcpy(d->login, p->login, sizeof(d->login));
+            memcpy(d->name, p->name, sizeof(d->name));
+            memcpy(d->peer, p->peer, sizeof(d->peer));
+            memcpy(d->ip, p->ip, sizeof(d->ip));
+            memcpy(d->user_agent, p->user_agent, sizeof(d->user_agent));
             d->created_at = p->created_at > 0 ? p->created_at : now;
             d->last_seen = now;
             d->last_seen_persisted = now;
@@ -1536,6 +2355,158 @@ static void access_handle_deny(tr_host_t *host, tailhttp_conn_t *conn, const cha
         return;
     }
     access_send_json_ok(conn);
+}
+
+/* POST /api/access/devices: create a normal approved, unattended device. The
+ * host generates the id and 256-bit token from a CSPRNG, stores only the
+ * token's SHA-256 hash, and returns the raw cookie value exactly once in this
+ * response. No pending request or pairing code is created. */
+static void access_handle_device_add(tr_host_t *host, tailhttp_conn_t *conn,
+                                     const tailhttp_req_t *req) {
+    struct tr_host_access *a = host ? host->access : NULL;
+    if (!tr_host_access_enabled(host) || !a) {
+        access_send_disabled(conn);
+        return;
+    }
+    if (!access_content_type_is(req, "application/json")) {
+        tailhttp_send_error(conn, 400, "Expected JSON body.", NULL, false);
+        return;
+    }
+    if (!req->body || req->body_len == 0 || req->body_len > 2048) {
+        tailhttp_send_error(conn, 400, "Invalid request body.", NULL, false);
+        return;
+    }
+    tr_jv_t *body = tr_json_parse(req->body, req->body_len);
+    if (!tr_jv_is_obj(body)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Expected JSON body.", NULL, false);
+        return;
+    }
+    bool bad_field = false;
+    for (size_t i = 0; i < body->u.obj.count; ++i) {
+        const char *key = body->u.obj.pairs[i].key;
+        if (!key || (strcmp(key, "label") != 0 && strcmp(key, "unattended") != 0)) {
+            bad_field = true;
+            break;
+        }
+    }
+    const tr_jv_t *unattended_v = tr_jv_get(body, "unattended");
+    const tr_jv_t *label_v = tr_jv_get(body, "label");
+    if (bad_field || !tr_jv_is_bool(unattended_v) || !tr_jv_bool(unattended_v, false)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Invalid request body.", NULL, false);
+        return;
+    }
+    if (!tr_jv_is_str(label_v) || !label_v->u.str.s) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Label is required.", NULL, false);
+        return;
+    }
+    size_t label_start = 0, label_len = 0;
+    const char *raw_label = label_v->u.str.s;
+    size_t raw_len = label_v->u.str.len;
+    if (strlen(raw_label) != raw_len ||
+        !access_label_valid(raw_label, raw_len, &label_start, &label_len)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Invalid label.", NULL, false);
+        return;
+    }
+    char label[TR_ACCESS_NAME_MAX];
+    access_copy_utf8_label(label, sizeof(label), raw_label, label_start, label_len);
+    tr_json_free(body);
+
+    char id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    char token[TR_ACCESS_TOKEN_HEX + 1] = {0};
+    char hash[TR_ACCESS_HASH_LEN + 1] = {0};
+    int64_t now = access_now_sec();
+    int err_status = 0;
+    const char *err_msg = NULL;
+    bool generated = false;
+    pthread_mutex_lock(&a->mu);
+    access_prune_locked(a, now);
+    if (access_count_devices_locked(a) >= TR_HOST_ACCESS_MAX_DEVICES) {
+        err_status = 409;
+        err_msg = "Device limit reached.";
+    } else {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (!access_random_hex(id, sizeof(id), TR_ACCESS_DEVICE_ID_BYTES) ||
+                !access_random_hex(token, sizeof(token), TR_LOCAL_KEY_BYTES) ||
+                !tr_host_access_sha256_hex(token, strlen(token), hash)) {
+                break;
+            }
+            if (!access_device_id_in_use_locked(a, id) &&
+                !access_find_device_by_token_hash_locked(a, hash)) {
+                generated = true;
+                break;
+            }
+        }
+        if (!generated) {
+            err_status = 500;
+            err_msg = "Could not create device.";
+        } else {
+            int reg = access_register_device_locked(a, id, hash, "", label, "", "", "",
+                                                    true, now, 0, now);
+            if (reg == -1) {
+                err_status = 409;
+                err_msg = "Device limit reached.";
+            } else if (reg != 0) {
+                err_status = 500;
+                err_msg = "Failed to persist device.";
+            }
+        }
+    }
+    pthread_mutex_unlock(&a->mu);
+
+    if (err_status != 0) {
+        access_secure_wipe(token, sizeof(token));
+        access_secure_wipe(hash, sizeof(hash));
+        tailhttp_send_error(conn, err_status, err_msg ? err_msg : "Error", NULL, false);
+        return;
+    }
+
+    static const char cookie_attributes[] =
+        "HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000";
+    char set_cookie[256];
+    int scn = snprintf(set_cookie, sizeof(set_cookie), "%s=%s; %s",
+                       TR_HOST_ACCESS_DEVICE_COOKIE, token, cookie_attributes);
+    tr_jb_t jb;
+    tr_jb_init(&jb, 768);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_bool(&jb, "ok", true);
+    tr_jb_kv_obj_begin(&jb, "device");
+    tr_jb_kv_str(&jb, "id", id);
+    tr_jb_kv_str(&jb, "name", label);
+    tr_jb_kv_bool(&jb, "unattended", true);
+    tr_jb_kv_str(&jb, "login", "");
+    tr_jb_kv_str(&jb, "peer", "");
+    tr_jb_kv_str(&jb, "ip", "");
+    tr_jb_kv_str(&jb, "userAgent", "");
+    tr_jb_kv_uint(&jb, "createdAt", (uint64_t)now);
+    tr_jb_kv_uint(&jb, "lastSeen", 0);
+    tr_jb_kv_uint(&jb, "activeSessions", 0);
+    tr_jb_obj_end(&jb);
+    tr_jb_kv_obj_begin(&jb, "cookie");
+    tr_jb_kv_str(&jb, "name", TR_HOST_ACCESS_DEVICE_COOKIE);
+    tr_jb_kv_str(&jb, "value", token);
+    tr_jb_kv_str(&jb, "attributes", cookie_attributes);
+    if (scn > 0 && (size_t)scn < sizeof(set_cookie)) {
+        tr_jb_kv_str(&jb, "setCookie", set_cookie);
+    }
+    tr_jb_obj_end(&jb);
+    tr_jb_obj_end(&jb);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    access_secure_wipe(token, sizeof(token));
+    access_secure_wipe(hash, sizeof(hash));
+    access_secure_wipe(set_cookie, sizeof(set_cookie));
+    if (!json) {
+        tailhttp_send_error(conn, 500, "Out of memory", NULL, false);
+        return;
+    }
+    access_send_json_no_store(conn, 201, json, jlen, NULL);
+    /* The response is the only place the raw cookie value is emitted. */
+    access_secure_wipe(json, jlen);
+    free(json);
 }
 
 static void access_handle_revoke(tr_host_t *host, tailhttp_conn_t *conn, const char *id) {
@@ -1648,7 +2619,8 @@ static bool access_parse_device_revoke(const char *path, char *id, size_t id_cap
 
 static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
     static const char disabled_state[] =
-        "{\"enabled\":false,\"pending\":[],\"devices\":[]}";
+        "{\"enabled\":false,\"pending\":[],\"devices\":[],"
+        "\"selfEnroll\":{\"active\":false,\"expiresAt\":0}}";
     struct tr_host_access *a = host->access;
     if (!tr_host_access_enabled(host) || !a) {
         access_send_json_no_store(conn, 200, disabled_state,
@@ -1666,8 +2638,14 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
     int pending_count = 0;
     int device_count = 0;
     int64_t now = access_now_sec();
+    bool enroll_active = false;
+    int64_t enroll_expires = 0;
     pthread_mutex_lock(&a->mu);
     access_prune_locked(a, now);
+    if (a->enroll.active) {
+        enroll_active = true;
+        enroll_expires = a->enroll.expires_at;
+    }
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         access_pending_t *p = &a->pending[i];
         if (!p->active || p->denied) continue;
@@ -1728,9 +2706,14 @@ static void access_send_state(tr_host_t *host, tailhttp_conn_t *conn) {
         tr_jb_kv_uint(&jb, "createdAt", (uint64_t)d->created_at);
         tr_jb_kv_uint(&jb, "lastSeen", (uint64_t)d->last_seen);
         tr_jb_kv_uint(&jb, "activeSessions", active_sessions[i]);
+        tr_jb_kv_bool(&jb, "unattended", d->unattended);
         tr_jb_obj_end(&jb);
     }
     tr_jb_arr_end(&jb);
+    tr_jb_kv_obj_begin(&jb, "selfEnroll");
+    tr_jb_kv_bool(&jb, "active", enroll_active);
+    tr_jb_kv_uint(&jb, "expiresAt", (uint64_t)enroll_expires);
+    tr_jb_obj_end(&jb);
     tr_jb_obj_end(&jb);
     size_t len = 0;
     char *json = tr_jb_take(&jb, &len);
@@ -1764,6 +2747,29 @@ void tr_host_access_handle_admin(tr_host_t *host, tailhttp_conn_t *conn,
             return;
         }
         access_send_state(host, conn);
+        return;
+    }
+    if (strcmp(path, TR_HOST_ACCESS_ADMIN_PREFIX "/devices") == 0) {
+        if (!is_post) {
+            tailhttp_send_error(conn, 405, "Method not allowed", NULL, false);
+            return;
+        }
+        access_handle_device_add(host, conn, req);
+        return;
+    }
+    if (strcmp(path, TR_HOST_ACCESS_SELF_ENROLL_START_PATH) == 0 ||
+        strcmp(path, TR_HOST_ACCESS_SELF_ENROLL_CANCEL_PATH) == 0) {
+        if (!is_post) {
+            tailhttp_send_error(conn, 405, "Method not allowed", NULL, false);
+            return;
+        }
+        bool is_start = strcmp(path, TR_HOST_ACCESS_SELF_ENROLL_START_PATH) == 0;
+        if (!tr_host_access_enabled(host) || !host->access) {
+            access_send_disabled(conn);
+            return;
+        }
+        if (is_start) access_handle_enroll_start(host, conn);
+        else access_handle_enroll_cancel(host, conn);
         return;
     }
     char id[TR_HOST_ACCESS_ID_MAX + 1];
@@ -1832,6 +2838,14 @@ void tr_host_access_test_expire_all_pending(tr_host_t *host) {
     for (int i = 0; i < TR_HOST_ACCESS_MAX_PENDING; ++i) {
         if (a->pending[i].active) a->pending[i].expires_at = 0;
     }
+    pthread_mutex_unlock(&a->mu);
+}
+
+void tr_host_access_test_expire_all_enrollments(tr_host_t *host) {
+    if (!host || !host->access) return;
+    struct tr_host_access *a = host->access;
+    pthread_mutex_lock(&a->mu);
+    if (a->enroll.active) a->enroll.expires_at = 0;
     pthread_mutex_unlock(&a->mu);
 }
 #endif

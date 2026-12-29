@@ -47,6 +47,239 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_SRC_DIR = REPO_ROOT / "web"
 MINIFY_SCRIPT = REPO_ROOT / "scripts" / "minify-web.py"
 
+_TLS_FIXTURE_SHA256 = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41"
+_TLS_FIXTURE_DISPLAY = "3F:1F:D4:B3:4F:BC:EA:D6:15:65:BD:9C:67:FF:FC:84:DA:34:76:E9:D7:DC:C9:B6:68:8C:E1:00:CD:8E:9B:41"
+
+
+def run_tls_ui_checks(cdp, base_url, status_state, wait_until):
+    target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+    session = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+    cdp.call("Page.enable", session_id=session)
+    cdp.call("Runtime.enable", session_id=session)
+    payload = {
+        "transport": "https-direct",
+        "selfSigned": True,
+        "certSha256": _TLS_FIXTURE_SHA256,
+        "shortCode": "7WFX-9CTF",
+        "notAfter": "2028-01-30T06:22:47Z",
+        "issuer": "O=TailRemote, CN=TailRemote vector-host",
+    }
+    wrong = "f" * 64
+    wrong_display = ":".join(wrong[i:i + 2].upper() for i in range(0, len(wrong), 2))
+    saved_has_tls = "tls" in status_state
+    saved_tls = status_state.get("tls")
+    script_id = None
+
+    def js(expression):
+        return cdp.evaluate(expression, session)
+
+    def badge_state():
+        return js("""(() => {
+          const button = document.getElementById('securityButton');
+          const label = document.getElementById('securityBadgeLabel');
+          const details = document.getElementById('securityDetails');
+          return {
+            hidden: button ? button.hidden : null,
+            label: label ? label.textContent.trim() : null,
+            kind: button ? (button.dataset.kind || null) : null,
+            mismatch: button ? (button.dataset.mismatch || null) : null,
+            expanded: button ? button.getAttribute('aria-expanded') : null,
+            detailsHidden: details ? details.hidden : null,
+            detailText: details ? details.textContent : '',
+            hash: location.hash,
+            search: location.search,
+            forbiddenUrls: (window.__tlsFetchUrls || []).filter((url) =>
+              String(url).includes('#') || /(?:cert|token)=/.test(String(url))),
+          };
+        })()""")
+
+    try:
+        # Record fetch/XHR URLs on every new document in this target so the
+        # check can prove the client never puts the fragment in a request.
+        script_result = cdp.call("Page.addScriptToEvaluateOnNewDocument", {
+            "source": """(() => {
+              window.__tlsFetchUrls = [];
+              const record = (url) => { window.__tlsFetchUrls.push(String(url)); };
+              const originalFetch = window.fetch.bind(window);
+              window.fetch = (...args) => { record(args[0]); return originalFetch(...args); };
+              const originalOpen = XMLHttpRequest.prototype.open;
+              XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+                record(url);
+                return originalOpen.call(this, method, url, ...rest);
+              };
+            })();""",
+        }, session_id=session)
+        script_id = script_result.get("identifier") if isinstance(script_result, dict) else None
+
+        # 0) A link can carry #cert before the host reports tls in status.
+        # The badge shows the expected fingerprint only and never claims
+        # verification; the fragment stays client-side.
+        status_state.pop("tls", None)
+        cdp.call("Page.navigate", {"url": base_url + "#cert=" + _TLS_FIXTURE_SHA256}, session_id=session)
+        wait_until(
+            lambda: (lambda state: state and not state["hidden"]
+                     and state["label"] == "Fingerprint from link"
+                     and state["kind"] == "none" and state["mismatch"] == "false"
+                     and state["detailsHidden"]
+                     and state["hash"] == "#cert=" + _TLS_FIXTURE_SHA256
+                     and not state["forbiddenUrls"])(badge_state()),
+            "TLS expected-only fingerprint badge did not appear",
+        )
+        js("document.getElementById('securityButton').click()")
+        wait_until(
+            lambda: (lambda state: state and not state["detailsHidden"]
+                     and "The host has not reported its certificate details yet." in state["detailText"])(badge_state()),
+            "TLS expected-only fingerprint details did not expand",
+        )
+        expected_only_text = badge_state()["detailText"]
+        for expected in (
+            "Expected certificate fingerprint (from the host's link):" + _TLS_FIXTURE_DISPLAY,
+            "The host has not reported its certificate details yet.",
+            "This page cannot verify the certificate.",
+            "is authoritative.",
+        ):
+            if expected not in expected_only_text:
+                raise RuntimeError(f"TLS expected-only details missing {expected!r}: {expected_only_text!r}")
+        if re.search(r"\btoken\b|access token", expected_only_text, re.I):
+            raise RuntimeError(f"TLS expected-only details mention retired tokens: {expected_only_text!r}")
+
+        # 1) Link fingerprint disagrees with the host-reported fingerprint:
+        # the warning badge must show, details auto-open, and the full values
+        # plus the honest limitation/authoritative checks must be visible.
+        status_state["tls"] = payload
+        cdp.call("Page.navigate", {"url": base_url + "#cert=" + wrong}, session_id=session)
+        wait_until(
+            lambda: (lambda state: state and not state["hidden"]
+                     and state["label"] == "Certificate fingerprint mismatch"
+                     and state["kind"] == "self-signed" and state["mismatch"] == "true"
+                     and state["expanded"] == "true" and not state["detailsHidden"]
+                     and state["hash"] == "#cert=" + wrong)(badge_state()),
+            "TLS mismatch badge/details did not appear",
+        )
+        state = badge_state()
+        if not state["detailText"] or state["forbiddenUrls"]:
+            raise RuntimeError(f"TLS mismatch state invalid: forbidden={state['forbiddenUrls']!r}")
+        for expected in (
+            "Expected certificate fingerprint (from the host's link):" + wrong_display,
+            "This connection reports:" + _TLS_FIXTURE_DISPLAY,
+            "Compare code:7WFX-9CTF",
+            "Valid until:2028-01-30T06:22:47Z",
+            "Issuer:O=TailRemote, CN=TailRemote vector-host",
+            "Certificate changed or the connection may be intercepted.",
+            "A self-signed certificate only protects you from passive eavesdropping",
+            "is authoritative.",
+            "cannot verify the certificate.",
+        ):
+            if expected not in state["detailText"]:
+                raise RuntimeError(f"TLS mismatch details missing {expected!r}: {state['detailText']!r}")
+        if re.search(r"verified|trusted", state["label"], re.I):
+            raise RuntimeError(f"TLS badge must not claim verification: {state['label']!r}")
+
+        # 2) Matching link fingerprint: no mismatch warning, details stay
+        # collapsed until requested, and the expander shows both values.
+        cdp.call("Page.navigate", {"url": base_url + "#cert=" + _TLS_FIXTURE_SHA256}, session_id=session)
+        wait_until(
+            lambda: (lambda state: state and not state["hidden"]
+                     and state["label"] == "Self-signed HTTPS"
+                     and state["kind"] == "self-signed" and state["mismatch"] == "false"
+                     and state["detailsHidden"] and state["hash"] == "#cert=" + _TLS_FIXTURE_SHA256)(badge_state()),
+            "TLS matching-fingerprint badge did not appear",
+        )
+        js("document.getElementById('securityButton').click()")
+        wait_until(
+            lambda: (lambda state: state and not state["detailsHidden"] and state["expanded"] == "true"
+                     and _TLS_FIXTURE_DISPLAY in state["detailText"])(badge_state()),
+            "TLS details did not expand",
+        )
+        state = badge_state()
+        if "Certificate changed" in state["detailText"]:
+            raise RuntimeError("Matching fingerprint must not show a mismatch warning")
+        for expected in (
+            "Expected certificate fingerprint (from the host's link):" + _TLS_FIXTURE_DISPLAY,
+            "This connection reports:" + _TLS_FIXTURE_DISPLAY,
+            "Compare the SHA-256 in your browser's certificate details",
+            "A self-signed certificate only protects you from passive eavesdropping",
+            "is authoritative.",
+        ):
+            if expected not in state["detailText"]:
+                raise RuntimeError(f"TLS match details missing {expected!r}: {state['detailText']!r}")
+        if state["forbiddenUrls"]:
+            raise RuntimeError(f"Client sent the cert fragment in a request: {state['forbiddenUrls']!r}")
+
+        # 3) Tailscale Serve: HTTPS is terminated by Tailscale. No self-signed
+        # warning or fingerprint is shown, and the badge still never claims
+        # that the page verified the connection.
+        status_state["tls"] = {"transport": "https-serve", "selfSigned": False}
+        cdp.call("Page.navigate", {"url": base_url}, session_id=session)
+        wait_until(
+            lambda: (lambda state: state and not state["hidden"]
+                     and state["label"] == "HTTPS via Tailscale Serve"
+                     and state["kind"] == "serve" and state["mismatch"] == "false"
+                     and state["detailsHidden"])(badge_state()),
+            "TLS Tailscale Serve badge did not appear",
+        )
+        js("document.getElementById('securityButton').click()")
+        wait_until(
+            lambda: (lambda state: state and not state["detailsHidden"]
+                     and "Encrypted via Tailscale Serve." in state["detailText"])(badge_state()),
+            "TLS Tailscale Serve details did not expand",
+        )
+        serve_text = badge_state()["detailText"]
+        for expected in (
+            "Encrypted via Tailscale Serve. Tailscale terminates HTTPS",
+            "Transport:HTTPS via Tailscale Serve",
+            "Self-signed:No",
+        ):
+            if expected not in serve_text:
+                raise RuntimeError(f"TLS Serve details missing {expected!r}: {serve_text!r}")
+        if "A self-signed certificate only protects" in serve_text or "Certificate changed" in serve_text:
+            raise RuntimeError(f"TLS Serve state must not show a self-signed warning: {serve_text!r}")
+
+        # 4) Loopback state: local HTTP, no self-signed certificate warning.
+        status_state["tls"] = {"transport": "http-loopback", "selfSigned": False}
+        cdp.call("Page.navigate", {"url": base_url}, session_id=session)
+        wait_until(
+            lambda: (lambda state: state and not state["hidden"]
+                     and state["label"] == "Local connection"
+                     and state["kind"] == "local" and state["mismatch"] == "false"
+                     and state["detailsHidden"])(badge_state()),
+            "TLS loopback badge did not appear",
+        )
+        js("document.getElementById('securityButton').click()")
+        wait_until(
+            lambda: (lambda state: state and not state["detailsHidden"]
+                     and "Local loopback connection. Traffic stays on this device." in state["detailText"])(badge_state()),
+            "TLS loopback details did not expand",
+        )
+        local_text = badge_state()["detailText"]
+        for expected in (
+            "Local loopback connection. Traffic stays on this device.",
+            "Transport:Local loopback (HTTP)",
+            "Self-signed:No",
+        ):
+            if expected not in local_text:
+                raise RuntimeError(f"TLS loopback details missing {expected!r}: {local_text!r}")
+        if "A self-signed certificate only protects" in local_text or "Certificate changed" in local_text:
+            raise RuntimeError(f"TLS loopback state must not show a self-signed warning: {local_text!r}")
+        if badge_state()["forbiddenUrls"]:
+            raise RuntimeError("Client sent a certificate fragment in a request during Serve/loopback checks")
+
+        print("web_smoke.py: TLS certificate fingerprint UI (mismatch, match, Serve, loopback) PASS")
+    finally:
+        if saved_has_tls:
+            status_state["tls"] = saved_tls
+        else:
+            status_state.pop("tls", None)
+        if script_id is not None:
+            try:
+                cdp.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": script_id}, session_id=session)
+            except Exception:
+                pass
+        try:
+            cdp.call("Target.closeTarget", {"targetId": target_id})
+        except Exception:
+            pass
+
 
 def main() -> int:
     start = time.monotonic()
@@ -770,6 +1003,8 @@ def main() -> int:
 
             cdp.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", session_id)
             cdp.call("Page.navigate", {"url": "about:blank"}, session_id=session_id)
+
+            run_tls_ui_checks(cdp, f"http://127.0.0.1:{port}/", status_state, wait_until)
 
             run_auth_checks(ws_url, f"http://127.0.0.1:{port}/", handler_cls)
             run_missing_webrtc_check(ws_url, f"http://127.0.0.1:{port}/", offer_requests)

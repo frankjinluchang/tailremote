@@ -414,8 +414,12 @@ final class DirectShareCard: NSObject {
     var onToggleEnabled: ((Bool) -> Void)?
     var onSelectAddress: ((String) -> Void)?
     var onCopyLink: (() -> Void)?
-    var onRotateToken: (() -> Void)?
     var onSetPort: ((UInt16, @escaping @MainActor (String?) -> Void) -> Void)?
+    var onCopyTLSFingerprint: (() -> Void)?
+    var onCopyTLSShortCode: (() -> Void)?
+    var onSaveCertificate: (() -> Void)?
+    var onShowTrustHelp: (() -> Void)?
+    var onRotateCertificate: (() -> Void)?
     var onCopyErrorForAI: (() -> Void)? {
         get { aiCopyButton.onClick }
         set { aiCopyButton.onClick = newValue }
@@ -441,10 +445,14 @@ final class DirectShareCard: NSObject {
     private let interfaceLabel = HubTheme.makeLabel("", size: 12.5, weight: .medium, monospaced: true)
     private let interfaceChevron = HubTheme.makeSymbolView("chevron.up.down", size: 10, weight: .semibold, tint: .secondaryLabelColor)
     private let copyButton = ModernButton(variant: .primary, compact: false)
-    private let rotateButton = ModernButton(variant: .icon, compact: false, leadingSymbol: "arrow.clockwise")
     private let aiCopyButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("ai.copy"))
     private let aiRow = HubTheme.makeStack(orientation: .horizontal, alignment: .centerY, spacing: 8)
     private var qrBadge = QRCodeBadge()
+    private let tlsCard = DirectTLSCard()
+
+    var isTLSSectionVisible: Bool {
+        !tlsCard.view.isHidden && !expandedStack.isHidden
+    }
 
     private var currentInterfaces: [DirectNetworkInterface] = []
     private var selectedInterfaceAddress: String?
@@ -520,17 +528,20 @@ final class DirectShareCard: NSObject {
 
         copyButton.onClick = { [weak self] in self?.onCopyLink?() }
         copyButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        rotateButton.customAccessibilityLabel = AppLanguage.shared.t("direct.rotateHelp")
-        rotateButton.setContentHuggingPriority(.required, for: .horizontal)
-        rotateButton.onClick = { [weak self] in self?.onRotateToken?() }
-
-        let buttonRow = HubTheme.makeStack([copyButton, rotateButton], orientation: .horizontal, alignment: .centerY, spacing: 8)
+        let buttonRow = HubTheme.makeStack([copyButton], orientation: .horizontal, alignment: .centerY, spacing: 8)
         let leftControls = HubTheme.makeStack([noInterfaceLabel, interfacePicker, buttonRow], orientation: .vertical, alignment: .width, spacing: 12)
         leftControls.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         let bodyRow = HubTheme.makeStack([leftControls, HubTheme.makeSpacer(minWidth: 8, priority: .init(1)), qrBadge.view], orientation: .horizontal, alignment: .centerY, spacing: 14)
 
         expandedStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.45))
         expandedStack.addArrangedSubview(bodyRow)
+        tlsCard.view.isHidden = true
+        tlsCard.onCopyFingerprint = { [weak self] in self?.onCopyTLSFingerprint?() }
+        tlsCard.onCopyShortCode = { [weak self] in self?.onCopyTLSShortCode?() }
+        tlsCard.onSaveCertificate = { [weak self] in self?.onSaveCertificate?() }
+        tlsCard.onShowTrustHelp = { [weak self] in self?.onShowTrustHelp?() }
+        tlsCard.onRotateCertificate = { [weak self] in self?.onRotateCertificate?() }
+        expandedStack.addArrangedSubview(tlsCard.view)
 
         aiRow.addArrangedSubview(aiCopyButton)
         aiRow.addArrangedSubview(HubTheme.makeSpacer(priority: .init(1)))
@@ -592,10 +603,11 @@ final class DirectShareCard: NSObject {
         let shareURL = state.directShareURL
         configureShareCopyButton(copyButton, copied: state.directCopied, lang: lang)
         copyButton.isEnabled = (shareURL != nil)
-        let rotateHelp = lang.t("direct.rotateHelp")
-        rotateButton.toolTip = rotateHelp
-        rotateButton.customAccessibilityLabel = rotateHelp
         qrBadge.update(url: state.directQRURL)
+        tlsCard.view.isHidden = state.directTLSSHA256.isEmpty
+        if !tlsCard.view.isHidden {
+            tlsCard.update(state: state, lang: lang)
+        }
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) {
