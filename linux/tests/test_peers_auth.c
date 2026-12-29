@@ -100,6 +100,11 @@ bool tr_host_access_is_admin_path(const char *path) { (void)path; return false; 
 bool tr_host_access_gate_applies(const tr_host_t *host, bool is_direct_req, bool local) {
     (void)host; (void)is_direct_req; (void)local; return false;
 }
+bool tr_host_access_self_source(tr_host_t *host, const tailhttp_req_t *req, bool *self_out) {
+    (void)host; (void)req;
+    if (self_out) *self_out = false;
+    return true;
+}
 bool tr_host_access_device_for_request(tr_host_t *host, const tailhttp_req_t *req,
                                        char *device_id, size_t device_id_cap,
                                        bool *stale_cookie_out) {

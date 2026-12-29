@@ -484,6 +484,8 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     bool local = tr_host_is_local_request(host, req, is_direct_req);
     char expected_origin[320];
     expected_origin[0] = '\0';
+    char caller_ip[64] = {0};
+    bool trusted_serve = false;
 
     if (is_direct_req) {
         snprintf(expected_origin, sizeof(expected_origin), "http://%s", host_hdr);
@@ -492,7 +494,6 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         snprintf(expected_origin, sizeof(expected_origin), "http://127.0.0.1:%u",
                  (unsigned)bound_port);
     } else {
-        char caller_ip[64] = {0};
         uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
         if (!is_loopback_ip(req->peer_ip) ||
             !tr_tailscale_is_trusted_loopback_proxy(req->peer_ip, req->peer_port, bound_port) ||
@@ -507,12 +508,40 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             if (strcmp(host_hdr, ts_authority) == 0 && is_tailnet_ip(caller_ip)) {
                 snprintf(expected_origin, sizeof(expected_origin), "%s", host->ts.url);
                 allowed = true;
+                trusted_serve = true;
             }
         }
         pthread_mutex_unlock(&host->mu);
         if (!allowed) {
             tailhttp_send_error(conn, 403, "Unknown host.", NULL, false);
             return;
+        }
+    }
+
+    /* A node can reach its own Tailscale Serve URL. Never let that source
+     * enter the device identity/pending path or mint a pre-issued tr_device
+     * cookie. Approved devices may keep using the host, but the claim endpoint
+     * and any new pending request are still off-limits. */
+    if (trusted_serve && tr_host_access_gate_applies(host, is_direct_req, local)) {
+        bool self_source = false;
+        if (!tr_host_access_self_source(host, req, &self_source)) {
+            tailhttp_send_error(conn, 403, "Unable to verify Tailscale Serve source.",
+                                NULL, false);
+            return;
+        }
+        if (self_source) {
+            if (tr_host_access_is_claim_path(req)) {
+                tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
+                                    NULL, false);
+                return;
+            }
+            char self_device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+            if (!tr_host_access_device_for_request(host, req, self_device_id,
+                                                   sizeof(self_device_id), NULL)) {
+                tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
+                                    NULL, false);
+                return;
+            }
         }
     }
 

@@ -373,8 +373,9 @@ static void do_loopback_no_key(const test_env_t *e, const char *method, const ch
     http_roundtrip(port, req, resp);
 }
 
-static void env_start(test_env_t *e) {
+static void env_start_with_mode(test_env_t *e, bool direct_mode) {
     memset(e, 0, sizeof(*e));
+    tr_host_access_test_clear_live_self_ips();
     char tmpl[] = "/tmp/tr-host-access-XXXXXX";
     char *root = mkdtemp(tmpl);
     CHECK(root != NULL);
@@ -387,7 +388,7 @@ static void env_start(test_env_t *e) {
     CHECK(h != NULL);
     h->cfg.port = 0;
     h->cfg.https_port = 7443;
-    h->cfg.direct_mode = false;
+    h->cfg.direct_mode = direct_mode;
     h->cfg.headless = false;
     snprintf(h->hostname, sizeof(h->hostname), "test-host");
     snprintf(h->local_key, sizeof(h->local_key), "%s", kLocalKey);
@@ -399,6 +400,11 @@ static void env_start(test_env_t *e) {
     CHECK(pthread_mutex_init(&h->reaper_mu, NULL) == 0);
     snprintf(h->ts.url, sizeof(h->ts.url), "https://%s", kTsAuthority);
     h->ts.running = true;
+    snprintf(h->ts.ipv4, sizeof(h->ts.ipv4), "100.64.0.1");
+    snprintf(h->ts.ipv6, sizeof(h->ts.ipv6), "fd7a:115c:a1e0::1");
+    static const char *const kDefaultSelfIps[] = {"100.64.0.1", "fd7a:115c:a1e0::1"};
+    tr_host_access_test_set_live_self_ips(true, kDefaultSelfIps,
+                                           sizeof(kDefaultSelfIps) / sizeof(kDefaultSelfIps[0]));
     memset(e->peers, 0, sizeof(e->peers));
     snprintf(e->peers[0].ipv4, sizeof(e->peers[0].ipv4), "100.64.0.5");
     snprintf(e->peers[0].dns, sizeof(e->peers[0].dns), "browser.tailnet.ts.net");
@@ -409,6 +415,10 @@ static void env_start(test_env_t *e) {
     e->host = h;
 }
 
+static void env_start(test_env_t *e) {
+    env_start_with_mode(e, false);
+}
+
 static void env_stop(test_env_t *e) {
     tr_host_t *h = e->host;
     char access_path[PATH_MAX] = {0};
@@ -417,6 +427,7 @@ static void env_stop(test_env_t *e) {
         tailhttp_destroy(h->http);
         h->http = NULL;
     }
+    tr_host_access_test_clear_live_self_ips();
     tr_host_access_destroy(h);
     pthread_mutex_destroy(&h->reaper_mu);
     pthread_mutex_destroy(&h->sleep_inhibit_mu);
@@ -565,6 +576,14 @@ static void check_no_secret_fields(const http_resp_t *r) {
     CHECK(strstr(r->body, "tokenHash") == NULL);
     CHECK(strstr(r->body, "\"token\"") == NULL);
     CHECK(strstr(r->body, "\"secret\"") == NULL);
+}
+
+static void set_status_self_ips(const test_env_t *e, const char *v4, const char *v6) {
+    tr_host_t *h = e->host;
+    pthread_mutex_lock(&h->mu);
+    snprintf(h->ts.ipv4, sizeof(h->ts.ipv4), "%s", v4 ? v4 : "");
+    snprintf(h->ts.ipv6, sizeof(h->ts.ipv6), "%s", v6 ? v6 : "");
+    pthread_mutex_unlock(&h->mu);
 }
 
 #endif /* TAILREMOTE_DEVICE_APPROVAL */
@@ -1285,6 +1304,447 @@ static void test_pending_caps_and_creation_rate(void) {
     }
 }
 
+static void test_self_serve_source_rejected(void) {
+    test_env_t e;
+    env_start(&e);
+    http_resp_t r;
+    tr_jv_t *root = NULL;
+    const char *self4 = "100.64.0.1";
+    const char *self6 = "fd7a:115c:a1e0::1";
+    const char *self6_expanded = "fd7a:115c:a1e0:0:0:0:0:1";
+    const char *self6_both[2] = {self6, self6_expanded};
+    const char *remote = "100.64.0.5";
+    char path[192];
+
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Self IPv4 navigation and API calls are rejected before the gate, with
+     * no pre-issued cookie, waiting page, pairing code or API identity. */
+    do_remote(&e, "GET", "/", self4, "SelfBrowser/1.0", "alice@example.com", "Alice",
+              NULL, true, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+    CHECK(strstr(r.body, "tr_device") == NULL);
+    CHECK(strstr(r.body, "\"state\"") == NULL);
+
+    do_remote(&e, "GET", "/api/device", self4, "SelfBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+    CHECK(strstr(r.body, "authRequired") == NULL);
+
+    g_offer_seen = false;
+    do_remote(&e, "POST", "/api/offer", self4, "SelfBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "SelfBrowser/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "\"state\"") == NULL);
+    CHECK(strstr(r.body, "\"code\"") == NULL);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+
+    /* IPv6 self addresses are compared in binary, so compressed and expanded
+     * spellings are both rejected. */
+    for (size_t i = 0; i < sizeof(self6_both) / sizeof(self6_both[0]); ++i) {
+        do_remote(&e, "GET", "/", self6_both[i], "SelfBrowser/1.0", "alice@example.com",
+                  "Alice", NULL, true, NULL, &r);
+        CHECK(r.status == 403);
+        check_no_store(&r);
+        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+        CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+        CHECK(strstr(r.body, "Pairing code") == NULL);
+
+        do_remote(&e, "GET", "/api/device", self6_both[i], "SelfBrowser/1.0",
+                  "alice@example.com", "Alice", NULL, false, NULL, &r);
+        CHECK(r.status == 403);
+        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+        CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+
+        do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self6_both[i], "SelfBrowser/1.0",
+                  "alice@example.com", "Alice", NULL, false, NULL, &r);
+        CHECK(r.status == 403);
+        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+        CHECK(strstr(r.body, "\"state\"") == NULL);
+        CHECK(strstr(r.body, "\"code\"") == NULL);
+    }
+
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Another tailnet address is still allowed to enter the gate and create
+     * the pre-issued device token/pending request. */
+    char token_a[129] = {0};
+    char code_a[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, remote, "BrowserAgent/1.0", "alice@example.com", "Alice",
+                  token_a, sizeof(token_a), code_a, sizeof(code_a), &r);
+    char cookie_a[320];
+    snprintf(cookie_a, sizeof(cookie_a), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token_a);
+    char pending_id_a[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    {
+        tr_jv_t *admin = NULL;
+        CHECK(access_json_fresh(&e, &r, &admin));
+        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 1);
+        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 0);
+        const tr_jv_t *p = tr_jv_at(tr_jv_get(admin, "pending"), 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_a) == 0);
+        snprintf(pending_id_a, sizeof(pending_id_a), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+        tr_json_free(admin);
+    }
+    CHECK(is_hex_len(pending_id_a, 32));
+
+    /* A second tailnet browser creates a second pending request. */
+    char token_b[129] = {0};
+    char code_b[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, remote, "SecondBrowser/2.0", "alice@example.com", "Alice",
+                  token_b, sizeof(token_b), code_b, sizeof(code_b), &r);
+    CHECK(strcmp(token_a, token_b) != 0);
+    CHECK(strcmp(code_a, code_b) != 0);
+    char cookie_b[320];
+    snprintf(cookie_b, sizeof(cookie_b), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token_b);
+
+    /* Self-source cannot use a pre-issued pending cookie to reach identity
+     * handlers, claim its pairing code, or mint another pending request. */
+    do_remote(&e, "GET", "/", self4, "BrowserAgent/1.0", "alice@example.com", "Alice",
+              cookie_a, true, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+    CHECK(strstr(r.body, token_a) == NULL);
+
+    do_remote(&e, "GET", "/api/device", self4, "BrowserAgent/1.0", "alice@example.com",
+              "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "\"state\"") == NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+    CHECK(strstr(r.body, token_a) == NULL);
+
+    g_offer_seen = false;
+    do_remote(&e, "POST", "/api/offer", self4, "BrowserAgent/1.0", "alice@example.com",
+              "Alice", cookie_a, false, "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
+    CHECK(r.status == 403);
+    CHECK(!g_offer_seen);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    {
+        tr_jv_t *admin = NULL;
+        CHECK(access_json_fresh(&e, &r, &admin));
+        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 2);
+        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 0);
+        tr_json_free(admin);
+    }
+
+    /* Remote claim remains fully functional and no self attempt consumed or
+     * changed the pending state. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, remote, "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
+    tr_jv_t *claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_a) == 0);
+    tr_json_free(claim);
+
+    /* Approve A. Policy: an already-approved device may continue to use the
+     * host from the node itself, but it still cannot enter the claim endpoint
+     * or create new pending requests. */
+    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_a);
+    admin_post(&e, path, &r);
+    CHECK(r.status == 200);
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    {
+        tr_jv_t *admin = NULL;
+        CHECK(access_json_fresh(&e, &r, &admin));
+        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 1);
+        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 1);
+        const tr_jv_t *p = tr_jv_at(tr_jv_get(admin, "pending"), 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_b) == 0);
+        const tr_jv_t *d = tr_jv_at(tr_jv_get(admin, "devices"), 0);
+        snprintf(device_id, sizeof(device_id), "%s", tr_jv_str(tr_jv_get(d, "id"), ""));
+        tr_json_free(admin);
+    }
+    CHECK(is_hex_len(device_id, 32));
+    CHECK(tr_host_access_device_valid(e.host, device_id));
+
+    do_remote(&e, "GET", "/api/device", self4, "BrowserAgent/1.0", "alice@example.com",
+              "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    do_remote(&e, "GET", "/", self4, "BrowserAgent/1.0", "alice@example.com", "Alice",
+              cookie_a, true, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "tailremote-index") != NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    g_offer_seen = false;
+    snprintf(g_offer_device_id, sizeof(g_offer_device_id), "stale");
+    do_remote(&e, "POST", "/api/offer", self4, "BrowserAgent/1.0", "alice@example.com",
+              "Alice", cookie_a, false, "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
+    CHECK(r.status == 200);
+    CHECK(g_offer_seen);
+    CHECK(strcmp(g_offer_device_id, device_id) == 0);
+
+    /* Even an approved cookie cannot read claim state from the node itself. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "BrowserAgent/1.0",
+              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "\"state\"") == NULL);
+    CHECK(strstr(r.body, "\"code\"") == NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+    CHECK(strstr(r.body, code_b) == NULL);
+    CHECK(strstr(r.body, token_a) == NULL);
+    CHECK(strstr(r.body, token_b) == NULL);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+
+    /* Admin routes remain local-key only even for an approved self device. */
+    do_remote(&e, "GET", "/api/access", self4, "BrowserAgent/1.0", "alice@example.com",
+              "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Local access required") != NULL);
+    CHECK(strstr(r.body, code_a) == NULL);
+    CHECK(strstr(r.body, code_b) == NULL);
+
+    /* A pending cookie remains blocked from self-source with no cookie churn. */
+    do_remote(&e, "GET", "/api/device", self4, "SecondBrowser/2.0", "alice@example.com",
+              "Alice", cookie_b, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+    do_remote(&e, "GET", "/", self4, "SecondBrowser/2.0", "alice@example.com", "Alice",
+              cookie_b, true, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+    CHECK(strstr(r.body, code_b) == NULL);
+
+    {
+        tr_jv_t *admin = NULL;
+        CHECK(access_json_fresh(&e, &r, &admin));
+        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 1);
+        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 1);
+        const tr_jv_t *p = tr_jv_at(tr_jv_get(admin, "pending"), 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_b) == 0);
+        const tr_jv_t *d = tr_jv_at(tr_jv_get(admin, "devices"), 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(d, "id"), ""), device_id) == 0);
+        tr_json_free(admin);
+    }
+
+    /* Remote browsers are unaffected by the self-source rejection. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, remote, "SecondBrowser/2.0",
+              "alice@example.com", "Alice", cookie_b, false, NULL, &r);
+    CHECK(r.status == 200);
+    claim = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_b) == 0);
+    tr_json_free(claim);
+    do_remote(&e, "GET", "/api/device", remote, "BrowserAgent/1.0", "alice@example.com",
+              "Alice", cookie_a, false, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
+
+    env_stop(&e);
+}
+
+static void test_self_source_live_interfaces_and_fail_closed(void) {
+    test_env_t e;
+    env_start(&e);
+    http_resp_t r;
+    tr_jv_t *root = NULL;
+    const char *remote = "100.64.0.5";
+
+    /* An unavailable caller address is not "not self": fail closed. */
+    tailhttp_req_t empty_req;
+    memset(&empty_req, 0, sizeof(empty_req));
+    bool self = true;
+    CHECK(!tr_host_access_self_source(e.host, &empty_req, &self));
+    CHECK(!self);
+    self = true;
+    CHECK(!tr_host_access_self_source(e.host, NULL, &self));
+    CHECK(!self);
+    CHECK(!tr_host_access_self_source(NULL, &empty_req, &self));
+
+    /* Status snapshot empty: live interface enumeration filtered to the
+     * Tailscale ranges supplies the self-IP set. Non-tailnet interface
+     * addresses are ignored. */
+    set_status_self_ips(&e, "", "");
+    const char *live_ips[] = {"100.64.0.44", "fd7a:115c:a1e0::44", "192.0.2.10"};
+    tr_host_access_test_set_live_self_ips(true, live_ips,
+                                           sizeof(live_ips) / sizeof(live_ips[0]));
+
+    do_remote(&e, "GET", "/", "100.64.0.44", "LiveBrowser/1.0", "alice@example.com",
+              "Alice", NULL, true, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+
+    do_remote(&e, "GET", "/api/device", "fd7a:115c:a1e0::44", "LiveBrowser/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+
+    /* Another tailnet address reaches the normal gate (401 for an API call
+     * without an approved device cookie). */
+    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 401);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
+
+    /* A stale status snapshot and the live addresses both count; neither can
+     * be used by the node itself. */
+    set_status_self_ips(&e, "100.64.0.9", "fd7a:115c:a1e0::9");
+    do_remote(&e, "GET", "/api/device", "100.64.0.9", "LiveBrowser/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+    do_remote(&e, "GET", "/api/device", "100.64.0.44", "LiveBrowser/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    do_remote(&e, "GET", "/api/device", "fd7a:115c:a1e0::44", "LiveBrowser/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 401);
+
+    /* Enumeration succeeding with only non-tailnet addresses, plus an empty
+     * status snapshot, cannot establish a self-IP set: fail closed. */
+    set_status_self_ips(&e, "", "");
+    const char *non_tailnet[] = {"192.0.2.10", "2001:db8::1"};
+    tr_host_access_test_set_live_self_ips(true, non_tailnet,
+                                           sizeof(non_tailnet) / sizeof(non_tailnet[0]));
+    do_remote(&e, "GET", "/", remote, "LiveBrowser/1.0", "alice@example.com", "Alice",
+              NULL, true, NULL, &r);
+    CHECK(r.status == 403);
+    check_no_store(&r);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
+    CHECK(strstr(r.body, "Pairing code") == NULL);
+
+    /* If live enumeration fails, fail closed even when the status snapshot has
+     * a plausible self address. */
+    set_status_self_ips(&e, "100.64.0.1", "fd7a:115c:a1e0::1");
+    tr_host_access_test_set_live_self_ips(false, NULL, 0);
+    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
+    do_remote(&e, "GET", "/api/device", "100.64.0.1", "LiveBrowser/1.0",
+              "alice@example.com", "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
+
+    /* Empty live list and empty status snapshot also fail closed. */
+    set_status_self_ips(&e, "", "");
+    tr_host_access_test_set_live_self_ips(true, NULL, 0);
+    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
+
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* More distinct node addresses than the fixed self-IP set can hold must
+     * fail closed instead of dropping addresses and silently allowing them. */
+    enum { kOverflowSelfIpCount = 40 };
+    const char *overflow_ips[kOverflowSelfIpCount];
+    char overflow_storage[kOverflowSelfIpCount][32];
+    for (size_t i = 0; i < kOverflowSelfIpCount; ++i) {
+        snprintf(overflow_storage[i], sizeof(overflow_storage[i]), "100.64.1.%zu", i + 1);
+        overflow_ips[i] = overflow_storage[i];
+    }
+    set_status_self_ips(&e, "", "");
+    tr_host_access_test_set_live_self_ips(true, overflow_ips, kOverflowSelfIpCount);
+    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
+              "Alice", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
+
+    env_stop(&e);
+}
+
+static void test_self_source_direct_mode_unaffected(void) {
+    test_env_t e;
+    env_start_with_mode(&e, true);
+    http_resp_t r;
+    const char *self4 = "100.64.0.1";
+    const char *remote = "100.64.0.5";
+
+    CHECK(e.host->access == NULL);
+    CHECK(!tr_host_access_gate_applies(e.host, true, false));
+
+    /* Make self-IP establishment fail; Direct Mode must never consult it. */
+    set_status_self_ips(&e, "", "");
+    tr_host_access_test_set_live_self_ips(false, NULL, 0);
+
+    char auth_cookie[320];
+    snprintf(auth_cookie, sizeof(auth_cookie), "tr_auth=%s", e.host->direct_token);
+
+    /* Direct API still requires Direct auth, not self-Serve rejection. */
+    do_remote(&e, "GET", "/api/device", self4, "DirectBrowser/1.0", NULL, NULL,
+              NULL, false, NULL, &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "Authentication required.") != NULL);
+    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") == NULL);
+    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") == NULL);
+
+    do_remote(&e, "GET", "/api/device", self4, "DirectBrowser/1.0", NULL, NULL,
+              auth_cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    do_remote(&e, "GET", "/api/device", remote, "DirectBrowser/1.0", NULL, NULL,
+              auth_cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+
+    /* Direct claim keeps its existing 404 behavior when approval is disabled. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "DirectBrowser/1.0",
+              NULL, NULL, auth_cookie, false, NULL, &r);
+    CHECK(r.status == 404);
+    CHECK(strstr(r.body, "Not found") != NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+
+    env_stop(&e);
+}
+
 static void test_persistence_load_and_permissions(void) {
     test_env_t e;
     env_start(&e);
@@ -1501,6 +1961,9 @@ int main(void) {
     test_preissued_pairing_flow();
     test_deny_expiry_and_recovery();
     test_pending_caps_and_creation_rate();
+    test_self_serve_source_rejected();
+    test_self_source_live_interfaces_and_fail_closed();
+    test_self_source_direct_mode_unaffected();
     test_persistence_load_and_permissions();
     printf("test_host_access: PASS\n");
 #else

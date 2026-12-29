@@ -53,6 +53,14 @@ void tr_host_access_destroy(struct tr_host *host);
 bool tr_host_access_enabled(const struct tr_host *host);
 bool tr_host_access_gate_applies(const struct tr_host *host, bool is_direct_req, bool local);
 
+/* Detect a request that arrived through this node's own Tailscale Serve URL.
+ * The caller (last X-Forwarded-For, or the socket peer when no XFF applies) is
+ * compared with the current node Tailscale IPv4/IPv6 addresses from both the
+ * status snapshot and live interface enumeration. Returns false when the
+ * self-IP set cannot be established, is empty/truncated, or the caller address
+ * is unavailable, so callers must fail closed. */
+bool tr_host_access_self_source(struct tr_host *host, const tailhttp_req_t *req, bool *self_out);
+
 /* True when the request carries a valid approved device cookie. Updates
  * lastSeen. stale_cookie_out is set when a device cookie was present but did
  * not authenticate as an approved device (a pre-issued pending token is not
@@ -77,6 +85,9 @@ bool tr_host_access_sha256_hex(const void *data, size_t len, char out[65]);
 
 #ifdef TAILREMOTE_ACCESS_TEST_HOOKS
 void tr_host_access_test_expire_all_pending(struct tr_host *host);
+void tr_host_access_test_set_live_self_ips(bool enumeration_ok, const char *const *ips,
+                                           size_t count);
+void tr_host_access_test_clear_live_self_ips(void);
 #endif
 
 #ifdef __cplusplus

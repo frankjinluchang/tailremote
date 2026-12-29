@@ -2,8 +2,11 @@
 #include "tr_host_access.h"
 #include "tr_settings.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #ifdef __linux__
 #include <sys/random.h>
 #endif
@@ -418,6 +421,156 @@ static void access_build_identity(const tr_host_t *host, const tailhttp_req_t *r
                       tailhttp_header(req, "Tailscale-User-Name"));
     access_copy_label(id->user_agent, sizeof(id->user_agent),
                       tailhttp_header(req, "User-Agent"));
+}
+
+/* ------------------------------------------------------------------------- */
+/* Self-source detection                                                     */
+/* ------------------------------------------------------------------------- */
+
+/* The trusted Tailscale Serve proxy is reachable from the node itself, so a
+ * co-resident user could otherwise present the node's own tailnet address in
+ * X-Forwarded-For and be treated as the owner's identity. Compare the Serve
+ * caller with every current node address: the Tailscale status snapshot plus
+ * live interface addresses restricted to the Tailscale ranges. If no
+ * trustworthy set can be assembled, callers must fail closed. */
+
+#define TR_ACCESS_SELF_IP_MAX 32
+
+typedef struct {
+    char ips[TR_ACCESS_SELF_IP_MAX][64];
+    size_t count;
+    /* Set when the node has more Tailscale addresses than the set can hold.
+     * A truncated set is not trustworthy, so callers fail closed rather than
+     * silently allow an address that was dropped. */
+    bool overflow;
+} access_self_ip_set_t;
+
+/* Must stay in sync with the trusted-Serve range check in tr_host_http.c:
+ * 100.64.0.0/10 and fd7a:115c:a1e0::/48. */
+static bool access_is_tailnet_ip(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, ip, &v4) == 1) {
+        uint32_t addr = ntohl(v4.s_addr);
+        return (addr & 0xFFC00000u) == 0x64400000u;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, ip, &v6) == 1) {
+        return v6.s6_addr[0] == 0xfd && v6.s6_addr[1] == 0x7a &&
+               v6.s6_addr[2] == 0x11 && v6.s6_addr[3] == 0x5c &&
+               v6.s6_addr[4] == 0xa1 && v6.s6_addr[5] == 0xe0;
+    }
+    return false;
+}
+
+static bool access_self_ip_equal(const char *a, const char *b) {
+    if (!a || !b) return false;
+    struct in_addr a4, b4;
+    if (inet_pton(AF_INET, a, &a4) == 1 && inet_pton(AF_INET, b, &b4) == 1) {
+        return a4.s_addr == b4.s_addr;
+    }
+    struct in6_addr a6, b6;
+    if (inet_pton(AF_INET6, a, &a6) == 1 && inet_pton(AF_INET6, b, &b6) == 1) {
+        return memcmp(&a6, &b6, sizeof(a6)) == 0;
+    }
+    return false;
+}
+
+static void access_self_ip_set_add(access_self_ip_set_t *set, const char *ip) {
+    if (!set || !ip || !ip[0]) return;
+    if (!access_is_tailnet_ip(ip)) return;
+    for (size_t i = 0; i < set->count; ++i) {
+        if (access_self_ip_equal(set->ips[i], ip)) return;
+    }
+    if (set->count >= TR_ACCESS_SELF_IP_MAX) {
+        set->overflow = true;
+        return;
+    }
+    snprintf(set->ips[set->count], sizeof(set->ips[set->count]), "%s", ip);
+    set->count++;
+}
+
+#ifdef TAILREMOTE_ACCESS_TEST_HOOKS
+static bool g_self_live_override;
+static bool g_self_live_ok;
+static char g_self_live_ips[TR_ACCESS_SELF_IP_MAX][64];
+static size_t g_self_live_count;
+static bool g_self_live_overflow;
+#endif
+
+static bool access_self_live_ips_add(access_self_ip_set_t *set) {
+#ifdef TAILREMOTE_ACCESS_TEST_HOOKS
+    if (g_self_live_override) {
+        if (!g_self_live_ok) return false;
+        for (size_t i = 0; i < g_self_live_count; ++i) {
+            access_self_ip_set_add(set, g_self_live_ips[i]);
+        }
+        if (g_self_live_overflow) set->overflow = true;
+        return true;
+    }
+#endif
+
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return false;
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr) continue;
+        int family = ifa->ifa_addr->sa_family;
+        const void *addr = NULL;
+        if (family == AF_INET) {
+            addr = &((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+        } else if (family == AF_INET6) {
+            addr = &((const struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
+        } else {
+            continue;
+        }
+        char ip[64];
+        if (!inet_ntop(family, addr, ip, sizeof(ip))) continue;
+        access_self_ip_set_add(set, ip);
+    }
+    freeifaddrs(ifaddr);
+    return true;
+}
+
+static bool access_self_ip_set_collect(const tr_host_t *host, access_self_ip_set_t *set) {
+    if (!host || !set) return false;
+    memset(set, 0, sizeof(*set));
+
+    char status_v4[64] = {0};
+    char status_v6[64] = {0};
+    pthread_mutex_lock((pthread_mutex_t *)&host->mu);
+    snprintf(status_v4, sizeof(status_v4), "%s", host->ts.ipv4);
+    snprintf(status_v6, sizeof(status_v6), "%s", host->ts.ipv6);
+    pthread_mutex_unlock((pthread_mutex_t *)&host->mu);
+    access_self_ip_set_add(set, status_v4);
+    access_self_ip_set_add(set, status_v6);
+
+    /* Live interface enumeration is required even when the status snapshot
+     * already has addresses: an unavailable interface list cannot prove the
+     * caller is not the node itself (fail closed). */
+    if (!access_self_live_ips_add(set)) return false;
+    return !set->overflow;
+}
+
+bool tr_host_access_self_source(tr_host_t *host, const tailhttp_req_t *req, bool *self_out) {
+    if (self_out) *self_out = false;
+    if (!host || !req) return false;
+
+    access_self_ip_set_t set;
+    if (!access_self_ip_set_collect(host, &set)) return false;
+    if (set.count == 0) return false;
+
+    char caller[TR_ACCESS_IP_MAX];
+    access_caller_ip(host, req, caller, sizeof(caller));
+    /* An empty caller address cannot be compared with the node's addresses.
+     * Fail closed instead of treating an unknown source as "not self". */
+    if (!caller[0]) return false;
+    for (size_t i = 0; i < set.count; ++i) {
+        if (access_self_ip_equal(caller, set.ips[i])) {
+            if (self_out) *self_out = true;
+            return true;
+        }
+    }
+    return true;
 }
 
 /* Pulls the pre-issued durable tr_device token from the request and hashes it.
@@ -1141,6 +1294,15 @@ void tr_host_access_handle_gate(tr_host_t *host, tailhttp_conn_t *conn,
         access_send_auth_required(conn, stale_device_cookie);
         return;
     }
+    bool self_source = false;
+    if (!tr_host_access_self_source(host, req, &self_source)) {
+        tailhttp_send_error(conn, 403, "Unable to verify Tailscale Serve source.", NULL, false);
+        return;
+    }
+    if (self_source) {
+        tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.", NULL, false);
+        return;
+    }
     char hash[TR_ACCESS_HASH_LEN + 1] = {0};
     bool has_hash = access_request_token_hash(req, hash, NULL);
     const char *token_hash = (has_hash && hash[0]) ? hash : NULL;
@@ -1173,6 +1335,15 @@ void tr_host_access_handle_claim(tr_host_t *host, tailhttp_conn_t *conn,
                                  const tailhttp_req_t *req) {
     if (!tr_host_access_enabled(host) || !host->access) {
         tailhttp_send_error(conn, 404, "Not found", NULL, false);
+        return;
+    }
+    bool self_source = false;
+    if (!tr_host_access_self_source(host, req, &self_source)) {
+        tailhttp_send_error(conn, 403, "Unable to verify Tailscale Serve source.", NULL, false);
+        return;
+    }
+    if (self_source) {
+        tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.", NULL, false);
         return;
     }
     struct tr_host_access *a = host->access;
@@ -1627,6 +1798,30 @@ void tr_host_access_handle_admin(tr_host_t *host, tailhttp_conn_t *conn,
 }
 
 #ifdef TAILREMOTE_ACCESS_TEST_HOOKS
+void tr_host_access_test_set_live_self_ips(bool enumeration_ok, const char *const *ips,
+                                           size_t count) {
+    g_self_live_override = true;
+    g_self_live_ok = enumeration_ok;
+    memset(g_self_live_ips, 0, sizeof(g_self_live_ips));
+    g_self_live_count = 0;
+    g_self_live_overflow = false;
+    if (!enumeration_ok || !ips) return;
+    access_self_ip_set_t set;
+    memset(&set, 0, sizeof(set));
+    for (size_t i = 0; i < count; ++i) access_self_ip_set_add(&set, ips[i]);
+    memcpy(g_self_live_ips, set.ips, sizeof(g_self_live_ips));
+    g_self_live_count = set.count;
+    g_self_live_overflow = set.overflow;
+}
+
+void tr_host_access_test_clear_live_self_ips(void) {
+    g_self_live_override = false;
+    g_self_live_ok = false;
+    memset(g_self_live_ips, 0, sizeof(g_self_live_ips));
+    g_self_live_count = 0;
+    g_self_live_overflow = false;
+}
+
 void tr_host_access_test_expire_all_pending(tr_host_t *host) {
     if (!host || !host->access) return;
     struct tr_host_access *a = host->access;
