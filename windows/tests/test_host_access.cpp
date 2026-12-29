@@ -610,6 +610,19 @@ int main() {
         CHECK(settings::localOwnerSidAllowed(otherSid, userSid, true, true));
         CHECK(!settings::localOwnerSidAllowed(std::vector<BYTE>{}, userSid, true, true));
         CHECK(!settings::localOwnerSidAllowed(std::vector<BYTE>{1, 2, 3}, userSid, true, true));
+        // A SID header that claims a sub-authority the buffer does not hold
+        // must fail closed even when the caller is an elevated administrator.
+        const std::vector<BYTE> truncatedSid{1, 1, 0, 0, 0, 0, 0, 5, 0, 0};
+        CHECK(!settings::localOwnerSidAllowed(truncatedSid, userSid, true, true));
+        CHECK(!settings::localOwnerSidAllowed(truncatedSid, truncatedSid, true, true));
+        // A complete SID with trailing slack is still a valid owner SID.
+        std::vector<BYTE> paddedUserSid = userSid;
+        paddedUserSid.push_back(0);
+        CHECK(settings::localOwnerSidAllowed(paddedUserSid, userSid, false, false));
+        // A malformed authorized SID must not reach EqualSid; the elevated
+        // administrator fallback still applies to the valid user SID.
+        CHECK(settings::localOwnerSidAllowed(userSid, truncatedSid, true, true));
+        CHECK(!settings::localOwnerSidAllowed(userSid, truncatedSid, false, false));
     }
     CHECK(settings::writePrivateFileAtomic(
         state.accessFile, "{\"version\":1,\"devices\":[]}", nullptr));

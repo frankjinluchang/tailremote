@@ -73,6 +73,19 @@ std::string readFileRaw(const std::wstring& path) {
     return out;
 }
 
+// stdout/stderr are opened in text mode, so Windows translates each '\n' to
+// "\r\n". Normalize only those pairs so exact-output assertions compare the
+// logical lines the CLI wrote.
+std::string normalizeCrlf(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
 void captureEnd(const std::wstring& outPath, const std::wstring& errPath, std::string& out,
                 std::string& err) {
     std::fflush(stdout);
@@ -87,8 +100,8 @@ void captureEnd(const std::wstring& outPath, const std::wstring& errPath, std::s
         _close(gSavedStderr);
         gSavedStderr = -1;
     }
-    out = readFileRaw(outPath);
-    err = readFileRaw(errPath);
+    out = normalizeCrlf(readFileRaw(outPath));
+    err = normalizeCrlf(readFileRaw(errPath));
     DeleteFileW(outPath.c_str());
     DeleteFileW(errPath.c_str());
 }

@@ -68,6 +68,17 @@ std::string wideToUtf8(std::wstring_view w) {
     return out;
 }
 
+bool utf8ToWide(const std::string& utf8, std::wstring& out) {
+    out.clear();
+    if (utf8.empty()) return true;
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                                      static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) return false;
+    out.resize(static_cast<size_t>(n));
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                               static_cast<int>(utf8.size()), out.data(), n) == n;
+}
+
 std::string truncateUtf8(std::string s, size_t maxBytes) {
     if (s.size() <= maxBytes) return s;
     size_t n = maxBytes;
@@ -454,15 +465,20 @@ bool buildSubject(const std::string& host, std::string& subjectOut, BYTE** encod
     cnValue = truncateUtf8(cnValue, 64);
     if (cnValue.empty()) cnValue = "TailRemote";
     const std::string orgValue = "TailRemote";
+    // CERT_RDN_UTF8_STRING takes UTF-16 code units and encodes UTF8String on
+    // the wire; it does not accept pre-encoded narrow UTF-8 bytes.
+    std::wstring orgWide;
+    std::wstring cnWide;
+    if (!utf8ToWide(orgValue, orgWide) || !utf8ToWide(cnValue, cnWide)) return false;
     CERT_RDN_ATTR attrs[2]{};
     attrs[0].pszObjId = const_cast<LPSTR>(kOidOrganization);
     attrs[0].dwValueType = CERT_RDN_UTF8_STRING;
-    attrs[0].Value.cbData = static_cast<DWORD>(orgValue.size());
-    attrs[0].Value.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(orgValue.data()));
+    attrs[0].Value.cbData = static_cast<DWORD>(orgWide.size() * sizeof(wchar_t));
+    attrs[0].Value.pbData = reinterpret_cast<BYTE*>(orgWide.data());
     attrs[1].pszObjId = const_cast<LPSTR>(kOidCommonName);
     attrs[1].dwValueType = CERT_RDN_UTF8_STRING;
-    attrs[1].Value.cbData = static_cast<DWORD>(cnValue.size());
-    attrs[1].Value.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(cnValue.data()));
+    attrs[1].Value.cbData = static_cast<DWORD>(cnWide.size() * sizeof(wchar_t));
+    attrs[1].Value.pbData = reinterpret_cast<BYTE*>(cnWide.data());
     CERT_RDN rdns[2]{};
     rdns[0].cRDNAttr = 1;
     rdns[0].rgRDNAttr = &attrs[0];

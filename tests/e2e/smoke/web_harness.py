@@ -549,10 +549,16 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
             let reconnectCalls = 0;
             let srcClearedObserved = false;
             let blockRvfc = false;
+            let deliveredCallbacks = 0;
+            let checkCallback = null;
+            let checks = 0;
 
             const origRvfc = video.requestVideoFrameCallback.bind(video);
             video.requestVideoFrameCallback = (cb) => origRvfc((...args) => {
-              if (!blockRvfc) cb(...args);
+              if (!blockRvfc) {
+                deliveredCallbacks++;
+                cb(...args);
+              }
             });
 
             const origSrcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
@@ -565,48 +571,104 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
               },
             });
 
-            watchdog = createPresentationWatchdog({
-              video,
-              isSessionActive: () => active,
-              readDiag: async () => {
-                decoded += 15;
-                return { framesDecoded: decoded };
-              },
-              onResumeVideo: () => {
-                resumeCalls++;
-                video.play().catch(() => {});
-              },
-              onRequestKeyframe: () => { keyframeCalls++; },
-              onReconnect: () => { reconnectCalls++; },
-              checkIntervalMs: 180,
-            });
-            onPause = () => watchdog.onPause();
-            onPlaying = () => watchdog.onPlaying();
-            video.addEventListener('pause', onPause);
-            video.addEventListener('playing', onPlaying);
+            // The production interval is 3s; the short test interval used here
+            // is far shorter than a loaded headless CI runner can take to
+            // present the first frame after a Stage 1 rebind. Capture the
+            // watchdog's periodic check so the test advances it after the
+            // browser has actually presented a frame, instead of racing real
+            // rVFC delivery against the timer.
+            const realSetInterval = window.setInterval.bind(window);
+            const fakeCheckTimer = 0x7fffffff;
+            try {
+              window.setInterval = (cb, ms, ...rest) => {
+                if (checkCallback === null && typeof cb === 'function') {
+                  checkCallback = cb;
+                  return fakeCheckTimer;
+                }
+                return realSetInterval(cb, ms, ...rest);
+              };
+              watchdog = createPresentationWatchdog({
+                video,
+                isSessionActive: () => active,
+                readDiag: async () => {
+                  decoded += 15;
+                  return { framesDecoded: decoded };
+                },
+                onResumeVideo: () => {
+                  resumeCalls++;
+                  video.play().catch(() => {});
+                },
+                onRequestKeyframe: () => { keyframeCalls++; },
+                onReconnect: () => { reconnectCalls++; },
+                checkIntervalMs: 180,
+              });
+              onPause = () => watchdog.onPause();
+              onPlaying = () => watchdog.onPlaying();
+              video.addEventListener('pause', onPause);
+              video.addEventListener('playing', onPlaying);
 
-            watchdog.start();
-            // 1) Healthy playback with live canvas frames must not trigger recovery
-            await new Promise((r) => setTimeout(r, 420));
-            const healthyNoTrigger = keyframeCalls === 0 && resumeCalls === 0 && reconnectCalls === 0;
+              watchdog.start();
+            } finally {
+              window.setInterval = realSetInterval;
+            }
+            if (typeof checkCallback !== 'function') {
+              return { error: 'presentation watchdog did not register a periodic check' };
+            }
+            const runCheck = async () => {
+              checks++;
+              await checkCallback();
+            };
+            const triggerStage1 = async (maxChecks = 8) => {
+              const before = keyframeCalls;
+              for (let i = 0; i < maxChecks; i++) {
+                await runCheck();
+                if (keyframeCalls > before) return true;
+                await new Promise((r) => setTimeout(r, 25));
+              }
+              return false;
+            };
 
-            // 2) Stalled presentation triggers Stage 1 rebind; resuming frames recovers rVFC without Stage 2
+            // 1) Healthy playback with live canvas frames: checks see presented
+            // frames and must not trigger any recovery stage.
+            const healthyFramesReady = await waitFor(() => deliveredCallbacks >= 3, 3000);
+            await runCheck();
+            const healthyBaseline = deliveredCallbacks;
+            const healthyFrame = await waitFor(() => deliveredCallbacks > healthyBaseline, 3000);
+            await runCheck();
+            const healthyNoTrigger = Boolean(healthyFramesReady && healthyFrame &&
+              keyframeCalls === 0 && resumeCalls === 0 && reconnectCalls === 0 && video.srcObject === stream);
+
+            // 2) Stalled presentation triggers Stage 1 rebind; once rVFC frames
+            // are presented again, the next checks must not escalate to Stage 2.
             drawing = false;
-            const stage1Ok = await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream, 3000);
+            const stage1Triggered = await triggerStage1();
+            const stage1Ok = Boolean(stage1Triggered) &&
+              await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream, 3000);
             drawing = true;
-            await waitFor(() => !video.paused && video.srcObject === stream, 1500);
-            await new Promise((r) => setTimeout(r, 420));
-            const recoveredNoEscalation = reconnectCalls === 0 && video.srcObject === stream && !video.paused;
+            const framesAtResume = deliveredCallbacks;
+            const playingOk = await waitFor(() => !video.paused && video.srcObject === stream, 1500);
+            const resumedFrame = await waitFor(() => deliveredCallbacks > framesAtResume, 3000);
+            await runCheck();
+            const framesBeforeFollowup = deliveredCallbacks;
+            const followupFrame = await waitFor(() => deliveredCallbacks > framesBeforeFollowup, 3000);
+            await runCheck();
+            const recoveredNoEscalation = Boolean(stage1Ok && playingOk && resumedFrame && followupFrame) &&
+              reconnectCalls === 0 && video.srcObject === stream && !video.paused;
 
-            // 3) Blocked rVFC escalates from Stage 1 to a single Stage 2 reconnect
+            // 3) Blocked rVFC must re-trigger Stage 1 and escalate to exactly
+            // one Stage 2 reconnect; further checks must not reconnect again.
             keyframeCalls = 0;
             resumeCalls = 0;
             reconnectCalls = 0;
             blockRvfc = true;
-            const stage1Persistent = await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream, 3000);
-            const stage2Ok = await waitFor(() => reconnectCalls === 1, 3000);
-            await new Promise((r) => setTimeout(r, 420));
-            const boundedReconnect = reconnectCalls === 1;
+            const persistentTriggered = await triggerStage1();
+            const stage1Persistent = Boolean(persistentTriggered) &&
+              await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream && !video.paused, 3000);
+            await runCheck();
+            const stage2Ok = reconnectCalls === 1;
+            await runCheck();
+            await runCheck();
+            const boundedReconnect = stage2Ok && reconnectCalls === 1;
 
             return {
               healthyNoTrigger,
@@ -616,6 +678,8 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
               stage1Persistent,
               stage2Ok,
               boundedReconnect,
+              checks,
+              deliveredCallbacks,
             };
           } finally {
             watchdog?.stop();
