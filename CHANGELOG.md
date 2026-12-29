@@ -24,7 +24,7 @@ Each release section is the single source of truth for GitHub Release notes (ext
 ### Verification
 - **Linux and TailRTC**: CI is green (Arch build/CTest, TailRTC C tests with Mbed TLS and OpenSSL 3 under ASan/UBSan, Linux Debug + ASan/UBSan C tests, Direct HTTPS end-to-end test, `.deb` amd64/arm64); local environment-only CTest gaps remain `test_proc` (missing `/usr/bin/mv`) and `test_encoder_sw` (missing a local x264/OpenH264 library). Shared web viewer: CI is green (minifier check, Node tests, headless Chromium smoke including the presentation watchdog, DataChannel recovery E2E).
 - **Windows**: CI is green: CTest, both raw-TCP HTTP suites, Playwright Edge browser E2E, GUI smoke/fuzzer, and packaging/uploads. The raw-TCP fixture cannot exercise the production SYSTEM tailscaled peer check, and browser E2E cannot complete the Serve `/enroll` exchange (`test_host_access` covers it in-process).
-- **macOS**: CI is green on an Intel x64 runner (Swift tests, headless CLI/Direct HTTPS integration, release contract tests). The suites use the debug-only headless test host, so arm64-specific behavior and the packaged GUI app remain unverified in CI. Their commands are listed in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+- **macOS**: CI is green on an Intel x64 runner (Swift tests, headless CLI/Direct HTTPS integration, release contract tests). The CLI/Direct HTTPS integration suites use the debug-only headless test host; the Swift tests are in-process and the release-contract tests are static Python. arm64-specific behavior and the packaged GUI app remain unverified in CI. Their commands are listed in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## v2.5.1 (2026-12-27)
 

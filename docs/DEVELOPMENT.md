@@ -48,14 +48,14 @@ TAILREMOTE_WEBRTC_LOCAL_PATH=/path/to/WebRTC.xcframework swift test --package-pa
 
 ## Verification Status & Native Test Commands
 
-Current CI verification status of the approval-only browser auth, native Direct Network TLS, and Linux headless `--direct` changes (CI Checks run 52540689328 on commit `d594590`; all green):
+Current component-level CI verification status of the approval-only browser auth, native Direct Network TLS, and Linux headless `--direct` changes:
 
 - **Linux and TailRTC**: CI is green (Arch build/CTest, TailRTC C tests with Mbed TLS and OpenSSL 3 under ASan/UBSan, Linux Debug + ASan/UBSan C tests, Direct HTTPS end-to-end test, `.deb` builds/tests on amd64/arm64). Local environment-only CTest gaps remain (`test_proc` expects `/usr/bin/mv`; `test_encoder_sw` requires a local x264/OpenH264 library; `test_encoder_color` is skipped without the hardware path); the Wayland panel smoke/fuzz checks were run locally, not in CI.
 - **Shared web viewer**: CI is green (`scripts/minify-web.py --check`, `node --test tests/*.test.mjs`, `python3 tests/web_smoke.py` including the presentation watchdog, and `node --test tests/e2e/datachannel-recovery.test.mjs`).
 - **Windows**: CI is green (27/27 CTest entries including `test_cli_commands` and `test_host_access`, both raw-TCP HTTP suites, 4/4 Playwright Edge browser E2E tests, GUI smoke/fuzzer, packaging/uploads); see the CI limits below.
 - **macOS**: CI is green on an Intel x64 runner (269 Swift tests with 0 failures, 0 skipped; CLI/Direct HTTPS integration 5/5; release contract tests 5/5); see the CI limits below.
 
-Known CI limits: macOS CI currently runs on an Intel x64 hosted runner because standard macOS labels were not being allocated to this repository; arm64-specific behavior, the packaged GUI app, and the macOS UI smoke/fuzz and release-smoke checks remain unverified by CI Checks. The macOS CLI/Direct HTTPS integration suites use the debug-only `--test-host` headless harness. Other GUI/theme/release-smoke/panel suites (Linux Wayland panel/theme checks, macOS UI smoke, Windows panel render, and release smoke) are not run by CI Checks; macOS UI smoke and Windows panel render are manual Release-workflow steps. Windows browser E2E cannot complete the Serve `/enroll` exchange (covered in-process by `test_host_access`), and the Windows raw-TCP fixture does not exercise the production SYSTEM tailscaled peer check. Windows GUI smoke requires an interactive desktop/window station and assumes an en-US UI.
+Known CI limits: macOS CI currently runs on an Intel x64 hosted runner because standard macOS labels were not being allocated to this repository; arm64-specific behavior, the packaged GUI app, and the macOS UI smoke/fuzz checks remain unverified by CI Checks. The macOS CLI/Direct HTTPS integration suites use the debug-only `--test-host` headless harness. Other GUI/theme/panel/release-smoke suites (Linux Wayland panel/theme checks, macOS UI smoke, Windows panel render, and the manual `tests/e2e/release_smoke.py` gate) are not run by CI Checks; macOS UI smoke, Windows panel render, and the Release workflow's macOS release smoke gate are manual Release-workflow steps. Windows browser E2E cannot complete the Serve `/enroll` exchange (covered in-process by `test_host_access`), and the Windows raw-TCP fixture does not exercise the production SYSTEM tailscaled peer check. Windows GUI smoke requires an interactive desktop/window station and assumes an en-US UI.
 
 ```sh
 # Linux
@@ -143,14 +143,11 @@ Output artifacts are written to `macos/dist/`.
 
 ## End-to-End Tests
 
-With a virtual display active on macOS, run the visual input fixture on the host:
+With a host running, run the manual pre-release E2E smoke gate (Chrome over CDP, headless by default; no third-party Python packages):
 
 ```sh
-swift tests/e2e/input-fixture.swift
+python3 tests/e2e/release_smoke.py --url http://127.0.0.1:17581
+python3 tests/e2e/release_smoke.py --url https://<host>.ts.net:7443 --skip-audio-tone
 ```
 
-On the viewer machine (Chrome + Node.js 22+):
-
-```sh
-HEADED=1 node tests/e2e/viewer.mjs "$HOST_URL/display/virtual" --fixture
-```
+For an approved remote viewer, pass `--cookie-file <path>`; use `--tone-cmd` when the host's 440 Hz tone must be triggered over SSH, `--clipboard` for the optional clipboard checks, `--headed` to show Chrome, and `--help` for all options. The script verifies page/assets, device ID, video, audio, binary input, video cadence, CLI output, virtual display `/mode`, and optional clipboard behavior.

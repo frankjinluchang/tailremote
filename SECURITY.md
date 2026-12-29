@@ -34,7 +34,7 @@ The security-relevant behavior above was verified as follows (see [docs/DEVELOPM
 - **Linux and TailRTC**: CI passes the Arch build/CTest suites, TailRTC C tests with Mbed TLS and OpenSSL 3 under ASan/UBSan, Linux Debug + ASan/UBSan C tests, the Direct HTTPS end-to-end test, and `.deb` builds/tests on amd64 and arm64; local environment-only CTest failures remain unrelated to these changes. The Wayland panel smoke/fuzz checks were run locally, not in CI.
 - **Shared web viewer**: CI passes `scripts/minify-web.py --check`, `node --test tests/*.test.mjs`, the headless Chromium smoke test (`tests/web_smoke.py`, including the presentation watchdog), and `node --test tests/e2e/datachannel-recovery.test.mjs`.
 - **Windows**: CI passes the full CTest suite, both raw-TCP HTTP suites, the Playwright Edge browser E2E suite, the GUI smoke/fuzzer, and packaging/uploads. The raw-TCP fixture cannot exercise the production SYSTEM tailscaled peer check, and browser E2E cannot complete the Serve `/enroll` exchange (`test_host_access` covers it in-process).
-- **macOS**: CI passes the Swift test suite, the headless CLI/Direct HTTPS integration suites, and the release contract tests on an Intel x64 runner. CI uses the debug-only headless test host and does not launch the packaged GUI app; arm64-specific behavior remains unverified.
+- **macOS**: CI passes the Swift test suite, the headless CLI/Direct HTTPS integration suites, and the release contract tests on an Intel x64 runner. The CLI/Direct HTTPS integration suites use the debug-only headless test host; CI does not launch the packaged GUI app, and arm64-specific behavior remains unverified.
 
 ## Release Integrity & Privacy
 
