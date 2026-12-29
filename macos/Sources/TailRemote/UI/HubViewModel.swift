@@ -526,7 +526,7 @@ final class HubViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.host.approveAccess(pendingID: pendingID)
-            self.finishAccessAction(result.mapError { $0.message })
+            self.finishAccessAction(result)
         }
     }
 
@@ -538,7 +538,7 @@ final class HubViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.host.denyAccess(pendingID: pendingID)
-            self.finishAccessAction(result.mapError { $0.message })
+            self.finishAccessAction(result)
         }
     }
 
@@ -550,15 +550,15 @@ final class HubViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.host.revokeAccess(deviceID: deviceID)
-            self.finishAccessAction(result.map { _ in () }.mapError { $0.message })
+            self.finishAccessAction(result.map { _ in () })
         }
     }
 
-    private func finishAccessAction(_ result: Result<Void, String>) {
+    private func finishAccessAction(_ result: Result<Void, HostAccessAdminError>) {
         accessBusyID = nil
         accessBusyAction = nil
-        if case .failure(let message) = result {
-            accessError = message
+        if case .failure(let error) = result {
+            accessError = error.message
         } else {
             accessError = nil
         }

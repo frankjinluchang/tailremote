@@ -483,7 +483,7 @@ enum TailRemoteCLI {
             if parsed.json {
                 switch mode {
                 case .all:
-                    return emitJSONData(data)
+                    return emitJSONData(data ?? Data())
                 case .pending:
                     return emitJSONObject(["pending": object["pending"] ?? [Any]()])
                 case .devices:
