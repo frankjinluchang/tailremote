@@ -159,6 +159,7 @@ add_library(host STATIC
   host/VirtualDisplay.cpp
   host/VirtualDisplayPackage.cpp
 )
+target_compile_definitions(host PUBLIC SECURITY_WIN32)
 target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof secur32 ncrypt crypt32 bcrypt)
 
 add_executable(TailRemote WIN32

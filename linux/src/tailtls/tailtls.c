@@ -24,6 +24,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
+#include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/x509.h>
@@ -35,6 +36,17 @@
 #define TAILTLS_MAX_DNS     8
 #define TAILTLS_MAX_IPS     16
 #define TAILTLS_RENEW_WINDOW (30 * 86400)
+
+/* OpenSSL 4.1 deprecated ASN1_STRING_set() in favour of the explicitly sized
+ * ASN1_STRING_set1_data(). Keep the 3.x build warning-free while using the
+ * replacement on 4.1+, where it is the only non-deprecated API. */
+#if defined(OPENSSL_VERSION_MAJOR) && \
+    (OPENSSL_VERSION_MAJOR > 4 || \
+     (OPENSSL_VERSION_MAJOR == 4 && OPENSSL_VERSION_MINOR >= 1))
+#define TAILTLS_HAVE_ASN1_STRING_SET1_DATA 1
+#else
+#define TAILTLS_HAVE_ASN1_STRING_SET1_DATA 0
+#endif
 
 static int tls_fail(char *err, size_t cap, const char *fmt, ...) {
     if (err && cap > 0) {
@@ -345,6 +357,15 @@ static void clear_openssl_errors(void) {
     ERR_clear_error();
 }
 
+static int set_asn1_bytes(ASN1_STRING *str, const unsigned char *bytes, size_t len) {
+#if TAILTLS_HAVE_ASN1_STRING_SET1_DATA
+    return ASN1_STRING_set1_data(str, bytes, len);
+#else
+    if (len > INT_MAX) return 0;
+    return ASN1_STRING_set(str, bytes, (int)len);
+#endif
+}
+
 static int add_v3_extension(X509 *cert, int nid, const char *value) {
     X509V3_CTX ctx;
     X509V3_set_ctx_nodb(&ctx);
@@ -370,16 +391,16 @@ static size_t utf8_truncate(const char *src, char *dst, size_t dst_cap) {
     return n;
 }
 
-static void format_name(X509_NAME *name, char *out, size_t cap) {
+static void format_name(const X509_NAME *name, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!name) return;
     size_t used = 0;
     int count = X509_NAME_entry_count(name);
     for (int i = 0; i < count; ++i) {
-        X509_NAME_ENTRY *entry = X509_NAME_get_entry(name, i);
+        const X509_NAME_ENTRY *entry = X509_NAME_get_entry(name, i);
         if (!entry) continue;
-        ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(entry);
+        const ASN1_OBJECT *obj = X509_NAME_ENTRY_get_object(entry);
         int nid = OBJ_obj2nid(obj);
         const char *short_name = (nid != NID_undef) ? OBJ_nid2sn(nid) : NULL;
         char oid[64] = {0};
@@ -488,6 +509,7 @@ static int generate_identity(const char *hostname, const char *san_string,
                              char *err, size_t err_cap) {
     EVP_PKEY *pkey = NULL;
     X509 *cert = NULL;
+    X509_NAME *subject = NULL;
     char *pem = NULL;
     char *key_pem = NULL;
     int rc = -1;
@@ -514,7 +536,7 @@ static int generate_identity(const char *hostname, const char *san_string,
     tailtls_normalize_serial_bytes(serial_bytes);
     ASN1_INTEGER *serial = ASN1_INTEGER_new();
     if (!serial) goto ossl_error;
-    if (!ASN1_STRING_set(serial, serial_bytes, (int)sizeof(serial_bytes)) ||
+    if (!set_asn1_bytes(serial, serial_bytes, sizeof(serial_bytes)) ||
         X509_set_serialNumber(cert, serial) != 1) {
         ASN1_INTEGER_free(serial);
         goto ossl_error;
@@ -526,7 +548,7 @@ static int generate_identity(const char *hostname, const char *san_string,
         goto ossl_error;
     }
 
-    X509_NAME *subject = X509_get_subject_name(cert);
+    subject = X509_NAME_new();
     if (!subject) goto ossl_error;
     if (X509_NAME_add_entry_by_txt(subject, "O", MBSTRING_UTF8,
                                    (const unsigned char *)"TailRemote", -1, -1, 0) != 1) {
@@ -549,7 +571,10 @@ static int generate_identity(const char *hostname, const char *san_string,
                                    (const unsigned char *)cn, -1, -1, 0) != 1) {
         goto ossl_error;
     }
-    if (X509_set_issuer_name(cert, subject) != 1) goto ossl_error;
+    if (X509_set_subject_name(cert, subject) != 1 ||
+        X509_set_issuer_name(cert, subject) != 1) {
+        goto ossl_error;
+    }
     if (X509_set_pubkey(cert, pkey) != 1) goto ossl_error;
 
     if (!add_v3_extension(cert, NID_basic_constraints, "critical,CA:FALSE") ||
@@ -667,6 +692,7 @@ ossl_error:
     free(key_pem);
     tls_fail(err, err_cap, "OpenSSL certificate generation failed");
 done:
+    if (subject) X509_NAME_free(subject);
     if (pkey) EVP_PKEY_free(pkey);
     if (cert) X509_free(cert);
     return rc;

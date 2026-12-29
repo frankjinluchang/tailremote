@@ -562,7 +562,7 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
     const std::string deviceId = device.isObject() ? device.str("id") : std::string{};
     const std::string deviceName = device.isObject() ? device.str("name") : std::string{};
     const bool deviceUnattended = device.isObject() && device.boolean("unattended", false);
-    const std::string rawValue = cookie.isObject() ? cookie["value"].str() : std::string{};
+    std::string rawValue = cookie.isObject() ? cookie["value"].str() : std::string{};
     const bool responseOk = root.isObject() && device.isObject() && cookie.isObject() &&
                             !deviceId.empty() && isHex64(rawValue) && deviceUnattended;
     if (!responseOk) {

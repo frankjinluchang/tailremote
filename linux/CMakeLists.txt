@@ -756,6 +756,7 @@ if(BUILD_TESTING)
   target_compile_definitions(test_peers_auth PRIVATE
     TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
     _GNU_SOURCE
+    TAILREMOTE_ACCESS_TEST_HOOKS=1
   )
   target_compile_options(test_peers_auth PRIVATE
     -Wall -Wextra -Werror

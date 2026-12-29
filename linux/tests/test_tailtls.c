@@ -20,6 +20,7 @@
 #include <openssl/bio.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/opensslv.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -31,6 +32,65 @@
             exit(1);                                                             \
         }                                                                        \
     } while (0)
+
+#if defined(OPENSSL_VERSION_MAJOR) && \
+    (OPENSSL_VERSION_MAJOR > 4 || \
+     (OPENSSL_VERSION_MAJOR == 4 && OPENSSL_VERSION_MINOR >= 1))
+#define TEST_HAVE_OPENSSL_41_API 1
+#else
+#define TEST_HAVE_OPENSSL_41_API 0
+#endif
+
+static size_t asn1_string_len(const ASN1_STRING *s) {
+    if (!s) return 0;
+#if TEST_HAVE_OPENSSL_41_API
+    return ASN1_STRING_get_length(s);
+#else
+    int len = ASN1_STRING_length(s);
+    return len > 0 ? (size_t)len : 0;
+#endif
+}
+
+static bool cert_san_contains_dns(const X509 *cert, const char *want) {
+    GENERAL_NAMES *names =
+        (GENERAL_NAMES *)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    if (!names) return false;
+    bool found = false;
+    int count = sk_GENERAL_NAME_num(names);
+    for (int i = 0; i < count && !found; ++i) {
+        const GENERAL_NAME *name = sk_GENERAL_NAME_value(names, i);
+        if (!name || name->type != GEN_DNS || !name->d.dNSName) continue;
+        unsigned char *utf8 = NULL;
+        int len = ASN1_STRING_to_UTF8(&utf8, name->d.dNSName);
+        if (len >= 0 && utf8) {
+            found = (size_t)len == strlen(want) && memcmp(utf8, want, (size_t)len) == 0;
+        }
+        OPENSSL_free(utf8);
+    }
+    GENERAL_NAMES_free(names);
+    return found;
+}
+
+static bool cert_san_contains_ipv4(const X509 *cert, const char *want) {
+    unsigned char expected[4];
+    if (!cert || !want || inet_pton(AF_INET, want, expected) != 1) return false;
+    GENERAL_NAMES *names =
+        (GENERAL_NAMES *)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    if (!names) return false;
+    bool found = false;
+    int count = sk_GENERAL_NAME_num(names);
+    for (int i = 0; i < count && !found; ++i) {
+        const GENERAL_NAME *name = sk_GENERAL_NAME_value(names, i);
+        if (!name || name->type != GEN_IPADD || !name->d.iPAddress) continue;
+        const unsigned char *data = ASN1_STRING_get0_data(name->d.iPAddress);
+        if (data && asn1_string_len(name->d.iPAddress) == sizeof(expected) &&
+            memcmp(data, expected, sizeof(expected)) == 0) {
+            found = true;
+        }
+    }
+    GENERAL_NAMES_free(names);
+    return found;
+}
 
 static const char kFixtureDerB64[] =
     "MIICEzCCAbqgAwIBAgIUe7cTjlOFzdtfXvfUGi8eatkM/sQwCgYIKoZIzj0EAwIwNjETMBEGA1UECgwK"
@@ -152,7 +212,7 @@ static void check_profile(const tailtls_identity_t *id) {
 
     int idx = X509_get_ext_by_NID(cert, NID_basic_constraints, -1);
     CHECK(idx >= 0);
-    X509_EXTENSION *ext = X509_get_ext(cert, idx);
+    const X509_EXTENSION *ext = X509_get_ext(cert, idx);
     CHECK(ext != NULL && X509_EXTENSION_get_critical(ext) == 1);
     BASIC_CONSTRAINTS *bc = (BASIC_CONSTRAINTS *)X509_get_ext_d2i(cert, NID_basic_constraints, NULL, NULL);
     CHECK(bc != NULL && bc->ca == 0);
@@ -171,14 +231,14 @@ static void check_profile(const tailtls_identity_t *id) {
     CHECK(OBJ_obj2nid(sk_ASN1_OBJECT_value(eku, 0)) == NID_server_auth);
     EXTENDED_KEY_USAGE_free(eku);
 
-    CHECK(X509_check_host(cert, "localhost", 0, 0, NULL) == 1);
-    CHECK(X509_check_host(cert, "vector-host", 0, 0, NULL) == 1);
-    CHECK(X509_check_host(cert, "vector-host.local", 0, 0, NULL) == 1);
-    CHECK(X509_check_host(cert, "ts-host.ts.net", 0, 0, NULL) == 1);
-    CHECK(X509_check_ip_asc(cert, "127.0.0.1", 0) == 1);
-    CHECK(X509_check_ip_asc(cert, "192.0.2.10", 0) == 1);
-    CHECK(X509_check_ip_asc(cert, "10.0.0.5", 0) == 1);
-    CHECK(X509_check_host(cert, "unrelated.example", 0, 0, NULL) != 1);
+    CHECK(cert_san_contains_dns(cert, "localhost"));
+    CHECK(cert_san_contains_dns(cert, "vector-host"));
+    CHECK(cert_san_contains_dns(cert, "vector-host.local"));
+    CHECK(cert_san_contains_dns(cert, "ts-host.ts.net"));
+    CHECK(!cert_san_contains_dns(cert, "unrelated.example"));
+    CHECK(cert_san_contains_ipv4(cert, "127.0.0.1"));
+    CHECK(cert_san_contains_ipv4(cert, "192.0.2.10"));
+    CHECK(cert_san_contains_ipv4(cert, "10.0.0.5"));
 
     EVP_PKEY_free(pkey);
     X509_free(cert);
@@ -376,7 +436,11 @@ int main(void) {
 
         ASN1_INTEGER *ai = ASN1_INTEGER_new();
         CHECK(ai != NULL);
+#if TEST_HAVE_OPENSSL_41_API
+        CHECK(ASN1_STRING_set1_data(ai, serial, sizeof(serial)) == 1);
+#else
         CHECK(ASN1_STRING_set(ai, serial, (int)sizeof(serial)) == 1);
+#endif
         unsigned char *serial_der = NULL;
         int serial_der_len = i2d_ASN1_INTEGER(ai, &serial_der);
         CHECK(serial_der_len == 18);

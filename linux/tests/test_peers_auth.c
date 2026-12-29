@@ -313,6 +313,9 @@ static void *concurrent_peers(void *arg) {
 
 int main(void) {
     alarm(20);
+    static const char *const kDefaultSelfIps[] = {
+        "100.64.0.1", "fd7a:115c:a1e0::1"
+    };
     char tmpl[] = "/tmp/tr-peers-auth-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
@@ -364,6 +367,13 @@ int main(void) {
     host->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
     host->ts.running = true;
     snprintf(host->ts.url, sizeof(host->ts.url), "https://linux.ts.net:7443");
+    /* Serve self-source detection is host-dependent in production because it
+     * also inspects live interfaces. Pin both the status snapshot and live
+     * enumeration here so this test does not depend on the CI host having a
+     * Tailscale-range interface. */
+    snprintf(host->ts.ipv4, sizeof(host->ts.ipv4), "100.64.0.1");
+    snprintf(host->ts.ipv6, sizeof(host->ts.ipv6), "fd7a:115c:a1e0::1");
+    tr_host_access_test_set_live_self_ips(true, kDefaultSelfIps, 2);
     host->ts.peers = calloc(601, sizeof(*host->ts.peers));
     assert(host->ts.peers != NULL);
     host->ts.peer_count = 601;
@@ -1224,6 +1234,33 @@ int main(void) {
              g_device_token);
     assert(send_http(main_port, req).status == 403);
 
+    /* 7. Self-source protection: a caller matching a known node IP is refused
+     * even with a valid Serve-shaped request, while an empty self-IP set fails
+     * closed rather than trusting the remote caller. */
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Connection: close\r\n\r\n");
+    r = send_http(main_port, req);
+    assert(r.status == 403);
+    assert(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+
+    snprintf(host->ts.ipv4, sizeof(host->ts.ipv4), "%s", "");
+    snprintf(host->ts.ipv6, sizeof(host->ts.ipv6), "%s", "");
+    tr_host_access_test_set_live_self_ips(true, NULL, 0);
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Connection: close\r\n\r\n");
+    r = send_http(main_port, req);
+    assert(r.status == 403);
+    assert(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
+    snprintf(host->ts.ipv4, sizeof(host->ts.ipv4), "100.64.0.1");
+    snprintf(host->ts.ipv6, sizeof(host->ts.ipv6), "fd7a:115c:a1e0::1");
+    tr_host_access_test_set_live_self_ips(true, kDefaultSelfIps, 2);
+
     tr_host_peers_stop(host);
     for (size_t i = 0; i < host->ts.peer_count; ++i) {
         if (i == 253 || i == 254) continue;
@@ -1259,6 +1296,7 @@ int main(void) {
     printf("large sweep: first response=%.3f ms, in-flight request and probe shutdown=%llu ms\n",
            large_ms, (unsigned long long)stop_ms);
     tr_host_access_destroy(host);
+    tr_host_access_test_clear_live_self_ips();
     pthread_cond_destroy(&host->reaper_cv);
     pthread_mutex_destroy(&host->reaper_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);
