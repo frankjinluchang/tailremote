@@ -195,12 +195,7 @@ constexpr char kEnBlob[] =
     "Only trust the certificate if the SHA-256 fingerprint matches the one shown here.\n"
     "TailRemote never installs certificates automatically.\0"
     "Could not save the certificate.\0"
-    "This browser\0"
-    "Open this host's enrollment page in your browser to approve it for Tailscale Serve.\0"
-    "Use this browser\0"
-    "Cancel enrollment\0"
-    "Unattended\0"
-    "Enrollment failed.\0";
+    "Unattended\0";
 
 #include "I18nLocales.inc"
 

@@ -1,6 +1,5 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <iphlpapi.h>
 #include "HostInternal.h"
 #include "HostAccess.h"
 #include "SettingsStore.h"
@@ -39,11 +38,6 @@ void dropPending(AccessPending& p) {
 void dropDevice(AccessDevice& d) {
     secureWipe(d.tokenHash);
     d = AccessDevice{};
-}
-
-void dropEnroll(AccessEnroll& e) {
-    secureWipe(e.challenge);
-    e = AccessEnroll{};
 }
 
 struct AccessIdentity {
@@ -115,15 +109,6 @@ bool parseIpLiteral(std::string_view text, int& family, unsigned char out[16]) {
         return true;
     }
     return false;
-}
-
-std::string canonicalIp(std::string_view text) {
-    int family = 0;
-    unsigned char bytes[16]{};
-    if (!parseIpLiteral(text, family, bytes)) return {};
-    char buf[INET6_ADDRSTRLEN]{};
-    if (!InetNtopA(family, bytes, buf, static_cast<DWORD>(sizeof(buf)))) return {};
-    return buf;
 }
 
 bool isTailnetIpLiteral(std::string_view text) {
@@ -443,7 +428,6 @@ void pruneLocked(AccessState& a, int64_t now) {
     for (auto& p : a.pending) {
         if (p.active && now > p.expiresAt) dropPending(p);
     }
-    if (a.enroll.active && now > a.enroll.expiresAt) dropEnroll(a.enroll);
 }
 
 bool rateAllowLocked(AccessState& a, const std::string& ip, int64_t now) {
@@ -877,140 +861,6 @@ bool gateInternal(HostState& state, Req& req, Res& res, const AccessIdentity& id
     return true;
 }
 
-struct SelfIpSet {
-    std::vector<std::string> ips;
-    bool overflow = false;
-};
-
-void addSelfIp(SelfIpSet& set, std::string_view raw) {
-    const std::string canonical = canonicalIp(raw);
-    if (canonical.empty() || !isTailnetIpLiteral(canonical)) return;
-    for (const auto& existing : set.ips) {
-        if (existing == canonical) return;
-    }
-    if (set.ips.size() >= 32) {
-        set.overflow = true;
-        return;
-    }
-    set.ips.push_back(canonical);
-}
-
-bool enumerateInterfaceAddresses(ULONG family, std::vector<std::string>& out) {
-    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                        GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
-    ULONG size = 16384;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        std::vector<BYTE> buffer(size);
-        ULONG result = GetAdaptersAddresses(
-            family, flags, nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data()), &size);
-        if (result == ERROR_BUFFER_OVERFLOW) continue;
-        if (result != NO_ERROR) return false;
-        for (auto* adapter = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-             adapter != nullptr; adapter = adapter->Next) {
-            for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr;
-                 unicast = unicast->Next) {
-                if (!unicast->Address.lpSockaddr) continue;
-                char text[INET6_ADDRSTRLEN]{};
-                if (family == AF_INET &&
-                    unicast->Address.lpSockaddr->sa_family == AF_INET) {
-                    const auto* sin = reinterpret_cast<const sockaddr_in*>(
-                        unicast->Address.lpSockaddr);
-                    if (!InetNtopA(AF_INET, const_cast<IN_ADDR*>(&sin->sin_addr), text,
-                                   static_cast<DWORD>(sizeof(text))))
-                        continue;
-                } else if (family == AF_INET6 &&
-                           unicast->Address.lpSockaddr->sa_family == AF_INET6) {
-                    const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(
-                        unicast->Address.lpSockaddr);
-                    if (!InetNtopA(AF_INET6, const_cast<IN6_ADDR*>(&sin6->sin6_addr), text,
-                                   static_cast<DWORD>(sizeof(text))))
-                        continue;
-                } else {
-                    continue;
-                }
-                if (text[0]) out.emplace_back(text);
-            }
-        }
-        return true;
-    }
-    return false;
-}
-
-bool collectLiveSelfIps(HostState& state, std::vector<std::string>& out) {
-    if (state.liveSelfIpsProvider) return state.liveSelfIpsProvider(out);
-    if (!enumerateInterfaceAddresses(AF_INET, out)) return false;
-    return enumerateInterfaceAddresses(AF_INET6, out);
-}
-
-bool collectSelfSource(HostState& state, const Req& req, bool& selfOut) {
-    selfOut = false;
-    SelfIpSet set;
-    {
-        std::lock_guard lock(state.mutex);
-        for (const auto& ip : state.net.selfIps) addSelfIp(set, ip);
-    }
-    // Live enumeration is required even when the cached status has addresses:
-    // an unavailable interface list cannot prove the caller is not this node.
-    std::vector<std::string> live;
-    if (!collectLiveSelfIps(state, live)) return false;
-    for (const auto& ip : live) addSelfIp(set, ip);
-    if (set.overflow || set.ips.empty()) return false;
-    const std::string caller = canonicalIp(peerIP(req));
-    if (caller.empty()) return false;
-    for (const auto& ip : set.ips) {
-        if (ip == caller) {
-            selfOut = true;
-            break;
-        }
-    }
-    return true;
-}
-
-bool isLoopbackPeerAddress(std::string_view address) {
-    int family = 0;
-    unsigned char bytes[16]{};
-    if (!parseIpLiteral(address, family, bytes)) return false;
-    if (family == AF_INET) return bytes[0] == 127;
-    if (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 &&
-        bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0 &&
-        bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0 && bytes[11] == 0 &&
-        bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 1) {
-        return true;
-    }
-    // IPv4-mapped loopback (::ffff:127.0.0.0/104).
-    return bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 &&
-           bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 0 &&
-           bytes[8] == 0 && bytes[9] == 0 && bytes[10] == 0xff && bytes[11] == 0xff &&
-           bytes[12] == 127;
-}
-
-bool serveOriginValid(std::string_view url) {
-    if (url.size() < 10 || url.size() >= 320) return false;
-    if (url.substr(0, 8) != "https://") return false;
-    for (size_t i = 8; i < url.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(url[i]);
-        const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-                        (c >= 'a' && c <= 'z') || c == '.' || c == '-' ||
-                        c == ':' || c == '[' || c == ']';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-bool serveOriginForHost(HostState& state, std::string& out) {
-    out.clear();
-    std::string authority;
-    {
-        std::lock_guard lock(state.mutex);
-        authority = state.net.authority;
-    }
-    if (authority.empty()) return false;
-    std::string url = "https://" + authority;
-    if (!serveOriginValid(url)) return false;
-    out = std::move(url);
-    return true;
-}
-
 bool contentTypeIs(const Req& req, std::string_view expected) {
     const std::string ct = req.get_header_value("Content-Type");
     if (ct.size() < expected.size()) return false;
@@ -1023,54 +873,6 @@ bool contentTypeIs(const Req& req, std::string_view expected) {
     if (ct.size() == expected.size()) return true;
     const char next = ct[expected.size()];
     return next == ';' || next == ' ' || next == '\t';
-}
-
-// Extract one fixed-name field from an application/x-www-form-urlencoded body.
-// Returns 1 when found once, 0 when absent, and -1 for malformed/duplicate
-// input. No percent-decoding is performed; values must already be strict hex.
-int formExtract(std::string_view body, std::string_view name, std::string& out) {
-    out.clear();
-    if (body.empty() || name.empty()) return -1;
-    int found = 0;
-    size_t i = 0;
-    while (i < body.size()) {
-        const size_t start = i;
-        while (i < body.size() && body[i] != '&') ++i;
-        const size_t end = i;
-        if (i < body.size()) ++i;
-        if (end == start) return -1;
-        size_t eq = start;
-        while (eq < end && body[eq] != '=') ++eq;
-        if (eq == end) return -1;
-        if (body.substr(start, eq - start) == name) {
-            if (++found > 1) return -1;
-            out = std::string(body.substr(eq + 1, end - eq - 1));
-        }
-    }
-    return found;
-}
-
-bool parseExchangeBody(const Req& req, std::string& idOut, std::string& verifierOut) {
-    idOut.clear();
-    verifierOut.clear();
-    if (req.body.empty() || req.body.size() > 2048) return false;
-    if (contentTypeIs(req, "application/json")) {
-        auto doc = JsonDoc::parse(req.body);
-        const auto root = doc.root();
-        if (!root.isObject()) return false;
-        const auto idVal = root["id"];
-        const auto verifierVal = root["verifier"];
-        if (!idVal.isString() || !verifierVal.isString()) return false;
-        idOut = idVal.str();
-        verifierOut = verifierVal.str();
-        return true;
-    }
-    if (contentTypeIs(req, "application/x-www-form-urlencoded")) {
-        if (formExtract(req.body, "id", idOut) != 1) return false;
-        if (formExtract(req.body, "verifier", verifierOut) != 1) return false;
-        return true;
-    }
-    return false;
 }
 
 bool adminRequestAllowed(HostState& state, const Req& req, const char* method, Res& res,
@@ -1112,124 +914,6 @@ void sendAccessError(Res& res, int status, std::string_view msg) {
     sendJsonError(res, status, msg);
 }
 
-void handleEnrollPage(HostState& state, const Req& req, Res& res) {
-    std::string serveOrigin;
-    int mode = 0;
-    if (serveOriginForHost(state, serveOrigin)) {
-        std::lock_guard lock(state.access.mutex);
-        pruneLocked(state.access, accessNowSec());
-        if (!state.access.enroll.active) mode = 3;
-        else if (state.access.enroll.armed) mode = 2;
-        else mode = 1;
-    }
-    if (mode == 0) {
-        static const char page[] =
-            "<!doctype html>\n"
-            "<html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            "<title>TailRemote - Use this browser</title>"
-            "<style>"
-            "body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:32px;}"
-            "main{max-width:560px;margin:0 auto;}"
-            "h1{font-size:20px;margin:0 0 12px;}"
-            "p{font-size:14px;line-height:1.5;color:#bbb;}"
-            "</style></head><body><main>"
-            "<h1>Use this browser on this host</h1>"
-            "<p>Tailscale Serve is not available on this host. Connect Tailscale and try again "
-            "from the TailRemote Hub Access tab.</p>"
-            "</main></body></html>";
-        res.status = 200;
-        res.set_header("Cache-Control", "no-store");
-        res.set_header("Referrer-Policy", "no-referrer");
-        res.set_header("X-Frame-Options", "DENY");
-        res.set_header("Content-Security-Policy",
-                       "default-src 'none'; style-src 'unsafe-inline'; "
-                       "frame-ancestors 'none'; base-uri 'none'");
-        res.set_content(page, "text/html; charset=utf-8");
-        return;
-    }
-    const bool showButton = mode == 1;
-    std::string controls;
-    if (showButton) {
-        controls =
-            "<form id=\"enroll-form\" method=\"post\" action=\"" + serveOrigin +
-            "/api/enroll/exchange\" autocomplete=\"off\">"
-            "<input type=\"hidden\" name=\"id\" id=\"enroll-id\">"
-            "<input type=\"hidden\" name=\"verifier\" id=\"enroll-verifier\">"
-            "<button type=\"button\" id=\"enroll-go\">Approve this browser</button>"
-            "</form>"
-            "<p id=\"note\"></p>"
-            "<script>(function(){"
-            "var go=document.getElementById('enroll-go');"
-            "var note=document.getElementById('note');"
-            "var form=document.getElementById('enroll-form');"
-            "function hex(buf){var s='';for(var i=0;i<buf.length;i++){"
-            "var h=buf[i].toString(16);s+=(h.length<2?'0':'')+h;}return s;}"
-            "go.addEventListener('click',function(){"
-            "if(go.disabled)return;go.disabled=true;note.textContent='Confirming...';"
-            "var b=new Uint8Array(32);crypto.getRandomValues(b);"
-            "var verifier=hex(b);"
-            "crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier)).then(function(d){"
-            "var challenge=hex(new Uint8Array(d));"
-            "return fetch('/api/enroll/arm',{method:'POST',cache:'no-store',"
-            "credentials:'same-origin',"
-            "headers:{'Content-Type':'application/json','X-TailRemote-Bootstrap':'1'},"
-            "body:JSON.stringify({challenge:challenge})});"
-            "}).then(function(r){if(!r.ok)throw new Error('arm');return r.json();})"
-            ".then(function(j){if(!j||!j.id)throw new Error('id');"
-            "document.getElementById('enroll-id').value=j.id;"
-            "document.getElementById('enroll-verifier').value=verifier;"
-            "form.submit();"
-            "}).catch(function(){go.disabled=false;"
-            "note.textContent='Enrollment failed or expired. Start again from the TailRemote Hub.';});"
-            "});"
-            "})();</script>";
-    }
-    std::string message;
-    if (mode == 1) {
-        message = "Approve this browser once to open the host's Tailscale Serve URL. "
-                  "This works only for a browser on this host running as your user.";
-    } else if (mode == 2) {
-        message = "An enrollment is already in progress. Finish it in the browser that "
-                  "opened this page, or start again from the TailRemote Hub.";
-    } else {
-        message = "No enrollment is in progress. Open the TailRemote Hub on this host, "
-                  "go to the Access tab, and choose Use this browser.";
-    }
-    std::string page =
-        "<!doctype html>\n"
-        "<html lang=\"en\"><head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        "<title>TailRemote - Use this browser</title>"
-        "<style>"
-        "body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:32px;}"
-        "main{max-width:560px;margin:0 auto;}"
-        "h1{font-size:20px;margin:0 0 12px;}"
-        "p{font-size:14px;line-height:1.5;color:#bbb;}"
-        "button{background:#2f6fed;color:#fff;border:0;border-radius:8px;padding:10px 16px;"
-        "font-size:14px;cursor:pointer;}"
-        "button[disabled]{background:#444;color:#999;cursor:default;}"
-        "#note{min-height:20px;color:#e0a030;font-size:13px;}"
-        "</style></head><body><main>"
-        "<h1>Use this browser on this host</h1><p>" +
-        message + "</p>" + controls + "</main></body></html>";
-    res.status = 200;
-    res.set_header("Cache-Control", "no-store");
-    res.set_header("Referrer-Policy", "no-referrer");
-    res.set_header("X-Frame-Options", "DENY");
-    if (showButton) {
-        res.set_header("Content-Security-Policy",
-                       "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                       "connect-src 'self'; form-action " + serveOrigin +
-                       "; frame-ancestors 'none'; base-uri 'none'");
-    } else {
-        res.set_header("Content-Security-Policy",
-                       "default-src 'none'; style-src 'unsafe-inline'; "
-                       "frame-ancestors 'none'; base-uri 'none'");
-    }
-    res.set_content(page, "text/html; charset=utf-8");
-}
-
 } // namespace
 
 int64_t accessNowSec() {
@@ -1258,14 +942,6 @@ bool accessIsAdminPath(std::string_view path) {
     return path.size() == prefix.size() || path[prefix.size()] == '/';
 }
 
-bool accessIsLocalEnrollPath(std::string_view path) {
-    return path == kAccessEnrollPagePath || path == kAccessEnrollArmPath;
-}
-
-bool accessIsExchangePath(std::string_view path) {
-    return path == kAccessEnrollExchangePath;
-}
-
 bool accessIsTailnetIp(std::string_view ip) {
     return isTailnetIpLiteral(ip);
 }
@@ -1280,7 +956,6 @@ bool accessInit(HostState& state) {
     for (auto& p : a.pending) dropPending(p);
     for (auto& d : a.devices) dropDevice(d);
     for (auto& r : a.rate) r = AccessRate{};
-    dropEnroll(a.enroll);
     const auto path = accessFilePath(state);
     if (path.empty()) return true;
     if (!loadRegistryLocked(a, path)) {
@@ -1307,7 +982,6 @@ void accessShutdown(HostState& state) {
     for (auto& p : a.pending) dropPending(p);
     for (auto& d : a.devices) dropDevice(d);
     for (auto& r : a.rate) r = AccessRate{};
-    dropEnroll(a.enroll);
 }
 
 void accessClearPending(HostState& state) {
@@ -1323,258 +997,6 @@ bool accessGateDirect(HostState& state, http::Request& req, http::Response& res)
 bool accessGateServe(HostState& state, http::Request& req, http::Response& res) {
     AccessIdentity identity = identityForServe(state, req, peerIP(req));
     return gateInternal(state, req, res, identity);
-}
-
-bool accessDeviceForRequest(HostState& state, const http::Request& req,
-                            std::string& deviceIdOut) {
-    return lookupDeviceForRequest(state, req, deviceIdOut);
-}
-
-bool accessSelfSource(HostState& state, const http::Request& req, bool& selfOut) {
-    return collectSelfSource(state, req, selfOut);
-}
-
-bool accessLocalEnrollAllowed(HostState& state, const http::Request& req) {
-    if (state.port <= 0) return false;
-    if (req.has_header("X-Forwarded-For")) return false;
-    if (!isLoopbackPeerAddress(req.remote_addr)) return false;
-    if (req.get_header_value("Host") != state.localHost) return false;
-    if (state.loopbackOwnerVerifier) {
-        return state.loopbackOwnerVerifier(req.remote_port, state.port);
-    }
-    const int pid = loopbackPeerPid(req.remote_port, state.port);
-    if (pid <= 0) return false;
-    return settings::isAuthorizedLocalOwnerProcess(static_cast<std::uint32_t>(pid));
-}
-
-void accessHandleLocalEnroll(HostState& state, const http::Request& req,
-                             http::Response& res) {
-    if (!accessLocalEnrollAllowed(state, req)) {
-        sendAccessError(res, 403, "Enrollment is only available on this host.");
-        return;
-    }
-    if (req.path == kAccessEnrollPagePath) {
-        if (req.method != "GET") {
-            sendAccessError(res, 405, "Method not allowed");
-            return;
-        }
-        handleEnrollPage(state, req, res);
-        return;
-    }
-    if (req.path != kAccessEnrollArmPath) {
-        sendAccessError(res, 404, "Not found");
-        return;
-    }
-    if (req.method != "POST") {
-        sendAccessError(res, 405, "Method not allowed");
-        return;
-    }
-    const std::string loopbackOrigin = "http://" + state.localHost;
-    if (!originMatches(req.get_header_value("Origin"), loopbackOrigin)) {
-        sendAccessError(res, 403, "Enrollment requires this host's browser.");
-        return;
-    }
-    if (req.get_header_value(kAccessEnrollBootstrapHeader) != "1") {
-        sendAccessError(res, 403, "Enrollment requires this host's browser.");
-        return;
-    }
-    if (!contentTypeIs(req, "application/json")) {
-        sendAccessError(res, 400, "Expected JSON enrollment body.");
-        return;
-    }
-    if (req.body.empty() || req.body.size() > 1024) {
-        sendAccessError(res, 400, "Expected JSON enrollment body.");
-        return;
-    }
-    auto doc = JsonDoc::parse(req.body);
-    const auto root = doc.root();
-    const std::string challenge = root.isObject() ? root["challenge"].str() : std::string{};
-    if (!isHex(challenge, kAccessEnrollChallengeHexLen)) {
-        sendAccessError(res, 400, "Invalid enrollment challenge.");
-        return;
-    }
-    const int64_t now = accessNowSec();
-    int status = 0;
-    const char* message = nullptr;
-    bool limited = false;
-    std::string id;
-    int64_t expires = 0;
-    {
-        auto& a = state.access;
-        std::lock_guard lock(a.mutex);
-        pruneLocked(a, now);
-        if (!a.enroll.active) {
-            status = 409;
-            message = "No enrollment is in progress.";
-            limited = !rateAllowLocked(a, "enroll-arm-invalid", now);
-        } else if (a.enroll.armed) {
-            status = 409;
-            message = "Enrollment is already in progress.";
-            limited = !rateAllowLocked(a, "enroll-arm-invalid", now);
-        } else {
-            a.enroll.challenge = challenge;
-            a.enroll.armed = true;
-            id = a.enroll.id;
-            expires = a.enroll.expiresAt;
-        }
-    }
-    if (status != 0) {
-        if (limited) sendAccessError(res, 429, "Too many enrollment attempts.");
-        else sendAccessError(res, status, message ? message : "Enrollment failed.");
-        return;
-    }
-    auto out = MutJsonDoc::object();
-    out.root().set("id", id).set("expiresAt", static_cast<int64_t>(expires));
-    sendRawJson(res, 200, out.dump());
-}
-
-void accessHandleSelfEnrollExchange(HostState& state, const http::Request& req,
-                                    http::Response& res) {
-    if (req.method != "POST") {
-        sendAccessError(res, 405, "Method not allowed");
-        return;
-    }
-    bool self = false;
-    if (!collectSelfSource(state, req, self) || !self) {
-        sendAccessError(res, 403, "Self Tailscale Serve requests are not allowed.");
-        return;
-    }
-    std::string serveOrigin;
-    if (!serveOriginForHost(state, serveOrigin)) {
-        sendAccessError(res, 403, "Self Tailscale Serve requests are not allowed.");
-        return;
-    }
-    const std::string loopbackOrigin = "http://" + state.localHost;
-    const std::string origin = req.get_header_value("Origin");
-    if (!originMatches(origin, serveOrigin) && !originMatches(origin, loopbackOrigin)) {
-        sendAccessError(res, 403, "Open this action from TailRemote.");
-        return;
-    }
-    std::string id;
-    std::string verifier;
-    if (!parseExchangeBody(req, id, verifier) || !isHex(id, kAccessEnrollIdHexLen) ||
-        !isHex(verifier, kAccessEnrollVerifierHexLen)) {
-        int status = 403;
-        const char* message = "Enrollment failed or expired.";
-        {
-            auto& a = state.access;
-            std::lock_guard lock(a.mutex);
-            const int64_t now = accessNowSec();
-            pruneLocked(a, now);
-            if (!rateAllowLocked(a, "enroll-exchange-invalid", now)) {
-                status = 429;
-                message = "Too many enrollment attempts.";
-            }
-        }
-        secureWipe(id);
-        secureWipe(verifier);
-        sendAccessError(res, status, message);
-        return;
-    }
-
-    std::string hostName = deviceName();
-    std::string rawLabel = hostName.empty() ? std::string("Browser on this host")
-                                             : hostName + " - this browser";
-    std::string deviceNameLabel = copyLabel(rawLabel, kNameMax);
-    std::string userAgent = req.get_header_value("User-Agent");
-    std::string callerIp = peerIP(req);
-
-    const int64_t now = accessNowSec();
-    int status = 0;
-    const char* message = nullptr;
-    std::string token;
-    std::string tokenHash;
-    std::string computed;
-    {
-        auto& a = state.access;
-        std::lock_guard lock(a.mutex);
-        pruneLocked(a, now);
-        AccessEnroll& en = a.enroll;
-        const bool match = en.active && constantTimeEqual(en.id, id);
-        if (!match) {
-            if (!rateAllowLocked(a, "enroll-exchange-invalid", now)) {
-                status = 429;
-                message = "Too many enrollment attempts.";
-            } else {
-                status = 403;
-                message = "Enrollment failed or expired.";
-            }
-        } else if (!en.armed || now > en.expiresAt) {
-            dropEnroll(en);
-            if (!rateAllowLocked(a, "enroll-exchange-invalid", now)) {
-                status = 429;
-                message = "Too many enrollment attempts.";
-            } else {
-                status = 403;
-                message = "Enrollment failed or expired.";
-            }
-        } else {
-            std::string deviceId = en.deviceId;
-            const bool verified = sha256Hex(verifier, computed) &&
-                                  constantTimeEqual(computed, en.challenge);
-            // Single-use: any matching exchange attempt consumes the record,
-            // whether it succeeds or fails.
-            dropEnroll(en);
-            if (!verified) {
-                status = 403;
-                message = "Enrollment failed or expired.";
-            } else if (countDevicesLocked(a) >= kAccessMaxDevices) {
-                status = 409;
-                message = "Device limit reached.";
-            } else if (!randomHex(token, kAccessTokenBytes) ||
-                       !sha256Hex(token, tokenHash)) {
-                status = 500;
-                message = "Could not approve device.";
-            } else if (!accessIsValidId(deviceId) || !isHex(tokenHash, kAccessHashLen) ||
-                       findDeviceByIdLocked(a, deviceId) ||
-                       findDeviceByTokenHashLocked(a, tokenHash)) {
-                status = 500;
-                message = "Could not persist device approval.";
-            } else {
-                const int slot = allocDeviceSlotLocked(a);
-                if (slot < 0) {
-                    status = 409;
-                    message = "Device limit reached.";
-                } else {
-                    AccessDevice& d = a.devices[slot];
-                    d = AccessDevice{};
-                    d.active = true;
-                    d.unattended = false;
-                    d.id = deviceId;
-                    d.tokenHash = tokenHash;
-                    d.login.clear();
-                    d.name = deviceNameLabel;
-                    d.peer = "this host";
-                    d.ip = copyLabel(callerIp, kIpMax);
-                    d.userAgent = copyLabel(userAgent, kUserAgentMax);
-                    d.createdAt = now;
-                    d.lastSeen = now;
-                    d.lastSeenPersisted = now;
-                    if (!saveRegistryLocked(a, accessFilePath(state))) {
-                        dropDevice(d);
-                        status = 500;
-                        message = "Could not persist device approval.";
-                    }
-                }
-            }
-        }
-    }
-    secureWipe(verifier);
-    secureWipe(computed);
-    secureWipe(tokenHash);
-    if (status != 0) {
-        secureWipe(token);
-        sendAccessError(res, status, message ? message : "Enrollment failed.");
-        return;
-    }
-    res.status = 302;
-    res.set_header("Location", "/");
-    res.set_header("Cache-Control", "no-store");
-    res.set_header("Referrer-Policy", "no-referrer");
-    res.set_header("X-Frame-Options", "DENY");
-    res.set_header("Set-Cookie", makeDeviceCookie(token));
-    res.set_content("", "text/plain");
-    secureWipe(token);
 }
 
 void accessReplyApprovalRequired(http::Response& res) {
@@ -1651,15 +1073,9 @@ void registerAccessRoutes(http::Server& server, HostState& state) {
         if (!adminRequestAllowed(state, r, "GET", res)) return;
         std::vector<AccessPending> pends;
         std::vector<AccessDevice> devs;
-        bool enrollActive = false;
-        int64_t enrollExpires = 0;
         {
             std::lock_guard lock(state.access.mutex);
             pruneLocked(state.access, accessNowSec());
-            if (state.access.enroll.active) {
-                enrollActive = true;
-                enrollExpires = state.access.enroll.expiresAt;
-            }
             for (const auto& p : state.access.pending) {
                 if (p.active && !p.denied) pends.push_back(p);
             }
@@ -1714,8 +1130,6 @@ void registerAccessRoutes(http::Server& server, HostState& state) {
                .set("unattended", d.unattended);
             secureWipe(d.tokenHash);
         }
-        auto selfEnroll = root.addObj("selfEnroll");
-        selfEnroll.set("active", enrollActive).set("expiresAt", static_cast<int64_t>(enrollExpires));
         sendRawJson(res, 200, doc.dump());
     };
 
@@ -1844,67 +1258,6 @@ void registerAccessRoutes(http::Server& server, HostState& state) {
         secureWipe(hash);
         secureWipe(setCookie);
         secureWipe(body);
-    };
-
-    auto handleSelfEnrollStart = [&state](const Req& r, Res& res) {
-        if (!adminRequestAllowed(state, r, "POST", res)) return;
-        std::string serveOrigin;
-        if (!serveOriginForHost(state, serveOrigin)) {
-            sendAccessError(res, 409, "Tailscale Serve is not available.");
-            return;
-        }
-        (void)serveOrigin;
-        if (state.port <= 0) {
-            sendAccessError(res, 500, "Host listener is not available.");
-            return;
-        }
-        const int64_t now = accessNowSec();
-        std::string id;
-        std::string deviceId;
-        bool generated = false;
-        int64_t expires = 0;
-        {
-            auto& a = state.access;
-            std::lock_guard lock(a.mutex);
-            pruneLocked(a, now);
-            for (int attempt = 0; attempt < 4 && !generated; ++attempt) {
-                if (!randomHex(id, kAccessEnrollIdBytes) ||
-                    !randomHex(deviceId, kAccessIdBytes)) {
-                    break;
-                }
-                if (!deviceIdInUseLocked(a, deviceId) && id != a.enroll.id) generated = true;
-            }
-            if (generated) {
-                dropEnroll(a.enroll);
-                a.enroll.active = true;
-                a.enroll.armed = false;
-                a.enroll.id = id;
-                a.enroll.deviceId = deviceId;
-                a.enroll.createdAt = now;
-                a.enroll.expiresAt = now + kAccessEnrollTtlSec;
-                expires = a.enroll.expiresAt;
-            }
-        }
-        if (!generated) {
-            sendAccessError(res, 500, "Could not start enrollment.");
-            return;
-        }
-        auto out = MutJsonDoc::object();
-        out.root()
-            .set("url", "http://127.0.0.1:" + std::to_string(state.port) + "/enroll")
-            .set("expiresAt", static_cast<int64_t>(expires));
-        sendRawJson(res, 200, out.dump());
-    };
-
-    auto handleSelfEnrollCancel = [&state](const Req& r, Res& res) {
-        if (!adminRequestAllowed(state, r, "POST", res)) return;
-        {
-            auto& a = state.access;
-            std::lock_guard lock(a.mutex);
-            pruneLocked(a, accessNowSec());
-            dropEnroll(a.enroll);
-        }
-        sendJsonOk(res);
     };
 
     auto handleApprove = [&state](const Req& r, Res& res) {
@@ -2050,20 +1403,9 @@ void registerAccessRoutes(http::Server& server, HostState& state) {
     // 405 check instead of falling through to a static-file 404.
     server.Any(std::string(kAccessAdminPrefix), handleState);
     server.Any("/api/access/devices", handleDeviceAdd);
-    server.Any(kAccessSelfEnrollStartPath, handleSelfEnrollStart);
-    server.Any(kAccessSelfEnrollCancelPath, handleSelfEnrollCancel);
     server.Any("/api/access/pending/{id}/approve", handleApprove);
     server.Any("/api/access/pending/{id}/deny", handleDeny);
     server.Any("/api/access/devices/{id}/revoke", handleRevoke);
-    server.Any(kAccessEnrollPagePath, [&state](const Req& r, Res& res) {
-        accessHandleLocalEnroll(state, r, res);
-    });
-    server.Any(kAccessEnrollArmPath, [&state](const Req& r, Res& res) {
-        accessHandleLocalEnroll(state, r, res);
-    });
-    server.Any(kAccessEnrollExchangePath, [&state](const Req& r, Res& res) {
-        accessHandleSelfEnrollExchange(state, r, res);
-    });
 }
 
 } // namespace tv::host_detail

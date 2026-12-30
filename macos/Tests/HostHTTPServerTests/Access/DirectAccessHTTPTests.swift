@@ -486,12 +486,11 @@ final class DirectAccessHTTPTests: XCTestCase {
         XCTAssertEqual(goodOrigin.json["deviceID"] as? String, device.id)
         XCTAssertNil(goodOrigin.json["token"])
     }
-    func testEnrollmentRoutesAreRejectedOnDirectListener() async throws {
+    func testRetiredEnrollmentRoutesFollowNormalDirectGate() async throws {
         let origin = "https://127.0.0.1:\(directPort)"
-        let page = try request("/enroll")
-        XCTAssertEqual(page.status, 403)
-        XCTAssertEqual(page.json["error"] as? String, "Enrollment is only available on this host.")
-        XCTAssertNil(page.headers["set-cookie"])
+        let pendingPage = try request("/", headers: ["Accept": "text/html"])
+        let pendingToken = try deviceToken(from: pendingPage)
+        let pendingCookie = cookieHeader(pendingToken)
 
         let arm = try request(
             "/api/enroll/arm",
@@ -499,8 +498,10 @@ final class DirectAccessHTTPTests: XCTestCase {
             headers: ["Origin": origin, "Content-Type": "application/json"],
             body: Data("{\"challenge\":\"\(String(repeating: "a", count: 64))\"}".utf8)
         )
-        XCTAssertEqual(arm.status, 403)
-        XCTAssertEqual(arm.json["error"] as? String, "Enrollment is only available on this host.")
+        XCTAssertEqual(arm.status, 401)
+        XCTAssertEqual(arm.json["error"] as? String, "Device approval required.")
+        XCTAssertEqual(arm.json["approvalRequired"] as? Bool, true)
+        XCTAssertNil(arm.headers["set-cookie"])
 
         let exchange = try request(
             "/api/enroll/exchange",
@@ -508,14 +509,30 @@ final class DirectAccessHTTPTests: XCTestCase {
             headers: ["Origin": origin, "Content-Type": "application/x-www-form-urlencoded"],
             body: Data("id=\(String(repeating: "0", count: 32))&verifier=\(String(repeating: "a", count: 64))".utf8)
         )
-        XCTAssertEqual(exchange.status, 403)
-        XCTAssertEqual(exchange.json["error"] as? String, "Self Tailscale Serve requests are not allowed.")
+        XCTAssertEqual(exchange.status, 401)
+        XCTAssertEqual(exchange.json["error"] as? String, "Device approval required.")
+        XCTAssertEqual(exchange.json["approvalRequired"] as? Bool, true)
         XCTAssertNil(exchange.headers["set-cookie"])
 
+        // `/enroll` without an HTML navigation Accept header follows the same
+        // normal approval gate as any other path.
+        let enroll = try request("/enroll", headers: ["Cookie": pendingCookie])
+        XCTAssertEqual(enroll.status, 401)
+        XCTAssertEqual(enroll.json["error"] as? String, "Device approval required.")
+        XCTAssertNil(enroll.headers["set-cookie"])
+
         let snapshot = await store.snapshot()
-        XCTAssertEqual(snapshot.pending.count, 0)
+        XCTAssertEqual(snapshot.pending.count, 1)
         XCTAssertEqual(snapshot.devices.count, 0)
-        XCTAssertEqual(snapshot.selfEnroll, .inactive)
+
+        // Once approved, retired paths are ordinary unknown routes.
+        let pending = try XCTUnwrap(snapshot.pending.first)
+        let approved = await store.approve(pendingID: pending.id)
+        guard case .success = approved else {
+            return XCTFail("Approval failed: \(approved)")
+        }
+        let approvedEnroll = try request("/enroll", headers: ["Cookie": pendingCookie])
+        XCTAssertEqual(approvedEnroll.status, 404)
     }
 
 }

@@ -30,10 +30,6 @@ class MacOSCLIIntegrationTests(unittest.TestCase):
             host.check(listed.get("enabled") is True, "access list must report enabled:true")
             host.check(listed.get("pending") == [], "initial pending list must be empty")
             host.check(listed.get("devices") == [], "initial device list must be empty")
-            selfEnroll = listed.get("selfEnroll")
-            host.check(isinstance(selfEnroll, dict) and selfEnroll.get("active") is False,
-                       "initial self-enroll state must be inactive")
-            host.check(selfEnroll.get("expiresAt") == 0, "inactive self-enroll expiresAt must be 0")
 
             pending_empty = json.loads(
                 host.run_ok(["access", "pending", "--json"], "access pending --json").stdout
@@ -515,32 +511,6 @@ class MacOSCLIIntegrationTests(unittest.TestCase):
                 f"unexpected stopped-host error: {failed.stderr!r}",
             )
             host.check(not rollback_path.exists(), "failed device add left the cookie file behind")
-
-    def test_access_enroll_requires_tailscale_and_cancel(self) -> None:
-        with HeadlessHost() as host:
-            start_failed = host.run_fail(["access", "enroll"], "access enroll without Serve")
-            host.check("Tailscale Serve is not available." in start_failed.stderr,
-                       f"unexpected enroll error: {start_failed.stderr!r}")
-            host.check(start_failed.stdout == "", "failed access enroll wrote to stdout")
-
-            canceled = host.run_ok(["access", "enroll", "--cancel"], "access enroll --cancel")
-            host.check("Enrollment canceled." in canceled.stdout, "enroll cancel output mismatch")
-
-            canceled_json = host.run_ok(
-                ["access", "enroll", "--cancel", "--json"], "access enroll --cancel --json"
-            )
-            host.check(json.loads(canceled_json.stdout) == {"ok": True},
-                       "enroll cancel JSON must be {ok:true}")
-
-            both = host.run_fail(
-                ["access", "enroll", "--cancel", "--open"],
-                "access enroll --cancel --open",
-            )
-            host.check("Use --cancel or --open" in both.stderr, "conflicting enroll flags not rejected")
-
-            state = json.loads(host.run_ok(["access", "list", "--json"], "access list after enroll").stdout)
-            host.check(state.get("selfEnroll") == {"active": False, "expiresAt": 0},
-                       "self-enrollment must remain inactive without Serve")
 
     def test_tls_show_export_rotate_and_status(self) -> None:
         with HeadlessHost() as host:

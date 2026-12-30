@@ -51,9 +51,9 @@ void tr_host_get_caller_ip(const tr_host_t *host, const tailhttp_req_t *req, boo
 
 /* A loopback socket that belongs to this same UID and targets this host's
  * bound 127.0.0.1 port, with no X-Forwarded-For (i.e. not proxied by Serve).
- * This is the transport property behind both local-key management access and
- * the same-host Serve enrollment page. Loopback alone is not enough: a
- * foreign local user's connection must never be treated as local. */
+ * This is the transport property behind local-key management access. Loopback
+ * alone is not enough: a foreign local user's connection must never be
+ * treated as local. */
 static bool host_loopback_same_uid_request(tr_host_t *host, const tailhttp_req_t *req,
                                            uint16_t *port_out) {
     if (!host || !req) return false;
@@ -405,27 +405,10 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
 
-    /* Same-host Serve enrollment: /enroll and /api/enroll/arm exist only on
-     * the same-UID loopback listener and must never be proxied by Serve or
-     * answered on the Direct listener. Keeping these paths out of the normal
-     * routing also prevents them from creating pending device requests. */
-    if (tr_host_access_is_local_enroll_path(req)) {
-        uint16_t enroll_port = 0;
-        if (!is_direct_req && !host->cfg.direct_mode &&
-            host_loopback_same_uid_request(host, req, &enroll_port)) {
-            tr_host_access_handle_local_enroll(host, conn, req, enroll_port);
-        } else {
-            tailhttp_send_error(conn, 403, "Enrollment is only available on this host.",
-                                NULL, false);
-        }
-        return;
-    }
-
     bool local = tr_host_is_local_request(host, req, is_direct_req);
     char expected_origin[320];
     expected_origin[0] = '\0';
     char caller_ip[64] = {0};
-    bool trusted_serve = false;
 
     if (is_direct_req) {
         snprintf(expected_origin, sizeof(expected_origin), "https://%s", host_hdr);
@@ -448,46 +431,12 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             if (strcmp(host_hdr, ts_authority) == 0 && is_tailnet_ip(caller_ip)) {
                 snprintf(expected_origin, sizeof(expected_origin), "%s", host->ts.url);
                 allowed = true;
-                trusted_serve = true;
             }
         }
         pthread_mutex_unlock(&host->mu);
         if (!allowed) {
             tailhttp_send_error(conn, 403, "Unknown host.", NULL, false);
             return;
-        }
-    }
-
-    /* A node can reach its own Tailscale Serve URL. Never let that source
-     * enter the device identity/pending path or mint a pre-issued tr_device
-     * cookie. Approved devices may keep using the host, but the claim endpoint
-     * and any new pending request are still off-limits. */
-    if (trusted_serve && tr_host_access_gate_applies(host, is_direct_req, local)) {
-        bool self_source = false;
-        if (!tr_host_access_self_source(host, req, is_direct_req, &self_source)) {
-            tailhttp_send_error(conn, 403, "Unable to verify Tailscale Serve source.",
-                                NULL, false);
-            return;
-        }
-        if (self_source) {
-            if (tr_host_access_is_self_enroll_exchange_path(req)) {
-                uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
-                tr_host_access_handle_self_enroll_exchange(host, conn, req, is_direct_req,
-                                                           bound_port);
-                return;
-            }
-            if (tr_host_access_is_claim_path(req)) {
-                tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
-                                    NULL, false);
-                return;
-            }
-            char self_device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
-            if (!tr_host_access_device_for_request(host, req, self_device_id,
-                                                   sizeof(self_device_id), NULL)) {
-                tailhttp_send_error(conn, 403, "Self Tailscale Serve requests are not allowed.",
-                                    NULL, false);
-                return;
-            }
         }
     }
 

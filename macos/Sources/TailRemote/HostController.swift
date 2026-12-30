@@ -404,8 +404,7 @@ final class HostController {
         return HostAccessSnapshot(
             enabled: true,
             pending: snapshot.pending,
-            devices: devices,
-            selfEnroll: snapshot.selfEnroll
+            devices: devices
         )
     }
 
@@ -443,48 +442,6 @@ final class HostController {
         case .failure(let error):
             return .failure(error)
         }
-    }
-
-    func startSelfEnroll(port: UInt16? = nil) async -> Result<HostAccessSelfEnrollStart, HostAccessAdminError> {
-        guard let access, access.online,
-              HostAccessSelfSource.validServeOrigin(access.url.absoluteString) != nil else {
-            return .failure(HostAccessAdminError(
-                status: 409,
-                message: "Tailscale Serve is not available."
-            ))
-        }
-        guard let accessStore else {
-            return .failure(HostAccessAdminError(
-                status: 409,
-                message: "Device approval is unavailable."
-            ))
-        }
-        let resolvedPort = port ?? localPort
-        guard resolvedPort > 0 else {
-            return .failure(HostAccessAdminError(status: 500, message: "Could not start enrollment."))
-        }
-        switch await accessStore.beginSelfEnroll() {
-        case .success(let expiresAt):
-            guard let url = HostAccessSelfSource.validLoopbackEnrollURL(
-                "http://127.0.0.1:\(resolvedPort)/enroll"
-            ) else {
-                return .failure(HostAccessAdminError(status: 500, message: "Could not start enrollment."))
-            }
-            return .success(HostAccessSelfEnrollStart(url: url, expiresAt: expiresAt))
-        case .failure(let error):
-            return .failure(error)
-        }
-    }
-
-    func cancelSelfEnroll() async -> Result<Void, HostAccessAdminError> {
-        guard let accessStore else {
-            return .failure(HostAccessAdminError(
-                status: 409,
-                message: "Device approval is unavailable."
-            ))
-        }
-        await accessStore.cancelSelfEnroll()
-        return .success(())
     }
 
     func addUnattendedDevice(label: String) async -> Result<HostAccessUnattendedAdd, HostAccessAdminError> {
@@ -562,39 +519,6 @@ final class HostController {
             throw PlatformError("Method not allowed.", status: 405)
         }
         let parts = req.path.split(separator: "/").map(String.init)
-        if parts.count == 4,
-           parts[0] == "api", parts[1] == "access", parts[2] == "self-enroll" {
-            switch parts[3] {
-            case "start":
-                let port: UInt16?
-                if let hostHeader = req.hostHeader {
-                    guard let parsedPort = Self.loopbackPort(from: hostHeader) else {
-                        throw PlatformError("Could not start enrollment.", status: 500)
-                    }
-                    port = parsedPort
-                } else {
-                    port = nil
-                }
-                switch await startSelfEnroll(port: port) {
-                case .success(let start):
-                    return [
-                        "url": start.url.absoluteString,
-                        "expiresAt": HostAccessTimestamp.epoch(start.expiresAt)
-                    ]
-                case .failure(let error):
-                    throw PlatformError(error.message, status: error.status)
-                }
-            case "cancel":
-                switch await cancelSelfEnroll() {
-                case .success:
-                    return ["ok": true]
-                case .failure(let error):
-                    throw PlatformError(error.message, status: error.status)
-                }
-            default:
-                throw PlatformError("Unknown endpoint.", status: 404)
-            }
-        }
         guard parts.count == 5,
               parts[0] == "api",
               parts[1] == "access",
@@ -680,14 +604,6 @@ final class HostController {
         case .failure(let error):
             throw PlatformError(error.message, status: error.status)
         }
-    }
-
-    private static func loopbackPort(from hostHeader: String) -> UInt16? {
-        let prefix = "127.0.0.1:"
-        guard hostHeader.hasPrefix(prefix) else { return nil }
-        let value = String(hostHeader.dropFirst(prefix.count))
-        guard let port = UInt16(value), port > 0 else { return nil }
-        return port
     }
 
     private static func isJSONContentType(_ raw: String?) -> Bool {

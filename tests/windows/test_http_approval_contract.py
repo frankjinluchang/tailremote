@@ -303,7 +303,8 @@ class ApprovalHTTPContract(unittest.TestCase):
         device = state['devices'][0]
         self.assertEqual(len(device['id']), 32)
         self.assertIs(device['unattended'], False)
-        self.assertIs(state['selfEnroll']['active'], False)
+        self.assertNotIn('selfEnroll', state)
+        self.assertEqual(sorted(state), ['devices', 'enabled', 'pending'])
         self.assertNotIn('tokenHash', json.dumps(state))
         self.assertNotIn(token, json.dumps(state))
 
@@ -337,20 +338,17 @@ class ApprovalHTTPContract(unittest.TestCase):
         self.assertEqual(state['devices'], [])
         self.assertEqual(state['pending'], [])
 
-    def test_unattended_device_and_self_enroll_admin(self):
+    def test_unattended_device_admin(self):
         p, cfg = self.enable_approval_direct()
         state = self.admin_state()
         self.assertIs(state['enabled'], True)
         self.assertEqual(state['pending'], [])
         self.assertEqual(state['devices'], [])
-        self.assertEqual(state['selfEnroll'], {'active': False, 'expiresAt': 0})
-
-        # Self-enroll start fails closed without a valid Serve origin.
-        r = self.post('/api/access/self-enroll/start')
-        self.assertEqual(r[0], 409)
-        self.assertEqual(json.loads(r[2])['error'], 'Tailscale Serve is not available.')
-        r = self.post('/api/access/self-enroll/cancel')
-        self.assertEqual((r[0], json.loads(r[2])), (200, {'ok': True}))
+        self.assertEqual(sorted(state), ['devices', 'enabled', 'pending'])
+        # The retired self-enroll admin routes are ordinary unmatched paths.
+        for path in ('/api/access/self-enroll/start', '/api/access/self-enroll/cancel'):
+            r = self.post(path)
+            self.assertEqual(r[0], 404, (path, r))
 
         # Unattended add: the raw token appears exactly once in the response
         # body and is never repeated in a Set-Cookie header or later state.
@@ -433,16 +431,22 @@ class ApprovalHTTPContract(unittest.TestCase):
         self.assertEqual(self.request('/api/access', port=p,
                                       headers={'Cookie': 'tr_device=' + raw})[0], 403)
 
-        # Serve-only enrollment routes are never exposed on the Direct listener.
+        # Retired enrollment paths are ordinary paths on the Direct listener:
+        # an approved device falls through to the normal router, and an
+        # unapproved caller hits the normal approval gate.
         outer_cookie = {'Cookie': 'tr_device=' + raw}
-        self.assertEqual(self.request('/enroll', port=p, headers=outer_cookie)[0], 403)
         self.assertEqual(self.request('/', 'GET', outer_cookie, port=p)[0], 200)
-        self.assertEqual(self.request('/api/enroll/arm', 'POST',
-                                      dict(outer_cookie, Origin=f'https://127.0.0.1:{p}',
-                                           **{'Content-Type': 'application/json'}), b'{}', port=p)[0], 403)
-        self.assertEqual(self.request('/api/enroll/exchange', 'POST',
-                                      dict(outer_cookie, Origin=f'https://127.0.0.1:{p}',
-                                           **{'Content-Type': 'application/json'}), b'{}', port=p)[0], 403)
+        for path, method in [('/enroll', 'GET'), ('/api/enroll/arm', 'POST'),
+                             ('/api/enroll/exchange', 'POST')]:
+            approved = dict(outer_cookie, Origin=f'https://127.0.0.1:{p}',
+                            **{'Content-Type': 'application/json'})
+            self.assertEqual(self.request(path, method, approved, b'{}', port=p)[0],
+                             404, path)
+            unapproved = {'Origin': f'https://127.0.0.1:{p}',
+                          'Content-Type': 'application/json'}
+            r = self.request(path, method, unapproved, b'{}', port=p)
+            self.assertEqual(r[0], 401, (path, r))
+            self.assertIs(json.loads(r[2])['approvalRequired'], True)
 
         # Revoking the unattended device closes the cookie and clears it.
         r = self.post('/api/access/devices/' + device['id'] + '/revoke')

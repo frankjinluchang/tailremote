@@ -239,8 +239,6 @@ final class HostAccessAdminControllerTests: XCTestCase {
         XCTAssertEqual(json["enabled"] as? Bool, true)
         XCTAssertEqual((json["pending"] as? [[String: Any]])?.count, 0)
         XCTAssertEqual((json["devices"] as? [[String: Any]])?.count, 0)
-        let selfEnroll = try XCTUnwrap(json["selfEnroll"] as? [String: Any])
-        XCTAssertEqual(selfEnroll["active"] as? Bool, false)
 
         let approve = await host.handle(localRequest(
             "POST",
@@ -442,7 +440,7 @@ final class HostAccessAdminHTTPTests: XCTestCase {
         runTask.cancel()
         _ = await runTask.result
     }
-    func testLocalAdminDeviceAddAndSelfEnrollEndpoints() async throws {
+    func testLocalAdminDeviceAddEndpoints() async throws {
         let root = try accessTestTempDirectory("access-admin-http-add")
         defer { try? FileManager.default.removeItem(at: root) }
         let webRoot = root.appendingPathComponent("Web", isDirectory: true)
@@ -453,8 +451,7 @@ final class HostAccessAdminHTTPTests: XCTestCase {
         let clock = AccessTestClock()
         let store = HostAccessStore(
             path: root.appendingPathComponent("access.json"),
-            now: { clock.now },
-            hostName: { "Admin Mac" }
+            now: { clock.now }
         )
         let host = await MainActor.run { HostController(accessStore: store) }
         let server = HostHTTPServer(
@@ -530,8 +527,6 @@ final class HostAccessAdminHTTPTests: XCTestCase {
         let stateDevices = try XCTUnwrap(state.json["devices"] as? [[String: Any]])
         XCTAssertEqual(stateDevices.count, 1)
         XCTAssertEqual(stateDevices.first?["unattended"] as? Bool, true)
-        let stateSelfEnroll = try XCTUnwrap(state.json["selfEnroll"] as? [String: Any])
-        XCTAssertEqual(stateSelfEnroll["active"] as? Bool, false)
 
         let regularAdd = try send(
             port: port, method: "POST", path: "/api/access/devices",
@@ -582,69 +577,17 @@ final class HostAccessAdminHTTPTests: XCTestCase {
         let afterInvalidAdds = await store.snapshot()
         XCTAssertEqual(afterInvalidAdds.devices.count, 1)
 
-        // Enrollment requires an online Serve URL.
-        let unavailableStart = try send(
+        // Retired admin paths are ordinary unknown routes.
+        let retiredStart = try send(
             port: port, method: "POST", path: "/api/access/self-enroll/start",
             headers: ["Origin": origin, LocalKeyStore.headerName: key]
         )
-        XCTAssertEqual(unavailableStart.status, 409)
-
-        await MainActor.run {
-            host.access = TSAccess(
-                url: URL(string: "https://mac.tail12345.ts.net:7443")!,
-                addresses: ["100.64.0.10"],
-                peers: []
-            )
-        }
-        let noKeyStart = try send(
-            port: port, method: "POST", path: "/api/access/self-enroll/start",
-            headers: ["Origin": origin]
-        )
-        XCTAssertEqual(noKeyStart.status, 403)
-
-        let start = try send(
-            port: port, method: "POST", path: "/api/access/self-enroll/start",
-            headers: ["Origin": origin, LocalKeyStore.headerName: key]
-        )
-        XCTAssertEqual(start.status, 200)
-        XCTAssertEqual(start.json["url"] as? String, "http://127.0.0.1:\(port)/enroll")
-        let expiresAt = (start.json["expiresAt"] as? NSNumber)?.int64Value
-        XCTAssertGreaterThan(expiresAt ?? 0, HostAccessTimestamp.epoch(clock.now))
-        let activeSnapshot = await store.snapshot()
-        XCTAssertTrue(activeSnapshot.selfEnroll.active)
-        XCTAssertEqual(activeSnapshot.selfEnroll.expiresAt, clock.now.addingTimeInterval(HostAccessStore.selfEnrollTTL))
-
-        let activeState = try send(
-            port: port, method: "GET", path: "/api/access",
-            headers: [LocalKeyStore.headerName: key]
-        )
-        let activeStateSelfEnroll = try XCTUnwrap(activeState.json["selfEnroll"] as? [String: Any])
-        XCTAssertEqual(activeStateSelfEnroll["active"] as? Bool, true)
-        XCTAssertEqual(
-            (activeStateSelfEnroll["expiresAt"] as? NSNumber)?.int64Value,
-            HostAccessTimestamp.epoch(clock.now.addingTimeInterval(HostAccessStore.selfEnrollTTL))
-        )
-
-        let cancel = try send(
+        XCTAssertEqual(retiredStart.status, 404)
+        let retiredCancel = try send(
             port: port, method: "POST", path: "/api/access/self-enroll/cancel",
             headers: ["Origin": origin, LocalKeyStore.headerName: key]
         )
-        XCTAssertEqual(cancel.status, 200)
-        XCTAssertEqual(cancel.json["ok"] as? Bool, true)
-        let canceledSnapshot = await store.snapshot()
-        XCTAssertEqual(canceledSnapshot.selfEnroll, .inactive)
-
-        let cancelAgain = try send(
-            port: port, method: "POST", path: "/api/access/self-enroll/cancel",
-            headers: ["Origin": origin, LocalKeyStore.headerName: key]
-        )
-        XCTAssertEqual(cancelAgain.status, 200)
-
-        let unknownSubroute = try send(
-            port: port, method: "POST", path: "/api/access/self-enroll/other",
-            headers: ["Origin": origin, LocalKeyStore.headerName: key]
-        )
-        XCTAssertEqual(unknownSubroute.status, 404)
+        XCTAssertEqual(retiredCancel.status, 404)
 
         await server.stop()
         _ = await runTask.result

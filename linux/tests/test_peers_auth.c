@@ -313,9 +313,6 @@ static void *concurrent_peers(void *arg) {
 
 int main(void) {
     alarm(20);
-    static const char *const kDefaultSelfIps[] = {
-        "100.64.0.1", "fd7a:115c:a1e0::1"
-    };
     char tmpl[] = "/tmp/tr-peers-auth-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
@@ -367,13 +364,8 @@ int main(void) {
     host->scroll_direction = TR_SCROLL_DIRECTION_NATURAL;
     host->ts.running = true;
     snprintf(host->ts.url, sizeof(host->ts.url), "https://linux.ts.net:7443");
-    /* Serve self-source detection is host-dependent in production because it
-     * also inspects live interfaces. Pin both the status snapshot and live
-     * enumeration here so this test does not depend on the CI host having a
-     * Tailscale-range interface. */
-    snprintf(host->ts.ipv4, sizeof(host->ts.ipv4), "100.64.0.1");
-    snprintf(host->ts.ipv6, sizeof(host->ts.ipv6), "fd7a:115c:a1e0::1");
-    tr_host_access_test_set_live_self_ips(true, kDefaultSelfIps, 2);
+    /* No self-IP snapshot/enumeration is configured: a self-source request is
+     * handled by the normal approval flow and must not depend on it. */
     host->ts.peers = calloc(601, sizeof(*host->ts.peers));
     assert(host->ts.peers != NULL);
     host->ts.peer_count = 601;
@@ -1234,32 +1226,156 @@ int main(void) {
              g_device_token);
     assert(send_http(main_port, req).status == 403);
 
-    /* 7. Self-source protection: a caller matching a known node IP is refused
-     * even with a valid Serve-shaped request, while an empty self-IP set fails
-     * closed rather than trusting the remote caller. */
+    /* 7. A self-source Serve request (XFF is this node's own tailnet IP)
+     * follows the normal pending -> local approval -> device cookie flow. The
+     * fixture deliberately has no self-IP snapshot/enumeration configured. */
     snprintf(req, sizeof(req),
              "GET /api/peers HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
              "X-Forwarded-For: 100.64.0.1\r\n"
              "Connection: close\r\n\r\n");
     r = send_http(main_port, req);
-    assert(r.status == 403);
-    assert(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
 
-    snprintf(host->ts.ipv4, sizeof(host->ts.ipv4), "%s", "");
-    snprintf(host->ts.ipv6, sizeof(host->ts.ipv6), "%s", "");
-    tr_host_access_test_set_live_self_ips(true, NULL, 0);
+    snprintf(req, sizeof(req),
+             "GET / HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Accept: text/html\r\n"
+             "Connection: close\r\n\r\n");
+    r = send_http(main_port, req);
+    assert(r.status == 200);
+    assert(strstr(r.body, "Device approval required") != NULL);
+    char self_token[129] = {0};
+    const char *self_cookie_hdr = strstr(r.headers, "Set-Cookie: tr_device=");
+    assert(self_cookie_hdr != NULL);
+    self_cookie_hdr += strlen("Set-Cookie: tr_device=");
+    for (size_t i = 0; i < 64; ++i) {
+        assert((self_cookie_hdr[i] >= '0' && self_cookie_hdr[i] <= '9') ||
+               (self_cookie_hdr[i] >= 'a' && self_cookie_hdr[i] <= 'f'));
+        self_token[i] = self_cookie_hdr[i];
+    }
+    assert(self_cookie_hdr[64] == ';');
+    assert(strstr(r.headers, "Set-Cookie: tr_auth=") == NULL);
+
+    /* Pending self-source cookie can poll claim for its own code, but cannot
+     * reach data routes. */
     snprintf(req, sizeof(req),
              "GET /api/peers HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
-             "X-Forwarded-For: 100.64.0.99\r\n"
-             "Connection: close\r\n\r\n");
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             self_token);
+    r = send_http(main_port, req);
+    assert(r.status == 401);
+    assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
+
+    snprintf(req, sizeof(req),
+             "GET /api/access/claim HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             self_token);
+    r = send_http(main_port, req);
+    assert(r.status == 200);
+    tr_jv_t *claim = tr_json_parse(r.body, strlen(r.body));
+    assert(claim && tr_jv_is_obj(claim));
+    assert(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
+    char self_code[16];
+    snprintf(self_code, sizeof(self_code), "%s", tr_jv_str(tr_jv_get(claim, "code"), ""));
+    assert(strlen(self_code) == 6);
+    tr_json_free(claim);
+
+    /* Find the pending request and verify network approval is rejected. */
+    snprintf(req, sizeof(req),
+             "GET /api/access HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: %s\r\n"
+             "Connection: close\r\n\r\n",
+             (unsigned)main_port, host->local_key);
+    r = send_http(main_port, req);
+    assert(r.status == 200);
+    tr_jv_t *state = tr_json_parse(r.body, strlen(r.body));
+    assert(state && tr_jv_is_obj(state));
+    assert(tr_jv_get(state, "selfEnroll") == NULL);
+    const tr_jv_t *pending_json = tr_jv_get(state, "pending");
+    assert(pending_json && tr_jv_is_arr(pending_json));
+    char self_pending_id[65] = {0};
+    for (size_t i = 0; i < tr_jv_len(pending_json); ++i) {
+        const tr_jv_t *prow = tr_jv_at(pending_json, i);
+        if (strcmp(tr_jv_str(tr_jv_get(prow, "code"), ""), self_code) == 0) {
+            snprintf(self_pending_id, sizeof(self_pending_id), "%s",
+                     tr_jv_str(tr_jv_get(prow, "id"), ""));
+            assert(strcmp(tr_jv_str(tr_jv_get(prow, "ip"), ""), "100.64.0.1") == 0);
+            break;
+        }
+    }
+    assert(strlen(self_pending_id) == 32);
+    tr_json_free(state);
+
+    char self_approve_path[160];
+    snprintf(self_approve_path, sizeof(self_approve_path),
+             "/api/access/pending/%s/approve", self_pending_id);
+    snprintf(req, sizeof(req),
+             "POST %s HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Origin: https://linux.ts.net:7443\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Content-Length: 0\r\n"
+             "Connection: close\r\n\r\n",
+             self_approve_path, self_token);
     r = send_http(main_port, req);
     assert(r.status == 403);
-    assert(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
-    snprintf(host->ts.ipv4, sizeof(host->ts.ipv4), "100.64.0.1");
-    snprintf(host->ts.ipv6, sizeof(host->ts.ipv6), "fd7a:115c:a1e0::1");
-    tr_host_access_test_set_live_self_ips(true, kDefaultSelfIps, 2);
+    assert(strstr(r.body, "Local access required.") != NULL);
+
+    /* Local-key approval activates the same pre-issued self-source cookie. */
+    char self_local_origin[64];
+    snprintf(self_local_origin, sizeof(self_local_origin), "http://127.0.0.1:%u",
+             (unsigned)main_port);
+    http_reply_t self_approved = send_local_post(main_port, self_approve_path,
+                                                 host->local_key, self_local_origin, "{}");
+    assert(self_approved.status == 200);
+
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             self_token);
+    r = send_http(main_port, req);
+    assert(r.status == 200);
+    assert_peer_row_json(r.body);
+
+    /* Self-source claim is allowed and reports approved; admin stays 403. */
+    snprintf(req, sizeof(req),
+             "GET /api/access/claim HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             self_token);
+    r = send_http(main_port, req);
+    assert(r.status == 200);
+    claim = tr_json_parse(r.body, strlen(r.body));
+    assert(claim && tr_jv_is_obj(claim));
+    assert(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "approved") == 0);
+    tr_json_free(claim);
+
+    snprintf(req, sizeof(req),
+             "GET /api/access HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.1\r\n"
+             "Cookie: tr_device=%s\r\n"
+             "Connection: close\r\n\r\n",
+             self_token);
+    r = send_http(main_port, req);
+    assert(r.status == 403);
+    assert(strstr(r.body, "Local access required.") != NULL);
 
     tr_host_peers_stop(host);
     for (size_t i = 0; i < host->ts.peer_count; ++i) {
@@ -1296,7 +1412,6 @@ int main(void) {
     printf("large sweep: first response=%.3f ms, in-flight request and probe shutdown=%llu ms\n",
            large_ms, (unsigned long long)stop_ms);
     tr_host_access_destroy(host);
-    tr_host_access_test_clear_live_self_ips();
     pthread_cond_destroy(&host->reaper_cv);
     pthread_mutex_destroy(&host->reaper_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);

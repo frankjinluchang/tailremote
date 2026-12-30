@@ -691,7 +691,7 @@ static void test_help_and_unknown(const char *bin) {
     CHECK(strstr(r.out, "Usage: tailremote access") != NULL);
     CHECK(strstr(r.out, "device add --label <text> --unattended --cookie-out <path>") != NULL);
     CHECK(strstr(r.out, "approve <id|code>") != NULL);
-    CHECK(strstr(r.out, "enroll [--cancel] [--open]") != NULL);
+    CHECK(strstr(r.out, "enroll") == NULL);
 
     const char *a_unk[] = { "no-such-command", NULL };
     run_cli(bin, a_unk, NULL, &r);
@@ -1209,7 +1209,7 @@ static void test_headless_access_cli(const char *bin, const char *web_dir,
     CHECK(strstr(resp, "\"service\":\"tailremote\"") == NULL);
     CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
 
-    /* Public Direct listener rejects local-key admin routes and Serve enroll. */
+    /* Public Direct listener rejects local-key admin routes. */
     st = tls_http_req(port, "GET", "/api/access", NULL, local_key, NULL, NULL, NULL, NULL,
                       NULL, resp, sizeof(resp), &rlen);
     CHECK(st == 403);
@@ -1219,13 +1219,17 @@ static void test_headless_access_cli(const char *bin, const char *web_dir,
                       NULL, NULL, admin_body, resp, sizeof(resp), &rlen);
     CHECK(st == 403);
     CHECK(strstr(resp, "Local access required.") != NULL);
-    st = tls_http_req(port, "GET", "/enroll", NULL, NULL, NULL, NULL, NULL, "text/html",
+    /* Retired enrollment paths are ordinary on the public Direct listener:
+     * unapproved API-style requests hit the normal approval gate. */
+    st = tls_http_req(port, "GET", "/enroll", NULL, NULL, NULL, NULL, NULL, NULL,
                       NULL, resp, sizeof(resp), &rlen);
-    CHECK(st == 403);
-    CHECK(strstr(resp, "Enrollment is only available on this host.") != NULL);
-    st = tls_http_req(port, "POST", "/api/enroll/arm", NULL, NULL,
-                      "http://127.0.0.1:80", NULL, NULL, NULL, "{}", resp, sizeof(resp), &rlen);
-    CHECK(st == 403);
+    CHECK(st == 401);
+    CHECK(strstr(resp, "\"approvalRequired\":true") != NULL);
+    CHECK(strstr(resp, "Enrollment is only available") == NULL);
+    st = tls_http_req(port, "POST", "/api/enroll/arm", NULL, NULL, origin_self,
+                      NULL, NULL, NULL, "{}", resp, sizeof(resp), &rlen);
+    CHECK(st == 401);
+    CHECK(strstr(resp, "\"approvalRequired\":true") != NULL);
 
     /* Local admin listener requires key + exact loopback Host and Origin. */
     st = plain_http_req(admin_port, "GET", "/api/access", NULL, NULL, NULL, NULL, NULL, NULL,
@@ -1351,15 +1355,11 @@ static void test_headless_access_cli(const char *bin, const char *web_dir,
     CHECK(r.exit_code == 1);
     CHECK(strstr(r.err, "Pending request not found.") != NULL);
 
-    /* Self-enroll stays unavailable without Tailscale Serve. */
+    /* The removed enroll subcommand is now an unknown access subcommand. */
     const char *a_enroll[] = { "access", "enroll", NULL };
     run_cli(bin, a_enroll, env, &r);
     CHECK(r.exit_code == 1);
-    CHECK(strstr(r.err, "Tailscale Serve is not available.") != NULL);
-    const char *a_enroll_cancel[] = { "access", "enroll", "--cancel", NULL };
-    run_cli(bin, a_enroll_cancel, env, &r);
-    CHECK(r.exit_code == 0);
-    CHECK(strstr(r.out, "Enrollment cancelled.") != NULL);
+    CHECK(strstr(r.err, "Unknown access subcommand.") != NULL);
 
     /* Unattended device via CLI: exclusive 0600 cookie file, never stdout. */
     (void)unlink(cookie_main);

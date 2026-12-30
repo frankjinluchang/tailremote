@@ -624,8 +624,6 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
     st->access_error[0] = '\0';
     st->access_pending_count = 0;
     st->access_device_count = 0;
-    st->access_self_enroll_active = false;
-    st->access_self_enroll_expires_at = 0;
     if (st->access_enabled) {
         const tr_jv_t *pending = tr_jv_get(root, "pending");
         if (tr_jv_is_arr(pending)) {
@@ -670,13 +668,6 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                 rec.unattended = tr_jv_bool(tr_jv_get(item, "unattended"), false);
                 st->access_devices[st->access_device_count++] = rec;
             }
-        }
-        const tr_jv_t *self_enroll = tr_jv_get(root, "selfEnroll");
-        if (tr_jv_is_obj(self_enroll)) {
-            st->access_self_enroll_active =
-                tr_jv_bool(tr_jv_get(self_enroll, "active"), false);
-            st->access_self_enroll_expires_at =
-                tr_jv_i64(tr_jv_get(self_enroll, "expiresAt"), 0);
         }
     }
     st->access_loaded = true;
@@ -987,14 +978,6 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
                 dst->access_device_count = 0;
                 changed = true;
             }
-        }
-        if (dst->access_self_enroll_active != src->access_self_enroll_active) {
-            dst->access_self_enroll_active = src->access_self_enroll_active;
-            changed = true;
-        }
-        if (dst->access_self_enroll_expires_at != src->access_self_enroll_expires_at) {
-            dst->access_self_enroll_expires_at = src->access_self_enroll_expires_at;
-            changed = true;
         }
         if (!dst->access_loaded) {
             dst->access_loaded = true;

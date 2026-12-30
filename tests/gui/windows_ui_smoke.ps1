@@ -598,7 +598,6 @@ public sealed class MockHostServer : IDisposable {
     private readonly List<MockAccessPending> _pending = new List<MockAccessPending>();
     private readonly List<MockAccessDevice> _devices = new List<MockAccessDevice>();
     private readonly List<CapturedRequest> _requests = new List<CapturedRequest>();
-    private bool _selfEnrollActive;
 
     public int Port { get; private set; }
     public bool LaunchAtLogin { get; set; }
@@ -608,7 +607,6 @@ public sealed class MockHostServer : IDisposable {
     public bool Online { get; set; }
     public bool FailPeers { get; set; }
     public int PeerCount { get; set; }
-    public bool FailEnrollStart { get; set; }
 
     public int PendingCount {
         get { lock (_lock) { return _pending.Count; } }
@@ -618,11 +616,6 @@ public sealed class MockHostServer : IDisposable {
         get { lock (_lock) { return _devices.Count; } }
     }
 
-    public bool SelfEnrollActive {
-        get { lock (_lock) { return _selfEnrollActive; } }
-        set { lock (_lock) { _selfEnrollActive = value; } }
-    }
-
     public MockHostServer() {
         LaunchAtLogin = false;
         DirectEnabled = false;
@@ -630,7 +623,6 @@ public sealed class MockHostServer : IDisposable {
         Online = true;
         FailPeers = false;
         PeerCount = 2;
-        FailEnrollStart = false;
         ResetAccess();
 
         _listener = new TcpListener(IPAddress.Loopback, 0);
@@ -686,8 +678,6 @@ public sealed class MockHostServer : IDisposable {
                 ActiveSessions = 0,
                 Unattended = true
             });
-            _selfEnrollActive = false;
-            FailEnrollStart = false;
         }
     }
 
@@ -760,8 +750,7 @@ public sealed class MockHostServer : IDisposable {
               .Append(",\"activeSessions\":").Append(d.ActiveSessions)
               .Append(",\"unattended\":").Append(d.Unattended ? "true" : "false").Append('}');
         }
-        sb.Append("],\"selfEnroll\":{\"active\":").Append(_selfEnrollActive ? "true" : "false")
-          .Append(",\"expiresAt\":").Append(_selfEnrollActive ? 9999999999L : 0L).Append("}}");
+        sb.Append("]}");
         return sb.ToString();
     }
 
@@ -922,17 +911,6 @@ public sealed class MockHostServer : IDisposable {
                             json = "{}";
                         } else if (path == "/api/update/check") {
                             json = "{\"ok\":true,\"updateAvailable\":false,\"currentVersion\":\"1.2.1\"}";
-                        } else if (path == "/api/access/self-enroll/start") {
-                            if (FailEnrollStart) {
-                                code = 500;
-                                json = "{\"error\":\"Serve is not available for enrollment.\"}";
-                            } else {
-                                _selfEnrollActive = true;
-                                json = "{\"url\":\"http://127.0.0.1:" + Port + "/enroll\",\"expiresAt\":9999999999}";
-                            }
-                        } else if (path == "/api/access/self-enroll/cancel") {
-                            _selfEnrollActive = false;
-                            json = "{\"ok\":true}";
                         } else if (path.StartsWith("/api/access/pending/", StringComparison.Ordinal)) {
                             string rest = path.Substring("/api/access/pending/".Length);
                             int slash = rest.LastIndexOf('/');
@@ -1149,27 +1127,16 @@ function Wait-AccessButtonState {
     } | Out-Null
 }
 
-function Wait-AccessButtonText {
-    param([IntPtr]$AccessHwnd, [int]$Id, [string]$Text, [int]$TimeoutMs = 4000)
-    Wait-Until -Label "Access button $Id text '$Text'" -TimeoutMs $TimeoutMs -Condition {
-        $b = [WinGuiHarness]::GetButton($AccessHwnd, $Id)
-        return ($b.Exists -and ($b.Text -ceq $Text))
-    } | Out-Null
-}
-
 function Wait-AccessIdle {
     param([IntPtr]$AccessHwnd, $Server, [int]$MinGetCount = 0, [int]$TimeoutMs = 5000)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
-        $enroll = [WinGuiHarness]::GetButton($AccessHwnd, 406)
         $refresh = [WinGuiHarness]::GetButton($AccessHwnd, 405)
-        if ($enroll.Exists -and $enroll.Visible -and $enroll.Enabled -and
-            $refresh.Exists -and $refresh.Visible -and $refresh.Enabled -and
+        if ($refresh.Exists -and $refresh.Visible -and $refresh.Enabled -and
             $Server.CountRequests('GET', '/api/access') -ge $MinGetCount) {
             Start-Sleep -Milliseconds 60
-            $enroll2 = [WinGuiHarness]::GetButton($AccessHwnd, 406)
             $refresh2 = [WinGuiHarness]::GetButton($AccessHwnd, 405)
-            if ($enroll2.Enabled -and $refresh2.Enabled -and
+            if ($refresh2.Enabled -and
                 $Server.CountRequests('GET', '/api/access') -ge $MinGetCount) {
                 return
             }
@@ -1246,14 +1213,16 @@ function Invoke-ServeAccessChecks {
         403 = 'Revoke'
         404 = 'Close'
         405 = 'Refresh'
-        406 = 'Use this browser'
     }
-    foreach ($id in 401, 402, 403, 404, 405, 406) {
+    foreach ($id in 401, 402, 403, 404, 405) {
         $b = [WinGuiHarness]::GetButton($accessHwnd, $id)
         if (-not $b.Exists) { throw "Access button $id is missing" }
         if ($b.Text -cne $expectedLabels[$id]) {
             throw "Access button $id text='$($b.Text)', expected '$($expectedLabels[$id])'"
         }
+    }
+    if ([WinGuiHarness]::GetButton($accessHwnd, 406).Exists) {
+        throw "Access button 406 (browser enrollment) should no longer exist"
     }
     foreach ($id in 401, 402, 403) {
         Wait-AccessButtonState -AccessHwnd $accessHwnd -Id $id -Visible $false -Enabled $false
@@ -1262,8 +1231,8 @@ function Invoke-ServeAccessChecks {
         throw "Unexpected initial mock access state: pending=$($Server.PendingCount), devices=$($Server.DeviceCount)"
     }
 
-    # Pending row 0 center: content top 196 + header 24 + half row 25 = 245 dip.
-    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 245
+    # Pending row 0 center: content top 88 + header 24 + half row 25 = 137 dip.
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 137
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $true -Enabled $true
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $true -Enabled $true
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 403 -Visible $false -Enabled $false
@@ -1282,7 +1251,7 @@ function Invoke-ServeAccessChecks {
     Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
 
     # The remaining pending request is now row 0; deny it.
-    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 245
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 137
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $true -Enabled $true
     $denyPath = '/api/access/pending/22223333444455556666777788889999/deny'
     $getBefore = $Server.CountRequests('GET', '/api/access')
@@ -1297,10 +1266,10 @@ function Invoke-ServeAccessChecks {
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 402 -Visible $false -Enabled $false
     Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
 
-    # With no pending rows, device row 0 center is 196 + 24 + 28 + 12 + 24 + 25 = 309 dip.
+    # With no pending rows, device row 0 center is 88 + 24 + 28 + 12 + 24 + 25 = 201 dip.
     $firstDeviceId = $Server.FirstDeviceId()
     if (-not $firstDeviceId) { throw "Mock access state has no first device" }
-    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 309
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 201
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 403 -Visible $true -Enabled $true
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $false -Enabled $false
     $revokePath = "/api/access/devices/$firstDeviceId/revoke"
@@ -1318,43 +1287,6 @@ function Invoke-ServeAccessChecks {
     # Refresh issues a new GET /api/access.
     Invoke-AccessRefresh -AccessHwnd $accessHwnd -Server $Server
     Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
-
-    # Self-enroll cancel path: the mock reports an active enrollment, so the
-    # button reads "Cancel enrollment" and POSTs the cancel endpoint.
-    $Server.SelfEnrollActive = $true
-    Invoke-AccessRefresh -AccessHwnd $accessHwnd -Server $Server
-    Wait-AccessButtonText -AccessHwnd $accessHwnd -Id 406 -Text 'Cancel enrollment'
-    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
-    $getBefore = $Server.CountRequests('GET', '/api/access')
-    $cancelPath = '/api/access/self-enroll/cancel'
-    $cancelReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 406 -Path $cancelPath
-    if ($cancelReq.Body -cne '{}' -or $cancelReq.Origin -cne $expectedOrigin -or $cancelReq.ContentType -cne 'application/json') {
-        throw "Enroll cancel request metadata mismatch: body='$($cancelReq.Body)' origin='$($cancelReq.Origin)' type='$($cancelReq.ContentType)'"
-    }
-    Wait-Until -Label 'Enroll cancel cleared mock state' -TimeoutMs 4000 -Condition {
-        return (-not $Server.SelfEnrollActive)
-    } | Out-Null
-    Wait-AccessButtonText -AccessHwnd $accessHwnd -Id 406 -Text 'Use this browser'
-    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
-
-    # Self-enroll start error path: the mock returns 500 so the panel shows its
-    # error MessageBox instead of launching a real browser.
-    $Server.FailEnrollStart = $true
-    $getBefore = $Server.CountRequests('GET', '/api/access')
-    $startPath = '/api/access/self-enroll/start'
-    $startReq = Invoke-AccessAction -AccessHwnd $accessHwnd -ButtonId 406 -Path $startPath
-    if ($startReq.Body -cne '{}' -or $startReq.Origin -cne $expectedOrigin -or $startReq.ContentType -cne 'application/json') {
-        throw "Enroll start request metadata mismatch: body='$($startReq.Body)' origin='$($startReq.Origin)' type='$($startReq.ContentType)'"
-    }
-    $errDialog = Wait-PidDialog -ProcessId $Proc.Id -Title 'Device access' -TimeoutMs 5000
-    $errBody = [WinGuiHarness]::GetDialogBody($errDialog)
-    Assert-ContainsText -Text $errBody -Needle 'Enrollment failed.' -Label 'Enroll failure MessageBox'
-    Assert-ContainsText -Text $errBody -Needle 'Serve is not available for enrollment.' -Label 'Enroll failure MessageBox'
-    [void][WinGuiHarness]::PostMessageW($errDialog, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    Wait-Until -Label 'Enroll failure MessageBox close' -TimeoutMs 3000 -Condition {
-        return ([WinGuiHarness]::FindWindowForPid($Proc.Id, '#32770') -eq [IntPtr]::Zero)
-    } | Out-Null
-    Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server -MinGetCount ($getBefore + 1)
 
     Close-AccessDialogViaButton -AccessHwnd $accessHwnd -ProcessId $Proc.Id
     if ($Proc.HasExited -or -not [WinGuiHarness]::IsWindow($PanelHwnd)) {
@@ -1374,7 +1306,6 @@ function Invoke-DirectAccessChecks {
     $accessHwnd = Open-AccessDialog -Uia $Uia -PanelHwnd $PanelHwnd -ProcessId $Proc.Id
     Assert-AccessDialogTitle -AccessHwnd $accessHwnd -Expected 'Device access'
     Wait-AccessIdle -AccessHwnd $accessHwnd -Server $Server
-    Wait-AccessButtonText -AccessHwnd $accessHwnd -Id 406 -Text 'Use this browser'
     foreach ($id in 401, 402, 403) {
         Wait-AccessButtonState -AccessHwnd $accessHwnd -Id $id -Visible $false -Enabled $false
     }
@@ -1382,7 +1313,7 @@ function Invoke-DirectAccessChecks {
         throw "Unexpected Direct-mode mock access state: pending=$($Server.PendingCount), devices=$($Server.DeviceCount)"
     }
 
-    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 245
+    Click-AccessClientDip -AccessHwnd $accessHwnd -DipX 340 -DipY 137
     Wait-AccessButtonState -AccessHwnd $accessHwnd -Id 401 -Visible $true -Enabled $true
     $approvePath = '/api/access/pending/11112222333344445555666677778888/approve'
     $getBefore = $Server.CountRequests('GET', '/api/access')
@@ -1447,8 +1378,8 @@ try {
     }
 
     # Deep Access checks in the default Serve-only mode: rendering/selection
-    # hit-tests, approve/deny/revoke request paths and bodies, refresh, and
-    # self-enroll cancel/error states against the mock admin endpoint.
+    # hit-tests, approve/deny/revoke request paths and bodies, and refresh
+    # against the mock admin endpoint.
     Invoke-ServeAccessChecks -Proc $proc -PanelHwnd $hwnd -Uia $uia -Server $server
 
     if (-not $uia.Toggle($hwnd, 'Login')) { throw "UIA Toggle(Login) failed" }

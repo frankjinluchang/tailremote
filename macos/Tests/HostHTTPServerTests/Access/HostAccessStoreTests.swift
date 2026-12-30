@@ -497,7 +497,7 @@ final class HostAccessStoreTests: XCTestCase {
         await store.flush()
         XCTAssertTrue(FileManager.default.fileExists(atPath: path.path))
     }
-    // MARK: - Unattended devices, enrollment, and legacy records
+    // MARK: - Unattended devices and legacy records
 
     func testUnattendedLabelValidation() {
         XCTAssertNil(HostAccessCrypto.normalizeUnattendedLabel(""))
@@ -533,7 +533,6 @@ final class HostAccessStoreTests: XCTestCase {
         XCTAssertEqual(snapshot.devices.count, 1)
         XCTAssertEqual(snapshot.devices.first?.id, added.device.id)
         XCTAssertEqual(snapshot.devices.first?.unattended, true)
-        XCTAssertEqual(snapshot.selfEnroll, .inactive)
 
         let data = try Data(contentsOf: path)
         let text = String(decoding: data, as: UTF8.self)
@@ -546,7 +545,6 @@ final class HostAccessStoreTests: XCTestCase {
         XCTAssertEqual(devices.first?["unattended"] as? Bool, true)
         XCTAssertEqual((devices.first?["lastSeen"] as? NSNumber)?.int64Value, 0)
         XCTAssertNil(devices.first?["token"])
-        XCTAssertFalse(text.contains("selfEnroll"))
 
         let attributes = try FileManager.default.attributesOfItem(atPath: path.path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
@@ -611,200 +609,12 @@ final class HostAccessStoreTests: XCTestCase {
         XCTAssertEqual(reloadedAuth, .approved(deviceID: "legacy-device"))
     }
 
-    func testSelfEnrollLifecycleSingleUseAndPersistence() async throws {
-        let clock = AccessTestClock()
-        let path = root.appendingPathComponent("self-enroll.json")
-        let store = HostAccessStore(path: path, now: { clock.now }, hostName: { "Studio Mac" })
-        guard case .success(let expiresAt) = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed")
-        }
-        XCTAssertEqual(expiresAt, clock.now.addingTimeInterval(HostAccessStore.selfEnrollTTL))
-        let carrying = await store.snapshot()
-        XCTAssertEqual(carrying.selfEnroll, HostAccessSelfEnrollState(active: true, expiresAt: expiresAt))
-        let mode = await store.selfEnrollPageMode()
-        XCTAssertEqual(mode, .ready)
-
-        let verifier = String(repeating: "c", count: 64)
-        let challenge = try XCTUnwrap(HostAccessCrypto.sha256Hex(verifier))
-        guard case .success(let arm) = await store.armSelfEnroll(challenge: challenge) else {
-            return XCTFail("armSelfEnroll failed")
-        }
-        XCTAssertEqual(arm.id.count, 32)
-        XCTAssertTrue(HostAccessCrypto.isLowercaseHex(arm.id, count: 32))
-        XCTAssertEqual(arm.expiresAt, expiresAt)
-        let armedMode = await store.selfEnrollPageMode()
-        XCTAssertEqual(armedMode, .armed)
-        let secondArm = await store.armSelfEnroll(challenge: challenge)
-        assertExchangeFailure(secondArm, status: 409)
-
-        // A matching id consumes the enrollment even with a wrong verifier.
-        let wrongVerifier = String(repeating: "d", count: 64)
-        let consumed = await store.exchangeSelfEnroll(
-            id: arm.id,
-            verifier: wrongVerifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        assertExchangeFailure(consumed, status: 403)
-        let afterConsume = await store.snapshot()
-        XCTAssertEqual(afterConsume.selfEnroll, .inactive)
-        let replay = await store.exchangeSelfEnroll(
-            id: arm.id,
-            verifier: verifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        assertExchangeFailure(replay, status: 403)
-
-        guard case .success = await store.beginSelfEnroll() else {
-            return XCTFail("second beginSelfEnroll failed")
-        }
-        guard case .success(let arm2) = await store.armSelfEnroll(challenge: challenge) else {
-            return XCTFail("second armSelfEnroll failed")
-        }
-        let exchanged = await store.exchangeSelfEnroll(
-            id: arm2.id,
-            verifier: verifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        guard case .success(let token) = exchanged else {
-            return XCTFail("exchange failed: \(exchanged)")
-        }
-        XCTAssertTrue(HostAccessCrypto.isValidToken(token))
-        let approvedSnapshot = await store.snapshot()
-        XCTAssertEqual(approvedSnapshot.selfEnroll, .inactive)
-        XCTAssertEqual(approvedSnapshot.devices.count, 1)
-        let device = try XCTUnwrap(approvedSnapshot.devices.first)
-        XCTAssertEqual(device.name, "Studio Mac - this browser")
-        XCTAssertEqual(device.peer, "this host")
-        XCTAssertEqual(device.ip, "100.64.0.9")
-        XCTAssertEqual(device.userAgent, "Probe/1.0")
-        XCTAssertEqual(device.login, "")
-        XCTAssertEqual(device.unattended, false)
-        let authenticated = await store.authenticate(token: token)
-        XCTAssertEqual(authenticated, .approved(deviceID: device.id))
-
-        // The enrollment record is never persisted, and the device stores only its hash.
-        let data = try Data(contentsOf: path)
-        let text = String(decoding: data, as: UTF8.self)
-        XCTAssertFalse(text.contains(token))
-        XCTAssertFalse(text.contains("selfEnroll"))
-        XCTAssertFalse(text.contains("challenge"))
-        XCTAssertFalse(text.contains(verifier))
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let deviceObject = try XCTUnwrap((object["devices"] as? [[String: Any]])?.first)
-        XCTAssertEqual(deviceObject["tokenHash"] as? String, HostAccessCrypto.sha256Hex(token))
-
-        let replaySuccess = await store.exchangeSelfEnroll(
-            id: arm2.id,
-            verifier: verifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        assertExchangeFailure(replaySuccess, status: 403)
-    }
-
-    func testSelfEnrollExpiryCancelAndFallbackLabel() async throws {
-        let clock = AccessTestClock()
-        let path = root.appendingPathComponent("self-enroll-expiry.json")
-        let store = HostAccessStore(path: path, now: { clock.now }, hostName: { "Bad\nHost" })
-        let verifier = String(repeating: "e", count: 64)
-        let challenge = try XCTUnwrap(HostAccessCrypto.sha256Hex(verifier))
-
-        guard case .success = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed")
-        }
-        clock.advance(HostAccessStore.selfEnrollTTL + 1)
-        let expiredSnapshot = await store.snapshot()
-        XCTAssertEqual(expiredSnapshot.selfEnroll, .inactive)
-        let expiredArm = await store.armSelfEnroll(challenge: challenge)
-        assertExchangeFailure(expiredArm, status: 409)
-
-        guard case .success = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed after expiry")
-        }
-        _ = await store.cancelSelfEnroll()
-        let canceled = await store.snapshot()
-        XCTAssertEqual(canceled.selfEnroll, .inactive)
-        let canceledArm = await store.armSelfEnroll(challenge: challenge)
-        assertExchangeFailure(canceledArm, status: 409)
-
-        guard case .success = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed after cancel")
-        }
-        guard case .success(let arm) = await store.armSelfEnroll(challenge: challenge) else {
-            return XCTFail("armSelfEnroll failed after cancel")
-        }
-        let exchanged = await store.exchangeSelfEnroll(
-            id: arm.id,
-            verifier: verifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        guard case .success(let token) = exchanged else {
-            return XCTFail("exchange failed: \(exchanged)")
-        }
-        let snapshot = await store.snapshot()
-        let device = try XCTUnwrap(snapshot.devices.first)
-        XCTAssertEqual(device.name, "Browser on this host")
-        let authenticated = await store.authenticate(token: token)
-        XCTAssertEqual(authenticated, .approved(deviceID: device.id))
-    }
-
-    func testSelfEnrollInvalidAttemptsShareRateLimitBucket() async throws {
-        let clock = AccessTestClock()
-        let store = makeStore(path: root.appendingPathComponent("self-enroll-rate.json"), clock: clock)
-        guard case .success = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed")
-        }
-        let verifier = String(repeating: "f", count: 64)
-        let challenge = try XCTUnwrap(HostAccessCrypto.sha256Hex(verifier))
-        guard case .success(let arm) = await store.armSelfEnroll(challenge: challenge) else {
-            return XCTFail("armSelfEnroll failed")
-        }
-        let wrongID = String(repeating: "0", count: HostAccessStore.selfEnrollIDHexLength)
-        for _ in 0..<HostAccessStore.selfEnrollInvalidMax {
-            let result = await store.exchangeSelfEnroll(
-                id: wrongID,
-                verifier: verifier,
-                userAgent: "Probe/1.0",
-                peerIP: "100.64.0.9"
-            )
-            assertExchangeFailure(result, status: 403)
-        }
-        let limited = await store.exchangeSelfEnroll(
-            id: wrongID,
-            verifier: verifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        assertExchangeFailure(limited, status: 429)
-        let limitedArm = await store.armSelfEnroll(challenge: challenge)
-        assertExchangeFailure(limitedArm, status: 429)
-
-        // A matching id still consumes the enrollment and the correct verifier succeeds.
-        let exchanged = await store.exchangeSelfEnroll(
-            id: arm.id,
-            verifier: verifier,
-            userAgent: "Probe/1.0",
-            peerIP: "100.64.0.9"
-        )
-        guard case .success(let token) = exchanged else {
-            return XCTFail("exchange failed after rate limit: \(exchanged)")
-        }
-        XCTAssertTrue(HostAccessCrypto.isValidToken(token))
-    }
-
-    func testSnapshotJSONIncludesSelfEnrollAndUnattendedWithoutSecrets() async throws {
+    func testSnapshotJSONIncludesUnattendedWithoutSecrets() async throws {
         let clock = AccessTestClock()
         let store = makeStore(path: root.appendingPathComponent("snapshot.json"), clock: clock)
         let addedResult = await store.addUnattendedDevice(label: "CLI Browser")
         guard case .success(let added) = addedResult else {
             return XCTFail("addUnattendedDevice failed: \(addedResult)")
-        }
-        guard case .success(let expiresAt) = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed")
         }
         let snapshot = await store.snapshot()
         let object = snapshot.jsonPayload
@@ -812,40 +622,9 @@ final class HostAccessStoreTests: XCTestCase {
         XCTAssertEqual(devices.count, 1)
         XCTAssertEqual(devices.first?["unattended"] as? Bool, true)
         XCTAssertEqual(devices.first?["name"] as? String, "CLI Browser")
-        let selfEnroll = try XCTUnwrap(object["selfEnroll"] as? [String: Any])
-        XCTAssertEqual(selfEnroll["active"] as? Bool, true)
-        XCTAssertEqual((selfEnroll["expiresAt"] as? NSNumber)?.int64Value, HostAccessTimestamp.epoch(expiresAt))
         let data = try JSONSerialization.data(withJSONObject: object)
         let text = String(decoding: data, as: UTF8.self)
         XCTAssertFalse(text.contains(added.token))
         XCTAssertFalse(text.contains("tokenHash"))
-    }
-}
-
-private func assertExchangeFailure<T>(
-    _ result: Result<T, HostAccessAdminError>,
-    status: Int,
-    file: StaticString = #filePath,
-    line: UInt = #line
-) {
-    switch result {
-    case .success:
-        XCTFail("Expected failure, got success", file: file, line: line)
-    case .failure(let error):
-        XCTAssertEqual(error.status, status, error.message, file: file, line: line)
-    }
-}
-
-private func assertExchangeFailure(
-    _ result: HostAccessSelfEnrollExchangeResult,
-    status: Int,
-    file: StaticString = #filePath,
-    line: UInt = #line
-) {
-    switch result {
-    case .success:
-        XCTFail("Expected failure, got success", file: file, line: line)
-    case .failure(let error):
-        XCTAssertEqual(error.status, status, error.message, file: file, line: line)
     }
 }

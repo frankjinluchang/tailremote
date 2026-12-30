@@ -4,7 +4,6 @@
 #include "SettingsStore.h"
 #include "WinFs.h"
 #include <windows.h>
-#include <shellapi.h>
 #include <winhttp.h>
 #include <charconv>
 #include <cmath>
@@ -36,7 +35,6 @@ void accessUsage(FILE* stream) {
         "  device add --label <text> --unattended --cookie-out <path>\n"
         "                                    Create an approved unattended device and\n"
         "                                    write its cookie to a private file\n"
-        "  enroll [--cancel] [--open]        Start (or cancel) same-host Serve enrollment\n"
         "\n"
         "Options:\n"
         "  --json                            Print machine-readable JSON\n"
@@ -613,64 +611,6 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
     return 0;
 }
 
-bool validEnrollUrl(std::string_view url) {
-    constexpr std::string_view prefix = "http://127.0.0.1:";
-    if (!url.starts_with(prefix)) return false;
-    size_t i = prefix.size();
-    if (i >= url.size() || url[i] < '1' || url[i] > '9') return false;
-    unsigned long parsedPort = 0;
-    size_t digits = 0;
-    while (i < url.size() && url[i] >= '0' && url[i] <= '9' && digits < 5) {
-        parsedPort = parsedPort * 10UL + static_cast<unsigned long>(url[i] - '0');
-        ++i;
-        ++digits;
-    }
-    if (digits == 0 || parsedPort == 0 || parsedPort > 65535) return false;
-    return url.substr(i) == "/enroll";
-}
-
-bool openEnrollBrowser(std::string_view url) {
-    const std::wstring wide = i18n::toWide(url);
-    const HINSTANCE result =
-        ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(result) > 32;
-}
-
-int cmdEnroll(int port, bool cancel, bool openBrowser, bool json) {
-    if (cancel && openBrowser) return fail("--open cannot be combined with --cancel.");
-    const std::string path = cancel ? "/api/access/self-enroll/cancel"
-                                    : "/api/access/self-enroll/start";
-    CliHttpResponse resp;
-    if (!apiCall(port, "POST", path, {}, resp)) return 1;
-    if (cancel) {
-        if (json) printJsonBody(resp.body);
-        else {
-            std::fputs("Enrollment cancelled.\n", stdout);
-            std::fflush(stdout);
-        }
-        return 0;
-    }
-    auto doc = JsonDoc::parse(resp.body);
-    const auto root = doc.root();
-    const std::string url = root.isObject() ? root.str("url") : std::string{};
-    const int64_t expires = root.isObject() ? root.i64("expiresAt", 0) : 0;
-    if (!validEnrollUrl(url)) {
-        return fail("The local admin endpoint returned an invalid enrollment URL.");
-    }
-    if (json) {
-        printJsonBody(resp.body);
-    } else {
-        std::printf("Enrollment URL: %s\n", url.c_str());
-        if (expires > 0) std::printf("Expires at: %lld\n", static_cast<long long>(expires));
-        std::printf("Open it in the owner's browser on this host within the expiry window.\n");
-        std::fflush(stdout);
-    }
-    if (openBrowser && !openEnrollBrowser(url)) {
-        return fail("Could not open the enrollment URL in the default browser.");
-    }
-    return 0;
-}
-
 bool parsePort(const std::string& s, int& out) {
     if (s.empty()) return false;
     int value = 0;
@@ -746,16 +686,6 @@ int runAccess(const std::vector<std::string>& args) {
         }
         if (id.empty()) return fail("Missing device id.");
         return cmdRevoke(port, id, json);
-    }
-    if (action == "enroll") {
-        bool cancel = false, openBrowser = false, json = false;
-        for (size_t i = 1; i < rest.size(); ++i) {
-            if (rest[i] == "--cancel") cancel = true;
-            else if (rest[i] == "--open") openBrowser = true;
-            else if (rest[i] == "--json") json = true;
-            else return fail("Unknown option for `access enroll`.");
-        }
-        return cmdEnroll(port, cancel, openBrowser, json);
     }
     return fail("Unknown access subcommand.");
 }

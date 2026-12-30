@@ -204,8 +204,6 @@ final class HubViewController: NSViewController {
         accessView.onApprove = { [weak self] id in self?.model.approveAccess(pendingID: id) }
         accessView.onDeny = { [weak self] id in self?.model.denyAccess(pendingID: id) }
         accessView.onRevoke = { [weak self] id in self?.model.revokeAccess(deviceID: id) }
-        accessView.onStartSelfEnroll = { [weak self] in self?.model.startSelfEnroll() }
-        accessView.onCancelSelfEnroll = { [weak self] in self?.model.cancelSelfEnroll() }
         bodyStack.addArrangedSubview(accessView.content)
 
         // 3. Footer Divider & Footer Bar

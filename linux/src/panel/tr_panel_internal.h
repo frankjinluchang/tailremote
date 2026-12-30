@@ -145,8 +145,6 @@ typedef struct {
     char access_result_id[128];
     char access_result_label[96];
     char access_result_error[160];
-    char access_result_url[300];
-    int64_t access_result_expires_at;
 
     /* Async embedded-cursor preference worker (POST /api/embedded-cursor) */
     pthread_t embedded_cursor_thread;

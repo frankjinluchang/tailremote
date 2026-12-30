@@ -17,13 +17,13 @@ The Access window is available in every configuration. When LAN / VPN is off (th
 Serve-only setup), the Access button sits in the My Devices header on either tab; when Direct
 is on, it remains in the Direct card.
 
-The easiest way to approve a browser running on this host is the Access window's "Use this
-browser" card (or `tailremote access enroll --open` from an elevated/owner command prompt).
-The host opens a short-lived, single-use Tailscale Serve enrollment window (120 seconds). Only
-the loopback owner — the authorized interactive user or an elevated administrator, never the
-SYSTEM service account — can load `/enroll` or arm it, and the exchange must come from this
-node's own trusted Serve source. `tailremote access enroll --cancel` cancels it. Ensure HTTPS
-Serve is available before starting enrollment.
+A browser running on this host uses the same flow as any other browser: open the host's
+Tailscale Serve URL and approve the pending request from the Access window or with
+`tailremote access approve <id|code>`. It shows the same 6-character pairing code on the
+waiting page; compare it with the pending request before approving. The host's own browser is
+not treated specially: its pending/device row is labeled from the normal Tailscale identity
+headers, peer lookup, and tailnet IP (the node's own IP is not in the peer list, so the row
+may show that IP).
 
 For unattended clients, create an approved device once with
 `tailremote access device add --label <text> --unattended --cookie-out <path>`. It creates a
@@ -31,7 +31,7 @@ private file exclusively and writes the complete cookie line (`tr_device=<64 hex
 that file; the raw token is never printed to stdout/stderr or included in `--json`. Treat the
 file as a password. Add a new device and revoke the old one with
 `tailremote access devices` / `tailremote access revoke <device-id>` to rotate it. The `access`
-command family (`list`, `pending`, `devices`, `approve`, `deny`, `revoke`, `device add`, `enroll`)
+command family (`list`, `pending`, `devices`, `approve`, `deny`, `revoke`, `device add`)
 talks only to the loopback local-key admin endpoint and requires the host user or an elevated
 administrator. Admin routes are never exposed on Serve or Direct. `list|pending|devices` and
 mutation commands support `--json`.
@@ -84,12 +84,13 @@ approval is always on; both suites start the host with a per-test
 `TAILREMOTE_HTTP_TEST_TLS_DIR`. They verify the real SChannel HTTPS listener with Python `ssl`
 (pinned certificate, plaintext rejection, `#cert` fragments, and Secure cookies), and the
 contract suite also covers certificate rotation, keep-alive/pipelining, and the absence of HSTS.
-The CTest targets `test_host_access` cover the in-process approval gate, self-source and
-same-host enrollment, unattended device administration, registry persistence, session
-binding/revocation, owner-SID decisions, self-enroll TTL expiry, and deny/expiry/rate/device caps;
+The CTest targets `test_host_access` cover the in-process approval gate, the normal Serve
+approval flow for remote and host-own tailnet callers, unattended device administration,
+registry persistence, session binding/revocation, owner-SID decisions, the retired enrollment
+routes, and deny/expiry/rate/device caps;
 `test_cli_access` covers `access device add` exclusive pre-create, exact cookie-file content,
 no raw-token output, and API/write-failure rollback;
-`test_cli_commands` covers the remaining CLI commands: `access` list/pending/devices/approve/deny/revoke/enroll,
+`test_cli_commands` covers the remaining CLI commands: `access` list/pending/devices/approve/deny/revoke,
 `status`/`url`, and `direct rotate-cert` against an isolated loopback admin endpoint;
 `test_tls_identity` covers the certificate profile, fingerprint vectors, protected storage,
 host-ID binding, serial minimality vectors, private-key resolution, SAN/expiry rotation

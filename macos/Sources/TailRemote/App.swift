@@ -299,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let access = try await TSAccess.connectWithGrace(wasConnected: wasConnected)
             guard !Task.isCancelled else { return isTailnetOnline }
-            await server.setRemoteURL(access.url, selfIPs: access.addresses)
+            await server.setRemoteURL(access.url)
             host.access = access
             host.networkError = access.online ? nil : TSAccess.AccessError.reconnecting.errorDescription
             if host.directConfig.enabled {

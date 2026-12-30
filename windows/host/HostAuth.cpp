@@ -166,10 +166,7 @@ bool checkBodyLimit(const Req& r, Res& res) {
 
 } // namespace
 
-bool accessRequestIsTrustedServe(HostState& state, const Req& req, bool& selfOut,
-                                 bool* selfVerificationFailed) {
-    selfOut = false;
-    if (selfVerificationFailed) *selfVerificationFailed = false;
+bool accessRequestIsTrustedServe(HostState& state, const Req& req) {
     if (req.has_header("Tailscale-Funnel-Request")) return false;
     const bool proxyOk = state.tailscaleProxyVerifier
         ? state.tailscaleProxyVerifier(req.remote_port, state.port)
@@ -184,13 +181,6 @@ bool accessRequestIsTrustedServe(HostState& state, const Req& req, bool& selfOut
     if (host.empty() || authority.empty() || host != authority) return false;
     const std::string caller = lastXff(req);
     if (caller.empty() || !accessIsTailnetIp(caller)) return false;
-
-    bool self = false;
-    if (!accessSelfSource(state, req, self)) {
-        if (selfVerificationFailed) *selfVerificationFailed = true;
-        return false;
-    }
-    selfOut = self;
     return true;
 }
 
@@ -206,17 +196,6 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
             return http::Server::HandlerResponse::Handled;
         }
 
-        // Same-host enrollment page/arm are served only to this host's
-        // loopback owner. They do not require (and cannot carry) the local key.
-        if (accessIsLocalEnrollPath(r.path)) {
-            if (accessLocalEnrollAllowed(state, r)) {
-                if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
-                return http::Server::HandlerResponse::Unhandled;
-            }
-            replyError(res, "Enrollment is only available on this host.", 403);
-            return http::Server::HandlerResponse::Handled;
-        }
-
         const bool local = state.local && state.local(r);
         if (local) {
             if (requestIsStateChange(r)) {
@@ -229,21 +208,12 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
             return http::Server::HandlerResponse::Unhandled;
         }
 
-        bool self = false;
-        bool selfVerificationFailed = false;
-        if (!accessRequestIsTrustedServe(state, r, self, &selfVerificationFailed)) {
-            replyError(res,
-                       selfVerificationFailed ? "Unable to verify Tailscale Serve source."
-                                              : "Private connection required.",
-                       403);
+        if (!accessRequestIsTrustedServe(state, r)) {
+            replyError(res, "Private connection required.", 403);
             return http::Server::HandlerResponse::Handled;
         }
 
         if (accessIsClaimPath(r)) {
-            if (self) {
-                replyError(res, "Self Tailscale Serve requests are not allowed.", 403);
-                return http::Server::HandlerResponse::Handled;
-            }
             accessHandleClaim(state, r, res);
             return http::Server::HandlerResponse::Handled;
         }
@@ -252,22 +222,8 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
             return http::Server::HandlerResponse::Handled;
         }
 
-        if (self) {
-            // The exchange route re-verifies self-source and reads the body.
-            if (accessIsExchangePath(r.path) && r.method == "POST") {
-                if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
-                return http::Server::HandlerResponse::Unhandled;
-            }
-            std::string deviceId;
-            if (!accessDeviceForRequest(state, r, deviceId)) {
-                replyError(res, "Self Tailscale Serve requests are not allowed.", 403);
-                return http::Server::HandlerResponse::Handled;
-            }
-            r.accessDeviceId = std::move(deviceId);
-        } else {
-            if (accessGateServe(state, r, res)) {
-                return http::Server::HandlerResponse::Handled;
-            }
+        if (accessGateServe(state, r, res)) {
+            return http::Server::HandlerResponse::Handled;
         }
 
         // Old shared-token paths fall through to normal routing after approval
@@ -301,10 +257,6 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
         const std::string host = r.get_header_value("Host");
         if (r.has_header("Tailscale-Funnel-Request") || host.empty()) {
             replyError(res, "Direct connection required.", 403);
-            return http::Server::HandlerResponse::Handled;
-        }
-        if (accessIsLocalEnrollPath(r.path) || accessIsExchangePath(r.path)) {
-            replyError(res, "Enrollment is only available on this host.", 403);
             return http::Server::HandlerResponse::Handled;
         }
         if (accessIsClaimPath(r)) {

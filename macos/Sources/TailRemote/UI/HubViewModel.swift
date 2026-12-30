@@ -44,9 +44,6 @@ struct HubState: Equatable {
     let accessError: String?
     let accessBusyID: String?
     let accessBusyAction: HubViewModel.AccessAction?
-    let accessSelfEnrollActive: Bool
-    let accessSelfEnrollExpiresAt: Date?
-    let accessSelfEnrollBusy: Bool
     let shareTab: HubViewModel.ShareTab
     let aiCopiedTarget: AICopyTarget?
     let updaterState: AppUpdater.State
@@ -199,15 +196,6 @@ final class HubViewModel {
     }
     var accessBusyAction: AccessAction? {
         didSet { if accessBusyAction != oldValue { notifyChange() } }
-    }
-    var accessSelfEnrollActive = false {
-        didSet { if accessSelfEnrollActive != oldValue { notifyChange() } }
-    }
-    var accessSelfEnrollExpiresAt: Date? {
-        didSet { if accessSelfEnrollExpiresAt != oldValue { notifyChange() } }
-    }
-    var accessSelfEnrollBusy = false {
-        didSet { if accessSelfEnrollBusy != oldValue { notifyChange() } }
     }
     var directInterfaces: [DirectNetworkInterface] = [] {
         didSet { if directInterfaces != oldValue { notifyChange() } }
@@ -370,9 +358,6 @@ final class HubViewModel {
             accessError: accessError,
             accessBusyID: accessBusyID,
             accessBusyAction: accessBusyAction,
-            accessSelfEnrollActive: accessSelfEnrollActive,
-            accessSelfEnrollExpiresAt: accessSelfEnrollExpiresAt,
-            accessSelfEnrollBusy: accessSelfEnrollBusy,
             shareTab: shareTab,
             aiCopiedTarget: aiCopiedTarget,
             updaterState: updater.state,
@@ -469,52 +454,6 @@ final class HubViewModel {
             accessEnabled = snapshot.enabled
             accessPending = snapshot.pending
             accessDevices = snapshot.devices
-            accessSelfEnrollActive = snapshot.selfEnroll.active
-            accessSelfEnrollExpiresAt = snapshot.selfEnroll.expiresAt
-        }
-    }
-
-    func startSelfEnroll() {
-        guard !accessSelfEnrollBusy else { return }
-        accessSelfEnrollBusy = true
-        accessError = nil
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let result = await self.host.startSelfEnroll()
-            self.accessSelfEnrollBusy = false
-            switch result {
-            case .success(let start):
-                guard let url = HostAccessSelfSource.validLoopbackEnrollURL(start.url.absoluteString) else {
-                    self.accessError = "The host returned an invalid enrollment URL."
-                    return
-                }
-                self.accessSelfEnrollActive = true
-                self.accessSelfEnrollExpiresAt = start.expiresAt
-                NSWorkspace.shared.open(url)
-            case .failure(let error):
-                self.accessError = error.message
-            }
-            await self.refreshAccess()
-        }
-    }
-
-    func cancelSelfEnroll() {
-        guard !accessSelfEnrollBusy else { return }
-        accessSelfEnrollBusy = true
-        accessError = nil
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let result = await self.host.cancelSelfEnroll()
-            self.accessSelfEnrollBusy = false
-            switch result {
-            case .success:
-                self.accessSelfEnrollActive = false
-                self.accessSelfEnrollExpiresAt = nil
-                self.accessError = nil
-            case .failure(let error):
-                self.accessError = error.message
-            }
-            await self.refreshAccess()
         }
     }
 

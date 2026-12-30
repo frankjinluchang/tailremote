@@ -17,15 +17,6 @@ extension HostHTTPServer {
         let token = Self.deviceToken(from: request)
         let path = request.path
 
-        // Loopback-owner enrollment routes are never served on Direct, and
-        // the Serve self-enroll exchange is not available here. Reject before
-        // any claim or pending state can be touched.
-        if path == "/enroll" || path == "/api/enroll/arm" {
-            return .error("Enrollment is only available on this host.", status: 403)
-        }
-        if path == "/api/enroll/exchange" {
-            return .error("Self Tailscale Serve requests are not allowed.", status: 403)
-        }
         if request.method == "GET" && path == HostAccessStore.claimPath {
             let state = await store.claim(token: token)
             return Self.claimResponse(state, hadCookie: token != nil)

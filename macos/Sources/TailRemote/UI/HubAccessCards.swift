@@ -7,12 +7,7 @@ final class HubAccessView {
     var onApprove: ((String) -> Void)?
     var onDeny: ((String) -> Void)?
     var onRevoke: ((String) -> Void)?
-    var onStartSelfEnroll: (() -> Void)?
-    var onCancelSelfEnroll: (() -> Void)?
 
-    private let thisBrowserTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
-    private let thisBrowserCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
-    private let thisBrowserStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 0)
     private let pendingTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
     private let pendingCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
     private let pendingStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 0)
@@ -20,57 +15,21 @@ final class HubAccessView {
     private let devicesCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
     private let devicesStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 0)
     private let errorLabel = HubTheme.makeLabel("", size: 12, color: .systemRed, singleLine: false)
-    private let startBrowserButton = ModernButton(variant: .primary, compact: true, title: "")
-    private let cancelEnrollButton = ModernButton(variant: .secondary, compact: true, title: "")
 
     init() {
-        content.addArrangedSubview(thisBrowserTitleLabel)
-        content.addArrangedSubview(thisBrowserCard)
         content.addArrangedSubview(pendingTitleLabel)
         content.addArrangedSubview(pendingCard)
         content.addArrangedSubview(devicesTitleLabel)
         content.addArrangedSubview(devicesCard)
         content.addArrangedSubview(errorLabel)
-        thisBrowserCard.addSubview(thisBrowserStack)
-        thisBrowserStack.pinEdges(to: thisBrowserCard)
         pendingCard.addSubview(pendingStack)
         pendingStack.pinEdges(to: pendingCard)
         devicesCard.addSubview(devicesStack)
         devicesStack.pinEdges(to: devicesCard)
         errorLabel.maximumNumberOfLines = 2
-        startBrowserButton.onClick = { [weak self] in self?.onStartSelfEnroll?() }
-        cancelEnrollButton.onClick = { [weak self] in self?.onCancelSelfEnroll?() }
     }
 
     func update(state: HubState, lang: AppLanguage) {
-        thisBrowserTitleLabel.stringValue = lang.t("access.thisBrowserTitle")
-        for view in thisBrowserStack.arrangedSubviews {
-            thisBrowserStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
-        startBrowserButton.configure(title: lang.t("access.thisBrowserStart"))
-        cancelEnrollButton.configure(title: lang.t("access.thisBrowserCancel"))
-        startBrowserButton.isEnabled = !state.accessSelfEnrollBusy && !state.accessSelfEnrollActive
-        cancelEnrollButton.isEnabled = !state.accessSelfEnrollBusy && state.accessSelfEnrollActive
-        cancelEnrollButton.isHidden = !state.accessSelfEnrollActive
-        var browserRows: [NSView] = [makeMetaLabel(lang.t("access.thisBrowserBody"))]
-        if state.accessSelfEnrollActive {
-            browserRows.append(makeMetaLabel(lang.t("access.thisBrowserActive")))
-        }
-        let browserButtons = HubTheme.makeStack(
-            [startBrowserButton, cancelEnrollButton],
-            orientation: .horizontal,
-            alignment: .centerY,
-            spacing: 8
-        )
-        browserRows.append(browserButtons)
-        thisBrowserStack.addArrangedSubview(wrapRow(HubTheme.makeStack(
-            browserRows,
-            orientation: .vertical,
-            alignment: .width,
-            spacing: 8
-        )))
-
         pendingTitleLabel.stringValue = lang.t("access.pendingTitle")
         devicesTitleLabel.stringValue = lang.t("access.devicesTitle")
 

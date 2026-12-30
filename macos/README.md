@@ -13,15 +13,7 @@ Browser authentication is always approval-based on both Tailscale Serve and the 
 
 ### Tailscale Serve and the host's own browser
 
-A browser on the host itself reaches Tailscale Serve as a **self-source** request (the caller IP is one of this Mac's Tailscale addresses). Self-source requests never create pending approvals, issue a cookie, claim a request, or reach admin routes. Until this browser is approved, normal Serve requests return 403.
-
-To approve the host browser, open the Hub's **Access** tab and choose **Use this browser**, or run:
-
-```sh
-tailremote access enroll --open
-```
-
-This starts a single-use, 120-second enrollment and opens `http://127.0.0.1:<port>/enroll`. That page and its `/api/enroll/arm` endpoint are served only on the loopback listener to a browser running on this host as the same OS user, with the exact loopback Host and no forwarding headers. The page generates a random verifier in the browser; only the verifier's SHA-256 challenge is armed, and the verifier is submitted directly to the Tailscale Serve exchange endpoint. It never appears in a URL, log, or the access registry. On success the browser becomes a normal approved device (revocable like any other). `tailremote access enroll --cancel` cancels a pending enrollment.
+A browser on the host itself is treated exactly like any other tailnet browser when it opens the host's Tailscale Serve URL. There is no separate setup step or host-browser exception: the first visit shows the normal waiting page with a six-letter pairing code, and the request appears in the Hub's **Access** tab and `tailremote access pending`. Match the pairing code and approve it in the Hub or with `tailremote access approve <id|code>`; approval issues the normal `tr_device` cookie and the browser becomes an ordinary approved device that can be revoked like any other. Pending and device rows use the same Tailscale headers, peer lookup, and caller IP as a remote browser. Admin routes still require the loopback local key.
 
 ## Direct Network and certificate pinning
 
@@ -55,7 +47,7 @@ sudo -u <host-user> tailremote access devices
 sudo -u <host-user> tailremote access revoke <device-id>
 ```
 
-`tailremote access list --json` emits the host's state payload, while `pending --json` and `devices --json` emit just those arrays. `--json` is also accepted by `approve`, `deny`, `revoke`, `device add`, and `enroll`. `access device add` requires `--unattended` and `--cookie-out`; stdout is not a cookie destination.
+`tailremote access list --json` emits the host's state payload, while `pending --json` and `devices --json` emit just those arrays. `--json` is also accepted by `approve`, `deny`, `revoke`, and `device add`. `access device add` requires `--unattended` and `--cookie-out`; stdout is not a cookie destination.
 
 ## Migration from shared-token Direct access
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Real-browser end-to-end tests for the Windows host's approval and enroll pages.
+"""Real-browser end-to-end tests for the Windows host's approval UI.
 
 The test starts the production ``tv::serve(test=true)`` host
 (``tailremote-http-test.exe``) with isolated per-test state, enables the
 Direct HTTPS listener through the loopback admin API, and drives Microsoft
 Edge (or a Chromium install) through Playwright. No HTTP-only stand-in is used
 for the browser checks: the waiting page, cookie handling, approval reload,
-``/enroll`` page, and SPA boot all execute in a real browser engine.
+and SPA boot all execute in a real browser engine.
 
 The generated Direct certificate is self-signed. One browser context accepts
 it with Playwright's ``ignore_https_errors`` test-only setting; a second
@@ -49,7 +49,6 @@ USER_AGENT = "TailRemote-Windows-Browser-E2E"
 LEGACY_TOKEN = "A3K9M7"
 TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
 PAIRING_CODE_RE = re.compile(r"^[A-Z]{6}$")
-HEX64_RE = re.compile(r"[0-9a-fA-F]{64}")
 DEFAULT_HOST_BUILD = "TailRemoteBuild-tailrtc/build-x64/Release/tailremote-http-test.exe"
 BROWSER_NAMES = ("msedge", "chrome", "chromium")
 
@@ -576,62 +575,52 @@ class WindowsBrowserE2E(unittest.TestCase):
         self.assertEqual(status["status"], 401, status["text"][:500])
         self.assertIs(json.loads(status["text"]).get("approvalRequired"), True)
 
-    def test_enroll_page_fails_closed_without_serve_origin(self):
+    def test_retired_enroll_paths_follow_normal_gate(self):
         direct_origin, _ = self.enable_direct()
         context = self.new_context()
         page = context.new_page()
 
-        # The production test host has no Tailscale Serve origin, so the
-        # loopback enrollment page must fail closed and expose no verifier UI.
-        enroll_url = f"{self.origin}/enroll"
-        response = page.goto(enroll_url, wait_until="domcontentloaded", timeout=30000)
-        self.assertEqual(
-            response.status, 200,
-            "the loopback enrollment page requires browser access from the host's "
-            f"own user (got {response.status})",
-        )
-        self.assertEqual(page.locator("h1").inner_text(), "Use this browser on this host")
-        page_text = page.locator("body").inner_text()
-        self.assertIn("Tailscale Serve is not available on this host.", page_text)
+        # `/enroll` is no longer a special page: an unapproved browser that
+        # navigates to it gets the normal waiting page and pending request.
+        response = page.goto(f"{direct_origin}/enroll",
+                             wait_until="domcontentloaded", timeout=30000)
+        self.assertIsNotNone(response, "no response for /enroll on Direct")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(page.title(), "TailRemote - Device approval")
+        self.assertEqual(page.locator("h1").inner_text(), "Device approval required")
         self.assertEqual(page.locator("#enroll-form").count(), 0)
         self.assertEqual(page.locator("#enroll-go").count(), 0)
         self.assertEqual(page.locator("#enroll-verifier").count(), 0)
         self.assertEqual(page.locator("#enroll-id").count(), 0)
-        self.assertEqual(page.locator("script").count(), 0)
+        self.assertNotIn("Use this browser", page.locator("body").inner_text())
+        code = page.locator("#pairing-code").inner_text().strip()
+        self.assertRegex(code, PAIRING_CODE_RE)
 
-        browser_state = page.evaluate(
-            """() => ({
-                href: location.href,
-                cookie: document.cookie,
-                localStorage: Object.entries(localStorage),
-                sessionStorage: Object.entries(sessionStorage),
-            })"""
-        )
-        self.assertEqual(browser_state["href"], enroll_url)
-        for label, text in (
-            ("URL", browser_state["href"]),
-            ("document.cookie", browser_state["cookie"]),
-            ("localStorage", json.dumps(browser_state["localStorage"])),
-            ("sessionStorage", json.dumps(browser_state["sessionStorage"])),
-        ):
-            self.assertIsNone(HEX64_RE.search(text),
-                              f"enrollment page exposed a verifier-like secret in {label}")
-        self.assertEqual(context.cookies(self.origin), [])
-
-        status, body = self.admin.request(
-            "POST", "/api/access/self-enroll/start", {}
-        )
-        self.assertEqual(status, 409, body)
-        self.assertEqual(json.loads(body)["error"], "Tailscale Serve is not available.")
         state = self.admin.get_json("/api/access")
-        self.assertEqual(state["selfEnroll"], {"active": False, "expiresAt": 0})
+        self.assertNotIn("selfEnroll", state)
+        self.assertEqual(len(state["pending"]), 1)
+        pending = state["pending"][0]
+        self.assertEqual(pending["code"], code)
 
-        # The Serve-only enrollment page never exists on the Direct listener.
+        # The retired self-enroll admin routes are ordinary unmatched paths.
+        for path in ("/api/access/self-enroll/start", "/api/access/self-enroll/cancel"):
+            status, body = self.admin.request("POST", path, {})
+            self.assertEqual(status, 404, (path, body[:200]))
+
+        # Local approval activates the cookie; the approved `/enroll` path then
+        # falls through normal routing with no enrollment page or form.
+        status, body = self.admin.request(
+            "POST", f"/api/access/pending/{pending['id']}/approve", {}
+        )
+        self.assertEqual(status, 200, body)
         response = page.goto(f"{direct_origin}/enroll",
                              wait_until="domcontentloaded", timeout=30000)
-        self.assertEqual(response.status, 403)
-        self.assertIn("Enrollment is only available on this host.",
-                      response.text())
+        self.assertIsNotNone(response, "no response for approved /enroll on Direct")
+        self.assertEqual(response.status, 404)
+        self.assertEqual(page.locator("#enroll-form").count(), 0)
+        self.assertEqual(page.locator("#enroll-go").count(), 0)
+        self.assertNotIn("Use this browser", page.locator("body").inner_text())
+        self.assertNotIn("Enrollment is only available on this host.", page.content())
 
 
 if __name__ == "__main__":

@@ -179,13 +179,8 @@ enum class Key {
     TlsTrustHelp,
     TlsSaveFailed,
 
-    // This-host browser enrollment ("Use this browser") and unattended devices.
-    AccessEnrollTitle,
-    AccessEnrollHint,
-    AccessEnrollBtn,
-    AccessEnrollCancelBtn,
+    // Unattended devices.
     AccessUnattended,
-    AccessEnrollFailed,
 
     Count
 };

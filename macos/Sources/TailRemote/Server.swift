@@ -90,8 +90,6 @@ actor HostHTTPServer {
     typealias UploadCreator = @Sendable (String, String, String?, String?, Bool, String?) async throws -> (url: URL, handle: FileHandle?, relativePath: String, releaseLease: (@Sendable () -> Void)?)
     typealias DownloadLookup = @Sendable (String) async -> (url: URL, name: String)?
     typealias TailscaleProxyVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
-    typealias LoopbackOwnerVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
-    typealias LiveSelfIPProvider = @Sendable () -> [String]?
 
     private let listener: TailHTTPServer
     private let pacer: HTTPTransferPacer
@@ -109,8 +107,6 @@ actor HostHTTPServer {
     private let downloadLookup: DownloadLookup
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
-    private let loopbackOwnerVerifier: LoopbackOwnerVerifier
-    private let liveSelfIPProvider: LiveSelfIPProvider?
     let accessStore: HostAccessStore
     private let tlsDirectory: URL
     private let tlsDeviceID: String?
@@ -120,7 +116,6 @@ actor HostHTTPServer {
     private var stopped = false
     private var remoteOrigin: String?
     private var remoteAvailable = false
-    private var cachedSelfIPs: [String] = []
 
     /// Thread-safe lazily-cached 180×180 PNG rendered once from `TailRemote.icns` in the app bundle.
     static let cachedAppleTouchIconPNG: Data? = {
@@ -170,10 +165,6 @@ actor HostHTTPServer {
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
-        loopbackOwnerVerifier: @escaping LoopbackOwnerVerifier = {
-            TailscaleProxyPeer.isSameUserLoopbackClient(clientIP: $0, clientPort: $1, serverPort: $2)
-        },
-        liveSelfIPProvider: LiveSelfIPProvider? = nil,
         accessStore: HostAccessStore,
         localKey: String = LocalKeyStore.generateKey(),
         localKeyURL: URL? = nil,
@@ -188,8 +179,6 @@ actor HostHTTPServer {
         self.downloadLookup = downloadLookup
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
-        self.loopbackOwnerVerifier = loopbackOwnerVerifier
-        self.liveSelfIPProvider = liveSelfIPProvider
         self.accessStore = accessStore
         self.localKey = localKey
         self.localKeyURL = localKeyURL
@@ -197,19 +186,10 @@ actor HostHTTPServer {
         self.tlsDeviceID = tlsDeviceID
     }
 
-    func setRemoteURL(_ url: URL?, selfIPs: [String] = []) {
+    func setRemoteURL(_ url: URL?) {
         remoteOrigin = url?.absoluteString
         remoteAvailable = url != nil
-        cachedSelfIPs = url == nil ? [] : selfIPs
         syncAdvertiser()
-    }
-
-    var serveOrigin: String? {
-        HostAccessSelfSource.validServeOrigin(remoteOrigin)
-    }
-
-    var serveAvailable: Bool {
-        remoteAvailable && serveOrigin != nil
     }
 
     func markRemoteUnavailable() {
@@ -237,7 +217,6 @@ actor HostHTTPServer {
         directConfig.enabled = false
         remoteOrigin = nil
         remoteAvailable = false
-        cachedSelfIPs = []
         await stopDirect()
         await listener.stop()
         if persistedLocalKey, let localKeyURL {
@@ -451,24 +430,6 @@ actor HostHTTPServer {
         let boundPort = await listeningPort
         let localAuthority = boundPort.map { "127.0.0.1:\($0)" }
 
-        // Same-host browser enrollment. These routes exist only on the
-        // loopback listener for a same-owner loopback client with no XFF and
-        // the exact loopback Host; they never create a pending request and are
-        // never served through Serve or Direct.
-        if Self.isLocalEnrollPath(request.path) {
-            guard let boundPort,
-                  host == localAuthority,
-                  headers["x-forwarded-for"] == nil,
-                  loopbackOwnerVerifier(request.clientIP, request.clientPort, boundPort) else {
-                return .error("Enrollment is only available on this host.", status: 403)
-            }
-            return await handleLocalEnroll(
-                request,
-                store: accessStore,
-                boundPort: boundPort
-            )
-        }
-
         let localSecretOk = !localKey.isEmpty
             && headers["x-tailremote-local"].map { DirectNetworkConfig.constantTimeEqual($0, localKey) } == true
         let local = host == localAuthority && headers["x-forwarded-for"] == nil && localSecretOk
@@ -496,29 +457,9 @@ actor HostHTTPServer {
         }
 
         if !local {
-            // A configured provider is authoritative. If it reports live
-            // interfaces as unavailable (nil), fail closed instead of falling
-            // back to the host's real interfaces.
-            let liveSelfIPs: [String]?
-            if let provider = liveSelfIPProvider {
-                liveSelfIPs = provider()
-            } else {
-                liveSelfIPs = HostAccessSelfSource.liveInterfaceIPs()
-            }
-            let source = HostAccessSelfSource.classify(
-                callerIP: clientIP,
-                cachedSelfIPs: cachedSelfIPs,
-                liveSelfIPs: liveSelfIPs
-            )
-            guard source != .unverified else {
-                return .error("Unable to verify Tailscale Serve source.", status: 403)
-            }
-            let loopbackOrigin = boundPort.map { "http://127.0.0.1:\($0)" } ?? ""
             let gate = await serveAccessResponse(
                 to: request,
                 origin: origin,
-                loopbackOrigin: loopbackOrigin,
-                selfSource: source == .selfSource,
                 peerIP: clientIP,
                 store: accessStore
             )

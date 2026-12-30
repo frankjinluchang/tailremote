@@ -91,8 +91,6 @@ enum TailRemoteCLI {
           tailremote access revoke <id>      Revoke an approved device and close its sessions
           tailremote access device add --label <text> --unattended --cookie-out <path>
                                              Create an unattended device cookie file (0600)
-          tailremote access enroll [--cancel] [--open]
-                                             Approve this host's browser for Tailscale Serve
           tailremote tls show                Show the Direct HTTPS certificate and fingerprint
           tailremote tls export <path>       Save the Direct HTTPS certificate (PEM, 0600)
           tailremote tls rotate              Rotate the Direct HTTPS certificate and restart its listener
@@ -392,7 +390,7 @@ enum TailRemoteCLI {
         }
     }
 
-    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--json] | deny <id|code> [--json] | revoke <id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json] | enroll [--cancel] [--open] [--json]"
+    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--json] | deny <id|code> [--json] | revoke <id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
 
     private static func failAccess(code: Int, data: Data?, fallback: String) -> Int32 {
         var message = extractError(data) ?? fallback
@@ -440,8 +438,6 @@ enum TailRemoteCLI {
             return runAccessRevoke(rest)
         case "device":
             return runAccessDevice(rest)
-        case "enroll":
-            return runAccessEnroll(rest)
         default:
             return failC(accessUsageLine)
         }
@@ -496,10 +492,6 @@ enum TailRemoteCLI {
             case .all:
                 printAccessPending(pending)
                 printAccessDevices(devices)
-                if let enroll = dictVal(object, "selfEnroll"), boolVal(enroll, "active") {
-                    let expiresAt = intVal(enroll, "expiresAt")
-                    out("This browser enrollment: active until " + String(expiresAt))
-                }
             case .pending:
                 printAccessPending(pending)
             case .devices:
@@ -759,61 +751,6 @@ enum TailRemoteCLI {
             offset += written
         }
         return true
-    }
-
-    private static func runAccessEnroll(_ args: [String]) -> Int32 {
-        var cancel = false
-        var open = false
-        var json = false
-        for arg in args {
-            switch arg {
-            case "--cancel": cancel = true
-            case "--open": open = true
-            case "--json": json = true
-            default: return failC(accessUsageLine)
-            }
-        }
-        if cancel && open {
-            return fail("Use --cancel or --open, not both.")
-        }
-        let path = cancel ? "/api/access/self-enroll/cancel" : "/api/access/self-enroll/start"
-        switch localRequest(method: "POST", path: path, body: nil, timeout: 10) {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 200 else {
-                return failAccess(code: code, data: data, fallback: "Could not update browser enrollment.")
-            }
-            if cancel {
-                if json { return emitJSONData(data ?? Data()) }
-                out("Enrollment canceled.")
-                return 0
-            }
-            guard let object = parseJSON(data),
-                  let rawURL = rawStr(object, "url"),
-                  let url = HostAccessSelfSource.validLoopbackEnrollURL(rawURL),
-                  let expiresAt = optInt(object, "expiresAt") else {
-                return fail("The host returned an invalid enrollment response.")
-            }
-            if json {
-                return emitJSONData(data ?? Data())
-            }
-            out("Open this URL in a browser on this host to approve this browser:")
-            out(url.absoluteString)
-            out("Expires at " + String(expiresAt) + ".")
-            if open {
-                do {
-                    guard try runOpen([url.absoluteString]) == 0 else {
-                        return fail("Could not open the enrollment page.")
-                    }
-                } catch {
-                    return fail("Could not open the enrollment page: " + error.localizedDescription)
-                }
-            }
-            return 0
-        }
     }
 
     @inline(never)

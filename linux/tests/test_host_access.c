@@ -474,75 +474,12 @@ static void do_loopback_no_key(const test_env_t *e, const char *method, const ch
     http_roundtrip(port, req, resp);
 }
 
-/* Same-UID loopback enrollment request with caller-controlled header lines.
- * Each header argument is a complete "Name: value\r\n" line, or NULL for
- * absent. A NULL host_hdr uses this host's correct 127.0.0.1:<port> value. */
-static void do_loopback_enroll(const test_env_t *e, const char *method, const char *path,
-                               const char *origin_hdr, const char *bootstrap_hdr,
-                               const char *ctype_hdr, const char *xff_hdr,
-                               const char *host_hdr, const char *body,
-                               http_resp_t *resp) {
-    char req[4096];
-    uint16_t port = tailhttp_port(e->host->http);
-    char default_host[64];
-    if (!host_hdr) {
-        snprintf(default_host, sizeof(default_host), "127.0.0.1:%u", (unsigned)port);
-        host_hdr = default_host;
-    }
-    size_t blen = body ? strlen(body) : 0;
-    int n = snprintf(req, sizeof(req),
-                     "%s %s HTTP/1.1\r\n"
-                     "Host: %s\r\n"
-                     "%s%s%s%s"
-                     "User-Agent: EnrollTest/1.0\r\n"
-                     "Connection: close\r\n"
-                     "Content-Length: %zu\r\n"
-                     "\r\n%s",
-                     method, path, host_hdr,
-                     origin_hdr ? origin_hdr : "",
-                     bootstrap_hdr ? bootstrap_hdr : "",
-                     ctype_hdr ? ctype_hdr : "",
-                     xff_hdr ? xff_hdr : "",
-                     blen, body ? body : "");
-    CHECK(n > 0 && (size_t)n < sizeof(req));
-    http_roundtrip(port, req, resp);
-}
-
-/* Serve-proxied POST to the self-source enrollment exchange endpoint. xff_hdr
- * is a complete X-Forwarded-For header line (or NULL for no header). The
- * request always carries spoofed Tailscale identity headers so tests can
- * prove enrollment never copies them into a device record. */
-static void do_serve_enroll_exchange(const test_env_t *e, const char *xff_hdr,
-                                     const char *origin_hdr, const char *ctype_hdr,
-                                     const char *body, http_resp_t *resp) {
-    char req[4096];
-    size_t blen = body ? strlen(body) : 0;
-    int n = snprintf(req, sizeof(req),
-                     "POST " TR_HOST_ACCESS_ENROLL_EXCHANGE_PATH " HTTP/1.1\r\n"
-                     "Host: %s\r\n"
-                     "User-Agent: SpoofUA/9.9\r\n"
-                     "Tailscale-User-Login: spoofed@example.com\r\n"
-                     "Tailscale-User-Name: Spoofed Admin\r\n"
-                     "%s%s%s"
-                     "Connection: close\r\n"
-                     "Content-Length: %zu\r\n"
-                     "\r\n%s",
-                     kTsAuthority,
-                     xff_hdr ? xff_hdr : "",
-                     origin_hdr ? origin_hdr : "",
-                     ctype_hdr ? ctype_hdr : "",
-                     blen, body ? body : "");
-    CHECK(n > 0 && (size_t)n < sizeof(req));
-    http_roundtrip(tailhttp_port(e->host->http), req, resp);
-}
-
 uint16_t tr_host_admin_port(const tr_host_t *host) {
     return host ? host->admin_port : 0;
 }
 
 static void env_start_with_mode(test_env_t *e, bool direct_mode) {
     memset(e, 0, sizeof(*e));
-    tr_host_access_test_clear_live_self_ips();
     char tmpl[] = "/tmp/tr-host-access-XXXXXX";
     char *root = mkdtemp(tmpl);
     CHECK(root != NULL);
@@ -568,11 +505,6 @@ static void env_start_with_mode(test_env_t *e, bool direct_mode) {
     /* host->url tracks the public endpoint (Serve URL when published). */
     snprintf(h->url, sizeof(h->url), "https://%s", kTsAuthority);
     h->ts.running = true;
-    snprintf(h->ts.ipv4, sizeof(h->ts.ipv4), "100.64.0.1");
-    snprintf(h->ts.ipv6, sizeof(h->ts.ipv6), "fd7a:115c:a1e0::1");
-    static const char *const kDefaultSelfIps[] = {"100.64.0.1", "fd7a:115c:a1e0::1"};
-    tr_host_access_test_set_live_self_ips(true, kDefaultSelfIps,
-                                           sizeof(kDefaultSelfIps) / sizeof(kDefaultSelfIps[0]));
     memset(e->peers, 0, sizeof(e->peers));
     snprintf(e->peers[0].ipv4, sizeof(e->peers[0].ipv4), "100.64.0.5");
     snprintf(e->peers[0].dns, sizeof(e->peers[0].dns), "browser.tailnet.ts.net");
@@ -621,7 +553,6 @@ static void env_stop(test_env_t *e) {
         tailhttp_destroy(h->http);
         h->http = NULL;
     }
-    tr_host_access_test_clear_live_self_ips();
     tr_host_access_destroy(h);
     pthread_mutex_destroy(&h->reaper_mu);
     pthread_mutex_destroy(&h->sleep_inhibit_mu);
@@ -745,56 +676,6 @@ static void check_device_cookie_cleared(const http_resp_t *r) {
     CHECK(strstr(r->headers, needle) != NULL);
 }
 
-/* Browser-side enrollment fixture: 256-bit verifier hex strings and their
- * SHA-256 arm challenges, mirroring what the loopback page computes. */
-static const char kEnrollVerifier1[] =
-    "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-static const char kEnrollVerifier2[] =
-    "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
-
-static void check_self_enroll_cookie(const http_resp_t *r, char *token, size_t cap) {
-    extract_cookie(r, TR_HOST_ACCESS_DEVICE_COOKIE, token, cap);
-    CHECK(is_hex_len(token, 64));
-    char expect[320];
-    snprintf(expect, sizeof(expect),
-             "Set-Cookie: %s=%s; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=%d",
-             TR_HOST_ACCESS_DEVICE_COOKIE, token, TR_HOST_ACCESS_DEVICE_COOKIE_MAX_AGE);
-    CHECK(strstr(r->headers, expect) != NULL);
-    CHECK(strstr(r->headers, "Domain=") == NULL);
-}
-
-/* Arm the active enrollment through the loopback page endpoint with every
- * required same-origin/bootstrap header. */
-static void enroll_arm(const test_env_t *e, const char *challenge, http_resp_t *r) {
-    char body[160];
-    char origin[96];
-    uint16_t port = tailhttp_port(e->host->http);
-    snprintf(origin, sizeof(origin), "Origin: http://127.0.0.1:%u\r\n", (unsigned)port);
-    snprintf(body, sizeof(body), "{\"challenge\":\"%s\"}", challenge);
-    do_loopback_enroll(e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin,
-                       "X-TailRemote-Bootstrap: 1\r\n",
-                       "Content-Type: application/json\r\n", NULL, NULL, body, r);
-}
-
-static void enroll_exchange_form(const test_env_t *e, const char *id, const char *verifier,
-                                 const char *origin_hdr, const char *xff_hdr,
-                                 http_resp_t *r) {
-    char body[256];
-    snprintf(body, sizeof(body), "id=%s&verifier=%s", id, verifier);
-    do_serve_enroll_exchange(e, xff_hdr, origin_hdr,
-                             "Content-Type: application/x-www-form-urlencoded\r\n",
-                             body, r);
-}
-
-static void enroll_exchange_json(const test_env_t *e, const char *id, const char *verifier,
-                                 const char *origin_hdr, const char *xff_hdr,
-                                 http_resp_t *r) {
-    char body[256];
-    snprintf(body, sizeof(body), "{\"id\":\"%s\",\"verifier\":\"%s\"}", id, verifier);
-    do_serve_enroll_exchange(e, xff_hdr, origin_hdr,
-                             "Content-Type: application/json\r\n", body, r);
-}
-
 static void first_pairing(const test_env_t *e, const char *xff, const char *ua,
                           const char *login, const char *name, char *token,
                           size_t token_cap, char *code, size_t code_cap,
@@ -831,6 +712,7 @@ static bool access_json_fresh(const test_env_t *e, http_resp_t *r, tr_jv_t **out
     CHECK(tr_jv_bool(tr_jv_get(*out, "enabled"), false));
     CHECK(tr_jv_is_arr(tr_jv_get(*out, "pending")));
     CHECK(tr_jv_is_arr(tr_jv_get(*out, "devices")));
+    CHECK(tr_jv_get(*out, "selfEnroll") == NULL);
     return true;
 }
 
@@ -839,15 +721,6 @@ static void check_no_secret_fields(const http_resp_t *r) {
     CHECK(strstr(r->body, "\"token\"") == NULL);
     CHECK(strstr(r->body, "\"secret\"") == NULL);
 }
-
-static void set_status_self_ips(const test_env_t *e, const char *v4, const char *v6) {
-    tr_host_t *h = e->host;
-    pthread_mutex_lock(&h->mu);
-    snprintf(h->ts.ipv4, sizeof(h->ts.ipv4), "%s", v4 ? v4 : "");
-    snprintf(h->ts.ipv6, sizeof(h->ts.ipv6), "%s", v6 ? v6 : "");
-    pthread_mutex_unlock(&h->mu);
-}
-
 
 /* ------------------------------------------------------------------------- */
 /* Tests                                                                     */
@@ -1567,402 +1440,6 @@ static void test_pending_caps_and_creation_rate(void) {
     }
 }
 
-static void test_self_serve_source_rejected(void) {
-    test_env_t e;
-    env_start(&e);
-    http_resp_t r;
-    tr_jv_t *root = NULL;
-    const char *self4 = "100.64.0.1";
-    const char *self6 = "fd7a:115c:a1e0::1";
-    const char *self6_expanded = "fd7a:115c:a1e0:0:0:0:0:1";
-    const char *self6_both[2] = {self6, self6_expanded};
-    const char *remote = "100.64.0.5";
-    char path[192];
-
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-
-    /* Self IPv4 navigation and API calls are rejected before the gate, with
-     * no pre-issued cookie, waiting page, pairing code or API identity. */
-    do_remote(&e, "GET", "/", self4, "SelfBrowser/1.0", "alice@example.com", "Alice",
-              NULL, true, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-    CHECK(strstr(r.body, "Pairing code") == NULL);
-    CHECK(strstr(r.body, "tr_device") == NULL);
-    CHECK(strstr(r.body, "\"state\"") == NULL);
-
-    do_remote(&e, "GET", "/api/device", self4, "SelfBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
-    CHECK(strstr(r.body, "authRequired") == NULL);
-
-    g_offer_seen = false;
-    do_remote(&e, "POST", "/api/offer", self4, "SelfBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
-    CHECK(r.status == 403);
-    CHECK(!g_offer_seen);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "SelfBrowser/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "\"state\"") == NULL);
-    CHECK(strstr(r.body, "\"code\"") == NULL);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-
-    /* IPv6 self addresses are compared in binary, so compressed and expanded
-     * spellings are both rejected. */
-    for (size_t i = 0; i < sizeof(self6_both) / sizeof(self6_both[0]); ++i) {
-        do_remote(&e, "GET", "/", self6_both[i], "SelfBrowser/1.0", "alice@example.com",
-                  "Alice", NULL, true, NULL, &r);
-        CHECK(r.status == 403);
-        check_no_store(&r);
-        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-        CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-        CHECK(strstr(r.body, "Pairing code") == NULL);
-
-        do_remote(&e, "GET", "/api/device", self6_both[i], "SelfBrowser/1.0",
-                  "alice@example.com", "Alice", NULL, false, NULL, &r);
-        CHECK(r.status == 403);
-        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-        CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
-
-        do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self6_both[i], "SelfBrowser/1.0",
-                  "alice@example.com", "Alice", NULL, false, NULL, &r);
-        CHECK(r.status == 403);
-        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-        CHECK(strstr(r.body, "\"state\"") == NULL);
-        CHECK(strstr(r.body, "\"code\"") == NULL);
-    }
-
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-
-    /* Another tailnet address is still allowed to enter the gate and create
-     * the pre-issued device token/pending request. */
-    char token_a[129] = {0};
-    char code_a[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
-    first_pairing(&e, remote, "BrowserAgent/1.0", "alice@example.com", "Alice",
-                  token_a, sizeof(token_a), code_a, sizeof(code_a), &r);
-    char cookie_a[320];
-    snprintf(cookie_a, sizeof(cookie_a), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token_a);
-    char pending_id_a[TR_HOST_ACCESS_ID_MAX + 1] = {0};
-    {
-        tr_jv_t *admin = NULL;
-        CHECK(access_json_fresh(&e, &r, &admin));
-        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 1);
-        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 0);
-        const tr_jv_t *p = tr_jv_at(tr_jv_get(admin, "pending"), 0);
-        CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_a) == 0);
-        snprintf(pending_id_a, sizeof(pending_id_a), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
-        tr_json_free(admin);
-    }
-    CHECK(is_hex_len(pending_id_a, 32));
-
-    /* A second tailnet browser creates a second pending request. */
-    char token_b[129] = {0};
-    char code_b[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
-    first_pairing(&e, remote, "SecondBrowser/2.0", "alice@example.com", "Alice",
-                  token_b, sizeof(token_b), code_b, sizeof(code_b), &r);
-    CHECK(strcmp(token_a, token_b) != 0);
-    CHECK(strcmp(code_a, code_b) != 0);
-    char cookie_b[320];
-    snprintf(cookie_b, sizeof(cookie_b), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token_b);
-
-    /* Self-source cannot use a pre-issued pending cookie to reach identity
-     * handlers, claim its pairing code, or mint another pending request. */
-    do_remote(&e, "GET", "/", self4, "BrowserAgent/1.0", "alice@example.com", "Alice",
-              cookie_a, true, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Pairing code") == NULL);
-    CHECK(strstr(r.body, code_a) == NULL);
-    CHECK(strstr(r.body, token_a) == NULL);
-
-    do_remote(&e, "GET", "/api/device", self4, "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
-
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "\"state\"") == NULL);
-    CHECK(strstr(r.body, code_a) == NULL);
-    CHECK(strstr(r.body, token_a) == NULL);
-
-    g_offer_seen = false;
-    do_remote(&e, "POST", "/api/offer", self4, "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie_a, false, "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
-    CHECK(r.status == 403);
-    CHECK(!g_offer_seen);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    {
-        tr_jv_t *admin = NULL;
-        CHECK(access_json_fresh(&e, &r, &admin));
-        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 2);
-        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 0);
-        tr_json_free(admin);
-    }
-
-    /* Remote claim remains fully functional and no self attempt consumed or
-     * changed the pending state. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, remote, "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 200);
-    tr_jv_t *claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_a) == 0);
-    tr_json_free(claim);
-
-    /* Approve A. Policy: an already-approved device may continue to use the
-     * host from the node itself, but it still cannot enter the claim endpoint
-     * or create new pending requests. */
-    snprintf(path, sizeof(path), "/api/access/pending/%s/approve", pending_id_a);
-    admin_post(&e, path, &r);
-    CHECK(r.status == 200);
-    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
-    {
-        tr_jv_t *admin = NULL;
-        CHECK(access_json_fresh(&e, &r, &admin));
-        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 1);
-        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 1);
-        const tr_jv_t *p = tr_jv_at(tr_jv_get(admin, "pending"), 0);
-        CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_b) == 0);
-        const tr_jv_t *d = tr_jv_at(tr_jv_get(admin, "devices"), 0);
-        snprintf(device_id, sizeof(device_id), "%s", tr_jv_str(tr_jv_get(d, "id"), ""));
-        tr_json_free(admin);
-    }
-    CHECK(is_hex_len(device_id, 32));
-    CHECK(tr_host_access_device_valid(e.host, device_id));
-
-    do_remote(&e, "GET", "/api/device", self4, "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    do_remote(&e, "GET", "/", self4, "BrowserAgent/1.0", "alice@example.com", "Alice",
-              cookie_a, true, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "tailremote-index") != NULL);
-    CHECK(strstr(r.body, "Pairing code") == NULL);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    g_offer_seen = false;
-    snprintf(g_offer_device_id, sizeof(g_offer_device_id), "stale");
-    do_remote(&e, "POST", "/api/offer", self4, "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie_a, false, "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
-    CHECK(r.status == 200);
-    CHECK(g_offer_seen);
-    CHECK(strcmp(g_offer_device_id, device_id) == 0);
-
-    /* Even an approved cookie cannot read claim state from the node itself. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "\"state\"") == NULL);
-    CHECK(strstr(r.body, "\"code\"") == NULL);
-    CHECK(strstr(r.body, code_a) == NULL);
-    CHECK(strstr(r.body, code_b) == NULL);
-    CHECK(strstr(r.body, token_a) == NULL);
-    CHECK(strstr(r.body, token_b) == NULL);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-
-    /* Admin routes remain local-key only even for an approved self device. */
-    do_remote(&e, "GET", "/api/access", self4, "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Local access required") != NULL);
-    CHECK(strstr(r.body, code_a) == NULL);
-    CHECK(strstr(r.body, code_b) == NULL);
-
-    /* A pending cookie remains blocked from self-source with no cookie churn. */
-    do_remote(&e, "GET", "/api/device", self4, "SecondBrowser/2.0", "alice@example.com",
-              "Alice", cookie_b, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
-    do_remote(&e, "GET", "/", self4, "SecondBrowser/2.0", "alice@example.com", "Alice",
-              cookie_b, true, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Pairing code") == NULL);
-    CHECK(strstr(r.body, code_b) == NULL);
-
-    {
-        tr_jv_t *admin = NULL;
-        CHECK(access_json_fresh(&e, &r, &admin));
-        CHECK(tr_jv_len(tr_jv_get(admin, "pending")) == 1);
-        CHECK(tr_jv_len(tr_jv_get(admin, "devices")) == 1);
-        const tr_jv_t *p = tr_jv_at(tr_jv_get(admin, "pending"), 0);
-        CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code_b) == 0);
-        const tr_jv_t *d = tr_jv_at(tr_jv_get(admin, "devices"), 0);
-        CHECK(strcmp(tr_jv_str(tr_jv_get(d, "id"), ""), device_id) == 0);
-        tr_json_free(admin);
-    }
-
-    /* Remote browsers are unaffected by the self-source rejection. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, remote, "SecondBrowser/2.0",
-              "alice@example.com", "Alice", cookie_b, false, NULL, &r);
-    CHECK(r.status == 200);
-    claim = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "state"), ""), "pending") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(claim, "code"), ""), code_b) == 0);
-    tr_json_free(claim);
-    do_remote(&e, "GET", "/api/device", remote, "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie_a, false, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
-
-    env_stop(&e);
-}
-
-static void test_self_source_live_interfaces_and_fail_closed(void) {
-    test_env_t e;
-    env_start(&e);
-    http_resp_t r;
-    tr_jv_t *root = NULL;
-    const char *remote = "100.64.0.5";
-
-    /* An unavailable caller address is not "not self": fail closed. */
-    tailhttp_req_t empty_req;
-    memset(&empty_req, 0, sizeof(empty_req));
-    bool self = true;
-    CHECK(!tr_host_access_self_source(e.host, &empty_req, false, &self));
-    CHECK(!self);
-    self = true;
-    CHECK(!tr_host_access_self_source(e.host, NULL, false, &self));
-    CHECK(!self);
-    CHECK(!tr_host_access_self_source(NULL, &empty_req, false, &self));
-
-    /* Status snapshot empty: live interface enumeration filtered to the
-     * Tailscale ranges supplies the self-IP set. Non-tailnet interface
-     * addresses are ignored. */
-    set_status_self_ips(&e, "", "");
-    const char *live_ips[] = {"100.64.0.44", "fd7a:115c:a1e0::44", "192.0.2.10"};
-    tr_host_access_test_set_live_self_ips(true, live_ips,
-                                           sizeof(live_ips) / sizeof(live_ips[0]));
-
-    do_remote(&e, "GET", "/", "100.64.0.44", "LiveBrowser/1.0", "alice@example.com",
-              "Alice", NULL, true, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-    CHECK(strstr(r.body, "Pairing code") == NULL);
-
-    do_remote(&e, "GET", "/api/device", "fd7a:115c:a1e0::44", "LiveBrowser/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
-
-    /* Another tailnet address reaches the normal gate (401 for an API call
-     * without an approved device cookie). */
-    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 401);
-    check_no_store(&r);
-    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
-
-    /* A stale status snapshot and the live addresses both count; neither can
-     * be used by the node itself. */
-    set_status_self_ips(&e, "100.64.0.9", "fd7a:115c:a1e0::9");
-    do_remote(&e, "GET", "/api/device", "100.64.0.9", "LiveBrowser/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") != NULL);
-    do_remote(&e, "GET", "/api/device", "100.64.0.44", "LiveBrowser/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    do_remote(&e, "GET", "/api/device", "fd7a:115c:a1e0::44", "LiveBrowser/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 401);
-
-    /* Enumeration succeeding with only non-tailnet addresses, plus an empty
-     * status snapshot, cannot establish a self-IP set: fail closed. */
-    set_status_self_ips(&e, "", "");
-    const char *non_tailnet[] = {"192.0.2.10", "2001:db8::1"};
-    tr_host_access_test_set_live_self_ips(true, non_tailnet,
-                                           sizeof(non_tailnet) / sizeof(non_tailnet[0]));
-    do_remote(&e, "GET", "/", remote, "LiveBrowser/1.0", "alice@example.com", "Alice",
-              NULL, true, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
-    CHECK(strstr(r.body, "Pairing code") == NULL);
-
-    /* If live enumeration fails, fail closed even when the status snapshot has
-     * a plausible self address. */
-    set_status_self_ips(&e, "100.64.0.1", "fd7a:115c:a1e0::1");
-    tr_host_access_test_set_live_self_ips(false, NULL, 0);
-    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
-    do_remote(&e, "GET", "/api/device", "100.64.0.1", "LiveBrowser/1.0",
-              "alice@example.com", "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
-
-    /* Empty live list and empty status snapshot also fail closed. */
-    set_status_self_ips(&e, "", "");
-    tr_host_access_test_set_live_self_ips(true, NULL, 0);
-    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
-
-    CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-
-    /* More distinct node addresses than the fixed self-IP set can hold must
-     * fail closed instead of dropping addresses and silently allowing them. */
-    enum { kOverflowSelfIpCount = 40 };
-    const char *overflow_ips[kOverflowSelfIpCount];
-    char overflow_storage[kOverflowSelfIpCount][32];
-    for (size_t i = 0; i < kOverflowSelfIpCount; ++i) {
-        snprintf(overflow_storage[i], sizeof(overflow_storage[i]), "100.64.1.%zu", i + 1);
-        overflow_ips[i] = overflow_storage[i];
-    }
-    set_status_self_ips(&e, "", "");
-    tr_host_access_test_set_live_self_ips(true, overflow_ips, kOverflowSelfIpCount);
-    do_remote(&e, "GET", "/api/device", remote, "LiveBrowser/1.0", "alice@example.com",
-              "Alice", NULL, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") != NULL);
-
-    env_stop(&e);
-}
-
 static void direct_request(uint16_t port, const char *method, const char *path,
                            const char *host, const char *origin, const char *cookie,
                            const char *xff, const char *ua, const char *login,
@@ -1982,17 +1459,11 @@ static void test_direct_mode_approval_flow(void) {
     CHECK(tr_host_access_gate_applies(host, true, false));
     CHECK(!tr_host_access_gate_applies(host, true, true));
 
-    /* Make self-IP establishment fail; Direct Mode must never consult it. */
-    set_status_self_ips(&e, "", "");
-    tr_host_access_test_set_live_self_ips(false, NULL, 0);
-
-    /* Unapproved API still requires approval, not self-Serve rejection. */
+    /* Unapproved API requires approval. */
     direct_request(port, "GET", "/api/device", lan_host, NULL, NULL, "100.64.0.1",
                    "DirectBrowser/1.0", NULL, NULL, false, NULL, &r);
     CHECK(r.status == 401);
     CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") == NULL);
-    CHECK(strstr(r.body, "Self Tailscale Serve requests are not allowed.") == NULL);
 
     /* A legacy tr_auth cookie never authenticates. */
     char tr_auth_cookie[160];
@@ -2061,7 +1532,9 @@ static void test_direct_mode_approval_flow(void) {
         CHECK(r.status == 404);
         do_admin(&e, "GET", "/api/device", NULL, &r);
         CHECK(r.status == 404);
-        do_admin(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, &r);
+        /* Retired enrollment paths are ordinary unknown paths on the admin
+         * listener. */
+        do_admin(&e, "GET", "/enroll", NULL, &r);
         CHECK(r.status == 404);
         do_admin(&e, "PUT", "/api/access", NULL, &r);
         CHECK(r.status == 405);
@@ -2119,22 +1592,37 @@ static void test_direct_mode_approval_flow(void) {
     CHECK(r.status == 200);
     CHECK(strstr(r.body, "tailremote-index") != NULL);
 
-    /* The enrollment page and API are never served on the public Direct
-     * listener; self-enroll start via the admin listener reports 409. */
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, NULL, NULL, NULL, NULL,
-                       NULL, "{}", &r);
-    CHECK(r.status == 403);
-    direct_request(port, "POST", TR_HOST_ACCESS_ENROLL_EXCHANGE_PATH, lan_host,
-                   "https://192.168.1.50:7444", NULL, NULL, "DirectBrowser/1.0",
-                   NULL, NULL, false, "id=x&verifier=y", &r);
-    CHECK(r.status != 200 && r.status != 302);
-    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
-    do_admin(&e, "POST", TR_HOST_ACCESS_SELF_ENROLL_START_PATH, NULL, &r);
-    CHECK(r.status == 409);
+    /* Retired enrollment routes have no special handling. On the public
+     * Direct listener, unapproved /enroll is a normal browser navigation and
+     * the retired enrollment API paths hit the normal approval gate. */
+    char retired_token[129] = {0};
+    direct_request(port, "GET", "/enroll", lan_host, NULL, NULL, "100.64.0.1",
+                   "DirectEnroll/1.0", NULL, NULL, true, NULL, &r);
+    CHECK(r.status == 200);
     check_no_store(&r);
+    CHECK(strstr(r.body, "Device approval required") != NULL);
+    CHECK(strstr(r.body, "Enrollment is only available") == NULL);
+    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, retired_token, sizeof(retired_token));
+    CHECK(is_hex_len(retired_token, 64));
+    direct_request(port, "POST", "/api/enroll/arm", lan_host,
+                   "https://192.168.1.50:7444", NULL, "100.64.0.1", "DirectEnroll/1.0",
+                   NULL, NULL, false, "{}", &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    direct_request(port, "POST", "/api/enroll/exchange", lan_host,
+                   "https://192.168.1.50:7444", NULL, "100.64.0.1", "DirectEnroll/1.0",
+                   NULL, NULL, false, "id=x&verifier=y", &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    direct_request(port, "POST", "/api/access/self-enroll/start", lan_host,
+                   "https://192.168.1.50:7444", NULL, "100.64.0.1", "DirectEnroll/1.0",
+                   NULL, NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Local access required.") != NULL);
+    do_admin(&e, "POST", "/api/access/self-enroll/start", NULL, &r);
+    CHECK(r.status == 404);
+    do_admin(&e, "POST", "/api/access/self-enroll/cancel", NULL, &r);
+    CHECK(r.status == 404);
 
     env_stop(&e);
 }
@@ -2197,14 +1685,9 @@ static void test_direct_listener_device_approval(void) {
     g_direct_port = direct_port;
     CHECK(direct_port > 0);
 
-    /* Direct approval must not consult the Serve self-IP set. Make that set
-     * unavailable; requests must still reach the Direct approval flow. */
-    set_status_self_ips(&e, "", "");
-    tr_host_access_test_set_live_self_ips(false, NULL, 0);
-
     const char *lan_host = "192.168.1.50:7444";
     const char *lan_origin = "https://192.168.1.50:7444";
-    const char *self_serve_xff = "100.64.0.1";
+    const char *spoofed_xff = "100.64.0.1";
     char token[129] = {0};
     char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
     char path[192];
@@ -2214,7 +1697,7 @@ static void test_direct_listener_device_approval(void) {
      * never a tr_auth cookie. Host, XFF, and Tailscale identity headers are
      * client-controlled and must not be trusted. */
     snprintf(path, sizeof(path), "/?token=%s", kLegacyToken);
-    direct_request(direct_port, "GET", path, lan_host, NULL, NULL, self_serve_xff,
+    direct_request(direct_port, "GET", path, lan_host, NULL, NULL, spoofed_xff,
                    "LANBrowser/1.0", "spoof@example.com", "Spoofed", true, NULL, &r);
     CHECK(r.status == 200);
     check_no_store(&r);
@@ -2271,7 +1754,6 @@ static void test_direct_listener_device_approval(void) {
                    NULL, "LANBrowser/1.0", NULL, NULL, false, NULL, &r);
     CHECK(r.status == 401);
     CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
-    CHECK(strstr(r.body, "Unable to verify Tailscale Serve source.") == NULL);
 
     /* The remaining token bootstrap paths must not authenticate while
      * approval is active. */
@@ -2604,616 +2086,312 @@ static void test_unattended_device_admin_flow(void) {
     env_stop(&e);
 }
 
-static void test_self_enroll_flow(void) {
+static void test_self_source_uses_normal_approval(void) {
     test_env_t e;
     env_start(&e);
-    tr_host_t *host = e.host;
-    uint16_t port = tailhttp_port(host->http);
     http_resp_t r;
     tr_jv_t *root = NULL;
-    char origin_loopback[128];
-    char origin_serve[128];
-    snprintf(origin_loopback, sizeof(origin_loopback), "Origin: http://127.0.0.1:%u\r\n",
-             (unsigned)port);
-    snprintf(origin_serve, sizeof(origin_serve), "Origin: https://%s\r\n", kTsAuthority);
-    const char *xff_self = "X-Forwarded-For: 100.64.0.1\r\n";
-    char challenge1[65];
-    char challenge2[65];
-    char id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
-    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
-    char expected_url[96];
-    snprintf(expected_url, sizeof(expected_url),
-             "http://127.0.0.1:%u" TR_HOST_ACCESS_ENROLL_PAGE_PATH, (unsigned)port);
-    CHECK(tr_host_access_sha256_hex(kEnrollVerifier1, strlen(kEnrollVerifier1), challenge1));
-    CHECK(tr_host_access_sha256_hex(kEnrollVerifier2, strlen(kEnrollVerifier2), challenge2));
+    const char *self4 = "100.64.0.1";
+    const char *self6 = "fd7a:115c:a1e0::1";
+    const char *origin_ok = "Origin: https://test.tailnet.ts.net\r\n";
 
-    /* The Hub starts one single-use enrollment and receives only the
-     * secret-free loopback URL plus its expiry. */
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    check_no_secret_fields(&r);
-    root = parse_json(&r);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "url"), ""), expected_url) == 0);
-    int64_t expires = tr_jv_i64(tr_jv_get(root, "expiresAt"), 0);
-    int64_t now = (int64_t)time(NULL);
-    CHECK(expires >= now + TR_HOST_ACCESS_ENROLL_TTL_SEC - 5);
-    CHECK(expires <= now + TR_HOST_ACCESS_ENROLL_TTL_SEC + 5);
-    CHECK(tr_jv_get(root, "id") == NULL);
-    CHECK(tr_jv_get(root, "deviceId") == NULL);
-    tr_json_free(root);
-    root = NULL;
+    /* A browser on the host reaching the host's own Serve URL is a normal
+     * unapproved browser: waiting page, six-letter pairing code, and a
+     * pre-issued inert tr_device cookie. */
+    char token[129] = {0};
+    char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, self4, "SelfBrowser/1.0", "owner@example.com", "Owner",
+                  token, sizeof(token), code, sizeof(code), &r);
+    char cookie[320];
+    snprintf(cookie, sizeof(cookie), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token);
 
-    /* Admin state shows only active/expiresAt, never the id or challenge. */
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    const tr_jv_t *se = tr_jv_get(root, "selfEnroll");
-    CHECK(tr_jv_is_obj(se));
-    CHECK(tr_jv_bool(tr_jv_get(se, "active"), false));
-    CHECK(tr_jv_i64(tr_jv_get(se, "expiresAt"), 0) == expires);
-    CHECK(tr_jv_get(se, "id") == NULL);
-    CHECK(tr_jv_get(se, "challenge") == NULL);
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-
-    /* The secret-free loopback page carries the form and inline bootstrap
-     * script, locked to the loopback origin and the exact Serve origin. */
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Referrer-Policy: no-referrer") != NULL);
-    CHECK(strstr(r.headers, "X-Frame-Options: DENY") != NULL);
-    CHECK(strstr(r.headers, "Content-Security-Policy:") != NULL);
-    CHECK(strstr(r.headers, "script-src 'unsafe-inline'") != NULL);
-    CHECK(strstr(r.headers, "form-action https://test.tailnet.ts.net") != NULL);
-    CHECK(strstr(r.headers, "frame-ancestors 'none'") != NULL);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Approve this browser") != NULL);
-    CHECK(strstr(r.body, "crypto.getRandomValues") != NULL);
-    CHECK(strstr(r.body, "crypto.subtle.digest") != NULL);
-    CHECK(strstr(r.body, "X-TailRemote-Bootstrap") != NULL);
-    CHECK(strstr(r.body, "/api/enroll/arm") != NULL);
-    CHECK(strstr(r.body, "/api/enroll/exchange") != NULL);
-    CHECK(strstr(r.body, "tokenHash") == NULL);
-    CHECK(strstr(r.body, "tr_device") == NULL);
-
-    /* Arming returns the public id and the same expiry. */
-    enroll_arm(&e, challenge1, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    check_no_secret_fields(&r);
-    root = parse_json(&r);
-    const char *got = tr_jv_str(tr_jv_get(root, "id"), "");
-    CHECK(is_hex_len(got, TR_HOST_ACCESS_ENROLL_ID_HEX_LEN));
-    snprintf(id, sizeof(id), "%s", got);
-    CHECK(tr_jv_i64(tr_jv_get(root, "expiresAt"), 0) == expires);
-    CHECK(tr_jv_get(root, "challenge") == NULL);
-    tr_json_free(root);
-    root = NULL;
-
-    /* One arm per record; the armed page shows progress and has no form,
-     * script, or script permission. */
-    enroll_arm(&e, challenge2, &r);
-    CHECK(r.status == 409);
-    check_no_store(&r);
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    CHECK(strstr(r.body, "already in progress") != NULL);
-    CHECK(strstr(r.body, "Approve this browser") == NULL);
-    CHECK(strstr(r.body, "<form") == NULL);
-    CHECK(strstr(r.body, "<script") == NULL);
-    CHECK(strstr(r.headers, "script-src") == NULL);
-
-    /* Wrong Origin and malformed form bodies fail without consuming the
-     * record. */
-    enroll_exchange_form(&e, id, kEnrollVerifier1, "Origin: https://evil.example\r\n",
-                         xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    check_no_store(&r);
-    {
-        char body[160];
-        snprintf(body, sizeof(body), "id=%s", id);
-        do_serve_enroll_exchange(&e, xff_self, origin_loopback,
-                                 "Content-Type: application/x-www-form-urlencoded\r\n",
-                                 body, &r);
-    }
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), false));
-    tr_json_free(root);
-    root = NULL;
-
-    /* A matching id with the wrong verifier consumes the single-use record. */
-    enroll_exchange_form(&e, id, kEnrollVerifier2, origin_loopback, xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    check_no_store(&r);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(!tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), true));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-    enroll_exchange_form(&e, id, kEnrollVerifier1, origin_loopback, xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    /* Expired records fail closed and are pruned; the page reports no
-     * enrollment in progress. */
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 200);
-    enroll_arm(&e, challenge1, &r);
-    CHECK(r.status == 200);
-    root = parse_json(&r);
-    snprintf(id, sizeof(id), "%s", tr_jv_str(tr_jv_get(root, "id"), ""));
-    tr_json_free(root);
-    root = NULL;
-    tr_host_access_test_expire_all_enrollments(host);
-    enroll_exchange_form(&e, id, kEnrollVerifier1, origin_loopback, xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(!tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), true));
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "No enrollment is in progress") != NULL);
-    CHECK(strstr(r.body, "Approve this browser") == NULL);
-    CHECK(strstr(r.body, "<form") == NULL);
-    CHECK(strstr(r.body, "<script") == NULL);
-
-    /* Successful form exchange (as submitted by the loopback page): 302 to
-     * "/" with the durable Secure device cookie and no secret in the body. */
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 200);
-    enroll_arm(&e, challenge2, &r);
-    CHECK(r.status == 200);
-    root = parse_json(&r);
-    snprintf(id, sizeof(id), "%s", tr_jv_str(tr_jv_get(root, "id"), ""));
-    CHECK(is_hex_len(id, TR_HOST_ACCESS_ENROLL_ID_HEX_LEN));
-    tr_json_free(root);
-    root = NULL;
-    enroll_exchange_form(&e, id, kEnrollVerifier2, origin_loopback, xff_self, &r);
-    CHECK(r.status == 302);
-    CHECK(strstr(r.headers, "Location: /\r\n") != NULL);
-    CHECK(strstr(r.headers, "Cache-Control: no-store") != NULL);
-    CHECK(strstr(r.headers, "Referrer-Policy: no-referrer") != NULL);
-    CHECK(strstr(r.headers, "X-Frame-Options: DENY") != NULL);
-    CHECK(strstr(r.body, kEnrollVerifier2) == NULL);
-    char token1[129] = {0};
-    check_self_enroll_cookie(&r, token1, sizeof(token1));
-    char cookie1[320];
-    snprintf(cookie1, sizeof(cookie1), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token1);
-
-    /* Replay of the consumed record is refused and sets no cookie. */
-    enroll_exchange_form(&e, id, kEnrollVerifier2, origin_loopback, xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    /* The new device is a normal approved device with host-generated labels,
-     * no Tailscale identity copied from spoofed headers, and only a token
-     * hash in access.json. */
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(!tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), true));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
-    const tr_jv_t *dev = tr_jv_at(tr_jv_get(root, "devices"), 0);
-    snprintf(device_id, sizeof(device_id), "%s", tr_jv_str(tr_jv_get(dev, "id"), ""));
-    CHECK(is_hex_len(device_id, TR_HOST_ACCESS_ENROLL_ID_HEX_LEN));
-    CHECK(strcmp(tr_jv_str(tr_jv_get(dev, "login"), ""), "") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(dev, "name"), ""), "test-host - this browser") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(dev, "peer"), ""), "this host") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(dev, "ip"), ""), "100.64.0.1") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(dev, "userAgent"), ""), "SpoofUA/9.9") == 0);
-    CHECK(tr_jv_i64(tr_jv_get(dev, "createdAt"), 0) > 0);
-    CHECK(tr_jv_i64(tr_jv_get(dev, "lastSeen"), 0) > 0);
-    CHECK(tr_jv_i64(tr_jv_get(dev, "activeSessions"), -1) == 0);
-    tr_json_free(root);
-    root = NULL;
-    char hash[65];
-    CHECK(tr_host_access_sha256_hex(token1, strlen(token1), hash));
-    char access_path[PATH_MAX] = {0};
-    CHECK(tr_settings_access_path(access_path, sizeof(access_path)));
-    char filebuf[65536];
-    size_t file_len = read_file(access_path, filebuf, sizeof(filebuf));
-    CHECK(file_len > 0);
-    CHECK(strstr(filebuf, "tokenHash") != NULL);
-    CHECK(strstr(filebuf, hash) != NULL);
-    CHECK(strstr(filebuf, "\"token\"") == NULL);
-    CHECK(strstr(filebuf, kEnrollVerifier2) == NULL);
-    CHECK(strstr(filebuf, "verifier") == NULL);
-    CHECK(strstr(filebuf, "challenge") == NULL);
-
-    /* The approved device can use normal routes, but self-source still cannot
-     * claim, reach admin, or start another browser enrollment. */
-    do_remote(&e, "GET", "/api/device", "100.64.0.1", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie1, false, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
-    do_remote(&e, "GET", "/", "100.64.0.1", "BrowserAgent/1.0", "alice@example.com",
-              "Alice", cookie1, true, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "tailremote-index") != NULL);
-    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.1", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie1, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    do_remote(&e, "GET", "/api/access", "100.64.0.1", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie1, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Local access required") != NULL);
-    do_remote(&e, "POST", TR_HOST_ACCESS_SELF_ENROLL_START_PATH, "100.64.0.1",
-              "BrowserAgent/1.0", "alice@example.com", "Alice", cookie1, false, "{}", &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Local access required") != NULL);
-
-    /* Revocation is the normal Hub device revoke. */
-    char revoke[192];
-    snprintf(revoke, sizeof(revoke), "/api/access/devices/%s/revoke", device_id);
-    admin_post(&e, revoke, &r);
-    CHECK(r.status == 200);
-    do_remote(&e, "GET", "/api/device", "100.64.0.1", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie1, false, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    /* JSON exchange from the exact Serve origin is also accepted. */
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 200);
-    enroll_arm(&e, challenge1, &r);
-    CHECK(r.status == 200);
-    root = parse_json(&r);
-    snprintf(id, sizeof(id), "%s", tr_jv_str(tr_jv_get(root, "id"), ""));
-    tr_json_free(root);
-    root = NULL;
-    enroll_exchange_json(&e, id, kEnrollVerifier1, origin_serve, xff_self, &r);
-    CHECK(r.status == 302);
-    CHECK(strstr(r.headers, "Location: /\r\n") != NULL);
-    char token2[129] = {0};
-    check_self_enroll_cookie(&r, token2, sizeof(token2));
-    CHECK(strcmp(token2, token1) != 0);
-    char cookie2[320];
-    snprintf(cookie2, sizeof(cookie2), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token2);
-    do_remote(&e, "GET", "/api/device", "100.64.0.1", "BrowserAgent/1.0",
-              "alice@example.com", "Alice", cookie2, false, NULL, &r);
-    CHECK(r.status == 200);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
-    snprintf(device_id, sizeof(device_id), "%s",
-             tr_jv_str(tr_jv_get(tr_jv_at(tr_jv_get(root, "devices"), 0), "id"), ""));
-    tr_json_free(root);
-    root = NULL;
-    snprintf(revoke, sizeof(revoke), "/api/access/devices/%s/revoke", device_id);
-    admin_post(&e, revoke, &r);
-    CHECK(r.status == 200);
-
-    /* Hub cancel clears the pending enrollment; it can no longer be armed. */
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 200);
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_CANCEL_PATH, &r);
-    CHECK(r.status == 200);
-    check_no_store(&r);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(!tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), true));
-    tr_json_free(root);
-    root = NULL;
-    enroll_arm(&e, challenge1, &r);
-    CHECK(r.status == 409);
-
-    /* Without a live Serve URL the Hub cannot start enrollment and the page
-     * is a static explanation with no form or script. */
-    char saved_url[320];
-    pthread_mutex_lock(&host->mu);
-    snprintf(saved_url, sizeof(saved_url), "%s", host->url);
-    snprintf(host->url, sizeof(host->url), "http://127.0.0.1:%u", (unsigned)port);
-    pthread_mutex_unlock(&host->mu);
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 409);
-    CHECK(strstr(r.body, "Tailscale Serve is not available") != NULL);
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "Tailscale Serve is not available") != NULL);
-    CHECK(strstr(r.body, "<form") == NULL);
-    CHECK(strstr(r.headers, "script-src") == NULL);
-    pthread_mutex_lock(&host->mu);
-    snprintf(host->url, sizeof(host->url), "%s", saved_url);
-    pthread_mutex_unlock(&host->mu);
-
-    env_stop(&e);
-}
-
-static void test_self_enroll_rejections(void) {
-    test_env_t e;
-    env_start(&e);
-    tr_host_t *host = e.host;
-    uint16_t port = tailhttp_port(host->http);
-    http_resp_t r;
-    tr_jv_t *root = NULL;
-    char origin_loopback[128];
-    char origin_serve[128];
-    snprintf(origin_loopback, sizeof(origin_loopback), "Origin: http://127.0.0.1:%u\r\n",
-             (unsigned)port);
-    snprintf(origin_serve, sizeof(origin_serve), "Origin: https://%s\r\n", kTsAuthority);
-    const char *xff_self = "X-Forwarded-For: 100.64.0.1\r\n";
-    const char *xff_remote = "X-Forwarded-For: 100.64.0.5\r\n";
-    char challenge[65];
-    CHECK(tr_host_access_sha256_hex(kEnrollVerifier1, strlen(kEnrollVerifier1), challenge));
-    char arm_body[160];
-    snprintf(arm_body, sizeof(arm_body), "{\"challenge\":\"%s\"}", challenge);
-    char id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
-    char form_body[256] = {0};
-
-    /* Serve-proxied callers can never reach the loopback page or arm. */
-    do_remote(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, "100.64.0.1", "Browser/1.0",
-              "alice@example.com", "Alice", NULL, true, NULL, &r);
-    CHECK(r.status == 403);
-    check_no_store(&r);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Enrollment is only available on this host.") != NULL);
-    do_remote(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, "100.64.0.1", "Browser/1.0",
-              "alice@example.com", "Alice", NULL, false, arm_body, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    CHECK(strstr(r.body, "Enrollment is only available on this host.") != NULL);
-
-    /* A loopback socket owned by a different local user is refused. */
-    g_same_user = false;
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Enrollment is only available on this host.") != NULL);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, arm_body, &r);
-    CHECK(r.status == 403);
-    g_same_user = true;
-
-    /* With no Hub-started enrollment, arm and page are inert. */
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, arm_body, &r);
-    CHECK(r.status == 409);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 200);
-    CHECK(strstr(r.body, "No enrollment is in progress") != NULL);
-    CHECK(strstr(r.body, "<form") == NULL);
-    CHECK(strstr(r.body, "<script") == NULL);
-
-    /* The loopback endpoints accept only their methods. */
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_ARM_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 405);
-    do_local(&e, "GET", TR_HOST_ACCESS_SELF_ENROLL_START_PATH, NULL, NULL, &r);
-    CHECK(r.status == 405);
-
-    admin_post(&e, TR_HOST_ACCESS_SELF_ENROLL_START_PATH, &r);
-    CHECK(r.status == 200);
-
-    /* Arming requires the exact loopback Origin, bootstrap header, JSON body,
-     * exact Host, and no proxy X-Forwarded-For. */
-    char wrong_origin[96];
-    snprintf(wrong_origin, sizeof(wrong_origin), "Origin: http://127.0.0.1:%u\r\n",
-             (unsigned)(port + 1));
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, wrong_origin,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, arm_body, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, NULL,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, arm_body, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       NULL, "Content-Type: application/json\r\n", NULL, NULL, arm_body, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: yes\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, arm_body, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: text/plain\r\n",
-                       NULL, NULL, arm_body, &r);
-    CHECK(r.status == 400);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       xff_self, NULL, arm_body, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, "evil.example", arm_body, &r);
-    CHECK(r.status == 403);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, "{\"challenge\":\"abc\"}", &r);
-    CHECK(r.status == 400);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                       "X-TailRemote-Bootstrap: 1\r\n", "Content-Type: application/json\r\n",
-                       NULL, NULL, "{\"nope\":true}", &r);
-    CHECK(r.status == 400);
-    {
-        char upper[65];
-        memset(upper, 'A', 64);
-        upper[64] = '\0';
-        char upper_body[160];
-        snprintf(upper_body, sizeof(upper_body), "{\"challenge\":\"%s\"}", upper);
-        do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, origin_loopback,
-                           "X-TailRemote-Bootstrap: 1\r\n",
-                           "Content-Type: application/json\r\n", NULL, NULL,
-                           upper_body, &r);
-        CHECK(r.status == 400);
-    }
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), false));
-    tr_json_free(root);
-    root = NULL;
-
-    enroll_arm(&e, challenge, &r);
-    CHECK(r.status == 200);
-    root = parse_json(&r);
-    snprintf(id, sizeof(id), "%s", tr_jv_str(tr_jv_get(root, "id"), ""));
-    CHECK(is_hex_len(id, TR_HOST_ACCESS_ENROLL_ID_HEX_LEN));
-    tr_json_free(root);
-    root = NULL;
-    snprintf(form_body, sizeof(form_body), "id=%s&verifier=%s", id, kEnrollVerifier1);
-    const char *form_ctype = "Content-Type: application/x-www-form-urlencoded\r\n";
-
-    /* Exchange requires trusted-Serve self-source transport. */
-    do_serve_enroll_exchange(&e, NULL, origin_serve, form_ctype, form_body, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.body, "Private connection required") != NULL);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    g_trusted_proxy = false;
-    do_serve_enroll_exchange(&e, xff_self, origin_serve, form_ctype, form_body, &r);
-    CHECK(r.status == 403);
-    g_trusted_proxy = true;
-    do_serve_enroll_exchange(&e, xff_remote, origin_serve, form_ctype, form_body, &r);
-    CHECK(r.status == 401);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    check_no_store(&r);
-
-    /* Wrong Origin and malformed forms do not consume the record; the wrong
-     * verifier does, and the correct verifier can no longer replay it. */
-    enroll_exchange_form(&e, id, kEnrollVerifier1, "Origin: https://evil.example\r\n",
-                         xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    {
-        char malformed[160];
-        snprintf(malformed, sizeof(malformed), "id=%s", id);
-        do_serve_enroll_exchange(&e, xff_self, origin_serve, form_ctype, malformed, &r);
-    }
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), false));
-    tr_json_free(root);
-    root = NULL;
-    enroll_exchange_form(&e, id, kEnrollVerifier2, origin_serve, xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    enroll_exchange_form(&e, id, kEnrollVerifier1, origin_serve, xff_self, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    admin_get(&e, &r);
-    root = parse_json(&r);
-    CHECK(!tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), true));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
-    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    tr_json_free(root);
-    root = NULL;
-
-    /* Unknown enrollment ids are rate limited by the invalid-exchange bucket;
-     * a known-id wrong verifier was consumed once, never blocked by the
-     * prior failures. */
-    char zeros[33];
-    memset(zeros, '0', 32);
-    zeros[32] = '\0';
-    char unknown_body[160];
-    snprintf(unknown_body, sizeof(unknown_body), "id=%s&verifier=%s", zeros,
-             kEnrollVerifier1);
-    bool saw429 = false;
-    for (int i = 0; i < 14; ++i) {
-        do_serve_enroll_exchange(&e, xff_self, origin_serve, form_ctype, unknown_body, &r);
-        if (r.status == 429) {
-            saw429 = true;
-            CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-            break;
-        }
-        CHECK(r.status == 403);
-        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    }
-    CHECK(saw429);
-
-    /* Invalid arm attempts use their own rate bucket once no record is
-     * active; the first attempts are 409, then 429. */
-    saw429 = false;
-    for (int i = 0; i < 14; ++i) {
-        enroll_arm(&e, challenge, &r);
-        if (r.status == 429) {
-            saw429 = true;
-            CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-            break;
-        }
-        CHECK(r.status == 409);
-        CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    }
-    CHECK(saw429);
-
-    /* The Direct Network listener never serves enrollment endpoints. */
-    host->direct_http = tr_host_start_direct_listener(host, 0);
-    CHECK(host->direct_http != NULL);
-    uint16_t direct_port = tailhttp_port(host->direct_http);
-    g_direct_port = direct_port;
-    direct_request(direct_port, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH,
-                   "192.168.1.50:7444", NULL, NULL, NULL, "Agent/1.0", NULL, NULL,
-                   true, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    direct_request(direct_port, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH,
-                   "192.168.1.50:7444", "https://192.168.1.50:7444", NULL, NULL,
-                   "Agent/1.0", NULL, NULL, false, arm_body, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    env_stop(&e);
-}
-
-static void test_self_enroll_direct_mode(void) {
-    test_env_t e;
-    env_start_with_mode(&e, true);
-    http_resp_t r;
-
-    /* Enrollment is Serve-only; in direct mode the loopback page and arm
-     * endpoints do not exist on the public Direct listener. */
-    do_loopback_enroll(&e, "GET", TR_HOST_ACCESS_ENROLL_PAGE_PATH, NULL, NULL, NULL, NULL,
-                       NULL, NULL, &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-    do_loopback_enroll(&e, "POST", TR_HOST_ACCESS_ENROLL_ARM_PATH, NULL, NULL, NULL, NULL,
-                       NULL, "{}", &r);
-    CHECK(r.status == 403);
-    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
-
-    /* The admin listener keeps the self-enroll routes for consistency, but
-     * start returns 409 because Tailscale Serve is unavailable in --direct. */
-    do_admin(&e, "POST", TR_HOST_ACCESS_SELF_ENROLL_START_PATH, NULL, &r);
-    CHECK(r.status == 409);
-    CHECK(strstr(r.body, "Tailscale Serve is not available.") != NULL);
-    do_admin(&e, "POST", TR_HOST_ACCESS_SELF_ENROLL_CANCEL_PATH, NULL, &r);
-    CHECK(r.status == 200);
-    tr_jv_t *root = NULL;
+    /* Labels follow the normal Tailscale header/peer/IP rules; the state JSON
+     * has no selfEnroll field. */
     CHECK(access_json_fresh(&e, &r, &root));
-    CHECK(tr_jv_bool(tr_jv_get(root, "enabled"), false));
-    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_get(root, "selfEnroll") == NULL);
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
     CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
-    CHECK(tr_jv_bool(tr_jv_get(tr_jv_get(root, "selfEnroll"), "active"), true) == false);
+    const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "ip"), ""), self4) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "peer"), ""), self4) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "login"), ""), "owner@example.com") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "name"), ""), "Owner") == 0);
+    char pending_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    snprintf(pending_id, sizeof(pending_id), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    CHECK(is_hex_len(pending_id, 32));
     tr_json_free(root);
+    root = NULL;
 
-    /* Local-key admin requests are not accepted on the public Direct
-     * listener, even from loopback. */
-    do_local(&e, "POST", TR_HOST_ACCESS_SELF_ENROLL_START_PATH, NULL, NULL, &r);
+    /* An unapproved self-source client can poll claim for its own state; the
+     * endpoint is read-only and cannot approve the request. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "SelfBrowser/1.0",
+              "owner@example.com", "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    root = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "code"), ""), code) == 0);
+    tr_json_free(root);
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    root = NULL;
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "SelfBrowser/1.0",
+              "owner@example.com", "Owner", NULL, false, NULL, &r);
+    CHECK(r.status == 404);
+    root = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "state"), ""), "missing") == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Data routes and offers stay denied while pending. */
+    do_remote(&e, "GET", "/api/device", self4, "SelfBrowser/1.0", "owner@example.com",
+              "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "\"authRequired\":true") != NULL);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+    do_remote(&e, "GET", "/", self4, "SelfBrowser/1.0", "owner@example.com", "Owner",
+              cookie, true, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "Device approval required") != NULL);
+    CHECK(strstr(r.body, "tailremote-index") == NULL);
+    CHECK(strstr(r.headers, "Set-Cookie:") == NULL);
+    g_offer_seen = false;
+    do_remote_post_headers(&e, "/api/offer", self4, cookie, origin_ok, NULL,
+                           "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
+    CHECK(r.status == 401);
+    CHECK(!g_offer_seen);
+
+    /* Approval cannot be performed over Serve, with or without the pending
+     * cookie; the admin boundary is still local-key only. */
+    char approve_path[192];
+    snprintf(approve_path, sizeof(approve_path), "/api/access/pending/%s/approve",
+             pending_id);
+    do_remote(&e, "POST", approve_path, self4, "SelfBrowser/1.0", "owner@example.com",
+              "Owner", cookie, false, NULL, &r);
     CHECK(r.status == 403);
     CHECK(strstr(r.body, "Local access required.") != NULL);
+    do_remote(&e, "POST", approve_path, self4, "SelfBrowser/1.0", "owner@example.com",
+              "Owner", NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Local access required.") != NULL);
+    do_admin_full(&e, "POST", approve_path, NULL, NULL, NULL, NULL, NULL, "wrong-key",
+                  false, &r);
+    CHECK(r.status == 403);
+    do_admin_full(&e, "POST", approve_path, NULL, NULL, NULL, NULL, NULL, NULL, true, &r);
+    CHECK(r.status == 403);
+    g_same_user = false;
+    do_admin(&e, "POST", approve_path, NULL, &r);
+    CHECK(r.status == 403);
+    g_same_user = true;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Local-key approval activates the pre-issued cookie for normal routes. */
+    admin_post(&e, approve_path, &r);
+    CHECK(r.status == 200);
+    do_remote(&e, "GET", "/api/device", self4, "SelfBrowser/1.0", "owner@example.com",
+              "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") != NULL);
+    do_remote(&e, "GET", "/", self4, "SelfBrowser/1.0", "owner@example.com", "Owner",
+              cookie, true, NULL, &r);
+    CHECK(r.status == 200);
+    CHECK(strstr(r.body, "tailremote-index") != NULL);
+    g_offer_seen = false;
+    snprintf(g_offer_device_id, sizeof(g_offer_device_id), "stale");
+    do_remote_post_headers(&e, "/api/offer", self4, cookie, origin_ok, NULL,
+                           "{\"sdp\":\"x\",\"displayId\":\"D1\"}", &r);
+    CHECK(r.status == 200);
+    CHECK(g_offer_seen);
+    char device_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 0);
+    CHECK(tr_jv_len(tr_jv_get(root, "devices")) == 1);
+    const tr_jv_t *d = tr_jv_at(tr_jv_get(root, "devices"), 0);
+    snprintf(device_id, sizeof(device_id), "%s", tr_jv_str(tr_jv_get(d, "id"), ""));
+    CHECK(strcmp(g_offer_device_id, device_id) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(d, "ip"), ""), self4) == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Self-source claim now works and reports the approved device, while
+     * admin remains local-key only even for an approved self device. */
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "SelfBrowser/1.0",
+              "owner@example.com", "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    root = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "state"), ""), "approved") == 0);
+    tr_json_free(root);
+    root = NULL;
+    do_remote(&e, "GET", "/api/access", self4, "SelfBrowser/1.0", "owner@example.com",
+              "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Local access required.") != NULL);
+
+    /* IPv6 self-source follows the same flow; without Tailscale headers the
+     * normal label fallback is the tailnet peer/IP (never an enrollment label). */
+    char token6[129] = {0};
+    char code6[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, self6, "SelfBrowserV6/1.0", NULL, NULL,
+                  token6, sizeof(token6), code6, sizeof(code6), &r);
+    char cookie6[320];
+    snprintf(cookie6, sizeof(cookie6), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token6);
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    const tr_jv_t *p6 = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p6, "code"), ""), code6) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p6, "ip"), ""), self6) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p6, "peer"), ""), self6) == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p6, "login"), ""), "") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p6, "name"), ""), "") == 0);
+    tr_json_free(root);
+    root = NULL;
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self6, "SelfBrowserV6/1.0",
+              NULL, NULL, cookie6, false, NULL, &r);
+    CHECK(r.status == 200);
+    root = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "code"), ""), code6) == 0);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Remote tailnet pairing is unchanged (own pending row, pairing code,
+     * claim, and peer label). */
+    char rtoken[129] = {0};
+    char rcode[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    first_pairing(&e, "100.64.0.5", "RemoteBrowser/1.0", "remote@example.com", "Remote",
+                  rtoken, sizeof(rtoken), rcode, sizeof(rcode), &r);
+    char rcookie[320];
+    snprintf(rcookie, sizeof(rcookie), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, rtoken);
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, "100.64.0.5", "RemoteBrowser/1.0",
+              "remote@example.com", "Remote", rcookie, false, NULL, &r);
+    CHECK(r.status == 200);
+    root = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "state"), ""), "pending") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "code"), ""), rcode) == 0);
+    tr_json_free(root);
+    root = NULL;
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 2);
+    bool saw_remote = false;
+    for (size_t i = 0; i < tr_jv_len(tr_jv_get(root, "pending")); ++i) {
+        const tr_jv_t *row = tr_jv_at(tr_jv_get(root, "pending"), i);
+        if (strcmp(tr_jv_str(tr_jv_get(row, "code"), ""), rcode) == 0) {
+            saw_remote = true;
+            CHECK(strcmp(tr_jv_str(tr_jv_get(row, "ip"), ""), "100.64.0.5") == 0);
+            CHECK(strcmp(tr_jv_str(tr_jv_get(row, "peer"), ""),
+                         "browser.tailnet.ts.net") == 0);
+            CHECK(strcmp(tr_jv_str(tr_jv_get(row, "login"), ""),
+                         "remote@example.com") == 0);
+            CHECK(strcmp(tr_jv_str(tr_jv_get(row, "name"), ""), "Remote") == 0);
+        }
+    }
+    CHECK(saw_remote);
+    tr_json_free(root);
+    root = NULL;
+
+    /* Revocation invalidates the approved self-source cookie. */
+    char revoke_path[192];
+    snprintf(revoke_path, sizeof(revoke_path), "/api/access/devices/%s/revoke", device_id);
+    admin_post(&e, revoke_path, &r);
+    CHECK(r.status == 200);
+    do_remote(&e, "GET", "/api/device", self4, "SelfBrowser/1.0", "owner@example.com",
+              "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    CHECK(strstr(r.body, "\"handler\":\"device\"") == NULL);
+    do_remote(&e, "GET", TR_HOST_ACCESS_CLAIM_PATH, self4, "SelfBrowser/1.0",
+              "owner@example.com", "Owner", cookie, false, NULL, &r);
+    CHECK(r.status == 404);
+    root = parse_json(&r);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(root, "state"), ""), "missing") == 0);
+    tr_json_free(root);
+
+    env_stop(&e);
+}
+
+static void test_retired_enrollment_routes_follow_normal_routing(void) {
+    test_env_t e;
+    env_start(&e);
+    http_resp_t r;
+    tr_jv_t *root = NULL;
+
+    /* /enroll on Serve is an ordinary browser navigation: unapproved it gets
+     * the normal waiting page and pending request, never an enrollment page. */
+    do_remote(&e, "GET", "/enroll", "100.64.0.5", "RetiredRoute/1.0", NULL, NULL,
+              NULL, true, NULL, &r);
+    CHECK(r.status == 200);
+    check_no_store(&r);
+    CHECK(strstr(r.body, "Device approval required") != NULL);
+    CHECK(strstr(r.body, "Enrollment is only available") == NULL);
+    CHECK(strstr(r.body, "Use this browser") == NULL);
+    char token[129] = {0};
+    extract_cookie(&r, TR_HOST_ACCESS_DEVICE_COOKIE, token, sizeof(token));
+    CHECK(is_hex_len(token, 64));
+    char code[TR_HOST_ACCESS_PAIRING_CODE_LEN + 1] = {0};
+    extract_wait_pairing_code(&r, code, sizeof(code));
+    CHECK(is_pairing_code(code));
+    char cookie[320];
+    snprintf(cookie, sizeof(cookie), "%s=%s", TR_HOST_ACCESS_DEVICE_COOKIE, token);
+
+    /* Retired enrollment API paths are ordinary unapproved API requests. */
+    do_remote_post_headers(&e, "/api/enroll/arm", "100.64.0.5", NULL,
+                           "Origin: https://test.tailnet.ts.net\r\n", NULL, "{}", &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    CHECK(strstr(r.body, "Enrollment") == NULL);
+    do_remote_post_headers(&e, "/api/enroll/exchange", "100.64.0.5", NULL,
+                           "Origin: https://test.tailnet.ts.net\r\n", NULL,
+                           "id=x&verifier=y", &r);
+    CHECK(r.status == 401);
+    CHECK(strstr(r.body, "\"approvalRequired\":true") != NULL);
+    CHECK(strstr(r.body, "Enrollment") == NULL);
+
+    /* Retired self-enroll admin routes are rejected over Serve like any admin
+     * route, and are ordinary unknown paths for the local key. */
+    do_remote(&e, "POST", "/api/access/self-enroll/start", "100.64.0.5",
+              "RetiredRoute/1.0", NULL, NULL, NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Local access required.") != NULL);
+    do_remote(&e, "POST", "/api/access/self-enroll/cancel", "100.64.0.5",
+              "RetiredRoute/1.0", NULL, NULL, NULL, false, NULL, &r);
+    CHECK(r.status == 403);
+    CHECK(strstr(r.body, "Local access required.") != NULL);
+    do_admin(&e, "POST", "/api/access/self-enroll/start", NULL, &r);
+    CHECK(r.status == 404);
+    do_admin(&e, "POST", "/api/access/self-enroll/cancel", NULL, &r);
+    CHECK(r.status == 404);
+
+    /* State has the normal shape (no selfEnroll) and the normal local-key
+     * approval works; /enroll then stops being a gate page and is an ordinary
+     * unknown static path. */
+    CHECK(access_json_fresh(&e, &r, &root));
+    CHECK(strstr(r.body, "selfEnroll") == NULL);
+    CHECK(tr_jv_len(tr_jv_get(root, "pending")) == 1);
+    const tr_jv_t *p = tr_jv_at(tr_jv_get(root, "pending"), 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(p, "code"), ""), code) == 0);
+    char pending_id[TR_HOST_ACCESS_ID_MAX + 1] = {0};
+    snprintf(pending_id, sizeof(pending_id), "%s", tr_jv_str(tr_jv_get(p, "id"), ""));
+    tr_json_free(root);
+    root = NULL;
+    char approve_path[192];
+    snprintf(approve_path, sizeof(approve_path), "/api/access/pending/%s/approve",
+             pending_id);
+    admin_post(&e, approve_path, &r);
+    CHECK(r.status == 200);
+    do_remote(&e, "GET", "/enroll", "100.64.0.5", "RetiredRoute/1.0", NULL, NULL,
+              cookie, true, NULL, &r);
+    CHECK(r.status == 404);
+    CHECK(strstr(r.headers, "Set-Cookie: tr_device=") == NULL);
+    CHECK(strstr(r.body, "Use this browser") == NULL);
+    CHECK(strstr(r.body, "Device approval required") == NULL);
 
     env_stop(&e);
 }
@@ -3708,14 +2886,11 @@ int main(void) {
     test_preissued_pairing_flow();
     test_deny_expiry_and_recovery();
     test_pending_caps_and_creation_rate();
-    test_self_serve_source_rejected();
-    test_self_source_live_interfaces_and_fail_closed();
+    test_self_source_uses_normal_approval();
+    test_retired_enrollment_routes_follow_normal_routing();
     test_direct_mode_approval_flow();
     test_direct_listener_device_approval();
     test_unattended_device_admin_flow();
-    test_self_enroll_flow();
-    test_self_enroll_rejections();
-    test_self_enroll_direct_mode();
     test_cookie_origin_required();
     test_persistence_load_and_permissions();
     printf("test_host_access: PASS\n");

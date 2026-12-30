@@ -36,17 +36,6 @@ inline constexpr int64_t kAccessLastSeenPersistSec = 60;
 inline constexpr const char* kAccessDeviceCookie = "tr_device";
 inline constexpr const char* kAccessClaimPath = "/api/access/claim";
 inline constexpr const char* kAccessAdminPrefix = "/api/access";
-inline constexpr int64_t kAccessEnrollTtlSec = 120;
-inline constexpr size_t kAccessEnrollIdBytes = 16;
-inline constexpr size_t kAccessEnrollIdHexLen = 32;
-inline constexpr size_t kAccessEnrollVerifierHexLen = 64;
-inline constexpr size_t kAccessEnrollChallengeHexLen = 64;
-inline constexpr const char* kAccessEnrollPagePath = "/enroll";
-inline constexpr const char* kAccessEnrollArmPath = "/api/enroll/arm";
-inline constexpr const char* kAccessEnrollExchangePath = "/api/enroll/exchange";
-inline constexpr const char* kAccessSelfEnrollStartPath = "/api/access/self-enroll/start";
-inline constexpr const char* kAccessSelfEnrollCancelPath = "/api/access/self-enroll/cancel";
-inline constexpr const char* kAccessEnrollBootstrapHeader = "X-TailRemote-Bootstrap";
 
 struct AccessPending {
     bool active = false;
@@ -82,19 +71,6 @@ struct AccessDevice {
     int64_t lastSeenPersisted = 0;
 };
 
-// Memory-only same-host Serve enrollment record. The browser-generated
-// verifier is never stored; only its SHA-256 challenge is retained after the
-// same-owner loopback arm call.
-struct AccessEnroll {
-    bool active = false;
-    bool armed = false;
-    std::string id;
-    std::string challenge;
-    std::string deviceId;
-    int64_t createdAt = 0;
-    int64_t expiresAt = 0;
-};
-
 struct AccessRate {
     std::string ip;
     int64_t windowStart = 0;
@@ -109,15 +85,12 @@ struct AccessState {
     AccessPending pending[kAccessMaxPending];
     AccessDevice devices[kAccessMaxDevices];
     AccessRate rate[kAccessRateTrack];
-    AccessEnroll enroll;
 };
 
 int64_t accessNowSec();
 bool accessIsValidId(std::string_view id);
 bool accessIsClaimPath(const http::Request& req);
 bool accessIsAdminPath(std::string_view path);
-bool accessIsLocalEnrollPath(std::string_view path);
-bool accessIsExchangePath(std::string_view path);
 bool accessIsTailnetIp(std::string_view ip);
 
 // Unattended device labels are admin-supplied UTF-8: trim outer spaces, reject
@@ -134,27 +107,10 @@ void accessClearPending(HostState& state);
 // Returns false only for an approved device; req.accessDeviceId is then set.
 bool accessGateDirect(HostState& state, http::Request& req, http::Response& res);
 
-// Serve gate for a remote (non-self) trusted-Serve request. Creates a pending
-// request or writes the waiting/401 response when no approved cookie is
-// present; returns false and sets req.accessDeviceId for an approved device.
+// Serve gate for a trusted-Serve request. Creates a pending request or writes
+// the waiting/401 response when no approved cookie is present; returns false
+// and sets req.accessDeviceId for an approved device.
 bool accessGateServe(HostState& state, http::Request& req, http::Response& res);
-
-// Looks up an approved device cookie without creating pending state. Used for
-// approved self-source requests and as the shared device lookup.
-bool accessDeviceForRequest(HostState& state, const http::Request& req,
-                            std::string& deviceIdOut);
-
-// Fail-closed self-source classification for Tailscale Serve. Returns false
-// when the node address set cannot be assembled or the caller is unavailable.
-bool accessSelfSource(HostState& state, const http::Request& req, bool& selfOut);
-
-// True only for this host's loopback enrollment page/arm request: loopback
-// peer, no X-Forwarded-For, exact Host, and loopback process owned by the
-// authorized interactive user or an elevated administrator (never SYSTEM).
-bool accessLocalEnrollAllowed(HostState& state, const http::Request& req);
-void accessHandleLocalEnroll(HostState& state, const http::Request& req, http::Response& res);
-void accessHandleSelfEnrollExchange(HostState& state, const http::Request& req,
-                                    http::Response& res);
 
 // GET /api/access/claim. Returns true when the response was handled.
 bool accessHandleClaim(HostState& state, const http::Request& req, http::Response& res);
@@ -166,9 +122,8 @@ void accessReplyApprovalRequired(http::Response& res);
 // host session mutex is held (lock order: host mutex -> access mutex).
 bool accessDeviceValid(HostState& state, const std::string& deviceId);
 
-// Local-key-only administrator endpoints on the main listener, plus the
-// loopback-owner enrollment page/arm and trusted-Serve self-source exchange
-// routes. None of these routes are registered on the Direct listener.
+// Local-key-only administrator endpoints on the main listener. None of these
+// routes are registered on the Direct listener.
 void registerAccessRoutes(http::Server& server, HostState& state);
 
 } // namespace tv::host_detail

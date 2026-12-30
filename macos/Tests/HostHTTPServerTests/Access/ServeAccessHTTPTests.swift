@@ -6,16 +6,10 @@ final class ServeAccessHTTPTests: XCTestCase {
     private let serveHost = "mac.tail12345.ts.net:7443"
     private var serveOrigin: String { "https://\(serveHost)" }
 
-    private enum LiveIPs {
-        case automatic
-        case provider([String]?)
-    }
-
     private func makeStore(_ prefix: String) throws -> (HostAccessStore, URL) {
         let root = try accessTestTempDirectory(prefix)
         let store = HostAccessStore(
-            path: root.appendingPathComponent("access.json"),
-            hostName: { "Test Host" }
+            path: root.appendingPathComponent("access.json")
         )
         return (store, root)
     }
@@ -23,9 +17,6 @@ final class ServeAccessHTTPTests: XCTestCase {
     private func withServeServer(
         store: HostAccessStore,
         serveURL: URL? = URL(string: "https://mac.tail12345.ts.net:7443"),
-        selfIPs: [String] = ["100.64.0.1"],
-        liveIPs: LiveIPs = .provider(["100.64.0.1"]),
-        loopbackOwner: @escaping HostHTTPServer.LoopbackOwnerVerifier = { _, _, _ in true },
         body: (HostHTTPServer, UInt16) async throws -> Void
     ) async throws {
         let root = try accessTestTempDirectory("serve-access")
@@ -36,13 +27,6 @@ final class ServeAccessHTTPTests: XCTestCase {
             to: webRoot.appendingPathComponent("index.html")
         )
         let host = await MainActor.run { HostController(accessStore: store) }
-        var provider: HostHTTPServer.LiveSelfIPProvider?
-        switch liveIPs {
-        case .automatic:
-            provider = nil
-        case .provider(let ips):
-            provider = { ips }
-        }
         let server = HostHTTPServer(
             webRoot: webRoot,
             port: 0,
@@ -52,8 +36,6 @@ final class ServeAccessHTTPTests: XCTestCase {
             },
             downloadLookup: { _ in nil },
             tailscaleProxyVerifier: { _, _, _ in true },
-            loopbackOwnerVerifier: loopbackOwner,
-            liveSelfIPProvider: provider,
             accessStore: store
         )
         let runTask = Task { try await server.run() }
@@ -61,7 +43,7 @@ final class ServeAccessHTTPTests: XCTestCase {
             try await server.waitUntilListening()
             let listeningPort = await server.listeningPort
             let port = try XCTUnwrap(listeningPort)
-            await server.setRemoteURL(serveURL, selfIPs: selfIPs)
+            await server.setRemoteURL(serveURL)
             try await body(server, port)
         } catch {
             await server.stop()
@@ -280,12 +262,20 @@ final class ServeAccessHTTPTests: XCTestCase {
         }
     }
 
-    func testServeEnrollmentRoutesAreNeverServedThroughServe() async throws {
-        let (store, root) = try makeStore("serve-enroll-blocked")
+    // MARK: - Retired enrollment routes
+
+    func testServeRetiredEnrollmentRoutesFollowNormalGate() async throws {
+        let (store, root) = try makeStore("serve-retired-enroll")
         defer { try? FileManager.default.removeItem(at: root) }
         try await withServeServer(store: store) { _, port in
-            let page = try serveRequest(port: port, path: "/enroll")
-            XCTAssertEqual(page.status, 403)
+            // Non-navigation requests get the normal approval-required response
+            // instead of any enrollment-specific rejection or page.
+            let enroll = try serveRequest(port: port, path: "/enroll")
+            XCTAssertEqual(enroll.status, 401)
+            XCTAssertEqual(enroll.json["error"] as? String, "Device approval required.")
+            XCTAssertEqual(enroll.json["approvalRequired"] as? Bool, true)
+            XCTAssertNil(enroll.headers["set-cookie"])
+
             let arm = try serveRequest(
                 port: port,
                 method: "POST",
@@ -293,100 +283,193 @@ final class ServeAccessHTTPTests: XCTestCase {
                 headers: ["Origin": serveOrigin, "Content-Type": "application/json"],
                 body: Data("{\"challenge\":\"\(String(repeating: "a", count: 64))\"}".utf8)
             )
-            XCTAssertEqual(arm.status, 403)
-            let snapshot = await store.snapshot()
-            XCTAssertEqual(snapshot.pending.count, 0)
-            XCTAssertEqual(snapshot.devices.count, 0)
-            XCTAssertEqual(snapshot.selfEnroll, .inactive)
-        }
-    }
-
-    // MARK: - Self-source Serve
-
-    func testServeSelfSourceUnapprovedIsRejectedWithoutState() async throws {
-        let (store, root) = try makeStore("serve-self-unapproved")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try await withServeServer(
-            store: store,
-            selfIPs: ["100.64.0.9"],
-            liveIPs: .provider(["100.64.0.9"])
-        ) { _, port in
-            let api = try serveRequest(port: port, path: "/api/device", xff: "100.64.0.9")
-            XCTAssertEqual(api.status, 403)
-            XCTAssertEqual(api.json["error"] as? String, "Self Tailscale Serve requests are not allowed.")
-            XCTAssertNil(api.headers["set-cookie"])
-
-            let page = try serveRequest(
-                port: port,
-                path: "/",
-                xff: "100.64.0.9",
-                headers: ["Accept": "text/html"]
-            )
-            XCTAssertEqual(page.status, 403)
-            XCTAssertNil(page.headers["set-cookie"])
-
-            let claim = try serveRequest(port: port, path: "/api/access/claim", xff: "100.64.0.9")
-            XCTAssertEqual(claim.status, 403)
-            XCTAssertNil(claim.headers["set-cookie"])
+            XCTAssertEqual(arm.status, 401)
+            XCTAssertEqual(arm.json["error"] as? String, "Device approval required.")
+            XCTAssertEqual(arm.json["approvalRequired"] as? Bool, true)
+            XCTAssertNil(arm.headers["set-cookie"])
 
             let exchange = try serveRequest(
                 port: port,
                 method: "POST",
                 path: "/api/enroll/exchange",
-                host: serveHost,
-                xff: "100.64.0.9",
                 headers: ["Origin": serveOrigin, "Content-Type": "application/x-www-form-urlencoded"],
                 body: Data("id=\(String(repeating: "0", count: 32))&verifier=\(String(repeating: "a", count: 64))".utf8)
             )
-            XCTAssertEqual(exchange.status, 403)
+            XCTAssertEqual(exchange.status, 401)
+            XCTAssertEqual(exchange.json["error"] as? String, "Device approval required.")
+            XCTAssertEqual(exchange.json["approvalRequired"] as? Bool, true)
             XCTAssertNil(exchange.headers["set-cookie"])
 
             let snapshot = await store.snapshot()
             XCTAssertEqual(snapshot.pending.count, 0)
             XCTAssertEqual(snapshot.devices.count, 0)
-            XCTAssertEqual(snapshot.selfEnroll, .inactive)
         }
     }
 
-    func testServeSelfSourceApprovedCookieAllowsNormalRoutesButNeverClaimOrAdmin() async throws {
-        let (store, root) = try makeStore("serve-self-approved")
+    // MARK: - Host's own browser follows the normal pending/approval flow
+
+    func testHostBrowserUnapprovedFollowsNormalWaitingAndClaimFlow() async throws {
+        let (store, root) = try makeStore("serve-host-browser-unapproved")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ownIP = "100.64.0.9"
+        try await withServeServer(store: store) { _, port in
+            let api = try serveRequest(port: port, path: "/api/device", xff: ownIP)
+            XCTAssertEqual(api.status, 401)
+            XCTAssertEqual(api.json["approvalRequired"] as? Bool, true)
+            XCTAssertNil(api.headers["set-cookie"])
+            let afterAPI = await store.snapshot()
+            XCTAssertEqual(afterAPI.pending.count, 0)
+
+            let page = try serveRequest(
+                port: port,
+                path: "/",
+                xff: ownIP,
+                headers: ["Accept": "text/html", "User-Agent": "OwnBrowser/1.0"]
+            )
+            XCTAssertEqual(page.status, 200)
+            let pageCookie = try XCTUnwrap(page.headers["set-cookie"])
+            XCTAssertTrue(pageCookie.contains("tr_device="))
+            let token = try XCTUnwrap(cookieToken(pageCookie))
+            let pageHTML = String(decoding: page.body, as: UTF8.self)
+            XCTAssertTrue(pageHTML.contains("Device approval required"))
+
+            let snapshot = await store.snapshot()
+            XCTAssertEqual(snapshot.pending.count, 1)
+            let pending = try XCTUnwrap(snapshot.pending.first)
+            XCTAssertEqual(pending.ip, ownIP)
+            XCTAssertEqual(pending.peer, ownIP)
+            XCTAssertEqual(pending.userAgent, "OwnBrowser/1.0")
+            XCTAssertEqual(pending.code.count, 6)
+            XCTAssertTrue(pageHTML.contains(pending.code))
+            XCTAssertEqual(snapshot.devices.count, 0)
+
+            // Claim works for the host browser's pending cookie.
+            let claimPending = try serveRequest(
+                port: port,
+                path: "/api/access/claim",
+                xff: ownIP,
+                headers: ["Cookie": testDeviceCookie(token)]
+            )
+            XCTAssertEqual(claimPending.status, 200)
+            XCTAssertEqual(claimPending.json["state"] as? String, "pending")
+            XCTAssertEqual(claimPending.json["code"] as? String, pending.code)
+
+            let pendingAPI = try serveRequest(
+                port: port,
+                path: "/api/device",
+                xff: ownIP,
+                headers: ["Cookie": testDeviceCookie(token)]
+            )
+            XCTAssertEqual(pendingAPI.status, 401)
+            XCTAssertEqual(pendingAPI.json["approvalRequired"] as? Bool, true)
+
+            // A pending cookie cannot approve itself: claim is GET-only and
+            // admin routes stay local-only.
+            let postClaim = try serveRequest(
+                port: port,
+                method: "POST",
+                path: "/api/access/claim",
+                xff: ownIP,
+                headers: ["Origin": serveOrigin, "Cookie": testDeviceCookie(token)]
+            )
+            XCTAssertEqual(postClaim.status, 403)
+            let selfApprove = try serveRequest(
+                port: port,
+                method: "POST",
+                path: "/api/access/pending/\(pending.id)/approve",
+                xff: ownIP,
+                headers: ["Origin": serveOrigin, "Cookie": testDeviceCookie(token)]
+            )
+            XCTAssertEqual(selfApprove.status, 403)
+            XCTAssertEqual(selfApprove.json["error"] as? String, "Local access required.")
+
+            // Local admin approval moves it into the normal device path.
+            let approve = await store.approve(pendingID: pending.id)
+            guard case .success(let device) = approve else {
+                return XCTFail("approve failed: \(approve)")
+            }
+            let claimApproved = try serveRequest(
+                port: port,
+                path: "/api/access/claim",
+                xff: ownIP,
+                headers: ["Cookie": testDeviceCookie(token)]
+            )
+            XCTAssertEqual(claimApproved.status, 200)
+            XCTAssertEqual(claimApproved.json["state"] as? String, "approved")
+            let approvedAPI = try serveRequest(
+                port: port,
+                path: "/api/device",
+                xff: ownIP,
+                headers: ["Cookie": testDeviceCookie(token)]
+            )
+            XCTAssertEqual(approvedAPI.status, 200)
+
+            let afterApproval = await store.snapshot()
+            XCTAssertEqual(afterApproval.pending.count, 0)
+            XCTAssertEqual(afterApproval.devices.map(\.id), [device.id])
+        }
+    }
+
+    func testHostBrowserApprovedCookieUsesNormalRoutesAndClaim() async throws {
+        let (store, root) = try makeStore("serve-host-browser-approved")
         defer { try? FileManager.default.removeItem(at: root) }
         let approved = try await addTestApprovedDevice(to: store, label: "Existing Device")
         let cookie = testDeviceCookie(approved.token)
-        try await withServeServer(
-            store: store,
-            selfIPs: ["100.64.0.9"],
-            liveIPs: .provider(["100.64.0.9"])
-        ) { _, port in
+        let ownIP = "100.64.0.9"
+        try await withServeServer(store: store) { _, port in
             let normal = try serveRequest(
                 port: port,
                 path: "/api/device",
-                xff: "100.64.0.9",
+                xff: ownIP,
                 headers: ["Cookie": cookie]
             )
             XCTAssertEqual(normal.status, 200)
 
+            let spa = try serveRequest(
+                port: port,
+                path: "/",
+                xff: ownIP,
+                headers: ["Accept": "text/html", "Cookie": cookie]
+            )
+            XCTAssertEqual(spa.status, 200)
+            let html = String(decoding: spa.body, as: UTF8.self)
+            XCTAssertFalse(html.contains("Device approval required"))
+
+            // Claim is the normal endpoint and reports the approved device.
             let claim = try serveRequest(
                 port: port,
                 path: "/api/access/claim",
-                xff: "100.64.0.9",
+                xff: ownIP,
                 headers: ["Cookie": cookie]
             )
-            XCTAssertEqual(claim.status, 403)
+            XCTAssertEqual(claim.status, 200)
+            XCTAssertEqual(claim.json["state"] as? String, "approved")
 
+            // Admin, approval, enrollment, and local-key operations stay
+            // forbidden on Serve even for an approved device.
             let admin = try serveRequest(
                 port: port,
                 path: "/api/access",
-                xff: "100.64.0.9",
+                xff: ownIP,
                 headers: ["Cookie": cookie]
             )
             XCTAssertEqual(admin.status, 403)
+            XCTAssertEqual(admin.json["error"] as? String, "Local access required.")
+
+            let approve = try serveRequest(
+                port: port,
+                method: "POST",
+                path: "/api/access/pending/\(approved.id)/approve",
+                xff: ownIP,
+                headers: ["Origin": serveOrigin, "Cookie": cookie]
+            )
+            XCTAssertEqual(approve.status, 403)
 
             let enrollStart = try serveRequest(
                 port: port,
                 method: "POST",
                 path: "/api/access/self-enroll/start",
-                xff: "100.64.0.9",
+                xff: ownIP,
                 headers: ["Origin": serveOrigin, "Cookie": cookie]
             )
             XCTAssertEqual(enrollStart.status, 403)
@@ -395,7 +478,7 @@ final class ServeAccessHTTPTests: XCTestCase {
                 port: port,
                 method: "POST",
                 path: "/api/access/devices",
-                xff: "100.64.0.9",
+                xff: ownIP,
                 headers: ["Origin": serveOrigin, "Cookie": cookie, "Content-Type": "application/json"],
                 body: Data("{\"label\":\"Nope\",\"unattended\":true}".utf8)
             )
@@ -405,425 +488,5 @@ final class ServeAccessHTTPTests: XCTestCase {
             XCTAssertEqual(snapshot.pending.count, 0)
             XCTAssertEqual(snapshot.devices.count, 1)
         }
-    }
-
-    // MARK: - Fail-closed source classification
-
-    func testServeSourceClassificationFailsClosed() async throws {
-        let (store, root) = try makeStore("serve-fail-closed")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let many = (1...33).map { "100.64.0.\($0)" }
-        let cases: [(String, [String], LiveIPs, String?)] = [
-            ("live unavailable", ["100.64.0.1"], .provider(nil), "100.64.0.99"),
-            ("live empty and no cached", [], .provider([]), "100.64.0.99"),
-            ("only non-tailnet addresses", ["192.168.1.10"], .provider(["10.0.0.1"]), "100.64.0.99"),
-            ("overflow", [], .provider(many), "100.64.0.99"),
-            ("missing caller", ["100.64.0.1"], .provider(["100.64.0.1"]), nil),
-            ("non-tailnet caller", ["100.64.0.1"], .provider(["100.64.0.1"]), "192.168.1.99")
-        ]
-        for (name, selfIPs, live, xff) in cases {
-            try await withServeServer(store: store, selfIPs: selfIPs, liveIPs: live) { _, port in
-                let response = try serveRequest(
-                    port: port,
-                    path: "/api/device",
-                    xff: xff,
-                    headers: ["Accept": "text/html"]
-                )
-                XCTAssertEqual(response.status, 403, name)
-                XCTAssertNil(response.headers["set-cookie"], name)
-                let snapshot = await store.snapshot()
-                XCTAssertEqual(snapshot.pending.count, 0, name)
-                XCTAssertEqual(snapshot.devices.count, 0, name)
-            }
-        }
-    }
-
-    // MARK: - Loopback enrollment page and arm
-
-    func testLoopbackEnrollPageAndArmContract() async throws {
-        let (store, root) = try makeStore("serve-enroll-loopback")
-        defer { try? FileManager.default.removeItem(at: root) }
-        try await withServeServer(store: store) { _, port in
-            let localHost = "127.0.0.1:\(port)"
-            let idle = try serveRequest(port: port, path: "/enroll", host: localHost, xff: nil)
-            XCTAssertEqual(idle.status, 200)
-            XCTAssertEqual(idle.headers["content-type"], "text/html; charset=utf-8")
-            XCTAssertFalse(idle.headers["content-security-policy"]?.contains("form-action") ?? true)
-            let idleHTML = String(decoding: idle.body, as: UTF8.self)
-            XCTAssertTrue(idleHTML.contains("No enrollment is in progress"))
-            XCTAssertNil(idle.headers["set-cookie"])
-
-            guard case .success(let expiresAt) = await store.beginSelfEnroll() else {
-                return XCTFail("beginSelfEnroll failed")
-            }
-            let page = try serveRequest(port: port, path: "/enroll", host: localHost, xff: nil)
-            XCTAssertEqual(page.status, 200)
-            XCTAssertNil(page.headers["set-cookie"])
-            XCTAssertEqual(page.headers["referrer-policy"], "no-referrer")
-            XCTAssertEqual(page.headers["x-frame-options"], "DENY")
-            let csp = try XCTUnwrap(page.headers["content-security-policy"])
-            XCTAssertTrue(csp.contains("default-src 'none'"))
-            XCTAssertTrue(csp.contains("frame-ancestors 'none'"))
-            XCTAssertTrue(csp.contains("form-action \(serveOrigin)"))
-            let pageHTML = String(decoding: page.body, as: UTF8.self)
-            XCTAssertTrue(pageHTML.contains("action=\"\(serveOrigin)/api/enroll/exchange\""))
-            XCTAssertTrue(pageHTML.contains("/api/enroll/arm"))
-            XCTAssertTrue(pageHTML.contains("'X-TailRemote-Bootstrap':'1'"))
-            XCTAssertFalse(pageHTML.contains("tr_device"))
-            XCTAssertFalse(pageHTML.contains("verifier\":\""))
-
-            // Same-owner loopback checks reject wrong Host, XFF, and non-GET.
-            XCTAssertEqual(
-                try serveRequest(port: port, path: "/enroll", host: "localhost:\(port)", xff: nil).status,
-                403
-            )
-            XCTAssertEqual(
-                try serveRequest(port: port, path: "/enroll", host: localHost, xff: "100.64.0.9").status,
-                403
-            )
-            XCTAssertEqual(
-                try serveRequest(port: port, method: "POST", path: "/enroll", host: localHost, xff: nil).status,
-                405
-            )
-
-            let verifier = String(repeating: "b", count: 64)
-            let challenge = try XCTUnwrap(HostAccessCrypto.sha256Hex(verifier))
-            let armHeaders = [
-                "Origin": "http://127.0.0.1:\(port)",
-                "Content-Type": "application/json",
-                "X-TailRemote-Bootstrap": "1"
-            ]
-            let arm = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/arm",
-                host: localHost,
-                xff: nil,
-                headers: armHeaders,
-                body: Data("{\"challenge\":\"\(challenge)\"}".utf8)
-            )
-            XCTAssertEqual(arm.status, 200)
-            XCTAssertEqual((arm.json["id"] as? String)?.count, 32)
-            XCTAssertEqual((arm.json["id"] as? String)?.allSatisfy { "0123456789abcdef".contains($0) }, true)
-            XCTAssertEqual((arm.json["expiresAt"] as? NSNumber)?.int64Value, HostAccessTimestamp.epoch(expiresAt))
-            let armedMode = await store.selfEnrollPageMode()
-            XCTAssertEqual(armedMode, .armed)
-            let armedPage = try serveRequest(port: port, path: "/enroll", host: localHost, xff: nil)
-            XCTAssertEqual(armedPage.status, 200)
-            XCTAssertFalse(armedPage.headers["content-security-policy"]?.contains("form-action") ?? true)
-            XCTAssertFalse(String(decoding: armedPage.body, as: UTF8.self).contains("/api/enroll/arm"))
-
-            let secondArm = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/arm",
-                host: localHost,
-                xff: nil,
-                headers: armHeaders,
-                body: Data("{\"challenge\":\"\(challenge)\"}".utf8)
-            )
-            XCTAssertEqual(secondArm.status, 409)
-
-            let missingBootstrap = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/arm",
-                host: localHost,
-                xff: nil,
-                headers: ["Origin": "http://127.0.0.1:\(port)", "Content-Type": "application/json"],
-                body: Data("{\"challenge\":\"\(challenge)\"}".utf8)
-            )
-            XCTAssertEqual(missingBootstrap.status, 403)
-
-            let wrongOrigin = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/arm",
-                host: localHost,
-                xff: nil,
-                headers: [
-                    "Origin": serveOrigin,
-                    "Content-Type": "application/json",
-                    "X-TailRemote-Bootstrap": "1"
-                ],
-                body: Data("{\"challenge\":\"\(challenge)\"}".utf8)
-            )
-            XCTAssertEqual(wrongOrigin.status, 403)
-
-            let getArm = try serveRequest(port: port, path: "/api/enroll/arm", host: localHost, xff: nil)
-            XCTAssertEqual(getArm.status, 405)
-
-            let formArm = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/arm",
-                host: localHost,
-                xff: nil,
-                headers: [
-                    "Origin": "http://127.0.0.1:\(port)",
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "X-TailRemote-Bootstrap": "1"
-                ],
-                body: Data("challenge=\(challenge)".utf8)
-            )
-            XCTAssertEqual(formArm.status, 400)
-
-            let invalidChallenge = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/arm",
-                host: localHost,
-                xff: nil,
-                headers: armHeaders,
-                body: Data("{\"challenge\":\"short\"}".utf8)
-            )
-            XCTAssertEqual(invalidChallenge.status, 400)
-        }
-    }
-
-    func testLoopbackEnrollRequiresSameOwnerAndServeAvailability() async throws {
-        let (store, root) = try makeStore("serve-enroll-owner")
-        defer { try? FileManager.default.removeItem(at: root) }
-        guard case .success = await store.beginSelfEnroll() else {
-            return XCTFail("beginSelfEnroll failed")
-        }
-        let verifier = String(repeating: "c", count: 64)
-        let challenge = try XCTUnwrap(HostAccessCrypto.sha256Hex(verifier))
-        try await withServeServer(
-            store: store,
-            loopbackOwner: { _, _, _ in false }
-        ) { _, port in
-            let localHost = "127.0.0.1:\(port)"
-            XCTAssertEqual(
-                try serveRequest(port: port, path: "/enroll", host: localHost, xff: nil).status,
-                403
-            )
-            XCTAssertEqual(
-                try serveRequest(
-                    port: port,
-                    method: "POST",
-                    path: "/api/enroll/arm",
-                    host: localHost,
-                    xff: nil,
-                    headers: [
-                        "Origin": "http://127.0.0.1:\(port)",
-                        "Content-Type": "application/json",
-                        "X-TailRemote-Bootstrap": "1"
-                    ],
-                    body: Data("{\"challenge\":\"\(challenge)\"}".utf8)
-                ).status,
-                403
-            )
-        }
-        let stillReady = await store.selfEnrollPageMode()
-        XCTAssertEqual(stillReady, .ready)
-
-        try await withServeServer(store: store, serveURL: nil) { _, port in
-            let unavailable = try serveRequest(
-                port: port,
-                path: "/enroll",
-                host: "127.0.0.1:\(port)",
-                xff: nil
-            )
-            XCTAssertEqual(unavailable.status, 200)
-            let html = String(decoding: unavailable.body, as: UTF8.self)
-            XCTAssertTrue(html.contains("Tailscale Serve is not available"))
-            XCTAssertFalse(html.contains("enroll-form"))
-            XCTAssertFalse(unavailable.headers["content-security-policy"]?.contains("form-action") ?? true)
-        }
-    }
-
-    // MARK: - Self-enrollment exchange
-
-    func testSelfEnrollExchangeCreatesDeviceOnceAndSupportsBothContentTypes() async throws {
-        let (store, root) = try makeStore("serve-exchange")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let verifier = String(repeating: "d", count: 64)
-        let challenge = try XCTUnwrap(HostAccessCrypto.sha256Hex(verifier))
-        try await withServeServer(
-            store: store,
-            selfIPs: ["100.64.0.9"],
-            liveIPs: .provider(["100.64.0.9"])
-        ) { _, port in
-            guard case .success = await store.beginSelfEnroll() else {
-                return XCTFail("beginSelfEnroll failed")
-            }
-            guard case .success(let arm) = await store.armSelfEnroll(challenge: challenge) else {
-                return XCTFail("armSelfEnroll failed")
-            }
-            let formBody = Data("id=\(arm.id)&verifier=\(verifier)".utf8)
-            let exchangeOrigin = "http://127.0.0.1:\(port)"
-
-            // Wrong Origin is rejected before the store consumes the enrollment.
-            let badOrigin = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/exchange",
-                xff: "100.64.0.9",
-                headers: [
-                    "Origin": "https://evil.example",
-                    "Content-Type": "application/x-www-form-urlencoded"
-                ],
-                body: formBody
-            )
-            XCTAssertEqual(badOrigin.status, 403)
-            XCTAssertNil(badOrigin.headers["set-cookie"])
-            let stillArmed = await store.selfEnrollPageMode()
-            XCTAssertEqual(stillArmed, .armed)
-
-            let exchange = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/exchange",
-                xff: "100.64.0.9",
-                headers: [
-                    "Origin": serveOrigin,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "EnrollBrowser/1.0",
-                    "Tailscale-User-Login": "attacker@example",
-                    "Tailscale-User-Name": "Attacker"
-                ],
-                body: formBody
-            )
-            XCTAssertEqual(exchange.status, 302)
-            XCTAssertEqual(exchange.headers["location"], "/")
-            XCTAssertEqual(exchange.headers["cache-control"], "no-store")
-            let setCookie = try XCTUnwrap(exchange.headers["set-cookie"])
-            XCTAssertTrue(setCookie.contains("HttpOnly"))
-            XCTAssertTrue(setCookie.contains("Secure"))
-            XCTAssertTrue(setCookie.contains("SameSite=Lax"))
-            XCTAssertTrue(setCookie.contains("Path=/"))
-            XCTAssertTrue(setCookie.contains("Max-Age=31536000"))
-            let token = try XCTUnwrap(cookieToken(setCookie))
-
-            let state = await store.snapshot()
-            XCTAssertEqual(state.pending.count, 0)
-            XCTAssertEqual(state.selfEnroll, .inactive)
-            XCTAssertEqual(state.devices.count, 1)
-            let device = try XCTUnwrap(state.devices.first)
-            XCTAssertEqual(device.name, "Test Host - this browser")
-            XCTAssertEqual(device.peer, "this host")
-            XCTAssertEqual(device.ip, "100.64.0.9")
-            XCTAssertEqual(device.userAgent, "EnrollBrowser/1.0")
-            XCTAssertEqual(device.login, "")
-            XCTAssertEqual(device.unattended, false)
-            let auth = await store.authenticate(token: token)
-            XCTAssertEqual(auth, .approved(deviceID: device.id))
-
-            // Approved self-source browser keeps normal routes but not claim/admin.
-            let normal = try serveRequest(
-                port: port,
-                path: "/api/device",
-                xff: "100.64.0.9",
-                headers: ["Cookie": testDeviceCookie(token)]
-            )
-            XCTAssertEqual(normal.status, 200)
-            let claim = try serveRequest(
-                port: port,
-                path: "/api/access/claim",
-                xff: "100.64.0.9",
-                headers: ["Cookie": testDeviceCookie(token)]
-            )
-            XCTAssertEqual(claim.status, 403)
-            let admin = try serveRequest(
-                port: port,
-                path: "/api/access",
-                xff: "100.64.0.9",
-                headers: ["Cookie": testDeviceCookie(token)]
-            )
-            XCTAssertEqual(admin.status, 403)
-
-            // Single use: a matching replay is rejected and creates nothing.
-            let replay = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/exchange",
-                xff: "100.64.0.9",
-                headers: [
-                    "Origin": serveOrigin,
-                    "Content-Type": "application/x-www-form-urlencoded"
-                ],
-                body: formBody
-            )
-            XCTAssertEqual(replay.status, 403)
-            XCTAssertNil(replay.headers["set-cookie"])
-            let afterReplay = await store.snapshot()
-            XCTAssertEqual(afterReplay.devices.count, 1)
-            XCTAssertEqual(afterReplay.pending.count, 0)
-
-            // JSON exchange accepts the loopback page's Origin as well.
-            guard case .success = await store.beginSelfEnroll() else {
-                return XCTFail("second beginSelfEnroll failed")
-            }
-            guard case .success(let arm2) = await store.armSelfEnroll(challenge: challenge) else {
-                return XCTFail("second armSelfEnroll failed")
-            }
-            let jsonExchange = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/exchange",
-                xff: "100.64.0.9",
-                headers: [
-                    "Origin": exchangeOrigin,
-                    "Content-Type": "application/json"
-                ],
-                body: Data("{\"id\":\"\(arm2.id)\",\"verifier\":\"\(verifier)\"}".utf8)
-            )
-            XCTAssertEqual(jsonExchange.status, 302)
-            let jsonCookie = try XCTUnwrap(jsonExchange.headers["set-cookie"])
-            XCTAssertNotNil(cookieToken(jsonCookie))
-            let afterJSON = await store.snapshot()
-            XCTAssertEqual(afterJSON.devices.count, 2)
-            XCTAssertEqual(afterJSON.pending.count, 0)
-
-            // A matching id with a wrong verifier consumes the enrollment.
-            guard case .success = await store.beginSelfEnroll() else {
-                return XCTFail("third beginSelfEnroll failed")
-            }
-            guard case .success(let arm3) = await store.armSelfEnroll(challenge: challenge) else {
-                return XCTFail("third armSelfEnroll failed")
-            }
-            let wrongVerifier = String(repeating: "e", count: 64)
-            let wrong = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/exchange",
-                xff: "100.64.0.9",
-                headers: [
-                    "Origin": serveOrigin,
-                    "Content-Type": "application/x-www-form-urlencoded"
-                ],
-                body: Data("id=\(arm3.id)&verifier=\(wrongVerifier)".utf8)
-            )
-            XCTAssertEqual(wrong.status, 403)
-            XCTAssertNil(wrong.headers["set-cookie"])
-            XCTAssertEqual(wrong.json["error"] as? String, "Enrollment failed or expired.")
-            let consumed = await store.snapshot()
-            XCTAssertEqual(consumed.selfEnroll, .inactive)
-            XCTAssertEqual(consumed.devices.count, 2)
-
-            let consumedReplay = try serveRequest(
-                port: port,
-                method: "POST",
-                path: "/api/enroll/exchange",
-                xff: "100.64.0.9",
-                headers: [
-                    "Origin": serveOrigin,
-                    "Content-Type": "application/x-www-form-urlencoded"
-                ],
-                body: Data(
-                    String(decoding: formBody, as: UTF8.self)
-                        .replacingOccurrences(of: idForm(arm.id), with: idForm(arm3.id))
-                        .utf8
-                )
-            )
-            XCTAssertEqual(consumedReplay.status, 403)
-            let afterConsumed = await store.snapshot()
-            XCTAssertEqual(afterConsumed.devices.count, 2)
-        }
-    }
-
-    private func idForm(_ id: String) -> String {
-        "id=\(id)&verifier=\(String(repeating: "d", count: 64))"
     }
 }

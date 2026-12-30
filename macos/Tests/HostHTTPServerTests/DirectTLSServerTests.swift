@@ -428,10 +428,7 @@ final class DirectTLSServerTests: XCTestCase {
         )
         XCTAssertEqual(directExport.status, 403)
 
-        await server.setRemoteURL(
-            URL(string: "https://mac.ts.net:\(localPort)")!,
-            selfIPs: ["100.64.0.1"]
-        )
+        await server.setRemoteURL(URL(string: "https://mac.ts.net:\(localPort)")!)
         let serveExport = try await plainRequest(
             port: localPort,
             path: "/api/tls",

@@ -17,9 +17,9 @@ Native C11 Wayland host with PipeWire audio, Wayland/portal capture and input, h
 
 Enable HTTPS Certificates in your [Tailscale Admin Console](https://login.tailscale.com/admin/dns) (or switch TailRemote to **LAN / VPN** mode), then run `tailremote status` or open the Hub UI (`tailremote`) to connect.
 
-Browser access is **approval-only**. In **LAN / VPN** mode and on headless Direct mode, each browser is approved once from the Hub's **Access** tab or with `tailremote access`. Opening the Direct Network URL shows a pairing code on the viewer and the same pending request on the host; approve it to grant that browser access. The Direct URL is the base HTTPS origin plus the non-secret certificate fingerprint fragment (`#cert=<sha256>`); it carries no access token. The retired shared token and all of its surfaces (`?token=`, `/T/`, `/t/`, `tr_auth`, `/api/auth`, token export/rotation) are rejected and do not authenticate. Use LAN / VPN mode only on a trusted private network or inside an encrypted VPN.
+Browser access over Tailscale Serve, in **LAN / VPN** mode, and on headless Direct mode is **approval-only**. Each browser is approved once from the Hub's **Access** tab or with `tailremote access`. Opening a Serve or Direct Network URL shows a pairing code on the viewer and the same pending request on the host; approve it to grant that browser access. The Direct URL is the base HTTPS origin plus the non-secret certificate fingerprint fragment (`#cert=<sha256>`); it carries no access token. The retired shared token and all of its surfaces (`?token=`, `/T/`, `/t/`, `tr_auth`, `/api/auth`, token export/rotation) are rejected and do not authenticate. Use LAN / VPN mode only on a trusted private network or inside an encrypted VPN.
 
-On the Linux host, a browser running on the host itself is treated as a self-source Tailscale Serve request and is refused until enrolled. Open the Hub's **Access** tab and choose **Use this browser** under **This Browser**. The Hub starts a single-use, 120-second enrollment and opens `http://127.0.0.1:<port>/enroll`, which is served only to a browser on this host running as the same user. Click **Approve this browser** to add that browser as a normal approved device; it can be revoked from **Approved Devices** at any time. Only a browser-generated verifier's SHA-256 challenge is armed on the loopback page, and the verifier never appears in a URL, log, or the access registry. Other tailnet browsers continue to pair and wait for approval from the Access tab. Self-enrollment is unavailable in headless `--direct` mode.
+On the Linux host, a browser running on the host itself can open this node's own Tailscale Serve URL. It follows the same flow as any other tailnet browser: it gets the normal waiting page and six-letter pairing code, has no access to data routes until approved, and appears as a pending request in the Hub's **Access** tab. Approve it there (matching the pairing code) or with `tailremote access approve <id|code>` to turn it into a normal approved device; it can be revoked from **Approved Devices** at any time.
 
 ### Headless Direct mode and the `access` CLI
 
@@ -45,8 +45,6 @@ tailremote access device add --label "Living room TV" --unattended --cookie-out 
 ```
 
 Run `access` commands as the exact host user, for example `sudo -u <host-user> tailremote access pending`; do not run them as plain root or another account, because the admin listener only accepts same-UID loopback clients and its files are not readable by other users. Revoking a device immediately invalidates its cookie.
-
-For an existing Serve deployment, `tailremote access enroll` starts the same single-use, 120-second same-host enrollment URL and `tailremote access enroll --cancel` cancels it. Headless `--direct` has no Serve listener, so `access enroll` reports that Tailscale Serve is unavailable.
 
 ## Support Matrix
 

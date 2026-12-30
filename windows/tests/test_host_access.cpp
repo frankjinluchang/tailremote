@@ -155,10 +155,6 @@ HttpReply adminPostJson(int port, const HostState& state, const std::string& pat
                       body);
 }
 
-constexpr const char* kEnrollVerifier = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-constexpr const char* kEnrollChallenge =
-    "a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e";
-
 std::string jsonStringField(const std::string& body, const char* key) {
     JsonDoc doc = JsonDoc::parse(body);
     return doc.isObject() ? doc.root().str(key) : std::string{};
@@ -197,17 +193,8 @@ int main() {
     state.localKey = settings::generateLocalKey();
     CHECK(!state.localKey.empty());
     state.net.authority = "host.ts.net:443";
-    state.net.selfIps = {"100.64.0.10"};
     bool proxyAllowed = true;
-    bool selfIpsOk = true;
-    bool ownerAllowed = true;
     state.tailscaleProxyVerifier = [&](int, int) { return proxyAllowed; };
-    state.liveSelfIpsProvider = [&](std::vector<std::string>& out) {
-        if (!selfIpsOk) return false;
-        out = {"100.64.0.10"};
-        return true;
-    };
-    state.loopbackOwnerVerifier = [&](int, int) { return ownerAllowed; };
     CHECK(accessInit(state));
 
     http::Server mainSrv;
@@ -600,13 +587,9 @@ int main() {
     CHECK(r.status == 401);
     CHECK(JsonDoc::parse(adminGet(mainPort, state).body).root()["devices"].size() == 0);
 
-    // 8. Owner checks and unattended device administration.
-    CHECK(!settings::isAuthorizedLocalOwnerProcess(0));
-    CHECK(!settings::isAuthorizedLocalOwnerProcess(4)); // Windows System PID.
-    CHECK(settings::isAuthorizedLocalOwnerProcess(GetCurrentProcessId()) ==
-          !settings::isRunningAsSystem());
+    // 8. Pure owner-decision matrix and unattended device administration.
     {
-        // Pure owner-decision matrix: SYSTEM is always rejected; the
+        // SYSTEM is always rejected; the
         // authorized interactive user is accepted without elevation; another
         // user only when elevated and a member of Administrators.
         const auto systemSid = sidBytesFromString(L"S-1-5-18");
@@ -794,12 +777,11 @@ int main() {
                    {{"Cookie", "tr_device=" + unseenToken}});
     CHECK(r.status == 200 && r.body == "probe-ok");
 
-    // 9. Trusted-Serve self-source classification and same-host browser enrollment.
+    // 9. Trusted-Serve normal approval flow, including the host's own browser.
     const std::string authority = state.net.authority;
     const std::string serveOrigin = "https://" + authority;
     const std::string selfIp = "100.64.0.10";
     const std::string remoteIp = "100.64.0.99";
-    const std::string enrollTarget = "http://127.0.0.1:" + std::to_string(mainPort) + "/enroll";
     auto serveHeaders = [&](const std::string& xff, const std::string& cookie = {},
                             const std::string& origin = {}) {
         std::vector<std::pair<std::string, std::string>> h;
@@ -808,172 +790,75 @@ int main() {
         if (!origin.empty()) h.push_back({"Origin", origin});
         return h;
     };
-    auto startEnroll = [&] {
-        return adminPost(mainPort, state, "/api/access/self-enroll/start");
-    };
-    auto armEnroll = [&](const std::string& challenge,
-                         const std::vector<std::pair<std::string, std::string>>& extra) {
-        auto headers = extra;
-        headers.push_back({"X-TailRemote-Bootstrap", "1"});
-        headers.push_back({"Content-Type", "application/json"});
-        return rawRequest(mainPort, "POST", "/api/enroll/arm", state.localHost, headers,
-                          "{\"challenge\":\"" + challenge + "\"}");
-    };
-    auto exchange = [&](const std::string& id, const std::string& verifier,
-                        const std::string& xff, const std::string& origin,
-                        const std::string& ua = "enroll-agent") {
-        return rawRequest(mainPort, "POST", "/api/enroll/exchange", authority,
-                          {{"X-Forwarded-For", xff}, {"Origin", origin},
-                           {"Content-Type", "application/json"}, {"User-Agent", ua}},
-                          "{\"id\":\"" + id + "\",\"verifier\":\"" + verifier + "\"}");
-    };
-    auto loopbackOrigin = "http://" + state.localHost;
 
-    r = startEnroll();
+    // A browser on this host using the node's own tailnet IP gets the normal
+    // waiting page, pending request, and claim endpoint: nothing special-cases
+    // self-source traffic, and its labels come from the normal Tailscale
+    // headers/peer/IP fields.
+    r = rawRequest(mainPort, "GET", "/", authority,
+                   {{"X-Forwarded-For", selfIp}, {"Accept", "text/html"},
+                    {"User-Agent", "self-agent"},
+                    {"Tailscale-User-Login", "owner@example.test"},
+                    {"Tailscale-User-Name", "Owner"}});
     CHECK(r.status == 200);
-    CHECK(jsonStringField(r.body, "url") == enrollTarget);
-    CHECK(JsonDoc::parse(r.body).root().i64("expiresAt", 0) > accessNowSec());
+    const std::string selfServeCookie = headerValue(r, "Set-Cookie");
+    CHECK(selfServeCookie.rfind("tr_device=", 0) == 0);
+    const std::string selfServeToken = cookieValue(selfServeCookie, kAccessDeviceCookie);
+    CHECK(selfServeToken.size() == kAccessTokenHexLen);
+    const std::string selfServeCode = extractPairingCode(r.body);
+    CHECK(selfServeCode.size() == static_cast<size_t>(kAccessPairingCodeLen));
+    std::string selfPendingId;
     {
         JsonDoc sdoc = JsonDoc::parse(adminGet(mainPort, state).body);
-        CHECK(sdoc.root()["selfEnroll"].isObject());
-        CHECK(sdoc.root()["selfEnroll"].boolean("active", false));
-        CHECK(sdoc.root()["selfEnroll"].i64("expiresAt", 0) > accessNowSec());
-    }
-    ownerAllowed = false;
-    CHECK(rawRequest(mainPort, "GET", "/enroll", state.localHost, {}).status == 403);
-    ownerAllowed = true;
-    r = rawRequest(mainPort, "GET", "/enroll", state.localHost, {});
-    CHECK(r.status == 200);
-    CHECK(r.body.find("Approve this browser") != std::string::npos);
-    CHECK(headerValue(r, "Content-Security-Policy").find("form-action " + serveOrigin) !=
-          std::string::npos);
-    CHECK(rawRequest(mainPort, "GET", "/enroll", state.localHost,
-                     {{"X-Forwarded-For", "100.64.0.9"}}).status == 403);
-    CHECK(rawRequest(mainPort, "GET", "/enroll", "other.ts.net:443", {}).status == 403);
-
-    CHECK(adminPost(mainPort, state, "/api/access/self-enroll/cancel").status == 200);
-    CHECK(!JsonDoc::parse(adminGet(mainPort, state).body).root()["selfEnroll"].boolean("active", true));
-    r = rawRequest(mainPort, "GET", "/enroll", state.localHost, {});
-    CHECK(r.status == 200);
-    CHECK(r.body.find("No enrollment is in progress") != std::string::npos);
-    CHECK(armEnroll(kEnrollChallenge,
-                    {{"Origin", loopbackOrigin}}).status == 409);
-
-    CHECK(startEnroll().status == 200);
-    CHECK(armEnroll(kEnrollChallenge,
-                    {{"Origin", "https://wrong.test"}}).status == 403);
-    CHECK(armEnroll(kEnrollChallenge, {}).status == 403);
-    CHECK(armEnroll("bad", {{"Origin", loopbackOrigin}}).status == 400);
-    r = rawRequest(mainPort, "POST", "/api/enroll/arm", state.localHost,
-                   {{"Origin", loopbackOrigin}, {"X-TailRemote-Bootstrap", "1"},
-                    {"Content-Type", "text/plain"}},
-                   "{\"challenge\":\"" + std::string(kEnrollChallenge) + "\"}");
-    CHECK(r.status == 400);
-    r = rawRequest(mainPort, "POST", "/api/enroll/arm", state.localHost,
-                   {{"Origin", loopbackOrigin}, {"X-TailRemote-Bootstrap", "1"},
-                    {"Content-Type", "application/json"}, {"X-Forwarded-For", "100.64.0.9"}},
-                   "{\"challenge\":\"" + std::string(kEnrollChallenge) + "\"}");
-    CHECK(r.status == 403);
-    r = armEnroll(kEnrollChallenge, {{"Origin", loopbackOrigin}});
-    CHECK(r.status == 200);
-    const std::string enrollId = jsonStringField(r.body, "id");
-    CHECK(enrollId.size() == 32);
-    for (char c : enrollId) {
-        CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
-    }
-    CHECK(JsonDoc::parse(r.body).root().i64("expiresAt", 0) > accessNowSec());
-    CHECK(armEnroll(kEnrollChallenge, {{"Origin", loopbackOrigin}}).status == 409);
-    r = rawRequest(mainPort, "GET", "/enroll", state.localHost, {});
-    CHECK(r.status == 200);
-    CHECK(r.body.find("already in progress") != std::string::npos);
-
-    // Self-source requests are denied without an approved device and never
-    // create pending state; an unarmed/self exchange is rejected.
-    r = rawRequest(mainPort, "GET", "/api/probe", authority, serveHeaders(selfIp));
-    CHECK(r.status == 403);
-    CHECK(headerValue(r, "Set-Cookie").empty());
-    CHECK(JsonDoc::parse(adminGet(mainPort, state).body).root()["pending"].size() == 0);
-    r = rawRequest(mainPort, "GET", "/api/access/claim", authority, serveHeaders(selfIp));
-    CHECK(r.status == 403);
-    CHECK(exchange(enrollId, std::string(64, 'f'), selfIp, "https://wrong.test").status == 403);
-    CHECK(rawRequest(mainPort, "GET", "/api/access", authority, serveHeaders(selfIp)).status == 403);
-    CHECK(rawRequest(mainPort, "GET", "/api/access", authority, serveHeaders(remoteIp)).status == 403);
-
-    // Valid same-host exchange: self-source + Serve origin + armed enrollment.
-    r = exchange(enrollId, kEnrollVerifier, selfIp, serveOrigin);
-    CHECK(r.status == 302);
-    CHECK(headerValue(r, "Location") == "/");
-    const std::string selfCookie = headerValue(r, "Set-Cookie");
-    CHECK(selfCookie.rfind("tr_device=", 0) == 0);
-    CHECK(selfCookie.find("HttpOnly") != std::string::npos);
-    CHECK(selfCookie.find("Secure") != std::string::npos);
-    CHECK(selfCookie.find("SameSite=Lax") != std::string::npos);
-    CHECK(selfCookie.find("Path=/") != std::string::npos);
-    CHECK(selfCookie.find("Max-Age=31536000") != std::string::npos);
-    const std::string selfToken = cookieValue(selfCookie, kAccessDeviceCookie);
-    CHECK(selfToken.size() == kAccessTokenHexLen);
-    {
-        JsonDoc sdoc = JsonDoc::parse(adminGet(mainPort, state).body);
-        CHECK(sdoc.root()["pending"].size() == 0);
-        CHECK(sdoc.root()["devices"].size() == 3);
-        bool sawSelf = false;
-        sdoc.root()["devices"].forEachArray([&](JsonVal d) {
-            if (d.str("peer") == "this host" && !d.boolean("unattended", true) &&
-                d.str("login").empty() && d.i64("lastSeen", 0) > 0 &&
-                d.str("userAgent") == "enroll-agent" &&
-                d.str("name").ends_with(" - this browser") && d.str("ip") == selfIp)
-                sawSelf = true;
+        CHECK(sdoc.isObject());
+        CHECK(sdoc.root()["pending"].size() == 1);
+        bool selfPendingFieldsOk = false;
+        sdoc.root()["pending"].forEachArray([&](JsonVal p) {
+            selfPendingId = p.str("id");
+            selfPendingFieldsOk = p.str("code") == selfServeCode && p.str("ip") == selfIp &&
+                                  p.str("peer") == selfIp &&
+                                  p.str("login") == "owner@example.test" &&
+                                  p.str("name") == "Owner" &&
+                                  p.str("userAgent") == "self-agent";
         });
-        CHECK(sawSelf);
+        CHECK(selfPendingFieldsOk);
     }
-    CHECK(rawRequest(directPort, "GET", "/api/probe", directHost,
-                     {{"Cookie", "tr_device=" + selfToken}}).status == 200);
+    CHECK(!selfPendingId.empty());
+    // Unapproved: API calls get the normal approval-required response, claim
+    // reports the pending pairing code, and admin is rejected.
     r = rawRequest(mainPort, "GET", "/api/probe", authority,
-                   serveHeaders(selfIp, "tr_device=" + selfToken));
-    CHECK(r.status == 200 && r.body == "probe-ok");
-    CHECK(rawRequest(mainPort, "GET", "/api/access/claim", authority,
-                     serveHeaders(selfIp, "tr_device=" + selfToken)).status == 403);
+                   serveHeaders(selfIp, "tr_device=" + selfServeToken));
+    CHECK(r.status == 401);
+    CHECK(JsonDoc::parse(r.body).root().boolean("approvalRequired", false));
+    r = rawRequest(mainPort, "GET", "/api/access/claim", authority,
+                   serveHeaders(selfIp, "tr_device=" + selfServeToken));
+    CHECK(r.status == 200);
+    JsonDoc selfClaim = JsonDoc::parse(r.body);
+    CHECK(selfClaim.root().str("state") == "pending");
+    CHECK(selfClaim.root().str("code") == selfServeCode);
     CHECK(rawRequest(mainPort, "GET", "/api/access", authority,
-                     serveHeaders(selfIp, "tr_device=" + selfToken)).status == 403);
-    CHECK(rawRequest(mainPort, "GET", "/T/A3K9M7", authority,
-                     serveHeaders(selfIp, "tr_device=" + selfToken)).status == 404);
-
-    // Exchange replay and wrong-verifier single-use behavior.
-    CHECK(exchange(enrollId, kEnrollVerifier, selfIp, serveOrigin).status == 403);
-    CHECK(startEnroll().status == 200);
-    r = armEnroll(kEnrollChallenge, {{"Origin", loopbackOrigin}});
+                     serveHeaders(selfIp, "tr_device=" + selfServeToken)).status == 403);
+    // Approval is local-key admin only: the same approval POST over Serve is
+    // rejected by the normal admin gate.
+    CHECK(rawRequest(mainPort, "POST", "/api/access/pending/" + selfPendingId + "/approve",
+                     authority,
+                     {{"X-Forwarded-For", selfIp}, {"Origin", serveOrigin},
+                      {"Content-Type", "application/json"}},
+                     "{}").status == 403);
+    // Local-key approval activates the pre-issued cookie; the approved
+    // self-source device then behaves like any other approved Serve device.
+    r = adminPost(mainPort, state, "/api/access/pending/" + selfPendingId + "/approve");
     CHECK(r.status == 200);
-    const std::string enrollId2 = jsonStringField(r.body, "id");
-    CHECK(exchange(enrollId2, std::string(64, 'f'), selfIp, serveOrigin).status == 403);
-    CHECK(exchange(enrollId2, kEnrollVerifier, selfIp, serveOrigin).status == 403);
-
-    // Self-enroll windows expire after the TTL: state reports it inactive,
-    // /enroll reports no enrollment, arm/exchange refuse, and a fresh window
-    // can be started afterwards.
-    r = startEnroll();
+    r = rawRequest(mainPort, "GET", "/api/access/claim", authority,
+                   serveHeaders(selfIp, "tr_device=" + selfServeToken));
     CHECK(r.status == 200);
-    r = armEnroll(kEnrollChallenge, {{"Origin", loopbackOrigin}});
-    CHECK(r.status == 200);
-    const std::string expiredEnrollId = jsonStringField(r.body, "id");
-    CHECK(expiredEnrollId.size() == 32);
-    {
-        std::lock_guard lock(state.access.mutex);
-        state.access.enroll.expiresAt = accessNowSec() - 1;
-    }
-    CHECK(!JsonDoc::parse(adminGet(mainPort, state).body)
-               .root()["selfEnroll"]
-               .boolean("active", true));
-    r = rawRequest(mainPort, "GET", "/enroll", state.localHost, {});
-    CHECK(r.status == 200);
-    CHECK(r.body.find("No enrollment is in progress") != std::string::npos);
-    CHECK(armEnroll(kEnrollChallenge, {{"Origin", loopbackOrigin}}).status == 409);
-    r = exchange(expiredEnrollId, kEnrollVerifier, selfIp, serveOrigin);
-    CHECK(r.status == 403);
-    CHECK(r.body.find("Enrollment failed or expired.") != std::string::npos);
-    r = startEnroll();
-    CHECK(r.status == 200);
-    CHECK(JsonDoc::parse(r.body).root().i64("expiresAt", 0) > accessNowSec());
-    CHECK(adminPost(mainPort, state, "/api/access/self-enroll/cancel").status == 200);
+    JsonDoc selfApprovedClaim = JsonDoc::parse(r.body);
+    CHECK(selfApprovedClaim.root().str("state") == "approved");
+    r = rawRequest(mainPort, "GET", "/api/probe", authority,
+                   serveHeaders(selfIp, "tr_device=" + selfServeToken));
+    CHECK(r.status == 200 && r.body == "probe-ok");
+    CHECK(rawRequest(mainPort, "GET", "/api/access", authority,
+                     serveHeaders(selfIp, "tr_device=" + selfServeToken)).status == 403);
 
     // Remote Serve approval lifecycle and identity capture.
     r = rawRequest(mainPort, "GET", "/", authority,
@@ -1014,15 +899,19 @@ int main() {
     JsonDoc serveClaim = JsonDoc::parse(r.body);
     CHECK(serveClaim.root().str("state") == "pending");
     CHECK(serveClaim.root().str("code") == serveCode);
-    CHECK(rawRequest(mainPort, "GET", "/api/probe", authority,
-                     serveHeaders(selfIp, "tr_device=" + serveToken)).status == 403);
+    // A pending cookie used from another Serve caller IP is still just a
+    // pending request: the normal gate returns 401 regardless of address.
+    r = rawRequest(mainPort, "GET", "/api/probe", authority,
+                   serveHeaders(selfIp, "tr_device=" + serveToken));
+    CHECK(r.status == 401);
+    CHECK(JsonDoc::parse(r.body).root().boolean("approvalRequired", false));
     r = adminPost(mainPort, state, "/api/access/pending/" + servePendingId + "/approve");
     CHECK(r.status == 200);
     r = rawRequest(mainPort, "GET", "/api/probe", authority,
                    serveHeaders(remoteIp, "tr_device=" + serveToken));
     CHECK(r.status == 200 && r.body == "probe-ok");
 
-    // Untrusted Serve callers and classification failures fail closed.
+    // Untrusted Serve callers fail closed.
     CHECK(rawRequest(mainPort, "GET", "/api/probe", authority,
                      {{"X-Forwarded-For", "203.0.113.5"}}).status == 403);
     CHECK(rawRequest(mainPort, "GET", "/api/probe", authority,
@@ -1034,47 +923,49 @@ int main() {
     CHECK(rawRequest(mainPort, "GET", "/api/probe", authority,
                      {{"X-Forwarded-For", remoteIp}}).status == 403);
     proxyAllowed = true;
-    selfIpsOk = false;
-    r = rawRequest(mainPort, "GET", "/api/probe", authority, serveHeaders(selfIp));
-    CHECK(r.status == 403);
-    CHECK(r.body.find("Unable to verify Tailscale Serve source.") != std::string::npos);
-    selfIpsOk = true;
 
-    // Serve-only enrollment paths are rejected off this host's loopback owner.
-    CHECK(rawRequest(mainPort, "GET", "/enroll", authority,
-                     {{"X-Forwarded-For", remoteIp}}).status == 403);
+    // Retired enrollment routes are ordinary paths, not special handlers:
+    // a Serve navigation to /enroll gets the normal waiting page, API paths
+    // get the normal approval-required response, and /api/access/self-enroll/*
+    // is rejected only by the ordinary remote admin gate.
+    r = rawRequest(mainPort, "GET", "/enroll", authority,
+                   {{"X-Forwarded-For", remoteIp}, {"Accept", "text/html"}});
+    CHECK(r.status == 200);
+    CHECK(r.body.find("Device approval required") != std::string::npos);
+    CHECK(r.body.find("Use this browser") == std::string::npos);
+    CHECK(cookieValue(headerValue(r, "Set-Cookie"), kAccessDeviceCookie).size() ==
+          kAccessTokenHexLen);
+    {
+        JsonDoc sdoc = JsonDoc::parse(adminGet(mainPort, state).body);
+        std::string pendingId;
+        sdoc.root()["pending"].forEachArray([&](JsonVal p) { pendingId = p.str("id"); });
+        CHECK(!pendingId.empty());
+        CHECK(adminPost(mainPort, state, "/api/access/pending/" + pendingId + "/deny").status ==
+              200);
+    }
     CHECK(rawRequest(mainPort, "POST", "/api/enroll/arm", authority,
-                     {{"X-Forwarded-For", remoteIp}, {"Origin", loopbackOrigin},
-                      {"X-TailRemote-Bootstrap", "1"}, {"Content-Type", "application/json"}},
-                     "{\"challenge\":\"" + std::string(kEnrollChallenge) + "\"}").status == 403);
+                     {{"X-Forwarded-For", remoteIp}, {"Origin", serveOrigin},
+                      {"Content-Type", "application/json"}},
+                     "{}").status == 401);
+    CHECK(rawRequest(mainPort, "POST", "/api/enroll/exchange", authority,
+                     {{"X-Forwarded-For", remoteIp}, {"Origin", serveOrigin},
+                      {"Content-Type", "application/json"}},
+                     "{}").status == 401);
+    r = rawRequest(mainPort, "POST", "/api/access/self-enroll/start", authority,
+                   {{"X-Forwarded-For", remoteIp}, {"Origin", serveOrigin},
+                    {"Content-Type", "application/json"}},
+                   "{}");
+    CHECK(r.status == 403);
+    CHECK(r.body.find("Local access required.") != std::string::npos);
+    CHECK(adminPost(mainPort, state, "/api/access/self-enroll/start").status == 404);
+    CHECK(adminPost(mainPort, state, "/api/access/self-enroll/cancel").status == 404);
+    // On the Direct listener the retired paths follow the normal gate/router.
     CHECK(rawRequest(directPort, "GET", "/enroll", directHost,
-                     {{"Cookie", "tr_device=" + unattendedToken}}).status == 403);
+                     {{"Cookie", "tr_device=" + unattendedToken}}).status == 404);
     CHECK(rawRequest(directPort, "POST", "/api/enroll/exchange", directHost,
                      {{"Cookie", "tr_device=" + unattendedToken}, {"Origin", directOrigin},
-                      {"Content-Type", "application/json"}}, "{}").status == 403);
-
-    // Invalid arm/exchange attempts are rate limited (10 per 60 seconds).
-    CHECK(adminPost(mainPort, state, "/api/access/self-enroll/cancel").status == 200);
-    bool armLimited = false;
-    for (int i = 0; i < 15; ++i) {
-        r = armEnroll(kEnrollChallenge, {{"Origin", loopbackOrigin}});
-        if (r.status == 429) {
-            armLimited = true;
-            break;
-        }
-        CHECK(r.status == 409);
-    }
-    CHECK(armLimited);
-    bool exchangeLimited = false;
-    for (int i = 0; i < 15; ++i) {
-        r = exchange(std::string(32, 'a'), kEnrollVerifier, selfIp, serveOrigin);
-        if (r.status == 429) {
-            exchangeLimited = true;
-            break;
-        }
-        CHECK(r.status == 403);
-    }
-    CHECK(exchangeLimited);
+                      {"Content-Type", "application/json"}},
+                     "{}").status == 404);
 
     // 10. Device limit (64) rejects unattended add without consuming a slot.
     {

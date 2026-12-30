@@ -174,10 +174,7 @@ final class PeersAuthTests: XCTestCase {
             tlsDeviceID: "test-device-peers"
         )
         server = srv
-        await srv.setRemoteURL(
-            URL(string: "https://mac.ts.net:7443")!,
-            selfIPs: ["100.64.0.1"]
-        )
+        await srv.setRemoteURL(URL(string: "https://mac.ts.net:7443")!)
         runTask = Task { try await srv.run() }
         try await srv.waitUntilListening()
         let listeningPort = await srv.listeningPort

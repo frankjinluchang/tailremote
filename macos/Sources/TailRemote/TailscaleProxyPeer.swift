@@ -58,42 +58,6 @@ enum TailscaleProxyPeer {
         )
     }
 
-    /// Same-owner loopback check for `/enroll` and `/api/enroll/arm`.
-    /// Loopback is not enough: the TCP client socket (or its owning PID when
-    /// the PCB lookup is restricted) must belong to the host process user.
-    /// Every lookup failure rejects.
-    static func isSameUserLoopbackClient(
-        clientIP: String,
-        clientPort: UInt16,
-        serverPort: UInt16,
-        currentUID: uid_t = getuid()
-    ) -> Bool {
-        guard clientPort > 0, serverPort > 0, isLoopbackIP(clientIP) else { return false }
-        return evaluateSameUserLoopbackClient(
-            currentUID: currentUID,
-            pcbLookup: { lookupLoopbackClientSocket(clientPort: clientPort, serverPort: serverPort) },
-            findClientPID: { findSameUserClientPID(clientPort: clientPort, serverPort: serverPort) },
-            processUID: { processUID(pid: $0) }
-        )
-    }
-
-    static func evaluateSameUserLoopbackClient(
-        currentUID: uid_t,
-        pcbLookup: () -> PCBLookupResult,
-        findClientPID: () -> pid_t?,
-        processUID: (pid_t) -> uid_t?
-    ) -> Bool {
-        switch pcbLookup() {
-        case .found(let socketUID):
-            return socketUID == currentUID
-        case .notFound:
-            return false
-        case .restrictedServerEstablished, .unavailable:
-            guard let pid = findClientPID(), let uid = processUID(pid) else { return false }
-            return uid == currentUID
-        }
-    }
-
     static func evaluateLoopbackProxy(
         clientPort: UInt16,
         serverPort: UInt16,

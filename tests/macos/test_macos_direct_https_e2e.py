@@ -223,20 +223,22 @@ class MacOSDirectHTTPSAndApprovalE2ETests(unittest.TestCase):
                 host.check("set-cookie" not in response_headers,
                            f"unapproved /api/status ({label}) set a cookie")
 
-            enrollment_errors = {
-                "/enroll": "Enrollment is only available on this host.",
-                "/api/enroll/arm": "Enrollment is only available on this host.",
-                "/api/enroll/exchange": "Self Tailscale Serve requests are not allowed.",
-            }
-            for path, expected_error in enrollment_errors.items():
-                status, _, body = host.https_request(
+            # Retired enrollment routes are ordinary paths: the normal Direct
+            # gate applies and no enrollment state is created.
+            for path in ("/enroll", "/api/enroll/arm", "/api/enroll/exchange"):
+                status, response_headers, body = host.https_request(
                     host.direct_port, "GET", path, headers={"Cookie": cookie}
                 )
-                host.check(status == 403, f"enrollment route {path} on Direct returned {status}")
-                host.check(json.loads(body).get("error") == expected_error,
-                           f"enrollment route {path} on Direct returned the wrong error")
+                host.check(status == 401, f"retired route {path} on Direct returned {status}")
+                payload = json.loads(body)
+                host.check(payload.get("error") == "Device approval required.",
+                           f"retired route {path} on Direct returned the wrong error")
+                host.check(payload.get("approvalRequired") is True,
+                           f"retired route {path} on Direct lacks approvalRequired")
                 host.check(SPA_MARKER.encode() not in body,
-                           f"enrollment route {path} returned the SPA")
+                           f"retired route {path} returned the SPA")
+                host.check("set-cookie" not in response_headers,
+                           f"retired route {path} set a cookie")
 
             # Local-key approvals resolve the 6-letter display code case-insensitively.
             pending = json.loads(
@@ -357,12 +359,13 @@ class MacOSDirectHTTPSAndApprovalE2ETests(unittest.TestCase):
             host.check(json.loads(direct_post_body).get("error") == "Local access required.",
                        "POST /api/direct on Direct returned the wrong error")
 
-            # The approved device still cannot reach loopback-only enrollment
-            # or retired token surfaces.
+            # The approved device gets no special enrollment handling; retired
+            # paths are ordinary 404s like any other unknown path.
             enroll_status, _, enroll_body = host.https_request(
                 host.direct_port, "GET", "/enroll", headers={"Cookie": cookie}
             )
-            host.check(enroll_status == 403, f"approved /enroll on Direct returned {enroll_status}")
+            host.check(enroll_status == 404,
+                       f"approved /enroll on Direct returned {enroll_status}, expected 404")
             host.check("Device approval required" not in enroll_body.decode("utf-8", errors="replace"),
                        "approved /enroll on Direct returned approval JSON")
             for path in (f"/T/{LEGACY_TOKEN}", f"/t/{LEGACY_TOKEN}"):

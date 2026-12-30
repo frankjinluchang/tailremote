@@ -273,8 +273,6 @@ enum UITestHarness {
                     unattended: true
                 )
             ]
-            model.accessSelfEnrollActive = true
-            model.accessSelfEnrollExpiresAt = Date().addingTimeInterval(120)
         }
         vc.render(model.makeState(), force: true)
         win.layoutIfNeeded()

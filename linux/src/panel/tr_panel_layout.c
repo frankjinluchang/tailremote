@@ -226,8 +226,7 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
             ? (int)pending * TR_ACCESS_PENDING_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
         int devices_h = devices > 0
             ? (int)devices * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
-        int h = 80 + pending_h + 18 + 24 + devices_h + 18 + 24 + TR_ACCESS_BROWSER_H + 14 +
-                TR_HOST_OPTIONS_H + TR_FOOTER_H;
+        int h = 80 + pending_h + 18 + 24 + devices_h + 14 + TR_HOST_OPTIONS_H + TR_FOOTER_H;
         if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
         if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
         if (out_w) *out_w = w;
@@ -531,17 +530,7 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         double devices_h = devices > 0
             ? (double)devices * TR_ACCESS_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
         l->access_devices_card = (tr_rect_t){ ox + m, devices_y, cw, devices_h };
-        l->access_browser_title_y = devices_y + devices_h + 18.0;
-        double browser_y = l->access_browser_title_y + 24.0;
-        l->access_browser_card = (tr_rect_t){ ox + m, browser_y, cw,
-                                              (double)TR_ACCESS_BROWSER_H };
-        l->access_self_enroll_btn = (tr_rect_t){
-            ox + m + cw - (double)TR_CARD_PAD - (double)TR_ACCESS_BROWSER_BTN_W,
-            browser_y + ((double)TR_ACCESS_BROWSER_H - (double)TR_ACCESS_BTN_H) * 0.5,
-            (double)TR_ACCESS_BROWSER_BTN_W,
-            (double)TR_ACCESS_BTN_H
-        };
-        l->body_content_bottom = browser_y + (double)TR_ACCESS_BROWSER_H;
+        l->body_content_bottom = devices_y + devices_h;
     }
 
     /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
@@ -832,11 +821,6 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 return h;
             }
         }
-        if (tr_panel_access_self_enroll_ready(st) &&
-            rect_contains(l->access_self_enroll_btn, x, y)) {
-            h.kind = TR_HIT_ACCESS_SELF_ENROLL;
-            return h;
-        }
         return h;
     }
 
@@ -874,12 +858,6 @@ tr_hit_kind_t tr_panel_tailscale_action(const tr_panel_state_t *st) {
     if (strcmp(st->network_error, "tailscale CLI not found") == 0) return TR_HIT_GET_TAILSCALE;
     if (st->url[0] && !st->network_error[0]) return TR_HIT_COPY_BTN;
     return TR_HIT_AI_FIX;
-}
-
-bool tr_panel_access_self_enroll_ready(const tr_panel_state_t *st) {
-    if (!st || !st->access_enabled || !st->host_running || st->access_busy_id[0]) return false;
-    if (st->access_self_enroll_active) return true;
-    return st->url[0] && strncmp(st->url, "https://", 8) == 0;
 }
 
 bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int index,
@@ -929,8 +907,6 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
                 tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
                 TARGET(TR_HIT_ACCESS_REVOKE, tr_panel_access_revoke_btn_rect(&row), true, (int)i);
             }
-            if (tr_panel_access_self_enroll_ready(st))
-                TARGET(TR_HIT_ACCESS_SELF_ENROLL, l->access_self_enroll_btn, true, -1);
         }
     }
     for (size_t i = 0; st->share_tab != TR_TAB_ACCESS && i < st->peer_count; ++i) {

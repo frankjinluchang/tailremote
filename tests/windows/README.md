@@ -15,7 +15,8 @@ A third suite, `test_browser_e2e.py`, drives the same production test host throu
 Microsoft Edge (or another Chromium build) with Playwright. It covers the browser-only
 layers the raw-TCP suites cannot: the Direct HTTPS waiting page, test-only acceptance
 of the self-signed certificate, cookie handling and local approval reload, the `#cert`
-fragment, the real SPA boot, legacy token surfaces, and the fail-closed `/enroll` page.
+fragment, the real SPA boot, legacy token surfaces, and the retired `/enroll` path
+following the normal Direct gate.
 
 From the repository root, in PowerShell:
 
@@ -38,7 +39,9 @@ Run `test_cli_access`, `test_cli_commands`, `test_tls_identity`, and `test_tls_t
 same way (or run the full CTest suite) to cover the CLI device-add workflow, the remaining CLI
 commands, the certificate profile/fingerprint and serial vectors, and the SChannel transport.
 `test_peers_auth` covers Serve/Direct peer discovery under the approval gate, and
-`test_direct_network` covers the approval-only Direct status/URL helpers.
+`test_direct_network` covers the approval-only Direct status/URL helpers. `test_peers_auth`
+also pins that a request from the host's own tailnet IP follows the normal gate, claim, and
+approved-device paths.
 
 ## Real-browser E2E (`test_browser_e2e.py`)
 
@@ -65,17 +68,16 @@ The browser checks cover:
   directly without creating a pending request;
 - legacy `?token=`, `tr_direct` cookie, `/T/<token>`, `/t/<token>`, and `/api/auth`
   surfaces do not authenticate;
-- the loopback `/enroll` page fails closed without a Tailscale Serve origin and exposes
-  no enrollment form, script, or verifier in the URL, cookies, localStorage, or
-  sessionStorage; the Direct listener rejects `/enroll` with 403.
+- the retired `/enroll` path is no longer a special page: an unapproved Direct navigation
+  gets the normal waiting page with a pairing code and pending request (no enrollment form
+  or script), local approval activates the cookie, and the approved `/enroll` request falls
+  through normal routing (404); the retired `/api/access/self-enroll/*` admin routes return
+  404 and `/api/access` state has no `selfEnroll` object.
 
-The full Serve enrollment exchange (`/api/access/self-enroll/start` ->
-`/api/enroll/arm` -> `/api/enroll/exchange`) cannot run against
-`tailremote-http-test.exe`: the production launcher has no Tailscale Serve origin and no
-hook to inject one, so start returns 409 and the page stays in its fail-closed state.
-That exchange remains covered in-process by `test_host_access` with injected Serve
-authority. Browser automation of the exchange would need a test-only Serve origin hook
-in the host build.
+Tailscale Serve requests are covered in-process by `test_host_access`, which injects the
+Serve authority and exercises the normal waiting page, claim, and approval flow for both
+remote tailnet callers and the host's own tailnet IP. The browser suite drives the Direct
+listener; `tailremote-http-test.exe` has no Tailscale Serve origin.
 
 Local run from the repository root, in PowerShell:
 
@@ -122,7 +124,7 @@ The approval suite (`test_http_approval_contract.py`) covers the browser waiting
 pre-issued `tr_device` cookie, local-key-only `/api/access` approval/deny/revoke, pending/denied
 claims, per-IP request cap, hash-only `access.json`, unattended device administration (exact
 201 response/cookie attributes, label/content-type/origin validation, no raw token in later state
-or registry, revocation), self-enroll start/cancel without Serve, rejected legacy token paths
+or registry, revocation), retired enrollment routes as ordinary paths, rejected legacy token paths
 (`tr_direct`, `/T/`, `/t/`, `/api/auth`), revocation clearing devices, and pending cleanup when
 Direct is disabled. The approval layer and URL/cookie/origin rules use the HTTPS Direct transport;
 the suite pins the generated self-signed certificate in Python `ssl`, rejects plaintext and
@@ -155,6 +157,6 @@ without it; the per-test path keeps the registry away from ProgramData. Both Pyt
 also set `TAILREMOTE_HTTP_TEST_TLS_DIR=<absolute path>` so the Direct listener's
 `cert.der`/`key.pkcs8`/`meta.json` stay inside the per-test temporary directory instead of the
 production data directory. `test_host_access` creates its own temporary registry and uses the
-injected loopback-owner and live self-IP hooks to exercise `/enroll`, `/api/enroll/arm`,
-`/api/enroll/exchange`, trusted-Serve classification, unattended add/revoke/limit/rollback, and
-hash-only reload behavior without touching real Tailscale state.
+injected trusted-Serve proxy hook to exercise the normal Serve approval flow (including the
+host's own tailnet IP), the retired enrollment paths, unattended add/revoke/limit/rollback,
+and hash-only reload behavior without touching real Tailscale state.

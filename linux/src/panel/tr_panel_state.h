@@ -26,13 +26,7 @@ typedef enum {
     TR_ACCESS_ACT_APPROVE = 1,
     TR_ACCESS_ACT_DENY = 2,
     TR_ACCESS_ACT_REVOKE = 3,
-    TR_ACCESS_ACT_ENROLL_START = 4,
-    TR_ACCESS_ACT_ENROLL_CANCEL = 5,
 } tr_access_action_t;
-
-/* Synthetic access_busy_id used while a same-host Serve enrollment action
- * is in flight. It never collides with hex pending/device ids. */
-#define TR_PANEL_SELF_ENROLL_BUSY_ID "self-enroll"
 
 typedef struct {
     char id[128];
@@ -158,8 +152,6 @@ typedef struct {
     char access_busy_id[128];
     tr_access_action_t access_busy_kind;
     int64_t access_busy_until_ms;
-    bool access_self_enroll_active;
-    int64_t access_self_enroll_expires_at;
 
     /* Cached AI CLI detection for One-Click Fix with AI */
     bool has_ai_cli;

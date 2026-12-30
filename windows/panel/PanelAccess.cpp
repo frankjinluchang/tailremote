@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cwchar>
 #include <memory>
-#include <shellapi.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -10,9 +9,7 @@
 namespace panel_ui {
 namespace {
 
-constexpr int kAccessEnrollTop = 88;
-constexpr int kAccessEnrollHeight = 96;
-constexpr int kAccessContentTop = 196;
+constexpr int kAccessContentTop = 88;
 constexpr int kAccessViewportBottom = 70;
 constexpr int kAccessRowHeight = 50;
 constexpr int kAccessRowPitch = 54;
@@ -182,12 +179,6 @@ void layoutAccessButtons(HWND w, int clientW, int clientH, int dpi) {
         place(accessApproveBtn, actionW);
         place(accessDenyBtn, actionW);
     }
-    if (accessEnrollBtn) {
-        const int enrollW = dpx(132), enrollH = dpx(32);
-        const int enrollX = clientW - dpx(24) - dpx(14) - enrollW;
-        const int enrollY = dpx(kAccessEnrollTop + 14);
-        MoveWindow(accessEnrollBtn, enrollX, enrollY, enrollW, enrollH, TRUE);
-    }
 }
 
 void syncAccessButtons(HWND w) {
@@ -207,15 +198,6 @@ void syncAccessButtons(HWND w) {
     sync(accessRevokeBtn, deviceSel, deviceSel && canAct);
     sync(accessRefreshBtn, true, !dialogs.accessBusy);
     sync(accessCloseBtn, true, !dialogs.accessActing);
-    const bool showEnroll = dialogs.accessLoaded && !dialogs.accessError && dialogs.access.enabled;
-    sync(accessEnrollBtn, showEnroll, showEnroll && !dialogs.accessBusy);
-    if (accessEnrollBtn) {
-        const auto key = dialogs.access.selfEnrollActive ? tv::i18n::Key::AccessEnrollCancelBtn
-                                                         : tv::i18n::Key::AccessEnrollBtn;
-        const std::wstring label = T(key);
-        if (getText(accessEnrollBtn) != label)
-            SetWindowTextW(accessEnrollBtn, label.c_str());
-    }
     layoutAccessButtons(w, cr.right, cr.bottom, GetDpiForWindow(w));
     InvalidateRect(w, nullptr, FALSE);
 }
@@ -235,9 +217,7 @@ void paintAccessButton(const DRAWITEMSTRUCT &d) {
     theme.d2dRT->SetTransform(D2D1::Matrix3x2F::Identity());
     theme.d2dRT->Clear(d2dColor(theme.card));
 
-    const bool primary =
-        (d.CtlID == AccessApprove) ||
-        (d.CtlID == AccessEnroll && !dialogs.access.selfEnrollActive);
+    const bool primary = (d.CtlID == AccessApprove);
     const bool hot = (d.hwndItem == hotButton);
     const bool pressed = (d.itemState & ODS_SELECTED) != 0;
     const bool enabled = !(d.itemState & ODS_DISABLED);
@@ -308,20 +288,6 @@ void paintAccessWindow(HWND w) {
         drawText(status, theme.fmtSmall.Get(), pad, pxf(64.0f), textW, pxf(18.0f), statusColor);
 
         if (dialogs.accessLoaded && dialogs.access.enabled) {
-            const float cardTop = pxf(float(kAccessEnrollTop));
-            const float cardH = pxf(float(kAccessEnrollHeight));
-            fillRoundRect(pad, cardTop, float(cw) - pad * 2.0f, cardH, pxf(10.0f), theme.bg,
-                          theme.line, 1.0f, 1.0f);
-            const float enrollBtnW = pxf(132.0f);
-            const float innerX = pad + pxf(14.0f);
-            const float enrollTextW = float(cw) - innerX - pad - pxf(14.0f) - enrollBtnW - pxf(12.0f);
-            if (enrollTextW > 0.0f) {
-                drawText(T(tv::i18n::Key::AccessEnrollTitle), theme.fmtSemiBold.Get(), innerX,
-                         cardTop + pxf(10.0f), enrollTextW, pxf(20.0f), theme.ink);
-                drawText(T(tv::i18n::Key::AccessEnrollHint), theme.fmtSmall.Get(), innerX,
-                         cardTop + pxf(32.0f), enrollTextW, pxf(50.0f), theme.muted,
-                         DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
-            }
             const auto content = buildAccessContent(dialogs.access);
             const float clipTop = pxf(float(kAccessContentTop) - 1.0f);
             const float clipBottom = float(ch) - pxf(float(kAccessViewportBottom));
@@ -426,30 +392,6 @@ void startAccessAction(int actionId) {
     }).detach();
 }
 
-void startAccessEnroll() {
-    if (dialogs.accessBusy || !dialogs.accessLoaded || !dialogs.access.enabled ||
-        !dialogs.accessWindow)
-        return;
-    const bool cancel = dialogs.access.selfEnrollActive;
-    HWND owner = dialogs.accessWindow;
-    HWND main = mainWindow;
-    if (!owner || !main || !IsWindow(owner) || !IsWindow(main)) return;
-    dialogs.accessBusy = true;
-    dialogs.accessActing = true;
-    syncAccessButtons(owner);
-    std::thread([main, cancel] {
-        auto result = std::make_unique<AccessActionResult>();
-        result->enrollAction = true;
-        std::string err;
-        std::wstring openUrl;
-        result->ok = accessSelfEnroll(cancel, openUrl, &err);
-        result->error = err;
-        result->openUrl = openUrl;
-        if (PostMessageW(main, accessActionDone, 0, reinterpret_cast<LPARAM>(result.get())))
-            result.release();
-    }).detach();
-}
-
 } // namespace
 
 void accessBeginFetch() {
@@ -519,20 +461,9 @@ void accessFinishAction(std::unique_ptr<AccessActionResult> result) {
     dialogs.accessActing = false;
     bool ok = result && result->ok;
     std::wstring err = result ? tv::i18n::toWide(result->error) : std::wstring{};
-    if (ok && result && !result->openUrl.empty()) {
-        if (isValidAccessEnrollUrl(result->openUrl)) {
-            (void)ShellExecuteW(nullptr, L"open", result->openUrl.c_str(), nullptr, nullptr,
-                                SW_SHOWNORMAL);
-        } else {
-            ok = false;
-            err = L"Invalid enrollment URL.";
-        }
-    }
     if (dialogs.accessWindow && IsWindow(dialogs.accessWindow)) {
         if (!ok) {
-            const auto failKey = result && result->enrollAction ? tv::i18n::Key::AccessEnrollFailed
-                                                                : tv::i18n::Key::AccessActionFailed;
-            std::wstring body = T(failKey);
+            std::wstring body = T(tv::i18n::Key::AccessActionFailed);
             if (!err.empty()) body += L" " + err;
             MessageBoxW(dialogs.accessWindow, body.c_str(), T(tv::i18n::Key::AccessWindowTitle).c_str(),
                         MB_ICONWARNING);
@@ -565,9 +496,8 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         dialogs.accessRevokeBtn = createButton(AccessRevoke, tv::i18n::Key::AccessRevoke);
         dialogs.accessCloseBtn = createButton(AccessClose, tv::i18n::Key::AccessClose);
         dialogs.accessRefreshBtn = createButton(AccessRefresh, tv::i18n::Key::AccessRefresh);
-        dialogs.accessEnrollBtn = createButton(AccessEnroll, tv::i18n::Key::AccessEnrollBtn);
         for (HWND h : {dialogs.accessApproveBtn, dialogs.accessDenyBtn, dialogs.accessRevokeBtn,
-                       dialogs.accessCloseBtn, dialogs.accessRefreshBtn, dialogs.accessEnrollBtn}) {
+                       dialogs.accessCloseBtn, dialogs.accessRefreshBtn}) {
             if (h) SetWindowSubclass(h, hoverProc, 1, 0);
         }
         SetTimer(w, 1, 2000, nullptr);
@@ -647,10 +577,6 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             startAccessAction(id);
             return 0;
         }
-        if (id == AccessEnroll) {
-            startAccessEnroll();
-            return 0;
-        }
         break;
     }
     case WM_CLOSE:
@@ -667,7 +593,6 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         dialogs.accessRevokeBtn = nullptr;
         dialogs.accessCloseBtn = nullptr;
         dialogs.accessRefreshBtn = nullptr;
-        dialogs.accessEnrollBtn = nullptr;
         return 0;
     }
     return DefWindowProcW(w, msg, a, b);

@@ -70,8 +70,7 @@ func accessTestTempDirectory(_ prefix: String) throws -> URL {
 
 func makeTestAccessStore(in root: URL, filename: String = "access.json") -> HostAccessStore {
     HostAccessStore(
-        path: root.appendingPathComponent(filename),
-        hostName: { "Test Host" }
+        path: root.appendingPathComponent(filename)
     )
 }
 

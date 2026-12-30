@@ -76,7 +76,7 @@ static void print_help(void) {
         "  tailremote direct status           Show Direct Network status\n"
         "  tailremote access <command>        Manage approved devices and pending requests\n"
         "                                     (list/pending/devices/approve/deny/revoke/\n"
-        "                                     device add/enroll; see `tailremote access --help`)\n"
+        "                                     device add; see `tailremote access --help`)\n"
         "  tailremote update [--check]        Check for updates and install if available\n"
         "  tailremote wake <peer|mac> [--broadcast <ip>]\n"
         "                                     Send Wake-on-LAN packet to an offline peer or MAC\n"

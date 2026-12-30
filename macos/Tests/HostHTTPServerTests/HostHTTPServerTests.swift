@@ -374,10 +374,7 @@ final class HostHTTPServerTests: XCTestCase {
     }
 
     func testLoopbackHostOriginAndFunnelSecurity() async throws {
-        await server.setRemoteURL(
-            URL(string: "https://host.tailnet.test:7443"),
-            selfIPs: ["100.64.0.1"]
-        )
+        await server.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
         XCTAssertEqual(try request(headers: ["Tailscale-Funnel-Request": "true"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "unknown.test"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "unknown.test", "X-Forwarded-For": "100.64.0.9"]).status, 403)
@@ -462,10 +459,7 @@ final class HostHTTPServerTests: XCTestCase {
         try await verifiedServer.waitUntilListening()
         let verifiedBoundPort = await verifiedServer.listeningPort
         let verifiedPort = try XCTUnwrap(verifiedBoundPort)
-        await verifiedServer.setRemoteURL(
-            URL(string: "https://host.tailnet.test:7443"),
-            selfIPs: ["100.64.0.1"]
-        )
+        await verifiedServer.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
 
         let ok = try request("/api/state", headers: [
             "Host": "host.tailnet.test:7443",

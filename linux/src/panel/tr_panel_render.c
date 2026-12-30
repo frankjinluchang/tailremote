@@ -413,75 +413,6 @@ static void access_draw_devices_card(const tr_gfx_t *g, cairo_t *cr, const tr_la
     g->restore(cr);
 }
 
-static void access_draw_browser_card(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
-                                     const tr_palette_t *pal, const tr_panel_state_t *st,
-                                     tr_hit_t hovered, tr_hit_t pressed, int64_t now_epoch) {
-    const tr_text_style_t f_peer = { "Inter, Sans", 13.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
-    const tr_text_style_t f_sub = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
-    const tr_text_style_t f_pbtn = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
-    tr_rect_t card = l->access_browser_card;
-    tr_rect_t btn = l->access_self_enroll_btn;
-    tr_panel_draw_card(g, cr, card, pal);
-
-    bool active = st->access_self_enroll_active;
-    bool serve_ok = st->url[0] && strncmp(st->url, "https://", 8) == 0;
-    bool enroll_busy = st->access_busy_id[0] &&
-                       strcmp(st->access_busy_id, TR_PANEL_SELF_ENROLL_BUSY_ID) == 0;
-    bool starting = enroll_busy && st->access_busy_kind == TR_ACCESS_ACT_ENROLL_START;
-    bool canceling = enroll_busy && st->access_busy_kind == TR_ACCESS_ACT_ENROLL_CANCEL;
-    bool expired = active && st->access_self_enroll_expires_at > 0 &&
-                   st->access_self_enroll_expires_at <= now_epoch;
-    bool ready = tr_panel_access_self_enroll_ready(st);
-
-    double tile_x = card.x + ((double)TR_CARD_PAD - 1.0);
-    double tile_y = card.y + (card.h - 34.0) * 0.5;
-    tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
-                                      pal->accent_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
-    tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->accent_icon);
-
-    double text_x = card.x + 60.0;
-    double text_w = btn.x - text_x - 12.0;
-    if (text_w < 40.0) text_w = 40.0;
-    const char *title;
-    if (starting) title = "Starting enrollment";
-    else if (active && expired) title = "Enrollment expired";
-    else if (active) title = "Enrollment in progress";
-    else if (!serve_ok) title = "Serve unavailable";
-    else title = "Enroll this browser";
-    tr_panel_draw_text_box(g, cr, title, text_x, card.y + 9.0, text_w, 21.0, &f_peer, pal->fg);
-
-    char exp[48] = "";
-    if (active) access_format_expires(now_epoch, st->access_self_enroll_expires_at,
-                                      exp, sizeof(exp));
-    char sub[192];
-    if (starting) snprintf(sub, sizeof(sub), "Waiting for the TailRemote host...");
-    else if (canceling) snprintf(sub, sizeof(sub), "Canceling browser enrollment...");
-    else if (active) snprintf(sub, sizeof(sub), "%s", exp[0] ? exp : "Waiting for the browser");
-    else if (!serve_ok) snprintf(sub, sizeof(sub), "Tailscale Serve is not available here");
-    else snprintf(sub, sizeof(sub), "For the same user on this host only");
-    tr_panel_draw_text_box(g, cr, sub, text_x, card.y + 27.0, text_w, 16.0, &f_sub,
-                           pal->fg_secondary);
-
-    const char *meta;
-    if (active) meta = "Finish in the browser opened from this Hub";
-    else if (!serve_ok) meta = "Connect Tailscale on this host first";
-    else meta = "Link expires in 2 minutes; no secrets in the URL";
-    tr_panel_draw_text_box(g, cr, meta, text_x, card.y + 43.0, text_w, 16.0, &f_sub,
-                           pal->fg_muted);
-
-    const char *btn_label;
-    if (starting) btn_label = "Starting";
-    else if (canceling) btn_label = "Canceling";
-    else if (active) btn_label = "Cancel";
-    else if (!serve_ok) btn_label = "Unavailable";
-    else btn_label = "Use this browser";
-    bool btn_hot = ready && hovered.kind == TR_HIT_ACCESS_SELF_ENROLL;
-    bool btn_prs = ready && pressed.kind == TR_HIT_ACCESS_SELF_ENROLL;
-    access_draw_btn(g, cr, btn, btn_label,
-                    active ? TR_ACCESS_BTN_SECONDARY : TR_ACCESS_BTN_PRIMARY,
-                    !ready, btn_hot, btn_prs, &f_pbtn, pal);
-}
-
 static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
                                const tr_palette_t *pal, const tr_panel_state_t *st,
                                double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
@@ -519,11 +450,6 @@ static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t
                                     "Approved Devices", devices_badge, false, pal);
     access_draw_devices_card(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
 
-    (void)access_draw_section_title(g, cr, title_x, l->access_browser_title_y,
-                                    "This Browser",
-                                    st->access_self_enroll_active ? "enrolling" : NULL,
-                                    st->access_self_enroll_active, pal);
-    access_draw_browser_card(g, cr, l, pal, st, hovered, pressed, now_epoch);
 }
 
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,

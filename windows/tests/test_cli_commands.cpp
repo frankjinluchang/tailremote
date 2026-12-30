@@ -1,5 +1,5 @@
 // Tests for the Windows CLI commands beyond `access device add`: access
-// list/pending/devices/approve/deny/revoke/enroll, status/url, and
+// list/pending/devices/approve/deny/revoke, status/url, and
 // `direct rotate-cert`, driven through the real CLI functions against an
 // isolated loopback admin endpoint.
 #include <winsock2.h>
@@ -149,8 +149,6 @@ struct FakeAdmin {
     std::string statusJson;
     std::string tlsJson;
     std::string actionBody = "{\"ok\":true}";
-    std::string enrollStartBody;
-    std::string enrollCancelBody = "{\"ok\":true}";
     std::string directBody;
     std::string forcedPath;
     std::string forcedBody;
@@ -259,7 +257,6 @@ private:
                 .set("activeSessions", d.activeSessions)
                 .set("unattended", d.unattended);
         }
-        root.addObj("selfEnroll").set("active", false).set("expiresAt", static_cast<int64_t>(0));
         return doc.dump();
     }
 
@@ -294,14 +291,6 @@ public:
             return true;
         }
         if (req.method == "POST") {
-            if (req.path == "/api/access/self-enroll/start") {
-                respond(res, 200, enrollStartBody);
-                return true;
-            }
-            if (req.path == "/api/access/self-enroll/cancel") {
-                respond(res, 200, enrollCancelBody);
-                return true;
-            }
             if (hasPrefix(req.path, "/api/access/pending/") ||
                 hasPrefix(req.path, "/api/access/devices/")) {
                 respond(res, 200, actionBody);
@@ -410,8 +399,6 @@ int main() {
     srv.Get("/api/access", route);
     srv.Get("/api/status", route);
     srv.Get("/api/tls", route);
-    srv.Post("/api/access/self-enroll/start", route);
-    srv.Post("/api/access/self-enroll/cancel", route);
     srv.Post("/api/access/pending/{id}/approve", route);
     srv.Post("/api/access/pending/{id}/deny", route);
     srv.Post("/api/access/devices/{id}/revoke", route);
@@ -419,8 +406,6 @@ int main() {
     const int port = srv.bind_to_any_port("127.0.0.1");
     CHECK(port > 0);
     const std::string origin = "http://127.0.0.1:" + std::to_string(port);
-    fake.enrollStartBody = "{\"url\":\"http://127.0.0.1:" + std::to_string(port) +
-                           "/enroll\",\"expiresAt\":1700000000}";
     std::thread serverThread([&] { srv.listen_after_bind(); });
     struct ServerStop {
         http::Server& s;
@@ -838,86 +823,13 @@ int main() {
         CHECK(err.empty());
     }
 
-    // 6. Same-host Serve enrollment start/cancel.
+    // 6. The retired `access enroll` subcommand is gone.
     {
-        fake.clearCaptures();
-        fake.clearForce();
         code = captureRun(outPath, errPath,
                           [&] { return cli::runAccess(accessArgs(port, "enroll")); }, out, err);
-        CHECK(code == 0);
-        CHECK(out == "Enrollment URL: http://127.0.0.1:" + std::to_string(port) +
-                          "/enroll\nExpires at: 1700000000\n"
-                          "Open it in the owner's browser on this host within the expiry window.\n");
-        CHECK(err.empty());
-        CHECK(fake.find("POST", "/api/access/self-enroll/start", cap));
-        CHECK(cap.body.empty());
-        CHECK(cap.contentType.empty());
-        CHECK(cap.origin == origin);
-
-        auto jsonArgs = accessArgs(port, "enroll");
-        jsonArgs.push_back("--json");
-        code = captureRun(outPath, errPath, [&] { return cli::runAccess(jsonArgs); }, out, err);
-        CHECK(code == 0);
-        CHECK(out == fake.enrollStartBody + "\n");
-        CHECK(err.empty());
-
-        code = captureRun(outPath, errPath,
-                          [&] { return cli::runAccess(accessArgs(port, "enroll", "--cancel")); },
-                          out, err);
-        CHECK(code == 0);
-        CHECK(out == "Enrollment cancelled.\n");
-        CHECK(err.empty());
-        CHECK(fake.find("POST", "/api/access/self-enroll/cancel", cap));
-        CHECK(cap.body.empty());
-        CHECK(cap.origin == origin);
-
-        fake.clearCaptures();
-        code = captureRun(outPath, errPath,
-                          [&] {
-                              std::vector<std::string> args = {"tailremote", "access", "enroll",
-                                                               "--cancel", "--open", "--port",
-                                                               std::to_string(port)};
-                              return cli::runAccess(args);
-                          },
-                          out, err);
         CHECK(code != 0);
         CHECK(out.empty());
-        CHECK(err.find("--open cannot be combined with --cancel.") != std::string::npos);
-        CHECK(fake.total() == 0);
-
-        // A malformed enrollment URL must be rejected before any browser launch.
-        fake.force("/api/access/self-enroll/start", 200,
-                   "{\"url\":\"https://evil.example/enroll\",\"expiresAt\":1700000000}");
-        fake.clearCaptures();
-        code = captureRun(outPath, errPath,
-                          [&] {
-                              std::vector<std::string> args = {"tailremote", "access", "enroll",
-                                                               "--open", "--port",
-                                                               std::to_string(port)};
-                              return cli::runAccess(args);
-                          },
-                          out, err);
-        fake.clearForce();
-        CHECK(code != 0);
-        CHECK(out.empty());
-        CHECK(err.find("The local admin endpoint returned an invalid enrollment URL.") !=
-              std::string::npos);
-        CHECK(fake.count("POST", "/api/access/self-enroll/start") == 1);
-
-        fake.force("/api/access/self-enroll/start", 500,
-                   "{\"error\":\"Serve is not available for enrollment.\"}");
-        code = captureRun(outPath, errPath,
-                          [&] { return cli::runAccess(accessArgs(port, "enroll")); }, out, err);
-        fake.clearForce();
-        CHECK(code != 0);
-        CHECK(out.empty());
-        CHECK(err.find("Serve is not available for enrollment.") != std::string::npos);
-
-        code = captureRun(outPath, errPath,
-                          [&] { return cli::runAccess(accessArgs(port, "enroll", "--bogus")); },
-                          out, err);
-        CHECK(code != 0);
-        CHECK(err.find("Unknown option for `access enroll`.") != std::string::npos);
+        CHECK(err.find("Unknown access subcommand.") != std::string::npos);
     }
 
     // 7. Status/URL through the real local-admin seam: JSON fetch + text render.

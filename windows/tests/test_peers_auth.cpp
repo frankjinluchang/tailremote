@@ -141,7 +141,6 @@ int main() {
     CHECK(!state.localKey.empty());
     state.accessFile = fs::join(testDir, L"access.json");
     state.net.authority = "win.ts.net:7443";
-    state.net.selfIps = {"100.64.0.10"};
     CHECK(accessInit(state));
     TailnetPeer viewerPeer;
     viewerPeer.id = "viewer-phone";
@@ -156,10 +155,6 @@ int main() {
 
     std::atomic<bool> trustedProxy{true};
     state.tailscaleProxyVerifier = [&](int, int) { return trustedProxy.load(); };
-    state.liveSelfIpsProvider = [](std::vector<std::string>& out) {
-        out = {"100.64.0.10"};
-        return true;
-    };
 
     http::Server mainSrv;
     CHECK(mainSrv.wsaOk());
@@ -324,6 +319,8 @@ int main() {
         }
 
         // 5. Unauthenticated / untrusted / self Serve requests on main listener.
+        // Self-source (the node's own tailnet IP) is not special: it follows
+        // the normal gate, claim, and approved-device paths.
         auto rNoXff = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443");
         auto rWrongHost = rawRequest(mainPort, "GET", "/api/peers", "other.ts.net:7443",
                                      {{"X-Forwarded-For", "100.64.0.99"}});
@@ -337,6 +334,21 @@ int main() {
         auto rUntrustedProxy = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
                                           {{"X-Forwarded-For", "100.64.0.99"}});
         trustedProxy.store(true);
+        auto rSelfNav = rawRequest(mainPort, "GET", "/", "win.ts.net:7443",
+                                   {{"X-Forwarded-For", "100.64.0.10"},
+                                    {"Accept", "text/html"}});
+        std::string selfPendingCookie;
+        {
+            const std::string lowered = lowerCopy(rSelfNav.headers);
+            const std::string prefix = "set-cookie: tr_device=";
+            const auto pos = lowered.find(prefix);
+            if (pos != std::string::npos) {
+                const auto startAt = pos + prefix.size();
+                const auto endAt = lowered.find(';', startAt);
+                selfPendingCookie = "tr_device=" + lowered.substr(
+                    startAt, endAt == std::string::npos ? std::string::npos : endAt - startAt);
+            }
+        }
         auto rSelfUnauth = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
                                       {{"X-Forwarded-For", "100.64.0.10"}});
         auto rSelfApproved = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
@@ -345,21 +357,37 @@ int main() {
         auto rSelfClaim = rawRequest(mainPort, "GET", "/api/access/claim", "win.ts.net:7443",
                                      {{"X-Forwarded-For", "100.64.0.10"},
                                       {"Cookie", deviceCookie}});
+        auto rSelfPendingClaim = rawRequest(mainPort, "GET", "/api/access/claim", "win.ts.net:7443",
+                                            {{"X-Forwarded-For", "100.64.0.10"},
+                                             {"Cookie", selfPendingCookie}});
         auto rServeAdmin = rawRequest(mainPort, "GET", "/api/access", "win.ts.net:7443",
                                       {{"X-Forwarded-For", "100.64.0.99"},
                                        {"Cookie", deviceCookie}});
         if (rNoXff.status != 403 || rWrongHost.status != 403 || rUnknownIp.status != 403 ||
             rUnknownTailnet.status != 401 || rFunnel.status != 403 ||
-            rUntrustedProxy.status != 403 || rSelfUnauth.status != 403 ||
-            rSelfApproved.status != 200 ||
-            rSelfClaim.status != 403 || rServeAdmin.status != 403) {
+            rUntrustedProxy.status != 403 || rSelfNav.status != 200 ||
+            selfPendingCookie.size() != std::string("tr_device=").size() + kAccessTokenHexLen ||
+            rSelfUnauth.status != 401 || rSelfApproved.status != 200 ||
+            rSelfClaim.status != 200 || rSelfPendingClaim.status != 200 ||
+            rServeAdmin.status != 403) {
             std::fprintf(stderr,
                          "FAIL: unauth checks noxff=%d wronghost=%d nontailnet=%d "
-                         "tailnet=%d funnel=%d proxy=%d self=%d selfok=%d claim=%d admin=%d\n",
+                         "tailnet=%d funnel=%d proxy=%d selfnav=%d self=%d selfok=%d "
+                         "claim=%d selfclaim=%d admin=%d\n",
                          rNoXff.status, rWrongHost.status, rUnknownIp.status,
                          rUnknownTailnet.status, rFunnel.status, rUntrustedProxy.status,
-                         rSelfUnauth.status, rSelfApproved.status,
-                         rSelfClaim.status, rServeAdmin.status);
+                         rSelfNav.status, rSelfUnauth.status, rSelfApproved.status,
+                         rSelfClaim.status, rSelfPendingClaim.status, rServeAdmin.status);
+            rc = 1;
+            break;
+        }
+        auto selfApprovedClaim = JsonDoc::parse(rSelfClaim.body);
+        auto selfPendingClaim = JsonDoc::parse(rSelfPendingClaim.body);
+        if (!selfApprovedClaim || selfApprovedClaim.root().str("state") != "approved" ||
+            !selfPendingClaim || selfPendingClaim.root().str("state") != "pending" ||
+            selfPendingClaim.root().str("code").empty()) {
+            std::fprintf(stderr, "FAIL: self claims approved=%s pending=%s\n",
+                         rSelfClaim.body.c_str(), rSelfPendingClaim.body.c_str());
             rc = 1;
             break;
         }

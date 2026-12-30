@@ -118,8 +118,6 @@ void printHelp() {
         "                                     Revoke an approved device\n"
         "  tailremote access device add --label <text> --unattended --cookie-out <path> [--json]\n"
         "                                     Create an unattended device cookie file\n"
-        "  tailremote access enroll [--cancel] [--open] [--json]\n"
-        "                                     Enroll this host's browser via Tailscale Serve\n"
         "  tailremote display add [--width W] [--height H] [--hidpi]\n"
         "                                     Create or resize the virtual display\n"
         "  tailremote display remove          Remove the virtual display\n"

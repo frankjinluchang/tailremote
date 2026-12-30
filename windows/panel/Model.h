@@ -52,8 +52,6 @@ struct AccessSnapshot {
     std::string error;
     std::vector<AccessPending> pending;
     std::vector<AccessDevice> devices;
-    bool selfEnrollActive = false;
-    int64_t selfEnrollExpiresAt = 0;
 };
 struct Snapshot {
     std::wstring name, networkError, url;
@@ -303,10 +301,6 @@ inline AccessSnapshot fetchAccess(std::string *errOut = nullptr) {
         if (isValidAccessId(item.id))
             out.devices.push_back(std::move(item));
     });
-    if (auto se = root["selfEnroll"]; se.isObject()) {
-        out.selfEnrollActive = se.boolean("active", false);
-        out.selfEnrollExpiresAt = se.i64("expiresAt", 0);
-    }
     return out;
 }
 
@@ -332,41 +326,6 @@ inline bool accessAction(const std::wstring &path, std::string *errOut = nullptr
         return true;
     std::string err = doc && doc.isObject() ? doc.root().str("error") : "";
     return fail(err.empty() ? "host request failed" : err);
-}
-inline bool isValidAccessEnrollUrl(const std::wstring &url) {
-    return url == L"http://127.0.0.1:" + std::to_wstring(apiPort()) + L"/enroll";
-}
-inline bool accessSelfEnroll(bool cancel, std::wstring &openUrlOut, std::string *errOut = nullptr) {
-    openUrlOut.clear();
-    auto fail = [&](const std::string &msg) {
-        if (errOut) *errOut = msg;
-        return false;
-    };
-    const std::wstring headers = jsonHeaders();
-    const std::wstring path = cancel ? L"/api/access/self-enroll/cancel"
-                                     : L"/api/access/self-enroll/start";
-    tv::http::RequestOptions opts;
-    opts.method = L"POST";
-    opts.path = path.c_str();
-    opts.headers = headers.c_str();
-    opts.body = "{}";
-    opts.maxBytes = 32768;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 4000);
-    if (!resp.transportOk)
-        return fail("host unavailable");
-    auto doc = tv::JsonDoc::parse(resp.body);
-    if (resp.status != 200 || !doc || !doc.isObject())
-        return fail(doc && doc.isObject() ? doc.root().str("error") : "host request failed");
-    if (cancel) {
-        if (doc.root().boolean("ok", false)) return true;
-        std::string err = doc.root().str("error");
-        return fail(err.empty() ? "host request failed" : err);
-    }
-    const std::wstring url = wide(doc.root().str("url"));
-    if (!isValidAccessEnrollUrl(url))
-        return fail("invalid enrollment URL");
-    openUrlOut = url;
-    return true;
 }
 inline bool postSettings(const std::string &payload) {
     auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 2000, 4000);

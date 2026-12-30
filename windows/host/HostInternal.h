@@ -62,10 +62,6 @@ struct HostState {
     std::optional<std::chrono::steady_clock::time_point> idleSince;
     std::function<bool(const Req&)> local;
     std::function<bool(int, int)> tailscaleProxyVerifier;
-    // Test hooks: loopback owner verification for /enroll and /api/enroll/arm,
-    // and live interface self-IP enumeration. Production leaves both empty.
-    std::function<bool(int, int)> loopbackOwnerVerifier;
-    std::function<bool(std::vector<std::string>&)> liveSelfIpsProvider;
     std::function<std::vector<Display>()> available;
 
     explicit HostState(std::wstring transferDir = {}) : transfer(std::move(transferDir)) {}
@@ -106,8 +102,7 @@ std::string peerIP(const Req& req);
 std::string directPeerIP(const Req& req);
 int loopbackPeerPid(int clientPort, int serverPort);
 bool originMatches(const std::string& actual, const std::string& expected);
-bool accessRequestIsTrustedServe(HostState& state, const Req& req, bool& selfOut,
-                                 bool* selfVerificationFailed = nullptr);
+bool accessRequestIsTrustedServe(HostState& state, const Req& req);
 void registerTailnetAuth(http::Server& server, HostState& state);
 void registerDirectAuth(http::Server& srv, HostState& state);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);

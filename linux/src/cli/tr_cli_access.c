@@ -33,7 +33,6 @@ static void access_usage(FILE *stream) {
             "  device add --label <text> --unattended --cookie-out <path>\n"
             "                                    Create an approved unattended device and\n"
             "                                    write its cookie to an exclusive 0600 file\n"
-            "  enroll [--cancel] [--open]        Start (or cancel) same-host Serve enrollment\n"
             "\n"
             "Options:\n"
             "  --json                            Print machine-readable JSON\n"
@@ -709,74 +708,6 @@ static int cmd_device_add(uint16_t port, int argc, char **argv) {
     return 0;
 }
 
-static bool valid_enroll_url(const char *url) {
-    if (!url) return false;
-    if (strncmp(url, "http://127.0.0.1:", 17) != 0) return false;
-    const char *p = url + 17;
-    if (*p < '1' || *p > '9') return false;
-    unsigned long port = 0;
-    size_t digits = 0;
-    while (*p >= '0' && *p <= '9' && digits < 5) {
-        port = port * 10UL + (unsigned long)(*p - '0');
-        p++;
-        digits++;
-    }
-    if (digits == 0 || port == 0 || port > 65535) return false;
-    return strcmp(p, "/enroll") == 0;
-}
-
-static void open_enroll_browser(const char *url) {
-    pid_t pid = fork();
-    if (pid != 0) return;
-    setsid();
-    int dn = open("/dev/null", O_RDWR);
-    if (dn >= 0) {
-        dup2(dn, STDIN_FILENO);
-        dup2(dn, STDOUT_FILENO);
-        dup2(dn, STDERR_FILENO);
-        if (dn > 2) close(dn);
-    }
-    execlp("xdg-open", "xdg-open", url, (char *)NULL);
-    _exit(127);
-}
-
-static int cmd_enroll(uint16_t port, bool cancel, bool open_browser, bool json) {
-    if (cancel && open_browser) return tr_cli_fail("--open cannot be combined with --cancel.");
-    const char *path = cancel ? "/api/access/self-enroll/cancel"
-                              : "/api/access/self-enroll/start";
-    int status = 0;
-    char *body = NULL;
-    size_t body_len = 0;
-    if (!access_api_call(port, "POST", path, NULL, &status, &body, &body_len)) return 1;
-    if (json) {
-        print_json_body(body, body_len);
-        free(body);
-        return 0;
-    }
-    if (cancel) {
-        printf("Enrollment cancelled.\n");
-        free(body);
-        return 0;
-    }
-    tr_jv_t *root = tr_json_parse(body, body_len);
-    const char *url = tr_jv_str(tr_jv_get(root, "url"), "");
-    int64_t expires = tr_jv_i64(tr_jv_get(root, "expiresAt"), 0);
-    if (!valid_enroll_url(url)) {
-        tr_json_free(root);
-        free(body);
-        return tr_cli_fail("The local admin endpoint returned an invalid enrollment URL.");
-    }
-    char url_copy[128];
-    snprintf(url_copy, sizeof(url_copy), "%s", url);
-    printf("Enrollment URL: %s\n", url_copy);
-    if (expires > 0) printf("Expires at: %lld\n", (long long)expires);
-    printf("Open it in the owner's browser on this host within the expiry window.\n");
-    if (open_browser) open_enroll_browser(url_copy);
-    tr_json_free(root);
-    free(body);
-    return 0;
-}
-
 int tr_cli_cmd_access(int argc, char **argv) {
     if (argc < 1) {
         access_usage(stderr);
@@ -849,17 +780,6 @@ int tr_cli_cmd_access(int argc, char **argv) {
             else return tr_cli_fail("Unknown option for access command.");
         }
         return cmd_revoke(port, rest[0], json);
-    }
-
-    if (strcmp(action, "enroll") == 0) {
-        bool cancel = false, open_browser = false, json = false;
-        for (int i = 0; i < restc; ++i) {
-            if (strcmp(rest[i], "--cancel") == 0) cancel = true;
-            else if (strcmp(rest[i], "--open") == 0) open_browser = true;
-            else if (strcmp(rest[i], "--json") == 0) json = true;
-            else return tr_cli_fail("Unknown option for `access enroll`.");
-        }
-        return cmd_enroll(port, cancel, open_browser, json);
     }
 
     return tr_cli_fail("Unknown access subcommand.");

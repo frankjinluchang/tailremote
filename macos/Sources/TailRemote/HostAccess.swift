@@ -60,37 +60,15 @@ struct HostAccessDevice: Equatable, Sendable {
     }
 }
 
-struct HostAccessSelfEnrollState: Equatable, Sendable {
-    let active: Bool
-    let expiresAt: Date?
-
-    static let inactive = HostAccessSelfEnrollState(active: false, expiresAt: nil)
-
-    var jsonPayload: [String: Any] {
-        let epoch: Int64
-        if active, let expiresAt {
-            epoch = HostAccessTimestamp.epoch(expiresAt)
-        } else {
-            epoch = 0
-        }
-        return [
-            "active": active,
-            "expiresAt": epoch
-        ]
-    }
-}
-
 struct HostAccessSnapshot: Equatable, Sendable {
     let enabled: Bool
     let pending: [HostAccessPending]
     let devices: [HostAccessDevice]
-    let selfEnroll: HostAccessSelfEnrollState
 
     static let empty = HostAccessSnapshot(
         enabled: true,
         pending: [],
-        devices: [],
-        selfEnroll: .inactive
+        devices: []
     )
 
     var jsonPayload: [String: Any] {
@@ -109,8 +87,7 @@ struct HostAccessSnapshot: Equatable, Sendable {
                     "expiresAt": HostAccessTimestamp.epoch(item.expiresAt)
                 ] as [String: Any]
             },
-            "devices": devices.map(\.jsonPayload),
-            "selfEnroll": selfEnroll.jsonPayload
+            "devices": devices.map(\.jsonPayload)
         ]
     }
 }
@@ -121,30 +98,9 @@ enum HostAccessTimestamp {
     }
 }
 
-struct HostAccessSelfEnrollArm: Equatable, Sendable {
-    let id: String
-    let expiresAt: Date
-}
-
-struct HostAccessSelfEnrollStart: Equatable, Sendable {
-    let url: URL
-    let expiresAt: Date
-}
-
 struct HostAccessUnattendedAdd: Equatable, Sendable {
     let device: HostAccessDevice
     let token: String
-}
-
-enum HostAccessSelfEnrollExchangeResult: Equatable, Sendable {
-    case success(token: String)
-    case failure(HostAccessAdminError)
-}
-
-enum HostAccessSelfEnrollPageMode: Equatable, Sendable {
-    case idle
-    case ready
-    case armed
 }
 
 enum HostAccessAuthResult: Equatable, Sendable {
@@ -359,16 +315,6 @@ private struct HostAccessDeviceRecord {
     var unattended = false
 }
 
-private struct HostAccessSelfEnrollRecord {
-    var active = false
-    var armed = false
-    var id = ""
-    var deviceID = ""
-    var challenge = ""
-    var createdAt = Date(timeIntervalSince1970: 0)
-    var expiresAt = Date(timeIntervalSince1970: 0)
-}
-
 private struct HostAccessRateRecord {
     var ip = ""
     var windowStart = Date(timeIntervalSince1970: 0)
@@ -395,30 +341,22 @@ actor HostAccessStore {
     static let rateTrack = 64
     static let maxFileBytes = 512 * 1024
     static let lastSeenPersistInterval: TimeInterval = 60
-    static let selfEnrollTTL: TimeInterval = 120
-    static let selfEnrollIDHexLength = 32
-    static let selfEnrollInvalidMax = 10
-    static let selfEnrollInvalidBucket = "self-enroll-invalid"
     static let deviceCookieAttributes =
         "HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=\(deviceCookieMaxAge)"
 
     private let path: URL
     private let now: @Sendable () -> Date
-    private let hostName: @Sendable () -> String
     private var pending: [HostAccessPendingRecord]
     private var devices: [HostAccessDeviceRecord]
     private var rate: [HostAccessRateRecord]
-    private var selfEnroll = HostAccessSelfEnrollRecord()
     private var lastSeenDirty = false
 
     init(
         path: URL = SettingsStore.defaultAccessURL,
-        now: @escaping @Sendable () -> Date = { Date() },
-        hostName: @escaping @Sendable () -> String = { Host.current().localizedName ?? "Mac" }
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.path = path
         self.now = now
-        self.hostName = hostName
         let emptyPending = HostAccessPendingRecord()
         let emptyRate = HostAccessRateRecord()
         self.pending = [HostAccessPendingRecord](repeating: emptyPending, count: Self.maxPending)
@@ -591,17 +529,10 @@ actor HostAccessStore {
                     unattended: $0.unattended
                 )
             }
-        let enrollState: HostAccessSelfEnrollState
-        if selfEnroll.active {
-            enrollState = HostAccessSelfEnrollState(active: true, expiresAt: selfEnroll.expiresAt)
-        } else {
-            enrollState = .inactive
-        }
         return HostAccessSnapshot(
             enabled: true,
             pending: pendingItems,
-            devices: deviceItems,
-            selfEnroll: enrollState
+            devices: deviceItems
         )
     }
 
@@ -710,150 +641,6 @@ actor HostAccessStore {
         devices.contains { $0.active && $0.id == deviceID }
     }
 
-    // MARK: - Self-host browser enrollment (memory only)
-
-    /// Creates a single-use, 120-second enrollment record. The record is never
-    /// persisted; only the local administrator can start it, and it is armed
-    /// once from the same-owner loopback page before the trusted-Serve
-    /// exchange may use it.
-    func beginSelfEnroll() async -> Result<Date, HostAccessAdminError> {
-        let current = now()
-        pruneLocked(now: current)
-        guard let enrollID = HostAccessCrypto.randomHex(byteCount: 16),
-              HostAccessCrypto.isLowercaseHex(enrollID, count: Self.selfEnrollIDHexLength),
-              let deviceID = Self.uniqueHex(byteCount: 16, used: deviceIDs()) else {
-            return .failure(HostAccessAdminError(status: 500, message: "Could not start enrollment."))
-        }
-        let expiresAt = current.addingTimeInterval(Self.selfEnrollTTL)
-        selfEnroll = HostAccessSelfEnrollRecord(
-            active: true,
-            armed: false,
-            id: enrollID,
-            deviceID: deviceID,
-            challenge: "",
-            createdAt: current,
-            expiresAt: expiresAt
-        )
-        return .success(expiresAt)
-    }
-
-    func cancelSelfEnroll() async {
-        selfEnroll = HostAccessSelfEnrollRecord()
-    }
-
-    func armSelfEnroll(challenge: String) async -> Result<HostAccessSelfEnrollArm, HostAccessAdminError> {
-        guard HostAccessCrypto.isValidToken(challenge) else {
-            return .failure(HostAccessAdminError(status: 400, message: "Invalid enrollment challenge."))
-        }
-        let current = now()
-        pruneLocked(now: current)
-        guard selfEnroll.active else {
-            return .failure(enrollInvalidFailure(
-                now: current,
-                status: 409,
-                message: "No enrollment is in progress."
-            ))
-        }
-        guard !selfEnroll.armed else {
-            return .failure(enrollInvalidFailure(
-                now: current,
-                status: 409,
-                message: "Enrollment is already in progress."
-            ))
-        }
-        selfEnroll.armed = true
-        selfEnroll.challenge = challenge
-        return .success(HostAccessSelfEnrollArm(id: selfEnroll.id, expiresAt: selfEnroll.expiresAt))
-    }
-
-    func selfEnrollPageMode() async -> HostAccessSelfEnrollPageMode {
-        pruneLocked(now: now())
-        guard selfEnroll.active else { return .idle }
-        return selfEnroll.armed ? .armed : .ready
-    }
-
-    /// Trusted-Serve self-source exchange. A matching id consumes the
-    /// enrollment record whether or not the verifier matches; non-matching
-    /// attempts leave the record alone but count against the shared invalid
-    /// attempt bucket.
-    func exchangeSelfEnroll(
-        id: String,
-        verifier: String,
-        userAgent: String,
-        peerIP: String
-    ) async -> HostAccessSelfEnrollExchangeResult {
-        let current = now()
-        pruneLocked(now: current)
-        guard selfEnroll.active,
-              HostAccessCrypto.isLowercaseHex(id, count: Self.selfEnrollIDHexLength),
-              DirectNetworkConfig.constantTimeEqual(id, selfEnroll.id) else {
-            return .failure(enrollInvalidFailure(
-                now: current,
-                status: 403,
-                message: "Enrollment failed or expired."
-            ))
-        }
-        // Single-use: any attempt that matches the public enrollment id
-        // consumes it, including a wrong or missing verifier.
-        let record = selfEnroll
-        selfEnroll = HostAccessSelfEnrollRecord()
-        guard record.armed, current <= record.expiresAt,
-              HostAccessCrypto.isValidToken(verifier),
-              let challenge = HostAccessCrypto.sha256Hex(verifier),
-              DirectNetworkConfig.constantTimeEqual(challenge, record.challenge) else {
-            return .failure(enrollInvalidFailure(
-                now: current,
-                status: 403,
-                message: "Enrollment failed or expired."
-            ))
-        }
-        let activeDevices = devices.reduce(0) { $0 + ($1.active ? 1 : 0) }
-        guard activeDevices < Self.maxDevices, let slot = allocateDeviceSlot() else {
-            return .failure(HostAccessAdminError(status: 409, message: "Device limit reached."))
-        }
-        guard HostAccessCrypto.isValidIdentifier(record.deviceID),
-              let token = HostAccessCrypto.randomHex(byteCount: 32),
-              HostAccessCrypto.isValidToken(token),
-              let tokenHash = HostAccessCrypto.sha256Hex(token),
-              HostAccessCrypto.isValidHash(tokenHash),
-              deviceIndex(tokenHash: tokenHash) == nil,
-              !devices.contains(where: { $0.active && $0.id == record.deviceID }) else {
-            return .failure(HostAccessAdminError(status: 500, message: "Could not approve device."))
-        }
-        let rawHost = HostAccessCrypto.normalizeUnattendedLabel(hostName()) ?? ""
-        let deviceName = HostAccessCrypto.sanitizeUTF8Label(
-            rawHost.isEmpty ? "Browser on this host" : rawHost + " - this browser",
-            maxBytes: 128
-        )
-        let callerIP = HostAccessCrypto.sanitizeLabel(
-            HostAccessStore.normalizePeerIP(peerIP),
-            cap: 64
-        )
-        let device = HostAccessDeviceRecord(
-            active: true,
-            id: record.deviceID,
-            tokenHash: tokenHash,
-            login: "",
-            name: deviceName,
-            peer: "this host",
-            ip: callerIP,
-            userAgent: HostAccessCrypto.sanitizeLabel(userAgent, cap: 256),
-            createdAt: current,
-            lastSeen: current,
-            lastSeenPersistedAt: current,
-            unattended: false
-        )
-        devices[slot] = device
-        guard saveDevices() else {
-            devices[slot] = HostAccessDeviceRecord()
-            return .failure(HostAccessAdminError(
-                status: 500,
-                message: "Failed to persist device approval."
-            ))
-        }
-        return .success(token: token)
-    }
-
     // MARK: - Unattended device creation (local admin)
 
     func addUnattendedDevice(label: String) async -> Result<HostAccessUnattendedAdd, HostAccessAdminError> {
@@ -944,16 +731,6 @@ actor HostAccessStore {
         for index in pending.indices where pending[index].active && current > pending[index].expiresAt {
             pending[index] = HostAccessPendingRecord()
         }
-        if selfEnroll.active && current > selfEnroll.expiresAt {
-            selfEnroll = HostAccessSelfEnrollRecord()
-        }
-    }
-
-    private func enrollInvalidFailure(now current: Date, status: Int, message: String) -> HostAccessAdminError {
-        if !rateAllow(ip: Self.selfEnrollInvalidBucket, now: current) {
-            return HostAccessAdminError(status: 429, message: "Too many enrollment attempts.")
-        }
-        return HostAccessAdminError(status: status, message: message)
     }
 
     private func allocatePendingSlot() -> Int? {

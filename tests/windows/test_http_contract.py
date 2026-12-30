@@ -349,11 +349,21 @@ class HTTPContract(unittest.TestCase):
             self.assertEqual(self.request(path, headers=cookie, port=p)[0], 403)
             self.assertEqual(self.post(path, b'{}', headers=dict(cookie, Origin=origin), port=p)[0], 403)
         self.assertEqual(self.request('/', port=p, headers=dict(cookie, Origin=origin))[0], 200)
+        # Retired enrollment paths are ordinary paths: an approved device
+        # passes the Direct gate and falls through to the normal router (404),
+        # while an unapproved caller hits the normal approval gate (401).
         for path in ['/enroll', '/api/enroll/arm', '/api/enroll/exchange']:
             r = self.request(path, 'POST' if path != '/enroll' else 'GET',
                              dict(cookie, Origin=origin, **{'Content-Type': 'application/json'}),
                              b'{}', port=p)
-            self.assertEqual(r[0], 403, (path, r))
+            self.assertEqual(r[0], 404, (path, r))
+        for path, method in [('/enroll', 'GET'), ('/api/enroll/arm', 'POST'),
+                             ('/api/enroll/exchange', 'POST')]:
+            r = self.request(path, method,
+                             {'Origin': origin, 'Content-Type': 'application/json'},
+                             b'{}', port=p)
+            self.assertEqual(r[0], 401, (path, r))
+            self.assertIs(json.loads(r[2])['approvalRequired'], True)
         self.assertEqual(self.request(headers=dict(cookie, **{'Tailscale-Funnel-Request': 'true'}),
                                       port=p)[0], 403)
         # Approved browser state changes require the exact Direct origin.

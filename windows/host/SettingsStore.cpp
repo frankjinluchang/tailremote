@@ -419,50 +419,6 @@ bool localOwnerSidAllowed(const std::vector<unsigned char>& userSid,
     return elevated && administrator;
 }
 
-bool isAuthorizedLocalOwnerProcess(std::uint32_t processId) {
-    if (processId == 0) return false;
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
-    if (!process) return false;
-    HANDLE token = nullptr;
-    const bool opened = OpenProcessToken(process, TOKEN_QUERY, &token) != FALSE;
-    CloseHandle(process);
-    if (!opened || !token) return false;
-
-    const auto sid = tokenUserSidBytes(token);
-    if (sid.empty() || !IsValidSid(const_cast<BYTE*>(sid.data()))) {
-        CloseHandle(token);
-        return false;
-    }
-    // The SYSTEM service UID is explicitly not an owner even when it holds
-    // elevated/administrator group membership.
-    if (IsWellKnownSid(const_cast<BYTE*>(sid.data()), WinLocalSystemSid)) {
-        CloseHandle(token);
-        return false;
-    }
-    const auto authorized = authorizedUserSidBytes();
-    // Any elevated administrator may use the loopback enrollment page; the
-    // local.key ACL grants Administrators access only to elevated tokens.
-    TOKEN_ELEVATION elevation{};
-    DWORD got = 0;
-    const bool elevated =
-        GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &got) &&
-        elevation.TokenIsElevated;
-    bool administrator = false;
-    if (elevated) {
-        SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
-        PSID adminsSid = nullptr;
-        if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
-                                     DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0,
-                                     &adminsSid)) {
-            BOOL member = FALSE;
-            administrator = CheckTokenMembership(token, adminsSid, &member) && member;
-            FreeSid(adminsSid);
-        }
-    }
-    CloseHandle(token);
-    return localOwnerSidAllowed(sid, authorized, elevated, administrator);
-}
-
 bool createPrivateExclusiveFile(const std::wstring& path, std::string* err) {
     auto fail = [&](const char* msg) {
         if (err) *err = msg;

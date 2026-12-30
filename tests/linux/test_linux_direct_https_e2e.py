@@ -429,7 +429,7 @@ def main() -> int:
             check(st == 200 and json.loads(data).get("devices") == [],
                   "rejected device creation left a device behind")
 
-            # Public Direct listener rejects local-key admin and Serve enroll.
+            # Public Direct listener rejects local-key admin routes.
             st, _, data = https_request(port, "GET", "/api/access",
                                         headers={LOCAL_KEY_HEADER: local_key})
             check(st == 403, f"public local-key /api/access returned {st}, expected 403")
@@ -445,16 +445,22 @@ def main() -> int:
             check(st == 403, f"public local-key device add returned {st}, expected 403")
             check(b"Local access required." in data,
                   "public admin POST rejection lacks Local access required.")
+            # Retired enrollment paths have no special handling on the public
+            # Direct listener: unapproved API-shaped requests hit the normal gate.
             st, _, data = https_request(port, "GET", "/enroll")
-            check(st == 403, f"public /enroll returned {st}, expected 403")
-            check(b"Enrollment is only available on this host." in data,
-                  "public /enroll lacks the host-only message")
-            st, _, _ = https_request(
+            check(st == 401, f"public /enroll returned {st}, expected 401")
+            check(b'"approvalRequired":true' in data,
+                  "public /enroll did not use the normal approval gate")
+            check(b"Enrollment is only available" not in data,
+                  "public /enroll still advertises enrollment")
+            st, _, data = https_request(
                 port, "POST", "/api/enroll/arm",
-                headers={"Origin": "http://127.0.0.1:80", "Content-Type": "application/json"},
+                headers={"Origin": public_origin, "Content-Type": "application/json"},
                 body=b"{}",
             )
-            check(st == 403, f"public /api/enroll/arm returned {st}, expected 403")
+            check(st == 401, f"public /api/enroll/arm returned {st}, expected 401")
+            check(b'"approvalRequired":true' in data,
+                  "public /api/enroll/arm did not use the normal approval gate")
 
             # Unapproved browser navigation gets the waiting page and a durable
             # Secure tr_device cookie; unapproved APIs get approvalRequired.
@@ -708,15 +714,11 @@ def main() -> int:
             check(raw_main not in revoke_cli.stdout and raw_main not in revoke_cli.stderr,
                   "revoke output leaked the raw cookie")
 
-            # Self-enroll stays unavailable without Tailscale Serve.
+            # The removed enroll subcommand is an unknown access subcommand.
             enroll = run_cli(binary, ["access", "enroll"], env)
-            check(enroll.returncode != 0, "access enroll succeeded without Tailscale Serve")
-            check("Tailscale Serve is not available." in enroll.stderr,
-                  f"unexpected enroll error: {enroll.stderr!r}")
-            cancel = run_ok(binary, ["access", "enroll", "--cancel"], env,
-                            "access enroll --cancel")
-            check("Enrollment cancelled." in cancel.stdout,
-                  f"unexpected enroll cancel output: {cancel.stdout!r}")
+            check(enroll.returncode != 0, "access enroll unexpectedly succeeded")
+            check("Unknown access subcommand." in enroll.stderr,
+                  f"unexpected access enroll error: {enroll.stderr!r}")
 
             # SIGTERM shuts down cleanly and removes the published secret files.
             proc.terminate()

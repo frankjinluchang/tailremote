@@ -99,7 +99,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
     }
 
     private func setServe(_ url: URL?) async {
-        await server.setRemoteURL(url, selfIPs: url == nil ? [] : ["100.64.0.1"])
+        await server.setRemoteURL(url)
     }
 
     private func serveHeaders(origin: String? = nil, extra: [String: String] = [:]) -> [String: String] {
