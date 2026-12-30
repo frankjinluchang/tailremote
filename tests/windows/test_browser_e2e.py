@@ -613,14 +613,31 @@ class WindowsBrowserE2E(unittest.TestCase):
             "POST", f"/api/access/pending/{pending['id']}/approve", {}
         )
         self.assertEqual(status, 200, body)
-        response = page.goto(f"{direct_origin}/enroll",
-                             wait_until="domcontentloaded", timeout=30000)
-        self.assertIsNotNone(response, "no response for approved /enroll on Direct")
-        self.assertEqual(response.status, 404)
-        self.assertEqual(page.locator("#enroll-form").count(), 0)
-        self.assertEqual(page.locator("#enroll-go").count(), 0)
-        self.assertNotIn("Use this browser", page.locator("body").inner_text())
-        self.assertNotIn("Enrollment is only available on this host.", page.content())
+
+        # Chromium reports an empty-body 404 through `page.goto` as
+        # ERR_HTTP_RESPONSE_CODE_FAILURE instead of returning a Response, so
+        # check the approved `/enroll` path with an authenticated in-page fetch
+        # from another page in the same (cookie-sharing) context. A fresh page
+        # also avoids the waiting page's approval poll reloading `/enroll`
+        # while this page is being asserted on.
+        approved_page = context.new_page()
+        response = approved_page.goto(f"{direct_origin}/",
+                                      wait_until="domcontentloaded", timeout=30000)
+        self.assertIsNotNone(response, "no response for the approved Direct root")
+        self.assertEqual(response.status, 200)
+        self.wait_for_spa(approved_page)
+        self.assertEqual(approved_page.locator("#enroll-form").count(), 0)
+        self.assertEqual(approved_page.locator("#enroll-go").count(), 0)
+        self.assertNotIn("Use this browser", approved_page.locator("body").inner_text())
+
+        # The approved `/enroll` path falls through normal routing (404) with
+        # no enrollment page or form.
+        enroll = self.browser_fetch(approved_page, "/enroll")
+        self.assertEqual(enroll["status"], 404, enroll["text"][:500])
+        self.assertNotIn("enroll-form", enroll["text"])
+        self.assertNotIn("enroll-go", enroll["text"])
+        self.assertNotIn("Use this browser", enroll["text"])
+        self.assertNotIn("Enrollment is only available on this host.", enroll["text"])
 
 
 if __name__ == "__main__":
