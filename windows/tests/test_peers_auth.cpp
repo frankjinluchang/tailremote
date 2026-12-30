@@ -4,6 +4,7 @@
 #include "SettingsStore.h"
 #include "WinFs.h"
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -82,6 +83,11 @@ HttpReply rawRequest(int port, const std::string& method, const std::string& pat
         out.status = std::atoi(out.headers.c_str() + sp1 + 1);
     }
     return out;
+}
+
+std::string lowerCopy(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
 }
 
 struct SlowPeer {

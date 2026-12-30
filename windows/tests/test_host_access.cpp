@@ -155,11 +155,6 @@ HttpReply adminPostJson(int port, const HostState& state, const std::string& pat
                       body);
 }
 
-std::string jsonStringField(const std::string& body, const char* key) {
-    JsonDoc doc = JsonDoc::parse(body);
-    return doc.isObject() ? doc.root().str(key) : std::string{};
-}
-
 struct RunningServer {
     http::Server& srv;
     std::thread thread;

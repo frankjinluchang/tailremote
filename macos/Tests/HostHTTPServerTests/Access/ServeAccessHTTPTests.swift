@@ -459,7 +459,7 @@ final class ServeAccessHTTPTests: XCTestCase {
             let approve = try serveRequest(
                 port: port,
                 method: "POST",
-                path: "/api/access/pending/\(approved.id)/approve",
+                path: "/api/access/pending/\(approved.device.id)/approve",
                 xff: ownIP,
                 headers: ["Origin": serveOrigin, "Cookie": cookie]
             )
