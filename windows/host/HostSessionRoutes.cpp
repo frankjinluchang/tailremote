@@ -183,6 +183,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 if (clientId.size() > 64) clientId.resize(64);
             }
         }
+        testTrace(test, "offer: begin sid=%s client=%s direct=%d", key.c_str(), clientId.c_str(),
+                  isDirect ? 1 : 0);
         auto survivingSessions = [&]() -> size_t {
             if (clientId.empty()) return sessions.size();
             size_t count = 0;
@@ -293,8 +295,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::string sdp, ansErr;
         if (!session->answer(offer.str("sdp"), hostIPs, offer.boolean("audio",false), sdp, ansErr,
                              codec, preferred, allowLan, hevcLevel, maxWidth, maxHeight, hdr, saver.value_or(false))) {
+            testTrace(test, "offer: answer failed sid=%s err=%s", key.c_str(), ansErr.c_str());
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
+        testTrace(test, "offer: answered sid=%s", key.c_str());
         std::vector<std::shared_ptr<Session>> displaced;
         {
             std::lock_guard lock(mutex);
@@ -316,15 +320,18 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 }
             }
         }
+        testTrace(test, "offer: displaced=%zu sid=%s", displaced.size(), key.c_str());
         if (!displaced.empty()) {
             const std::string msg = "session-replaced";
             for (const auto& s : displaced) s->sendMessage(msg);
             displaced.clear();
         }
+        testTrace(test, "offer: displaced torn down sid=%s", key.c_str());
         auto doc = MutJsonDoc::object();
         doc.root().set("sessionID", key)
                   .set("sdp", sdp);
         reply(res, doc);
+        testTrace(test, "offer: reply sid=%s", key.c_str());
     });
     auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
         std::shared_ptr<Session> session;
@@ -332,13 +339,20 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::string networkPath;
         bool sessDirect = false;
         const bool hostLocal = !isDirect && local(r);
-        if (!hostLocal && !authorizedLocked(state, r)) {
-            return replyError(res, "Authentication required.", 401);
-        }
+        testTrace(test, "session: %s %s direct=%d", r.method.c_str(), r.path.c_str(), isDirect ? 1 : 0);
         {
             std::lock_guard lock(mutex);
+            // authorizedLocked() reads the grant and device tables, so it has
+            // to be evaluated under the same lock that mutates them.
+            if (!hostLocal && !authorizedLocked(state, r)) {
+                testTrace(test, "session: auth required path=%s", r.path.c_str());
+                return replyError(res, "Authentication required.", 401);
+            }
             auto i = sessions.find(r.segment);
-            if (i == sessions.end() || i->second.owner != ownerOf(r)) return replyError(res, "Session closed", 404);
+            if (i == sessions.end() || i->second.owner != ownerOf(r)) {
+                testTrace(test, "session: closed or not owner path=%s", r.path.c_str());
+                return replyError(res, "Session closed", 404);
+            }
             session = i->second.session;
             sessDirect = i->second.direct;
             if (!i->second.hostIPs.empty()) {
@@ -352,6 +366,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (r.method == "DELETE") {
                 recordSessionDiagLocked(state, session->diagnostics());
                 state.endSession(i);
+                testTrace(test, "session: deleted %s", r.segment.c_str());
             }
         }
         if (r.method == "DELETE") return replyEmpty(res);
@@ -419,6 +434,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (tailVisionEnabled()) doc.root().set("dataSaver", s.motionLimit.load() != 0);
         if (!networkPath.empty()) doc.root().set("networkPath", networkPath);
         reply(res, doc);
+        testTrace(test, "session: stats reply %s", r.segment.c_str());
     };
     auto handleDropTarget = [&transfer](double normX, double normY, const std::string& displayId, Res& res) {
         if (!std::isfinite(normX) || !std::isfinite(normY)) {

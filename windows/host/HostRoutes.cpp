@@ -222,6 +222,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto doc = MutJsonDoc::object();
         auto payload = doc.root();
         const bool hostLocal = !isDirect && local(r);
+        testTrace(test, "status: begin direct=%d hostLocal=%d", isDirect ? 1 : 0, hostLocal ? 1 : 0);
         auto outputs = available();
         const auto vddState = vdd::queryDriverState();
         const bool loginLaunch = launchAtLogin();
@@ -285,6 +286,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 peersSnap = net.peers;
             }
         }
+        testTrace(test, "status: sessions=%zu", sessionRows.size());
 
         if (!directCfgSnap.deviceId.empty()) {
             payload.set("deviceId", directCfgSnap.deviceId);
@@ -403,6 +405,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (hostLocal) {
             payload.set("skippedUpdateVersion", skippedVer);
         }
+        testTrace(test, "status: built");
         return doc;
     };
     srv.Get("/api/status", [&, buildStatusDoc](const Req& r, Res& res){

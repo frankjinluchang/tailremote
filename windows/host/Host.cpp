@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
 #include <objbase.h>
 #include <roapi.h>
 #include <thread>
@@ -54,6 +57,24 @@ http::DirectTlsNames collectDirectTlsNames(const Tailnet& known, bool probeTailn
 }
 } // namespace
 
+void testTrace(bool test, const char* fmt, ...) {
+    if (!test) return;
+    char body[1024];
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(body, sizeof(body), fmt, args);
+    va_end(args);
+    if (n < 0) return;
+    const size_t len = std::min<size_t>(static_cast<size_t>(n), sizeof(body) - 1);
+    char line[1200];
+    const int prefix = std::snprintf(line, sizeof(line), "[host %llu] ",
+                                     static_cast<unsigned long long>(GetTickCount64()));
+    if (prefix <= 0 || static_cast<size_t>(prefix) + len >= sizeof(line)) return;
+    std::memcpy(line + prefix, body, len);
+    line[prefix + len] = '\n';
+    std::fwrite(line, 1, static_cast<size_t>(prefix) + len + 1, stderr);
+    std::fflush(stderr);
+}
 void reply(Res& res, const MutJsonDoc& body, int status) {
     res.status = status;
     res.set_content(body.dump(), "application/json");
@@ -353,9 +374,14 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         std::lock_guard dlock(directServerMutex);
         directMdns.stop();
         if (directServer) {
+            testTrace(test, "direct: stopping server port=%u", unsigned(boundDirectPort));
             directServer->stop();
         }
-        if (directThread.joinable()) directThread.join();
+        if (directThread.joinable()) {
+            testTrace(test, "direct: joining accept thread");
+            directThread.join();
+            testTrace(test, "direct: accept thread joined");
+        }
         directServer.reset();
         boundDirectPort = 0;
     };
@@ -387,8 +413,15 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         };
         if (!next.enabled) {
             if (persist && !saveDirectConfig(next, applyErr)) return false;
-            if (directServer) directServer->stop();
-            if (directThread.joinable()) directThread.join();
+            if (directServer) {
+                testTrace(test, "direct: disabling server port=%u", unsigned(boundDirectPort));
+                directServer->stop();
+            }
+            if (directThread.joinable()) {
+                testTrace(test, "direct: joining accept thread");
+                directThread.join();
+                testTrace(test, "direct: accept thread joined");
+            }
             directServer.reset();
             boundDirectPort = 0;
             directBindPending.store(false, std::memory_order_release);
@@ -468,6 +501,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         directServer = std::move(srv);
         boundDirectPort = next.port;
+        testTrace(test, "direct: listening port=%u", unsigned(next.port));
         directBindPending.store(false, std::memory_order_release);
         directThread = std::move(nextThread);
         syncMdnsLocked();
@@ -574,15 +608,33 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             Sleep(200);
             bool hasSessions = false;
             if (++ticks % 5 == 0) {
+                // Diagnose sessions outside `mutex`: Session::diagnostics() takes
+                // the RTC stats locks, and holding the global state lock across
+                // it stalls every HTTP request and shutdown whenever a session
+                // is slow to answer.
+                std::vector<std::shared_ptr<Session>> snapshot;
+                {
+                    std::lock_guard lock(mutex);
+                    snapshot.reserve(sessions.size());
+                    for (const auto& [k, active] : sessions) snapshot.push_back(active.session);
+                }
+                std::vector<SessionDiag> diags;
+                diags.reserve(snapshot.size());
+                std::vector<std::shared_ptr<Session>> expiredCandidates;
+                for (const auto& s : snapshot) {
+                    diags.push_back(s->diagnostics());
+                    if (s->expired()) expiredCandidates.push_back(s);
+                }
+                testTrace(test, "maintenance: tick=%u sessions=%zu expired=%zu", ticks, snapshot.size(),
+                          expiredCandidates.size());
                 std::vector<std::shared_ptr<Session>> expired;
                 bool shouldRestore = false;
                 {
                     std::lock_guard lock(mutex);
-                    for (const auto& [k, active] : sessions) {
-                        recordSessionDiagLocked(state, active.session->diagnostics());
-                    }
+                    for (const auto& diag : diags) recordSessionDiagLocked(state, diag);
                     for (auto it = sessions.begin(); it != sessions.end(); ) {
-                        if (it->second.session->expired()) {
+                        if (std::find(expiredCandidates.begin(), expiredCandidates.end(), it->second.session) !=
+                            expiredCandidates.end()) {
                             expired.push_back(std::move(it->second.session));
                             it = state.endSession(it);
                         } else {
@@ -646,6 +698,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                 if (SUCCEEDED(hrCom)) CoUninitialize();
             }
             if (hasSessions && ticks % 2 == 0) {
+                testTrace(test, "maintenance: clipboard poll tick=%u", ticks);
                 if (auto event = transfer.pollClipboard()) {
                     std::vector<std::shared_ptr<Session>> targets;
                     {
@@ -655,6 +708,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                     }
                     for (const auto& s : targets) s->sendBinary(*event);
                 }
+                testTrace(test, "maintenance: clipboard poll done tick=%u", ticks);
             }
             if (ticks % 100 == 0) expireAuthFailures(state);
             bool online = false;
@@ -664,18 +718,26 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             }
             if ((online && ticks % 100 == 0) || (!online && ticks % 40 == 0)) refresh();
         }
+        testTrace(test, "maintenance: loop exit ticks=%u quitting=%d", ticks, quitting.load() ? 1 : 0);
         if (powerActive) SetThreadExecutionState(ES_CONTINUOUS);
         server.stop();
+        testTrace(test, "maintenance: server.stop returned");
     });
     if (options && options->listening) options->listening(state.port);
+    testTrace(test, "serve: listening port=%d", state.port);
     server.listen_after_bind();
+    testTrace(test, "serve: main listener stopped");
     stopDirectServer();
+    testTrace(test, "serve: direct server stopped");
     maintenance.request_stop();
     maintenance.join();
+    testTrace(test, "serve: maintenance joined");
     directMdns.stop();
     updaterMgr.setOnStateChanged(nullptr);
     sessions.clear();
+    testTrace(test, "serve: sessions cleared");
     if (state.physicalModes) restoreModes();
+    testTrace(test, "serve: returning");
     return true;
 }
 }

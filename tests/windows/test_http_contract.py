@@ -97,15 +97,64 @@ class HTTPContract(unittest.TestCase):
                                      stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=self.log, text=True)
         self.addCleanup(self.stop_host)
-        ready = queue.Queue()
-        threading.Thread(target=lambda: ready.put(self.proc.stdout.readline()), daemon=True).start()
-        self.port = int(ready.get(timeout=15).strip())
-        self.local_key = self.key_path.read_text(encoding='utf-8').strip()
-        self.assertEqual(len(self.local_key), 64)
-        self.origin = f'http://127.0.0.1:{self.port}'
-        self.wait(lambda: self.request()[0] == 200)
+        try:
+            ready = queue.Queue()
+            threading.Thread(target=lambda: ready.put(self.proc.stdout.readline()), daemon=True).start()
+            self.port = int(ready.get(timeout=15).strip())
+            self.local_key = self.key_path.read_text(encoding='utf-8').strip()
+            self.assertEqual(len(self.local_key), 64)
+            self.origin = f'http://127.0.0.1:{self.port}'
+            self.wait(lambda: self.request()[0] == 200)
+        except Exception:
+            self.dump_diagnostics('fixture start failed')
+            raise
+    def host_diagnostics(self, reason):
+        """Best-effort snapshot of the fixture process and its stderr log."""
+        lines = [f'--- host diagnostics: {reason} ---']
+        try:
+            rc = self.proc.poll()
+            lines.append(f'process: pid={self.proc.pid} returncode={rc if rc is not None else "still running"}')
+        except Exception as exc:
+            lines.append(f'process: unavailable ({exc!r})')
+        try:
+            lines.append(f'local key exists: {self.key_path.exists()}')
+        except Exception:
+            pass
+        text = ''
+        try:
+            text = (self.root / 'host.log').read_text(encoding='utf-8', errors='replace')
+        except OSError as exc:
+            lines.append(f'host.log: unreadable ({exc})')
+        else:
+            log_lines = text.splitlines()
+            if log_lines:
+                shown = log_lines[-120:]
+                if len(log_lines) > len(shown):
+                    lines.append(f'host.log: {len(log_lines)} lines, last {len(shown)}:')
+                else:
+                    lines.append(f'host.log: {len(log_lines)} lines:')
+                lines.extend(shown)
+            else:
+                lines.append('host.log: empty')
+        try:
+            base = Path(os.environ.get('TAILREMOTE_HTTP_ARTIFACTS') or
+                        Path(tempfile.gettempdir()) / 'tailremote-http-artifacts')
+            target = base / f'{self._testMethodName}-{os.getpid()}'
+            target.mkdir(parents=True, exist_ok=True)
+            (target / 'host.log').write_text(text, encoding='utf-8')
+            (target / 'diagnostics.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+            lines.append(f'artifacts: {target}')
+        except Exception:
+            pass
+        return '\n'.join(lines)
+    def dump_diagnostics(self, reason):
+        try:
+            print(self.host_diagnostics(reason), file=sys.stderr, flush=True)
+        except Exception:
+            pass
     def stop_host(self):
         if self.log.closed: return
+        timed_out = False
         try:
             try:
                 self.proc.stdin.write('stop\n'); self.proc.stdin.flush()
@@ -114,14 +163,22 @@ class HTTPContract(unittest.TestCase):
             try:
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                self.proc.kill(); self.proc.wait(); self.fail('isolated fixture did not stop')
-            self.assertFalse(self.key_path.exists())
+                timed_out = True
+                self.proc.kill(); self.proc.wait()
         finally:
+            diag = ''
+            try:
+                if timed_out or self.proc.returncode != 0 or self.key_path.exists():
+                    diag = self.host_diagnostics('fixture stop timed out' if timed_out else 'fixture stop')
+            except Exception:
+                pass
             for h in (self.proc.stdin, self.proc.stdout, self.log):
                 try: h.close()
                 except OSError: pass
-
-        self.assertEqual(self.proc.returncode, 0)
+        if timed_out:
+            self.fail('isolated fixture did not stop\n' + diag)
+        self.assertFalse(self.key_path.exists(), 'local key was not removed on exit\n' + diag)
+        self.assertEqual(self.proc.returncode, 0, 'isolated fixture exited abnormally\n' + diag)
     def wait(self, predicate):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -138,9 +195,14 @@ class HTTPContract(unittest.TestCase):
         if 'content-length' not in lower and 'transfer-encoding' not in lower: h['Content-Length'] = str(len(body))
         return (f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in h.items()) + '\r\n').encode()
     def request(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True, tls=False):
-        with Wire(port or self.port, tls) as c:
-            c.send(self.header(path, method, headers, body, port, include_local_key=include_local_key)); c.send(body)
-            return c.response(head=method == 'HEAD')
+        try:
+            with Wire(port or self.port, tls) as c:
+                c.send(self.header(path, method, headers, body, port, include_local_key=include_local_key)); c.send(body)
+                return c.response(head=method == 'HEAD')
+        except Exception as exc:
+            if self.proc.poll() is not None or isinstance(exc, (EOFError, TimeoutError, ssl.SSLError)):
+                self.dump_diagnostics(f'request {method} {path} failed: {exc!r}')
+            raise
     def post(self, path, body=b'{}', **kw):
         h = {'Origin': self.origin}; h.update(kw.pop('headers', {}))
         return self.request(path, 'POST', h, body, **kw)

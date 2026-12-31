@@ -732,6 +732,8 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
         srv.enableDirectTls(state.auth.tls);
         srv.set_pre_routing_handler([&state](Req& r, Res& res) {
             using enum http::Server::HandlerResponse;
+            testTrace(state.test, "direct: pre %s %s tls=%d", r.method.c_str(), r.path.c_str(),
+                      r.isTls ? 1 : 0);
             if (!r.isTls) {
                 replyError(res, "HTTPS required.", 403);
                 return Handled;
@@ -759,7 +761,9 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
                 }
                 if (!checkBodyLimit(r, res)) return Handled;
             }
+            testTrace(state.test, "direct: pre auth %s", r.path.c_str());
             if (authGateRequest(state, r, res, AuthTransport::Direct)) return Handled;
+            testTrace(state.test, "direct: pre authorized %s", r.path.c_str());
             return Unhandled;
         });
     }

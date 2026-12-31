@@ -100,6 +100,10 @@ inline void recordSessionDiagLocked(HostState& state, const SessionDiag& d) {
 void reply(Res& res, const MutJsonDoc& body, int status = 200);
 void replyEmpty(Res& res, int status = 200);
 void replyError(Res& res, std::string_view msg, int status = 400);
+// Test-fixture only: prints a timestamped line to stderr so the HTTP contract
+// harness can tell how far a request or teardown got when the host wedges or
+// dies. Silent unless `test` is set, so the production host never writes it.
+void testTrace(bool test, const char* fmt, ...);
 void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s);
 JsonDoc parseBody(const std::string& text);
 std::string peerIP(const Req& req);
