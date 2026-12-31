@@ -50,6 +50,9 @@ class P0Instrumentation : Instrumentation() {
             TAG,
             "P0_STAGE instrumentation_create autoApprove=${P0Config.autoApprove} relay=${P0Config.relayMode} guest=${P0Config.relayGuestPort} browser=${P0Config.relayBrowserPort} port=${P0Config.httpPort} expectSessions=${P0Config.expectSessions} timeout=${P0Config.timeoutSec} maxEdge=${P0Config.captureMaxEdge}"
         )
+        // Instrumentation.onCreate runs on the main thread and nothing calls onStart() for us.
+        // start() spawns the instrumentation thread, which invokes onStart() -> runFlow().
+        start()
     }
 
     override fun onStart() {
@@ -221,9 +224,18 @@ class P0Instrumentation : Instrumentation() {
         for (f in files) {
             try {
                 f.parentFile?.mkdirs()
-                FileOutputStream(f).use { out ->
+                // Write-then-rename so the CI poll never reads a partially written result.
+                val tmp = File(f.parentFile, f.name + ".tmp")
+                FileOutputStream(tmp).use { out ->
                     out.write(text.toByteArray(Charsets.UTF_8))
                     out.flush()
+                }
+                if (!tmp.renameTo(f)) {
+                    Log.w(TAG, "P0_STAGE results_rename_failed path=${f.absolutePath}")
+                    FileOutputStream(f).use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "P0_STAGE results_write_error path=${f.absolutePath} ${t.message}")
@@ -252,7 +264,9 @@ class P0Instrumentation : Instrumentation() {
         var attempts = 0
         var lastDump = ""
         while (SystemClock.uptimeMillis() - start < timeoutMs) {
-            if (P0Stats.captureActive) return false
+            // Consent may have been granted without our click, or just after a click whose
+            // 800 ms check ran too early; report whether we actually clicked.
+            if (P0Stats.captureActive) return attempts > 0
             val root = try {
                 automation.rootInActiveWindow
             } catch (_: Throwable) {
@@ -264,9 +278,9 @@ class P0Instrumentation : Instrumentation() {
                     collectNodes(root, nodes, 0)
                 } catch (_: Throwable) {
                 }
+                lastDump = describeNodes(nodes)
                 if (!loggedDump) {
                     loggedDump = true
-                    lastDump = describeNodes(nodes)
                     Log.i(TAG, "P0_STAGE ui_dump $lastDump")
                 }
                 var target: AccessibilityNodeInfo? = null
@@ -282,7 +296,11 @@ class P0Instrumentation : Instrumentation() {
                     }
                 }
                 if (target == null) {
+                    // Text fallback for OEM dialogs without stable IDs. Only clickable nodes
+                    // count: the dialog title ("Start recording or casting with ...?") also
+                    // contains "start recording" and would otherwise be clicked instead.
                     for (n in nodes) {
+                        if (!n.isClickable) continue
                         val text = (n.text?.toString() ?: "").trim()
                         if (text.isEmpty()) continue
                         if (isPositiveConsentText(text)) {
@@ -312,7 +330,6 @@ class P0Instrumentation : Instrumentation() {
                     }
                     if (P0Stats.captureActive) return true
                     if (attempts >= 4) {
-                        lastDump = describeNodes(nodes)
                         break
                     }
                 }
@@ -367,6 +384,8 @@ class P0Instrumentation : Instrumentation() {
 
     private fun isPositiveConsentText(text: String): Boolean {
         val t = text.trim().lowercase()
+        // Titles/questions are never buttons.
+        if (t.contains("?") || t.contains("casting with")) return false
         if (t.contains("cancel") || t.contains("deny") || t.contains("stop") || t.contains("single app") || t.contains("don't show")) {
             return false
         }

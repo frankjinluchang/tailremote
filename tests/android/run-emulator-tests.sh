@@ -213,7 +213,10 @@ fi
 # ---------------------------------------------------------------- collect device-side results
 say "waiting for p0-results.json from instrumentation"
 GOT_RESULTS=0
-for i in $(seq 1 150); do
+# The flow writes results on success, or when its p0TimeoutSec budget (240 s) expires
+# after the HTTPS server is ready; wait past that deadline so failure-path results
+# (with lastError/failure) are collected even if the viewer exited early.
+for i in $(seq 1 270); do
   TMP_RES="$ART/p0-results.json.tmp"
   if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p0-results.json > "$TMP_RES" 2>/dev/null; then
     if grep -q '"resultsWritten":true' "$TMP_RES" 2>/dev/null; then
@@ -232,9 +235,6 @@ for i in $(seq 1 150); do
   fi
   sleep 1
 done
-if [ "$GOT_RESULTS" != "1" ]; then
-  fail_step "p0-results.json was not produced"
-fi
 
 # The instrumentation sleeps ~15 s after writing results, so capture now.
 "${ADB[@]}" exec-out screencap -p > "$ART/emulator-screen.png" 2>/dev/null || true
@@ -255,10 +255,19 @@ INSTR_RC=$?
 say "instrumentation finished (adb rc=$INSTR_RC)"
 tail -20 "$ART/instrument.log" 2>/dev/null | sed 's/^/[instrument] /' || true
 
-# External-files fallback if run-as failed.
+# The poll can expire just before a failure-path result is written; retry run-as now that
+# the instrumentation has finished, then fall back to the app's external files dir.
+if [ "$GOT_RESULTS" != "1" ]; then
+  if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p0-results.json > "$ART/p0-results.json" 2>/dev/null && [ -s "$ART/p0-results.json" ]; then
+    GOT_RESULTS=1
+  fi
+fi
 if [ "$GOT_RESULTS" != "1" ]; then
   "${ADB[@]}" exec-out cat /sdcard/Android/data/dev.tailremote.host/files/p0-results.json > "$ART/p0-results.json" 2>/dev/null || true
   if [ -s "$ART/p0-results.json" ]; then GOT_RESULTS=1; fi
+fi
+if [ "$GOT_RESULTS" != "1" ]; then
+  fail_step "p0-results.json was not produced"
 fi
 
 say "collecting logcat and service state"
