@@ -333,7 +333,13 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         reply(res, doc);
         testTrace(test, "offer: reply sid=%s", key.c_str());
     });
-    auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
+    // Stored route lambdas below must capture per-registration parameters by
+    // value. `isDirect` is an automatic function parameter, not a HostState
+    // member: capturing it through `[&]` leaves the stored routes with a
+    // dangling reference once registerSessionRoutes() returns (Direct routes
+    // are registered from the /api/direct handler thread). This exact bug
+    // crashed Direct {session} requests with STATUS_ACCESS_VIOLATION.
+    auto sessionRoute = [&, ownerOf, isDirect](const Req& r, Res& res) {
         std::shared_ptr<Session> session;
         std::vector<std::string> hostIPs;
         std::string networkPath;

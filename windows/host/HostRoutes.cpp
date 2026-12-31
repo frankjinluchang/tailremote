@@ -218,7 +218,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         reply(res, doc);
     });
-    auto buildStatusDoc = [&, isDirect](const Req& r) {
+    // Stored route lambdas outlive this registration call; capture the local
+    // helpers (and the isDirect parameter) by value, never through `[&]`.
+    auto buildStatusDoc = [&, isDirect, ownerOf, writeLanList](const Req& r) {
         auto doc = MutJsonDoc::object();
         auto payload = doc.root();
         const bool hostLocal = !isDirect && local(r);
