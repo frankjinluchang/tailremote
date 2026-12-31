@@ -150,7 +150,7 @@ typedef struct {
     const char *file_path;
 } head_test_ctx_t;
 
-static void head_test_handler(tailhttp_conn_t *conn, const tailhttp_req_t *req, void *userdata) {
+static void head_test_handler(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata) {
     head_test_ctx_t *ctx = (head_test_ctx_t *)userdata;
     if (strcmp(req->path, "/bytes") == 0) {
         tailhttp_send_bytes(conn, 200, "text/plain", "PAYLOAD_BYTES_12345", 19, NULL);
@@ -393,23 +393,11 @@ static void test_pipelined_head_and_get(void) {
     unlink(tmpl);
 }
 
-static void test_origin_matcher_is_strict(void) {
-    CHECK(!tailhttp_origin_matches(NULL, "https://host"));
-    CHECK(!tailhttp_origin_matches("", "https://host"));
-    CHECK(!tailhttp_origin_matches("https://host", NULL));
-    CHECK(!tailhttp_origin_matches("https://host", ""));
-    CHECK(tailhttp_origin_matches("https://host", "https://host"));
-    CHECK(tailhttp_origin_matches("HTTPS://HOST", "https://host"));
-    CHECK(!tailhttp_origin_matches("https://evil.example", "https://host"));
-    CHECK(!tailhttp_origin_matches("null", "https://host"));
-}
-
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_suppressed_second_response_after_bytes();
     test_suppressed_second_response_after_send_failed();
     test_final_slice_pacing_accounting();
     test_pipelined_head_and_get();
-    test_origin_matcher_is_strict();
     return 0;
 }

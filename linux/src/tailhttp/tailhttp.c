@@ -1,5 +1,6 @@
 #include "tailhttp_request_internal.h"
 #include <limits.h>
+#include <openssl/ssl.h>
 typedef struct {
     char *buf;
     size_t len;
@@ -61,26 +62,8 @@ static void *conn_worker(void *arg) {
     int nodelay = 1;
     setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
-    if (srv->tls) {
-        struct timeval handshake_tv = { .tv_sec = 10, .tv_usec = 0 };
-        setsockopt(conn->fd, SOL_SOCKET, SO_RCVTIMEO, &handshake_tv, sizeof(handshake_tv));
-        setsockopt(conn->fd, SOL_SOCKET, SO_SNDTIMEO, &handshake_tv, sizeof(handshake_tv));
-        conn->tls_ssl = tailhttp_tls_accept(srv->tls, conn->fd);
-        if (!conn->tls_ssl) {
-            close(conn->fd);
-            free(conn->rx_buf);
-            free(conn);
-            atomic_fetch_sub(&srv->active_conns, 1);
-            return NULL;
-        }
-        conn->tls = true;
-        int fl = fcntl(conn->fd, F_GETFL, 0);
-        if (fl >= 0) (void)fcntl(conn->fd, F_SETFL, fl | O_NONBLOCK);
-        setsockopt(conn->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(conn->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    }
-
     int req_count = 0;
+    if (srv->tls && !tailhttp_negotiate(conn)) goto finish;
     while (atomic_load_explicit(&srv->running, memory_order_relaxed)) {
         if (conn->rx_pos >= conn->rx_len) {
             int idle_ms = (req_count == 0) ? TAILHTTP_INITIAL_IDLE_MS : TAILHTTP_KEEPALIVE_IDLE_MS;
@@ -113,6 +96,7 @@ static void *conn_worker(void *arg) {
             break;
         }
 
+        req.is_tls = conn->ssl != NULL;
         req_count++;
         bool streaming = srv->is_streaming && srv->is_streaming(&req, srv->userdata);
         bool body_ok = true;
@@ -150,12 +134,12 @@ static void *conn_worker(void *arg) {
         }
     }
 
-    if (!conn->body_complete && conn->response_sent && !conn->send_failed && !conn->tls) {
+finish:
+    if (conn->ssl) {
+        if (conn->response_sent && !conn->send_failed) SSL_shutdown(conn->ssl);
+        SSL_free(conn->ssl);
+    } else if (!conn->body_complete && conn->response_sent && !conn->send_failed) {
         shutdown(conn->fd, SHUT_WR);
-    }
-    if (conn->tls_ssl) {
-        tailhttp_tls_connection_close(conn->tls_ssl);
-        conn->tls_ssl = NULL;
     }
     close(conn->fd);
     free(conn->rx_buf);
@@ -253,14 +237,13 @@ tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg) {
     snprintf(srv->bind_addr, sizeof(srv->bind_addr), "%s",
              (cfg->bind_addr && cfg->bind_addr[0]) ? cfg->bind_addr : "127.0.0.1");
     srv->port = cfg->port;
+    srv->tls = cfg->tls;
     srv->listen_fd = -1;
     srv->wake_pipe[0] = -1;
     srv->wake_pipe[1] = -1;
     srv->on_request = cfg->on_request;
     srv->is_streaming = cfg->is_streaming;
     srv->userdata = cfg->userdata;
-    srv->tls = cfg->tls;
-    if (srv->tls) tailhttp_tls_up_ref(srv->tls);
     atomic_init(&srv->running, false);
     atomic_init(&srv->active_conns, 0);
     return srv;
@@ -268,12 +251,14 @@ tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg) {
 
 int tailhttp_start(tailhttp_server_t *srv) {
     if (!srv || srv->started) return -1;
-    struct in_addr check_addr;
-    bool loopback_bind =
-        inet_pton(AF_INET, srv->bind_addr, &check_addr) != 1 ||
-        (ntohl(check_addr.s_addr) & 0xff000000u) == 0x7f000000u;
-    if (!loopback_bind && !srv->tls) {
-        return -1;
+    /* Fail closed: a listener without TLS must never bind a non-loopback
+     * address. Remote access is HTTPS-only. */
+    if (!srv->tls) {
+        struct in_addr bind_addr;
+        if (inet_pton(AF_INET, srv->bind_addr, &bind_addr) != 1 ||
+            (ntohl(bind_addr.s_addr) & 0xFF000000u) != 0x7F000000u) {
+            return -1;
+        }
     }
     if (pipe(srv->wake_pipe) != 0) return -1;
 
@@ -355,8 +340,6 @@ void tailhttp_stop(tailhttp_server_t *srv) {
 void tailhttp_destroy(tailhttp_server_t *srv) {
     if (!srv) return;
     tailhttp_stop(srv);
-    tailhttp_tls_free(srv->tls);
-    srv->tls = NULL;
     free(srv);
 }
 

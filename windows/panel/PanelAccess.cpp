@@ -1,4 +1,5 @@
 #include "PanelState.h"
+#include "AccessLimits.h"
 #include <algorithm>
 #include <cwchar>
 #include <memory>
@@ -91,6 +92,10 @@ bool accessDeviceSelected() {
            dialogs.accessSelected < int(dialogs.access.devices.size());
 }
 
+bool accessAtDeviceLimit() {
+    return panel::accessAtDeviceLimit(dialogs.access.devices.size(), dialogs.access.maxDevices);
+}
+
 bool accessRowPixelRect(HWND w, int topDip, RECT &out) {
     RECT cr{};
     GetClientRect(w, &cr);
@@ -140,18 +145,19 @@ std::wstring pendingDetailText(const AccessPending &p) {
     std::wstring who;
     if (!p.name.empty()) appendPart(who, p.name);
     if (!p.login.empty() && p.login != p.name) appendPart(who, p.login);
-    if (!p.peer.empty() && p.peer != p.ip) appendPart(who, p.peer);
+    if (!p.platform.empty()) appendPart(who, p.platform);
+    if (!p.transport.empty()) appendPart(who, p.transport);
     if (!p.ip.empty()) appendPart(who, p.ip);
-    if (!p.userAgent.empty()) appendPart(who, p.userAgent);
     return who;
 }
 
 std::wstring deviceDetailText(const AccessDevice &d, const std::wstring &title) {
     std::wstring out;
     if (d.unattended) appendPart(out, T(tv::i18n::Key::AccessUnattended));
+    if (!d.platform.empty() && d.platform != title) appendPart(out, d.platform);
+    if (!d.transport.empty()) appendPart(out, d.transport);
     if (!d.login.empty() && d.login != title) appendPart(out, d.login);
     if (!d.ip.empty() && d.ip != title) appendPart(out, d.ip);
-    if (!d.userAgent.empty()) appendPart(out, d.userAgent);
     if (d.activeSessions > 0) {
         appendPart(out, std::to_wstring(d.activeSessions) + L" " + T(tv::i18n::Key::AccessSessions));
     }
@@ -177,6 +183,7 @@ void layoutAccessButtons(HWND w, int clientW, int clientH, int dpi) {
         place(accessRevokeBtn, actionW);
     } else if (accessPendingSelected()) {
         place(accessApproveBtn, actionW);
+        place(accessOnceBtn, actionW);
         place(accessDenyBtn, actionW);
     }
 }
@@ -188,12 +195,14 @@ void syncAccessButtons(HWND w) {
     const bool pendingSel = accessPendingSelected();
     const bool deviceSel = accessDeviceSelected();
     const bool canAct = !dialogs.accessBusy && !dialogs.accessError && dialogs.accessLoaded && dialogs.access.enabled;
+    const bool atCap = accessAtDeviceLimit();
     auto sync = [&](HWND h, bool show, bool enable) {
         if (!h) return;
         ShowWindow(h, show ? SW_SHOWNA : SW_HIDE);
         EnableWindow(h, enable ? TRUE : FALSE);
     };
-    sync(accessApproveBtn, pendingSel, pendingSel && canAct);
+    sync(accessApproveBtn, pendingSel, pendingSel && canAct && !atCap);
+    sync(accessOnceBtn, pendingSel, pendingSel && canAct);
     sync(accessDenyBtn, pendingSel, pendingSel && canAct);
     sync(accessRevokeBtn, deviceSel, deviceSel && canAct);
     sync(accessRefreshBtn, true, !dialogs.accessBusy);
@@ -282,6 +291,9 @@ void paintAccessWindow(HWND w) {
             status = T(tv::i18n::Key::AccessBusy);
         } else if (!dialogs.access.enabled) {
             status = T(tv::i18n::Key::AccessUnavailable);
+        } else if (accessAtDeviceLimit() && !dialogs.access.pending.empty()) {
+            status = T(tv::i18n::Key::AccessDeviceLimit);
+            statusColor = theme.warnOrange;
         } else {
             status = T(tv::i18n::Key::AccessPendingHint);
         }
@@ -329,12 +341,13 @@ void paintAccessWindow(HWND w) {
                     if (row.kind == 0 && row.index >= 0 &&
                         row.index < int(dialogs.access.pending.size())) {
                         const auto &p = dialogs.access.pending[row.index];
-                        title = p.code.empty() ? T(tv::i18n::Key::AccessUnknownDevice) : p.code;
+                        title = p.code.empty() ? (p.name.empty() ? T(tv::i18n::Key::AccessUnknownDevice) : p.name)
+                                               : (p.name.empty() ? p.code : p.code + L" \u00B7 " + p.name);
                         detail = pendingDetailText(p);
                     } else if (row.kind == 1 && row.index >= 0 &&
                                row.index < int(dialogs.access.devices.size())) {
                         const auto &d = dialogs.access.devices[row.index];
-                        title = pickIdentity(d.name, d.login, d.peer, d.ip);
+                        title = pickIdentity(d.name, d.login, {}, d.ip);
                         detail = deviceDetailText(d, title);
                     }
                     const float rx = float(rr.left) + pxf(12.0f);
@@ -360,13 +373,15 @@ void paintAccessWindow(HWND w) {
 void startAccessAction(int actionId) {
     if (dialogs.accessBusy || !dialogs.accessLoaded || !dialogs.access.enabled || !dialogs.accessWindow)
         return;
+    if (actionId == AccessApprove && accessAtDeviceLimit())
+        return;
     std::wstring path;
-    if (actionId == AccessApprove || actionId == AccessDeny) {
+    if (actionId == AccessApprove || actionId == AccessOnce || actionId == AccessDeny) {
         if (!accessPendingSelected()) return;
         const auto &p = dialogs.access.pending[dialogs.accessSelected];
         if (!isValidAccessId(p.id)) return;
         path = L"/api/access/pending/" + p.id +
-               (actionId == AccessApprove ? L"/approve" : L"/deny");
+               (actionId == AccessDeny ? L"/deny" : L"/approve");
     } else if (actionId == AccessRevoke) {
         if (!accessDeviceSelected()) return;
         const auto &d = dialogs.access.devices[dialogs.accessSelected];
@@ -382,10 +397,13 @@ void startAccessAction(int actionId) {
     dialogs.accessBusy = true;
     dialogs.accessActing = true;
     syncAccessButtons(owner);
-    std::thread([main, path] {
+    const std::string body = actionId == AccessApprove ? R"({"scope":"persistent"})"
+                             : actionId == AccessOnce  ? R"({"scope":"once"})"
+                                                       : "{}";
+    std::thread([main, path, body] {
         auto result = std::make_unique<AccessActionResult>();
         std::string err;
-        result->ok = accessAction(path, &err);
+        result->ok = accessAction(path, body, &err);
         result->error = err;
         if (PostMessageW(main, accessActionDone, 0, reinterpret_cast<LPARAM>(result.get())))
             result.release();
@@ -492,11 +510,12 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                    GetModuleHandleW(nullptr), nullptr);
         };
         dialogs.accessApproveBtn = createButton(AccessApprove, tv::i18n::Key::AccessApprove);
+        dialogs.accessOnceBtn = createButton(AccessOnce, tv::i18n::Key::AccessOnce);
         dialogs.accessDenyBtn = createButton(AccessDeny, tv::i18n::Key::AccessDeny);
         dialogs.accessRevokeBtn = createButton(AccessRevoke, tv::i18n::Key::AccessRevoke);
         dialogs.accessCloseBtn = createButton(AccessClose, tv::i18n::Key::AccessClose);
         dialogs.accessRefreshBtn = createButton(AccessRefresh, tv::i18n::Key::AccessRefresh);
-        for (HWND h : {dialogs.accessApproveBtn, dialogs.accessDenyBtn, dialogs.accessRevokeBtn,
+        for (HWND h : {dialogs.accessApproveBtn, dialogs.accessOnceBtn, dialogs.accessDenyBtn, dialogs.accessRevokeBtn,
                        dialogs.accessCloseBtn, dialogs.accessRefreshBtn}) {
             if (h) SetWindowSubclass(h, hoverProc, 1, 0);
         }
@@ -573,7 +592,7 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             accessBeginFetch();
             return 0;
         }
-        if (id == AccessApprove || id == AccessDeny || id == AccessRevoke) {
+        if (id == AccessApprove || id == AccessOnce || id == AccessDeny || id == AccessRevoke) {
             startAccessAction(id);
             return 0;
         }
@@ -589,6 +608,7 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         if (dialogs.accessWindow == w)
             dialogs.accessWindow = nullptr;
         dialogs.accessApproveBtn = nullptr;
+        dialogs.accessOnceBtn = nullptr;
         dialogs.accessDenyBtn = nullptr;
         dialogs.accessRevokeBtn = nullptr;
         dialogs.accessCloseBtn = nullptr;

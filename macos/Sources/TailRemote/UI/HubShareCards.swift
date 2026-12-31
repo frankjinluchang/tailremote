@@ -326,10 +326,10 @@ final class TailscaleShareCard {
 
     private let deviceNameLabel = HubTheme.makeLabel("", size: 15, weight: .semibold)
     private let subtitleLabel = InlineLinkLabel(size: 12.5)
-    private let firewallNoteLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor, singleLine: false)
     private let tailscaleActionButton = ModernButton(variant: .secondary, compact: true)
     private let aiCopyButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("ai.copy"))
     private let copyButton = ModernButton(variant: .primary, compact: false)
+    private let firewallNoteLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor, singleLine: false)
     private var qrBadge = QRCodeBadge()
 
     init() {
@@ -352,12 +352,7 @@ final class TailscaleShareCard {
         let leftStack = HubTheme.makeStack([headerRow, tailscaleActionButton, aiCopyButton, copyButton], orientation: .vertical, alignment: .leading, spacing: 12)
         let spacer = HubTheme.makeSpacer(minWidth: 8, priority: .init(1))
         let mainRow = HubTheme.makeStack([leftStack, spacer, qrBadge.view], orientation: .horizontal, alignment: .centerY, spacing: 14)
-        let contentStack = HubTheme.makeStack(
-            [mainRow, firewallNoteLabel],
-            orientation: .vertical,
-            alignment: .width,
-            spacing: 10
-        )
+        let contentStack = HubTheme.makeStack([mainRow, firewallNoteLabel], orientation: .vertical, alignment: .width, spacing: 10)
         view.addSubview(contentStack)
         contentStack.pinEdges(to: view)
     }
@@ -368,7 +363,6 @@ final class TailscaleShareCard {
         let showAI = state.networkError.map { !AITroubleshoot.isSimpleTailscalePrerequisite($0) } ?? false
 
         deviceNameLabel.stringValue = state.deviceName
-        firewallNoteLabel.stringValue = lang.t("firewall.tailscale")
         if let error = state.networkError {
             let tunRequired = error == TSAccess.AccessError.tunRequired.errorDescription
             if notInstalled, let downloadURL = URL(string: "https://tailscale.com/download/mac") {
@@ -411,6 +405,7 @@ final class TailscaleShareCard {
             configureShareCopyButton(copyButton, copied: state.copied, lang: lang)
         }
         qrBadge.update(url: state.remoteURL)
+        firewallNoteLabel.stringValue = lang.t("firewall.tailscale")
     }
 }
 
@@ -423,11 +418,6 @@ final class DirectShareCard: NSObject {
     var onSelectAddress: ((String) -> Void)?
     var onCopyLink: (() -> Void)?
     var onSetPort: ((UInt16, @escaping @MainActor (String?) -> Void) -> Void)?
-    var onCopyTLSFingerprint: (() -> Void)?
-    var onCopyTLSShortCode: (() -> Void)?
-    var onSaveCertificate: (() -> Void)?
-    var onShowTrustHelp: (() -> Void)?
-    var onRotateCertificate: (() -> Void)?
     var onCopyErrorForAI: (() -> Void)? {
         get { aiCopyButton.onClick }
         set { aiCopyButton.onClick = newValue }
@@ -445,7 +435,6 @@ final class DirectShareCard: NSObject {
     let portPill = HubActionControl()
     private let portLabel = HubTheme.makeLabel("", size: 11, weight: .medium, monospaced: true, color: .secondaryLabelColor)
     private let subtitleLabel = HubTheme.makeLabel("", size: 12.5, color: .secondaryLabelColor)
-    private let firewallNoteLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor, singleLine: false)
     private let enableSwitch = NSSwitch()
 
     private let expandedStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 16)
@@ -456,12 +445,8 @@ final class DirectShareCard: NSObject {
     private let copyButton = ModernButton(variant: .primary, compact: false)
     private let aiCopyButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("ai.copy"))
     private let aiRow = HubTheme.makeStack(orientation: .horizontal, alignment: .centerY, spacing: 8)
+    private let firewallNoteLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor, singleLine: false)
     private var qrBadge = QRCodeBadge()
-    private let tlsCard = DirectTLSCard()
-
-    var isTLSSectionVisible: Bool {
-        !tlsCard.view.isHidden && !expandedStack.isHidden
-    }
 
     private var currentInterfaces: [DirectNetworkInterface] = []
     private var selectedInterfaceAddress: String?
@@ -537,31 +522,18 @@ final class DirectShareCard: NSObject {
 
         copyButton.onClick = { [weak self] in self?.onCopyLink?() }
         copyButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttonRow = HubTheme.makeStack([copyButton], orientation: .horizontal, alignment: .centerY, spacing: 8)
-        let leftControls = HubTheme.makeStack([noInterfaceLabel, interfacePicker, buttonRow], orientation: .vertical, alignment: .width, spacing: 12)
+        let leftControls = HubTheme.makeStack([noInterfaceLabel, interfacePicker, copyButton], orientation: .vertical, alignment: .width, spacing: 12)
         leftControls.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         let bodyRow = HubTheme.makeStack([leftControls, HubTheme.makeSpacer(minWidth: 8, priority: .init(1)), qrBadge.view], orientation: .horizontal, alignment: .centerY, spacing: 14)
 
         expandedStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.45))
         expandedStack.addArrangedSubview(bodyRow)
-        tlsCard.view.isHidden = true
-        tlsCard.onCopyFingerprint = { [weak self] in self?.onCopyTLSFingerprint?() }
-        tlsCard.onCopyShortCode = { [weak self] in self?.onCopyTLSShortCode?() }
-        tlsCard.onSaveCertificate = { [weak self] in self?.onSaveCertificate?() }
-        tlsCard.onShowTrustHelp = { [weak self] in self?.onShowTrustHelp?() }
-        tlsCard.onRotateCertificate = { [weak self] in self?.onRotateCertificate?() }
-        expandedStack.addArrangedSubview(tlsCard.view)
 
         aiRow.addArrangedSubview(aiCopyButton)
         aiRow.addArrangedSubview(HubTheme.makeSpacer(priority: .init(1)))
         aiRow.isHidden = true
 
-        let rootStack = HubTheme.makeStack(
-            [topRow, firewallNoteLabel, aiRow, expandedStack],
-            orientation: .vertical,
-            alignment: .width,
-            spacing: 12
-        )
+        let rootStack = HubTheme.makeStack([topRow, firewallNoteLabel, aiRow, expandedStack], orientation: .vertical, alignment: .width, spacing: 12)
         view.addSubview(rootStack)
         rootStack.pinEdges(to: view)
     }
@@ -619,10 +591,6 @@ final class DirectShareCard: NSObject {
         configureShareCopyButton(copyButton, copied: state.directCopied, lang: lang)
         copyButton.isEnabled = (shareURL != nil)
         qrBadge.update(url: state.directQRURL)
-        tlsCard.view.isHidden = state.directTLSSHA256.isEmpty
-        if !tlsCard.view.isHidden {
-            tlsCard.update(state: state, lang: lang)
-        }
     }
 
     @objc private func switchToggled(_ sender: NSSwitch) {

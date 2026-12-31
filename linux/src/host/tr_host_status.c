@@ -32,8 +32,7 @@ static void write_update_json(tr_jb_t *jb, const tr_update_info_t *upd, const ch
     tr_jb_obj_end(jb);
 }
 
-static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req,
-                               bool admin_local, size_t *out_len) {
+static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req, size_t *out_len) {
     tr_display_t displays[TR_MAX_DISPLAYS];
     int disp_count = tr_capture_list_displays_cached(displays, TR_MAX_DISPLAYS);
     if (disp_count < 0) disp_count = 0;
@@ -54,20 +53,18 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     }
 
     bool launch_at_login = tr_panel_autostart_is_enabled();
-    char device_id[64] = {0};
-    bool has_device_id = !host->cfg.direct_mode &&
-                         tr_settings_load_or_create_device_id(device_id, sizeof(device_id));
     tr_jb_t jb;
     tr_jb_init(&jb, 2048);
     tr_jb_obj_begin(&jb);
 
     pthread_mutex_lock(&host->mu);
-    if (has_device_id) tr_jb_kv_str(&jb, "deviceId", device_id);
+    tr_jb_kv_str(&jb, "deviceId", host->device_id);
+    tr_jb_kv_str(&jb, "hostKey", host->host_key);
     tr_jb_kv_str(&jb, "name", host->hostname);
     tr_jb_kv_str(&jb, "platform", "linux");
     tr_jb_kv_str(&jb, "deviceType", host->device_type ? host->device_type : "desktop");
     tr_jb_kv_str(&jb, "language", "en");
-    tr_jb_kv_str(&jb, "url", host->url);
+    if (!host->cfg.direct_mode || local) tr_jb_kv_str(&jb, "url", host->url);
     tr_jb_kv_bool(&jb, "screenRecording", disp_count > 0);
     if (disp_count == 0 && backend == TR_CAPTURE_BACKEND_NONE && !cap_vdisp) {
         tr_jb_kv_bool(&jb, "desktopSessionUnavailable", true);
@@ -81,6 +78,7 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_str(&jb, "H264");
     tr_jb_arr_end(&jb);
 
+    if (host->tailvision) tr_jb_kv_bool(&jb, "supportsQualityMode", true);
     tr_jb_kv_bool(&jb, "sameDevice", local && !host->cfg.allow_local_offer);
     tr_jb_kv_bool(&jb, "localSettings", local);
 
@@ -104,30 +102,21 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_bool(&jb, "virtualDisplays", cap_vdisp);
     tr_jb_kv_bool(&jb, "virtualDisplayDriverInstalled", cap_vdisp);
     tr_jb_kv_bool(&jb, "embeddedCursor", host->embedded_cursor);
-    tr_jb_kv_str(&jb, "scrollDirection", tr_settings_scroll_direction_name(host->scroll_direction));
-
+    tr_jb_kv_str(&jb, "scrollDirection",
+                 tr_settings_scroll_direction_name(host->scroll_direction));
     {
-        const char *transport = is_direct_req ? "https-direct"
-                                               : (local ? "http-loopback" : "https-serve");
-        tr_jb_kv_obj_begin(&jb, "tls");
-        tr_jb_kv_str(&jb, "transport", transport);
-        tr_jb_kv_bool(&jb, "selfSigned", is_direct_req);
-        if (is_direct_req && host->tls.ready) {
-            tr_jb_kv_str(&jb, "certSha256", host->tls.sha256);
-            tr_jb_kv_str(&jb, "sha256", host->tls.sha256);
-            tr_jb_kv_str(&jb, "sha256Display", host->tls.sha256_display);
-            tr_jb_kv_str(&jb, "shortCode", host->tls.short_code);
-            tr_jb_kv_str(&jb, "notAfter", host->tls.not_after);
-            if (host->tls.subject[0]) tr_jb_kv_str(&jb, "subject", host->tls.subject);
-            if (host->tls.issuer[0]) tr_jb_kv_str(&jb, "issuer", host->tls.issuer);
-        }
+        size_t pending_count = 0, device_count = 0;
+        tr_auth_counts_locked(host, &pending_count, &device_count);
+        tr_jb_kv_obj_begin(&jb, "access");
+        tr_jb_kv_uint(&jb, "pendingCount", pending_count);
+        tr_jb_kv_uint(&jb, "deviceCount", device_count);
         tr_jb_obj_end(&jb);
     }
 
     tr_jb_kv_arr_begin(&jb, "sessions");
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         tr_session_t *s = host->sessions[i];
-        if (!s) continue;
+        if (!s || (!local && strcmp(s->owner, req->auth_id))) continue;
         tailrtc_stats_t rstats;
         memset(&rstats, 0, sizeof(rstats));
         if (s->rtc) tailrtc_get_stats(s->rtc, &rstats);
@@ -141,19 +130,20 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
 
         tr_jb_obj_begin(&jb);
         tr_jb_kv_str(&jb, "id", s->id);
-        if (s->owner[0]) tr_jb_kv_str(&jb, "clientIp", s->owner);
+        tr_jb_kv_str(&jb, "clientIp", s->client_ip[0] ? s->client_ip : s->peer_ip);
         tr_jb_kv_bool(&jb, "direct", s->direct);
         tr_jb_kv_str(&jb, "connectionState", rstats.connected ? "connected" : "connecting");
         tr_jb_kv_str(&jb, "iceState", rstats.ice_connected ? "connected" : "checking");
         tr_jb_kv_uint(&jb, "width", frame_w);
         tr_jb_kv_uint(&jb, "height", frame_h);
         tr_jb_kv_int(&jb, "fps", s->fps);
+        if (host->tailvision) tr_jb_kv_bool(&jb, "dataSaver", s->budget.data_saver);
         tr_jb_kv_uint(&jb, "framesEncoded", atomic_load(&s->frames_encoded));
         if (backend[0]) tr_jb_kv_str(&jb, "encoder", backend);
         tr_jb_kv_str(&jb, "capture", atomic_load(&s->capture_dmabuf) ? "dmabuf" : "shm");
         if (!s->direct) {
             char npath[96] = {0};
-            if (tr_tailscale_peer_network_path(&host->ts, s->owner, npath, sizeof(npath))) {
+            if (tr_tailscale_peer_network_path(&host->ts, s->client_ip, npath, sizeof(npath))) {
                 tr_jb_kv_str(&jb, "networkPath", npath);
             }
         }
@@ -171,42 +161,18 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_key(&jb, "update");
     write_update_json(&jb, &host->update, host->update_error, host->update_launching);
 
-    if (local || host->cfg.direct_mode) {
-        bool dn_enabled = host->cfg.direct_mode ? true : (host->direct_http != NULL);
-        uint16_t dn_port = host->cfg.direct_mode
-                               ? (host->http ? tailhttp_port(host->http) : host->cfg.port)
-                               : (host->direct_port ? host->direct_port : TR_DIRECT_DEFAULT_PORT);
+    if (local && !host->cfg.direct_mode) {
+        bool dn_enabled = (host->direct_http != NULL);
+        uint16_t dn_port = host->direct_port ? host->direct_port : TR_DIRECT_DEFAULT_PORT;
         tr_jb_kv_obj_begin(&jb, "direct");
         tr_jb_kv_bool(&jb, "enabled", dn_enabled);
         tr_jb_kv_uint(&jb, "port", dn_port);
-        tr_jb_kv_bool(&jb, "approvalRequired", true);
         if (host->direct_error[0]) tr_jb_kv_str(&jb, "error", host->direct_error);
-        if (host->tls.ready) {
-            char ips[8][64];
-            size_t ipn = tr_tailscale_local_ipv4s(ips, 8);
-            const char *ip = ipn > 0 ? ips[0] : "127.0.0.1";
-            char direct_url[512];
-            tr_host_format_direct_share_url(ip, dn_port, host->tls.sha256,
-                                            direct_url, sizeof(direct_url));
-            if (direct_url[0]) tr_jb_kv_str(&jb, "url", direct_url);
-            tr_jb_kv_obj_begin(&jb, "tls");
-            tr_jb_kv_str(&jb, "certSha256", host->tls.sha256);
-            tr_jb_kv_str(&jb, "sha256", host->tls.sha256);
-            tr_jb_kv_str(&jb, "sha256Display", host->tls.sha256_display);
-            tr_jb_kv_str(&jb, "shortCode", host->tls.short_code);
-            tr_jb_kv_str(&jb, "notAfter", host->tls.not_after);
-            if (host->tls.subject[0]) tr_jb_kv_str(&jb, "subject", host->tls.subject);
-            if (host->tls.issuer[0]) tr_jb_kv_str(&jb, "issuer", host->tls.issuer);
-            /* Filesystem paths are local-only metadata; approved Direct
-             * browsers receive the public fingerprint/SAN/dates fields but
-             * never the host's certificate file layout. The loopback admin
-             * listener is local even though it reports as Direct transport. */
-            if ((local || admin_local) && host->tls.cert_path[0]) {
-                tr_jb_kv_str(&jb, "certPath", host->tls.cert_path);
-            }
-            tr_jb_kv_bool(&jb, "rotated", host->tls.rotated);
-            tr_jb_obj_end(&jb);
-        }
+        tr_jb_obj_end(&jb);
+    } else if (local && host->cfg.direct_mode) {
+        tr_jb_kv_obj_begin(&jb, "direct");
+        tr_jb_kv_bool(&jb, "enabled", true);
+        tr_jb_kv_uint(&jb, "port", host->http ? tailhttp_port(host->http) : host->cfg.port);
         tr_jb_obj_end(&jb);
     }
 
@@ -324,90 +290,28 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     return tr_jb_take(&jb, out_len);
 }
 
-static void request_update_refresh(tr_host_t *host) {
+void tr_host_request_update_refresh(tr_host_t *host) {
     pthread_mutex_lock(&host->mu);
     uint64_t now = tr_host_now_ms();
-    bool stale = !host->update_checked_ms || now - host->update_checked_ms >= 300000ULL;
+    bool stale = !host->update_check_in_flight &&
+                 !host->update_refresh_requested &&
+                 (!host->update_checked_ms || now - host->update_checked_ms >= 300000ULL);
     if (stale) host->update_refresh_requested = true;
     pthread_mutex_unlock(&host->mu);
-    if (stale) {
-        pthread_mutex_lock(&host->reaper_mu);
-        pthread_cond_signal(&host->reaper_cv);
-        pthread_mutex_unlock(&host->reaper_mu);
-    }
+    if (stale) tr_host_wake_reaper(host);
 }
 
 void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
-                           const tailhttp_req_t *req, bool is_direct_req, bool admin_local) {
-    request_update_refresh(host);
+                           const tailhttp_req_t *req, bool is_direct_req) {
+    char check_upd[8] = {0};
+    if (req && tr_host_is_local_request(host, req, is_direct_req) &&
+        tailhttp_query_param(req, "checkUpdate", check_upd, sizeof(check_upd)) &&
+        strcmp(check_upd, "1") == 0) {
+        tr_host_request_update_refresh(host);
+    }
     tr_host_reap_stale_sessions(host);
     size_t jlen = 0;
-    char *json = build_status_json(host, req, is_direct_req, admin_local, &jlen);
-    tailhttp_send_json(conn, 200, json, jlen, NULL);
-    free(json);
-}
-
-void tr_host_handle_tls(tr_host_t *host, tailhttp_conn_t *conn) {
-    if (!host || !conn) return;
-    bool ready = false;
-    char sha[65] = {0};
-    char display[96] = {0};
-    char code[10] = {0};
-    char not_after[32] = {0};
-    char subject[256] = {0};
-    char issuer[256] = {0};
-    char cert_path[PATH_MAX] = {0};
-    char cert_pem[8192] = {0};
-    size_t cert_pem_len = 0;
-    bool rotated = false;
-    pthread_mutex_lock(&host->mu);
-    ready = host->tls.ready;
-    if (ready) {
-        snprintf(sha, sizeof(sha), "%s", host->tls.sha256);
-        snprintf(display, sizeof(display), "%s", host->tls.sha256_display);
-        snprintf(code, sizeof(code), "%s", host->tls.short_code);
-        snprintf(not_after, sizeof(not_after), "%s", host->tls.not_after);
-        snprintf(subject, sizeof(subject), "%s", host->tls.subject);
-        snprintf(issuer, sizeof(issuer), "%s", host->tls.issuer);
-        snprintf(cert_path, sizeof(cert_path), "%s", host->tls.cert_path);
-        if (host->tls.cert_pem_len > 0 && host->tls.cert_pem_len < sizeof(cert_pem)) {
-            memcpy(cert_pem, host->tls.cert_pem, host->tls.cert_pem_len);
-            cert_pem[host->tls.cert_pem_len] = '\0';
-            cert_pem_len = host->tls.cert_pem_len;
-        }
-        rotated = host->tls.rotated;
-    }
-    pthread_mutex_unlock(&host->mu);
-    if (!ready) {
-        tailhttp_send_error(conn, 404, "No self-signed certificate is active.", NULL, false);
-        return;
-    }
-    tr_jb_t jb;
-    tr_jb_init(&jb, 4096);
-    tr_jb_obj_begin(&jb);
-    tr_jb_kv_obj_begin(&jb, "tls");
-    /* This local-only export always describes the Direct HTTPS certificate. */
-    tr_jb_kv_str(&jb, "transport", "https-direct");
-    tr_jb_kv_bool(&jb, "selfSigned", true);
-    tr_jb_kv_str(&jb, "certSha256", sha);
-    tr_jb_kv_str(&jb, "sha256", sha);
-    tr_jb_kv_str(&jb, "sha256Display", display);
-    tr_jb_kv_str(&jb, "shortCode", code);
-    tr_jb_kv_str(&jb, "notAfter", not_after);
-    if (subject[0]) tr_jb_kv_str(&jb, "subject", subject);
-    if (issuer[0]) tr_jb_kv_str(&jb, "issuer", issuer);
-    if (cert_path[0]) tr_jb_kv_str(&jb, "certPath", cert_path);
-    tr_jb_kv_bool(&jb, "rotated", rotated);
-    tr_jb_obj_end(&jb);
-    if (cert_pem_len > 0) tr_jb_kv_str(&jb, "certPem", cert_pem);
-    if (cert_path[0]) tr_jb_kv_str(&jb, "certPath", cert_path);
-    tr_jb_obj_end(&jb);
-    size_t jlen = 0;
-    char *json = tr_jb_take(&jb, &jlen);
-    if (!json) {
-        tailhttp_send_error(conn, 500, "Out of memory", NULL, false);
-        return;
-    }
+    char *json = build_status_json(host, req, is_direct_req, &jlen);
     tailhttp_send_json(conn, 200, json, jlen, NULL);
     free(json);
 }
@@ -450,11 +354,7 @@ void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn) {
         return;
     }
 
-    if (!already_launched) {
-        pthread_mutex_lock(&host->reaper_mu);
-        pthread_cond_signal(&host->reaper_cv);
-        pthread_mutex_unlock(&host->reaper_mu);
-    }
+    if (!already_launched) tr_host_wake_reaper(host);
 
     tr_jb_t jb;
     tr_jb_init(&jb, 512);
@@ -477,7 +377,9 @@ void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn) {
 
 void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
                                bool is_direct_req, bool inline_status, const char *extra_headers) {
-    request_update_refresh(host);
+    if (inline_status && strcmp(req->method, "GET") == 0) {
+        tr_host_request_update_refresh(host);
+    }
     static const char kFrameHeaders[] =
         "X-Frame-Options: DENY\r\n"
         "Content-Security-Policy: frame-ancestors 'none'\r\n";
@@ -528,7 +430,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
     }
 
     size_t status_len = 0;
-    char *status_json = build_status_json(host, req, is_direct_req, false, &status_len);
+    char *status_json = build_status_json(host, req, is_direct_req, &status_len);
     size_t safe_len = 0;
     char *safe_json = status_json ? tr_json_escape_inline_script(status_json, status_len, &safe_len) : NULL;
     free(status_json);
@@ -565,7 +467,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
 void tr_host_handle_device(tr_host_t *host, tailhttp_conn_t *conn,
                            const tailhttp_req_t *req, bool is_direct_req) {
     char caller[64];
-    tr_host_get_caller_ip(host, req, is_direct_req, caller, sizeof(caller));
+    tr_host_get_owner(host, req, is_direct_req, caller, sizeof(caller));
     tr_host_reap_stale_sessions(host);
     bool viewing = false;
     char hostname[128] = {0};
@@ -581,11 +483,9 @@ void tr_host_handle_device(tr_host_t *host, tailhttp_conn_t *conn,
     tr_jb_t jb;
     tr_jb_init(&jb, 256);
     tr_jb_obj_begin(&jb);
-    char device_id[64] = {0};
     tr_jb_kv_str(&jb, "service", "tailremote");
-    if (!host->cfg.direct_mode && tr_settings_load_or_create_device_id(device_id, sizeof(device_id))) {
-        tr_jb_kv_str(&jb, "deviceId", device_id);
-    }
+    tr_jb_kv_str(&jb, "deviceId", host->device_id);
+    tr_jb_kv_str(&jb, "hostKey", host->host_key);
     tr_jb_kv_str(&jb, "name", hostname);
     tr_jb_kv_str(&jb, "deviceType", host->device_type ? host->device_type : "desktop");
     tr_jb_kv_str(&jb, "language", "en");

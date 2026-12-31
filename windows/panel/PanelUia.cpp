@@ -7,9 +7,12 @@ namespace {
 
 std::vector<int> visibleInteractiveIds() {
     std::vector<int> ids{TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, Copy, TsOpenConsole, TsGetTailscale,
-                         TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn,
-                         AccessBtn, TlsCopyShaBtn, TlsCopyCodeBtn, TlsSaveBtn, TlsTrustBtn};
-    for (int id = FirstPeer; id < int(controls.size()); ++id) ids.push_back(id);
+                         TsCopyAiBtn, DirPortPill, DirToggle, DirCopyAiBtn, DirAddrCombo, DirCopyBtn, AccessBtn};
+    for (int id = FirstPeer; id < int(controls.size()); ++id) {
+        size_t idx = size_t(id - FirstPeer);
+        if (idx < peers.size() && peerHasAction(peers[idx]))
+            ids.push_back(id);
+    }
     ids.insert(ids.end(), {FooterVersion, RemoteUnlock, Login});
     std::erase_if(ids, [](int id) { return id < 0 || id >= int(controls.size()) || !controls[id].visible; });
     return ids;
@@ -40,10 +43,6 @@ std::wstring automationIdFor(int id) {
     case DirToggle:     return L"DirToggle";
     case DirCopyBtn:    return L"DirCopyBtn";
     case AccessBtn:     return L"AccessBtn";
-    case TlsCopyShaBtn: return L"TlsCopyShaBtn";
-    case TlsCopyCodeBtn: return L"TlsCopyCodeBtn";
-    case TlsSaveBtn:    return L"TlsSaveBtn";
-    case TlsTrustBtn:   return L"TlsTrustBtn";
     case DirPortPill:   return L"DirPortPill";
     case DirAddrCombo:  return L"DirAddrCombo";
     case FooterVersion: return L"FooterVersion";
@@ -67,16 +66,16 @@ std::wstring nameFor(int id) {
     case WinCloseBtn:  return L"Close";
     case DirToggle:    return T(tv::i18n::Key::DirectCardTitle);
     case AccessBtn:    return T(tv::i18n::Key::AccessBtn);
-    case TlsCopyShaBtn: return T(tv::i18n::Key::TlsCopyShaBtn);
-    case TlsCopyCodeBtn: return T(tv::i18n::Key::TlsCopyCodeBtn);
-    case TlsSaveBtn:   return T(tv::i18n::Key::TlsSaveBtn);
-    case TlsTrustBtn:  return T(tv::i18n::Key::TlsTrustBtn);
     default: break;
     }
     if (id >= FirstPeer && size_t(id - FirstPeer) < peers.size()) {
+        const auto &peer = peers[id - FirstPeer];
+        if (!peer.available && peer.canWake) {
+            return peer.name + L", " + T(tv::i18n::Key::DeviceWakeBtn);
+        }
         return tv::i18n::format(
             T(stalePeers ? tv::i18n::Key::DeviceAccessibleLastSeenFmt : tv::i18n::Key::DeviceAccessibleOnlineFmt),
-            L"{name}", peers[id - FirstPeer].name);
+            L"{name}", peer.name);
     }
     if (id >= 0 && id < int(controls.size()) && !controls[id].text.empty()) {
         return controls[id].text;
@@ -97,6 +96,10 @@ void setBstrVariant(VARIANT *out, const std::wstring &s) {
 }
 
 bool clippedControlClientRect(HWND hwnd, int id, RECT &out) {
+    if (id >= FirstPeer && size_t(id - FirstPeer) < peers.size() && !peers[id - FirstPeer].available) {
+        out = peerActionButtonRect(size_t(id - FirstPeer));
+        return out.right > out.left && out.bottom > out.top;
+    }
     const auto &c = controls[id];
     out = c.rect;
     if (!c.scrollable) {
@@ -105,7 +108,7 @@ bool clippedControlClientRect(HWND hwnd, int id, RECT &out) {
     RECT client{};
     GetClientRect(hwnd, &client);
     RECT clip{0, px(kHeaderH), client.right, px(height - kFooterH)};
-    if (id < FirstPeer) {
+    if (id < FirstPeer && id != AccessBtn) {
         RECT cardClip{0, px(82) - scrollY, client.right, int(std::lround(pxf(82.0f + currentCardH))) - scrollY};
         if (!IntersectRect(&clip, &clip, &cardClip)) {
             SetRectEmpty(&out);
@@ -456,7 +459,7 @@ private:
         if (!root_ || !root_->hwnd()) return -1;
         if (!peerDns_.empty()) {
             for (size_t i = 0; i < peers.size(); ++i) {
-                if (peers[i].dns == peerDns_) {
+                if (peers[i].dns == peerDns_ && peerHasAction(peers[i])) {
                     int idx = FirstPeer + int(i);
                     return (idx < int(controls.size()) && controls[idx].visible) ? idx : -1;
                 }

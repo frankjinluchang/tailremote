@@ -32,6 +32,7 @@ typedef struct {
     struct wl_shm *shm;
     struct xdg_wm_base *wm_base;
     struct zxdg_decoration_manager_v1 *decoration_mgr;
+    struct xdg_activation_v1 *activation_mgr;
     struct wp_fractional_scale_manager_v1 *fractional_scale_mgr;
     struct wp_viewporter *viewporter;
     struct wl_seat *seat;
@@ -62,8 +63,13 @@ typedef struct {
     bool compositor_sized;
     bool is_hypr_session;
     bool configured;
+    bool hidden;
+    bool trace_mapped;
+    bool mapped_traced;
     bool running;
     bool dirty;
+    struct tr_panel_tray *tray;
+    char startup_activation_token[256];
 
     /* Input state */
     double ptr_x;
@@ -122,11 +128,12 @@ typedef struct {
     bool refresh_thread_active;
     bool refresh_done;
     bool refresh_queued;
+    bool refresh_check_update;
     uint64_t refresh_gen;
     uint64_t refresh_start_gen;
     tr_panel_state_t *refresh_result;
 
-    /* Async device-approval action worker (approve / deny / revoke) */
+    /* Async device-approval action worker (approve once/trust / deny / revoke) */
     pthread_t access_thread;
     pthread_mutex_t access_mu;
     bool access_mu_init;
@@ -249,6 +256,15 @@ void tr_panel_compute_buffer_size(int logical_w, int logical_h,
 void tr_panel_fractional_attach(tr_wl_panel_t *p);
 void tr_panel_fractional_detach(tr_wl_panel_t *p);
 void tr_panel_fractional_disconnect(tr_wl_panel_t *p);
+void tr_panel_activation_bind(tr_wl_panel_t *p, struct wl_registry *reg,
+                              uint32_t name, const char *iface, uint32_t version);
+void tr_panel_activation_disconnect(tr_wl_panel_t *p);
+void tr_panel_apply_activation_token(tr_wl_panel_t *p);
+void tr_panel_tray_init_panel(tr_wl_panel_t *p, bool *out_activated_existing);
+void tr_panel_tray_cleanup_panel(tr_wl_panel_t *p);
+void tr_panel_hide_to_tray(tr_wl_panel_t *p);
+void tr_panel_restore_from_tray(tr_wl_panel_t *p);
+void tr_panel_request_close(tr_wl_panel_t *p);
 void tr_panel_apply_surface_scale(tr_wl_panel_t *p, bool use_viewport);
 void tr_panel_apply_window_geometry_and_input(tr_wl_panel_t *p);
 void tr_panel_theme_watch_init(tr_wl_panel_t *p);

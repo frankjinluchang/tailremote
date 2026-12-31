@@ -55,8 +55,6 @@ enum TailRemoteCLI {
             code = runDirect(args: rest)
         case "access":
             code = runAccess(args: rest)
-        case "tls":
-            code = runTLS(args: rest)
         case "wake":
             code = runWake(args: rest)
         default:
@@ -83,17 +81,19 @@ enum TailRemoteCLI {
           tailremote display remove          Remove the virtual display
           tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener
           tailremote direct off              Disable Direct Network listener
-          tailremote access list             List pending approvals and approved devices
-          tailremote access pending          List pending device approval requests
-          tailremote access devices          List approved devices
-          tailremote access approve <id|code> Approve a pending device request
-          tailremote access deny <id|code>   Deny a pending device request
-          tailremote access revoke <id>      Revoke an approved device and close its sessions
-          tailremote access device add --label <text> --unattended --cookie-out <path>
+          tailremote direct trusted          Alias for `tailremote access devices`
+          tailremote direct revoke ID        Alias for `tailremote access revoke ID`
+          tailremote access list [--json]    List pending approvals and approved devices
+          tailremote access pending [--json] List pending approval requests
+          tailremote access devices [--json] List approved devices
+          tailremote access approve <id|code> [--once] [--json]
+                                             Approve a pending request (default Always Trust)
+          tailremote access deny <id|code> [--json]
+                                             Deny a pending request
+          tailremote access revoke <id> [--json]
+                                             Revoke an approved device and close its sessions
+          tailremote access device add --label <text> --unattended --cookie-out <path> [--json]
                                              Create an unattended device cookie file (0600)
-          tailremote tls show                Show the Direct HTTPS certificate and fingerprint
-          tailremote tls export <path>       Save the Direct HTTPS certificate (PEM, 0600)
-          tailremote tls rotate              Rotate the Direct HTTPS certificate and restart its listener
           tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC
           tailremote --help                  Show this help message
 
@@ -132,7 +132,7 @@ enum TailRemoteCLI {
         if let lastStatus {
             return emitStatus(lastStatus, includePeers: false)
         }
-        return fail("Timed out waiting for TailRemote host on 127.0.0.1:\(TSAccess.localPort).")
+        return failC("Timed out waiting for TailRemote host on 127.0.0.1:17581.")
     }
 
     @inline(never)
@@ -297,7 +297,15 @@ enum TailRemoteCLI {
     @inline(never)
     private static func runDirect(args: [String]) -> Int32 {
         guard let action = args.first else {
-            return failC("Usage: tailremote direct on [--port N] | off")
+            return failC("Usage: tailremote direct on [--port N] | off | trusted | credentials | revoke ID")
+        }
+        switch action {
+        case "trusted", "credentials":
+            return runAccess(["devices"] + Array(args.dropFirst()))
+        case "revoke":
+            return runAccess(["revoke"] + Array(args.dropFirst()))
+        default:
+            break
         }
         var setEnabled: Bool?
         var setPort: Int?
@@ -329,45 +337,17 @@ enum TailRemoteCLI {
                 }
                 cfg.port = UInt16(port)
             }
-            var identity: HostTLSIdentity?
-            if cfg.enabled {
-                guard let deviceID = SettingsStore.localDeviceID else {
-                    return fail("Could not determine this host's device ID for the Direct HTTPS certificate.")
-                }
-                do {
-                    identity = try HostTLSIdentity.ensure(
-                        directory: SettingsStore.defaultTLSDirectory,
-                        deviceID: deviceID,
-                        tailscaleHostname: nil
-                    )
-                } catch {
-                    return fail(error.localizedDescription)
-                }
-            }
             do {
                 try SettingsStore.saveDirectNetwork(cfg)
             } catch {
                 return fail(error.localizedDescription)
             }
-            let certSHA256 = identity?.sha256
-            let urls = DirectNetwork.interfaces().map {
-                DirectNetwork.baseURL(
-                    ip: $0.address,
-                    port: cfg.port,
-                    certSHA256: certSHA256
-                )
+            var urls: [String] = []
+            for iface in DirectNetwork.interfaces() {
+                urls.append(DirectNetwork.shareURL(ip: iface.address, port: cfg.port))
             }
             let state = cfg.enabled ? "enabled" : "disabled"
             outKV("Direct:   ", state + " (port " + String(cfg.port) + "; starts on next `tailremote start`)")
-            if let identity {
-                printCertificate(
-                    sha256: identity.sha256,
-                    shortCode: identity.shortCode,
-                    notAfterText: localCertificateDate(identity.notAfterISO8601),
-                    certPath: identity.certURL.path,
-                    subject: nil
-                )
-            }
             if cfg.enabled, !urls.isEmpty { printSectionC("URLs:", urls) }
             return 0
         case .transportError(let message):
@@ -382,432 +362,7 @@ enum TailRemoteCLI {
             outKV("Direct:   ", state + " (port " + String(port) + ")")
             let urls = strsVal(obj, "urls")
             if enabled, !urls.isEmpty { printSectionC("URLs:", urls) }
-            if enabled, let tls = dictVal(obj, "tls") {
-                let certPath = fetchTLSInfo()?.certPath
-                printCertificate(tls: tls, certPath: certPath, includeSubject: false)
-            }
             return 0
-        }
-    }
-
-    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--json] | deny <id|code> [--json] | revoke <id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
-
-    private static func failAccess(code: Int, data: Data?, fallback: String) -> Int32 {
-        var message = extractError(data) ?? fallback
-        if code == 403 {
-            message += " Run this command as the user running TailRemote (for example: sudo -u <host-user> tailremote access ...)."
-        }
-        return fail(message)
-    }
-
-    private static func emitJSONData(_ data: Data) -> Int32 {
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
-            return fail("The host returned an invalid JSON response.")
-        }
-        out(text)
-        return 0
-    }
-
-    private static func emitJSONObject(_ object: [String: Any]) -> Int32 {
-        guard let encoded = try? JSONSerialization.data(withJSONObject: object, options: []),
-              let text = String(data: encoded, encoding: .utf8) else {
-            return fail("Could not encode JSON output.")
-        }
-        out(text)
-        return 0
-    }
-
-    @inline(never)
-    private static func runAccess(args: [String]) -> Int32 {
-        guard let action = args.first else {
-            return failC(accessUsageLine)
-        }
-        let rest = Array(args.dropFirst())
-        switch action {
-        case "list":
-            return runAccessList(rest, mode: .all)
-        case "pending":
-            return runAccessList(rest, mode: .pending)
-        case "devices":
-            return runAccessList(rest, mode: .devices)
-        case "approve":
-            return runAccessDecision(rest, approve: true)
-        case "deny":
-            return runAccessDecision(rest, approve: false)
-        case "revoke":
-            return runAccessRevoke(rest)
-        case "device":
-            return runAccessDevice(rest)
-        default:
-            return failC(accessUsageLine)
-        }
-    }
-
-    private enum AccessListMode {
-        case all, pending, devices
-    }
-
-    private static func parseJSONFlag(_ args: [String]) -> (json: Bool, positional: [String], valid: Bool) {
-        var json = false
-        var positional: [String] = []
-        for arg in args {
-            if arg == "--json" {
-                json = true
-            } else if arg.hasPrefix("-") {
-                return (json, positional, false)
-            } else {
-                positional.append(arg)
-            }
-        }
-        return (json, positional, true)
-    }
-
-    private static func runAccessList(_ args: [String], mode: AccessListMode) -> Int32 {
-        let parsed = parseJSONFlag(args)
-        guard parsed.valid, parsed.positional.isEmpty else {
-            return failC(accessUsageLine)
-        }
-        switch localRequest(method: "GET", path: "/api/access", body: nil) {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 200, let object = parseJSON(data) else {
-                return failAccess(code: code, data: data, fallback: "Could not load device approvals.")
-            }
-            if parsed.json {
-                switch mode {
-                case .all:
-                    return emitJSONData(data ?? Data())
-                case .pending:
-                    return emitJSONObject(["pending": object["pending"] ?? [Any]()])
-                case .devices:
-                    return emitJSONObject(["devices": object["devices"] ?? [Any]()])
-                }
-            }
-            let pending = dictsVal(object, "pending")
-            let devices = dictsVal(object, "devices")
-            switch mode {
-            case .all:
-                printAccessPending(pending)
-                printAccessDevices(devices)
-            case .pending:
-                printAccessPending(pending)
-            case .devices:
-                printAccessDevices(devices)
-            }
-            return 0
-        }
-    }
-
-    private static func printAccessPending(_ pending: [NSDictionary]) {
-        if pending.isEmpty {
-            puts("Pending requests: none")
-            return
-        }
-        puts("Pending requests:")
-        for item in pending {
-            let id = rawStr(item, "id") ?? ""
-            let code = rawStr(item, "code") ?? ""
-            let ip = rawStr(item, "ip") ?? ""
-            let name = rawStr(item, "name") ?? ""
-            let ua = rawStr(item, "userAgent") ?? ""
-            var line = "  - " + code + "  id=" + id + "  ip=" + ip
-            if !name.isEmpty { line += "  name=" + name }
-            if !ua.isEmpty { line += "  ua=" + ua }
-            out(line)
-        }
-    }
-
-    private static func printAccessDevices(_ devices: [NSDictionary]) {
-        if devices.isEmpty {
-            puts("Approved devices: none")
-            return
-        }
-        puts("Approved devices:")
-        for item in devices {
-            let id = rawStr(item, "id") ?? ""
-            let name = rawStr(item, "name") ?? ""
-            let ip = rawStr(item, "ip") ?? ""
-            let sessions = intVal(item, "activeSessions")
-            let lastSeen = optInt(item, "lastSeen") ?? 0
-            var line = "  - id=" + id
-            if !name.isEmpty { line += "  name=" + name }
-            if boolVal(item, "unattended") { line += "  [unattended]" }
-            line += "  ip=" + ip + "  sessions=" + String(sessions)
-            line += lastSeen == 0 ? "  lastSeen=never" : "  lastSeen=" + String(lastSeen)
-            out(line)
-        }
-    }
-
-    private static func runAccessDecision(_ args: [String], approve: Bool) -> Int32 {
-        let parsed = parseJSONFlag(args)
-        guard parsed.valid, parsed.positional.count == 1 else {
-            return failC(accessUsageLine)
-        }
-        let argument = parsed.positional[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !argument.isEmpty else {
-            return failC(accessUsageLine)
-        }
-        let state: NSDictionary
-        switch localRequest(method: "GET", path: "/api/access", body: nil) {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 200, let object = parseJSON(data) else {
-                return failAccess(code: code, data: data, fallback: "Could not load device approvals.")
-            }
-            state = object
-        }
-        let pending = dictsVal(state, "pending")
-        var resolvedID: String?
-        if pending.contains(where: { (rawStr($0, "id") ?? "") == argument }) {
-            resolvedID = argument
-        } else {
-            let upper = argument.uppercased()
-            let matches = pending.filter { ((rawStr($0, "code") ?? "").uppercased()) == upper }
-            if matches.count == 1 {
-                resolvedID = rawStr(matches[0], "id")
-            } else if matches.isEmpty {
-                return fail("No pending request matches id or pairing code '" + argument + "'.")
-            } else {
-                return fail("Multiple pending requests match pairing code '" + argument + "'. Use the request id.")
-            }
-        }
-        guard let pendingID = resolvedID, HostAccessCrypto.isValidIdentifier(pendingID) else {
-            return fail("Could not resolve the pending request.")
-        }
-        let action = approve ? "approve" : "deny"
-        let path = "/api/access/pending/" + pendingID + "/" + action
-        switch localRequest(method: "POST", path: path, body: nil) {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 200 else {
-                return failAccess(code: code, data: data, fallback: "Could not update device approval.")
-            }
-            if parsed.json {
-                return emitJSONData(data ?? Data())
-            }
-            out(approve ? "Approved device." : "Denied request.")
-            return 0
-        }
-    }
-
-    private static func runAccessRevoke(_ args: [String]) -> Int32 {
-        let parsed = parseJSONFlag(args)
-        guard parsed.valid, parsed.positional.count == 1 else {
-            return failC(accessUsageLine)
-        }
-        let identifier = parsed.positional[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard HostAccessCrypto.isValidIdentifier(identifier) else {
-            return fail("Invalid device id. Use the id shown by `tailremote access devices`.")
-        }
-        let path = "/api/access/devices/" + identifier + "/revoke"
-        switch localRequest(method: "POST", path: path, body: nil) {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 200 else {
-                return failAccess(code: code, data: data, fallback: "Could not revoke the device.")
-            }
-            if parsed.json {
-                return emitJSONData(data ?? Data())
-            }
-            let closed = optInt(data.flatMap { parseJSON($0) }, "sessionsClosed") ?? 0
-            out("Revoked device. Closed " + String(closed) + " active session(s).")
-            return 0
-        }
-    }
-
-    private static func runAccessDevice(_ args: [String]) -> Int32 {
-        guard let subcommand = args.first, subcommand == "add" else {
-            return failC("Usage: tailremote access device add --label <text> --unattended --cookie-out <path> [--json]")
-        }
-        let rest = Array(args.dropFirst())
-        var label: String?
-        var cookieOut: String?
-        var unattended = false
-        var json = false
-        var index = 0
-        while index < rest.count {
-            let arg = rest[index]
-            if arg == "--unattended" {
-                unattended = true
-                index += 1
-            } else if arg == "--json" {
-                json = true
-                index += 1
-            } else if arg == "--label" || arg == "--cookie-out" {
-                guard index + 1 < rest.count else {
-                    return failC("Usage: tailremote access device add --label <text> --unattended --cookie-out <path> [--json]")
-                }
-                if arg == "--label" {
-                    guard label == nil else { return fail("Specify --label only once.") }
-                    label = rest[index + 1]
-                } else {
-                    guard cookieOut == nil else { return fail("Specify --cookie-out only once.") }
-                    cookieOut = rest[index + 1]
-                }
-                index += 2
-            } else {
-                return fail("Unknown argument: " + arg)
-            }
-        }
-        guard unattended else {
-            return fail("`access device add` requires --unattended.")
-        }
-        guard let rawLabel = label, let normalizedLabel = HostAccessCrypto.normalizeUnattendedLabel(rawLabel) else {
-            return fail("Enter a device label of 1 to 128 UTF-8 bytes without control characters.")
-        }
-        guard let cookiePath = cookieOut, !cookiePath.isEmpty, cookiePath != "-", !cookiePath.contains("\0") else {
-            return fail("Provide a cookie output file path with --cookie-out (stdout is not supported).")
-        }
-        let fd = Darwin.open(cookiePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            let reason = String(cString: strerror(errno))
-            return fail("Could not create cookie file at " + cookiePath + ": " + reason + ". It must not already exist or be a symlink.")
-        }
-        var closed = false
-        var unlinkOnExit = true
-        defer {
-            if !closed { _ = Darwin.close(fd) }
-            if unlinkOnExit { _ = Darwin.unlink(cookiePath) }
-        }
-        guard Darwin.fchmod(fd, 0o600) == 0 else {
-            return fail("Could not set cookie file permissions.")
-        }
-        guard let body = try? JSONSerialization.data(withJSONObject: [
-            "label": normalizedLabel,
-            "unattended": true
-        ], options: []) else {
-            return fail("Could not encode the device request.")
-        }
-        let result = localRequest(method: "POST", path: "/api/access/devices", body: body, timeout: 10)
-        switch result {
-        case .notRunning:
-            return fail(notRunningMsg)
-        case .transportError(let message):
-            return fail(message)
-        case .response(let code, let data):
-            guard code == 201 else {
-                return failAccess(code: code, data: data, fallback: "Could not create the unattended device.")
-            }
-            guard let object = parseJSON(data),
-                  let cookie = dictVal(object, "cookie"),
-                  let token = rawStr(cookie, "value"),
-                  HostAccessCrypto.isValidToken(token),
-                  let device = dictVal(object, "device"),
-                  let deviceID = rawStr(device, "id"),
-                  HostAccessCrypto.isValidIdentifier(deviceID) else {
-                return fail("The device may have been created, but the host response could not be verified. Run `tailremote access devices` and revoke the newest device if needed.")
-            }
-            var line = Array("tr_device=".utf8) + Array(token.utf8) + [UInt8(0x0A)]
-            defer {
-                for i in line.indices { line[i] = 0 }
-            }
-            let writeOK = writeAll(fd, line) && Darwin.fsync(fd) == 0
-            let closeOK = Darwin.close(fd) == 0
-            closed = true
-            guard writeOK, closeOK else {
-                return fail("The device may have been created, but the cookie file could not be written. Run `tailremote access devices` and revoke " + deviceID + " if needed.")
-            }
-            unlinkOnExit = false
-            if json {
-                return emitJSONObject([
-                    "ok": true,
-                    "device": device,
-                    "cookieOut": cookiePath
-                ])
-            }
-            let name = rawStr(device, "name") ?? normalizedLabel
-            out("Device added: " + deviceID + " (" + name + ")")
-            out("Cookie file: " + cookiePath)
-            out("Set the tr_device cookie for the host HTTPS origin(s); it is HttpOnly, Secure, SameSite=Lax, Path=/, Max-Age=31536000.")
-            out("The cookie file is as sensitive as a password; do not commit or share it. Revoke with `tailremote access revoke " + deviceID + "`.")
-            return 0
-        }
-    }
-
-    private static func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
-        var offset = 0
-        while offset < bytes.count {
-            let written = bytes.withUnsafeBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return 0 }
-                return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
-            }
-            if written < 0 {
-                if errno == EINTR { continue }
-                return false
-            }
-            if written == 0 { return false }
-            offset += written
-        }
-        return true
-    }
-
-    @inline(never)
-    private static func runTLS(args: [String]) -> Int32 {
-        guard let action = args.first else {
-            return failC("Usage: tailremote tls show | export <path> | rotate")
-        }
-        switch action {
-        case "show":
-            guard let info = fetchTLSInfo() else {
-                return fail(notRunningMsg)
-            }
-            printCertificate(
-                tls: info.tls,
-                certPath: info.certPath,
-                includeSubject: true
-            )
-            if let issuer = str(info.tls, "issuer") {
-                outKV("Issuer:      ", issuer)
-            }
-            return 0
-        case "export":
-            guard args.count >= 2, !args[1].isEmpty else {
-                return failC("Usage: tailremote tls export <path>")
-            }
-            guard let info = fetchTLSInfo(), let pem = info.certPem, !pem.isEmpty else {
-                return fail(notRunningMsg)
-            }
-            let target = URL(fileURLWithPath: args[1])
-            do {
-                try writeAtomicPrivateFile(Data(pem.utf8), to: target)
-            } catch {
-                return fail("Could not save certificate: " + error.localizedDescription)
-            }
-            out("Saved certificate to " + target.path)
-            printCertificate(tls: info.tls, certPath: target.path, includeSubject: false)
-            return 0
-        case "rotate":
-            switch localRequest(method: "POST", path: "/api/tls/rotate", body: nil, timeout: 15) {
-            case .notRunning:
-                return fail(notRunningMsg)
-            case .transportError(let message):
-                return fail(message)
-            case .response(let code, let data):
-                guard code == 200, let obj = parseJSON(data), let tls = dictVal(obj, "tls") else {
-                    return fail(extractError(data) ?? "Could not rotate the Direct HTTPS certificate.")
-                }
-                out("Rotated Direct HTTPS certificate.")
-                printCertificate(
-                    tls: tls,
-                    certPath: rawStr(obj, "certPath"),
-                    includeSubject: false
-                )
-                return 0
-            }
-        default:
-            return failC("Usage: tailremote tls show | export <path> | rotate")
         }
     }
 
@@ -879,6 +434,427 @@ enum TailRemoteCLI {
         } catch {
             return fail(error.localizedDescription)
         }
+    }
+
+    // MARK: - Access administration
+
+    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--once] [--json] | deny <id|code> [--json] | revoke <device-id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
+    private static let deviceAddUsageLine = "Usage: tailremote access device add --label <text> --unattended --cookie-out <path> [--json]"
+
+    private struct AccessFlags {
+        var json = false
+        var once = false
+        var positional: [String] = []
+        var valid = true
+    }
+
+    private static func parseAccessFlags(_ args: [String], allowOnce: Bool = false) -> AccessFlags {
+        var flags = AccessFlags()
+        for arg in args {
+            if arg == "--json" {
+                flags.json = true
+            } else if arg == "--once", allowOnce {
+                flags.once = true
+            } else if arg.hasPrefix("-") {
+                flags.valid = false
+            } else {
+                flags.positional.append(arg)
+            }
+        }
+        return flags
+    }
+
+    private static func failAccess(code: Int, data: Data?, fallback: String) -> Int32 {
+        var message = extractError(data) ?? fallback
+        if code == 403 {
+            message += " Run this command as the user running TailRemote (for example: sudo -u <host-user> tailremote access ...)."
+        }
+        return fail(message)
+    }
+
+    private static func emitJSONData(_ data: Data) -> Int32 {
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+            return fail("The host returned an invalid JSON response.")
+        }
+        out(text)
+        return 0
+    }
+
+    private static func emitJSONObject(_ object: [String: Any]) -> Int32 {
+        guard JSONSerialization.isValidJSONObject(object),
+              let encoded = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let text = String(data: encoded, encoding: .utf8) else {
+            return fail("Could not encode JSON output.")
+        }
+        out(text)
+        return 0
+    }
+
+    private static func fetchAccess(_ fallback: String) -> (NSDictionary?, Int, Data?, Int32?) {
+        switch localRequest(method: "GET", path: "/api/access", body: nil) {
+        case .notRunning:
+            return (nil, 0, nil, fail(notRunningMsg))
+        case .transportError(let message):
+            return (nil, 0, nil, fail(message))
+        case .response(let code, let data):
+            guard code == 200, let object = parseJSON(data) else {
+                return (nil, code, data, failAccess(code: code, data: data, fallback: fallback))
+            }
+            return (object, code, data, nil)
+        }
+    }
+
+    @inline(never)
+    private static func runAccess(args: [String]) -> Int32 {
+        guard let action = args.first else {
+            return failC(accessUsageLine)
+        }
+        let rest = Array(args.dropFirst())
+        switch action {
+        case "list":
+            return runAccessList(rest, mode: .all)
+        case "pending":
+            return runAccessList(rest, mode: .pending)
+        case "devices":
+            return runAccessList(rest, mode: .devices)
+        case "approve":
+            return runAccessDecision(rest, approve: true)
+        case "deny":
+            return runAccessDecision(rest, approve: false)
+        case "revoke":
+            return runAccessRevoke(rest)
+        case "device":
+            return runAccessDevice(rest)
+        default:
+            return failC(accessUsageLine)
+        }
+    }
+
+    private enum AccessListMode {
+        case all, pending, devices
+    }
+
+    @inline(never)
+    private static func runAccessList(_ args: [String], mode: AccessListMode) -> Int32 {
+        let flags = parseAccessFlags(args)
+        guard flags.valid, flags.positional.isEmpty else {
+            return failC(accessUsageLine)
+        }
+        let fetched = fetchAccess("Could not load device approvals.")
+        if let errorCode = fetched.3 { return errorCode }
+        guard let object = fetched.0 else {
+            return fail("Could not load device approvals.")
+        }
+        if flags.json {
+            switch mode {
+            case .all:
+                return emitJSONData(fetched.2 ?? Data())
+            case .pending:
+                return emitJSONObject(["pending": object["pending"] ?? [Any]()])
+            case .devices:
+                return emitJSONObject(["devices": object["devices"] ?? [Any]()])
+            }
+        }
+        let pending = dictsVal(object, "pending")
+        let devices = dictsVal(object, "devices")
+        switch mode {
+        case .all:
+            puts("Pending requests: " + String(pending.count))
+            puts("Approved devices: " + String(devices.count))
+            printAccessPending(pending)
+            printAccessDevices(devices)
+        case .pending:
+            printAccessPending(pending)
+        case .devices:
+            printAccessDevices(devices)
+        }
+        return 0
+    }
+
+    private static func printAccessPending(_ pending: [NSDictionary]) {
+        if pending.isEmpty {
+            puts("Pending requests: none")
+            return
+        }
+        puts("Pending requests:")
+        for item in pending {
+            let id = rawStr(item, "id") ?? ""
+            let code = rawStr(item, "code") ?? ""
+            let name = rawStr(item, "name") ?? ""
+            let platform = rawStr(item, "platform") ?? ""
+            let transport = rawStr(item, "transport") ?? ""
+            let ip = rawStr(item, "ip") ?? ""
+            let expires = optInt(item, "expiresAt") ?? 0
+            out("  - id=" + id + "  code=" + code + "  name=" + name
+                + "  platform=" + platform + "  transport=" + transport
+                + "  ip=" + ip + "  expires=" + String(expires))
+        }
+    }
+
+    private static func printAccessDevices(_ devices: [NSDictionary]) {
+        if devices.isEmpty {
+            puts("Approved devices: none")
+            return
+        }
+        puts("Approved devices:")
+        for item in devices {
+            let id = rawStr(item, "id") ?? ""
+            let name = rawStr(item, "name") ?? ""
+            let platform = rawStr(item, "platform") ?? ""
+            let unattended = boolVal(item, "unattended")
+            let sessions = intVal(item, "activeSessions")
+            let created = optInt(item, "createdAt") ?? 0
+            let lastSeen = optInt(item, "lastSeen") ?? 0
+            var line = "  - id=" + id + "  name=" + name + "  platform=" + platform
+            if unattended { line += "  unattended=true" }
+            line += "  activeSessions=" + String(sessions)
+            line += "  created=" + String(created)
+            line += lastSeen == 0 ? "  lastSeen=never" : "  lastSeen=" + String(lastSeen)
+            out(line)
+        }
+    }
+
+    @inline(never)
+    private static func runAccessDecision(_ args: [String], approve: Bool) -> Int32 {
+        let flags = parseAccessFlags(args, allowOnce: approve)
+        guard flags.valid, flags.positional.count == 1 else {
+            return failC(accessUsageLine)
+        }
+        let argument = flags.positional[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !argument.isEmpty else {
+            return failC(accessUsageLine)
+        }
+        let fetched = fetchAccess("Could not load device approvals.")
+        if let errorCode = fetched.3 { return errorCode }
+        guard let state = fetched.0 else {
+            return fail("Could not load device approvals.")
+        }
+        let pending = dictsVal(state, "pending")
+        var resolvedID: String?
+        if pending.contains(where: { (rawStr($0, "id") ?? "") == argument }) {
+            resolvedID = argument
+        } else {
+            let upper = argument.uppercased()
+            let matches = pending.filter { ((rawStr($0, "code") ?? "").uppercased()) == upper }
+            if matches.count == 1 {
+                resolvedID = rawStr(matches[0], "id")
+            } else if matches.isEmpty {
+                return fail("No pending request matches id or pairing code '" + argument + "'.")
+            } else {
+                return fail("Multiple pending requests match pairing code '" + argument + "'. Use the request id.")
+            }
+        }
+        guard let pendingID = resolvedID, AccessValidation.isLowercaseHex(pendingID, count: 64) else {
+            return fail("Could not resolve the pending request.")
+        }
+        let scope = approve ? (flags.once ? "once" : "persistent") : ""
+        let action = approve ? "approve" : "deny"
+        let path = "/api/access/pending/" + pendingID + "/" + action
+        let body: Data? = approve ? Data(("{\"scope\":\"" + scope + "\"}").utf8) : nil
+        switch localRequest(method: "POST", path: path, body: body) {
+        case .notRunning:
+            return fail(notRunningMsg)
+        case .transportError(let message):
+            return fail(message)
+        case .response(let code, let data):
+            guard code == 200 else {
+                return failAccess(code: code, data: data, fallback: "Could not update device approval.")
+            }
+            if flags.json {
+                return emitJSONData(data ?? Data())
+            }
+            if approve {
+                let object = parseJSON(data)
+                if let deviceID = rawStr(object, "deviceId"), !deviceID.isEmpty {
+                    out("Approved device: " + deviceID + " (scope: " + scope + ")")
+                } else {
+                    out("Approved request (scope: " + scope + ").")
+                }
+            } else {
+                out("Denied request.")
+            }
+            return 0
+        }
+    }
+
+    @inline(never)
+    private static func runAccessRevoke(_ args: [String]) -> Int32 {
+        let flags = parseAccessFlags(args)
+        guard flags.valid, flags.positional.count == 1 else {
+            return failC(accessUsageLine)
+        }
+        let identifier = flags.positional[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard AccessValidation.isValidDeviceID(identifier) else {
+            return fail("Invalid device id. Use the id shown by `tailremote access devices`.")
+        }
+        let path = "/api/access/devices/" + identifier + "/revoke"
+        switch localRequest(method: "POST", path: path, body: nil) {
+        case .notRunning:
+            return fail(notRunningMsg)
+        case .transportError(let message):
+            return fail(message)
+        case .response(let code, let data):
+            guard code == 200 else {
+                return failAccess(code: code, data: data, fallback: "Could not revoke the device.")
+            }
+            if flags.json {
+                return emitJSONData(data ?? Data())
+            }
+            let closed = optInt(parseJSON(data), "sessionsClosed") ?? 0
+            out("Revoked device. Closed " + String(closed) + " active session(s).")
+            return 0
+        }
+    }
+
+    private static func isLowercaseHex64(_ value: String) -> Bool {
+        AccessValidation.isLowercaseHex(value, count: 64)
+    }
+
+    private static func rollbackUnattendedDevice(_ deviceID: String) -> Bool {
+        switch localRequest(method: "POST", path: "/api/access/devices/" + deviceID + "/revoke", body: nil) {
+        case .response(let code, _):
+            return code == 200
+        default:
+            return false
+        }
+    }
+
+    @inline(never)
+    private static func runAccessDevice(_ args: [String]) -> Int32 {
+        guard let subcommand = args.first, subcommand == "add" else {
+            return failC(deviceAddUsageLine)
+        }
+        let rest = Array(args.dropFirst())
+        var label: String?
+        var cookieOut: String?
+        var unattended = false
+        var json = false
+        var index = 0
+        while index < rest.count {
+            let arg = rest[index]
+            if arg == "--unattended" {
+                unattended = true
+                index += 1
+            } else if arg == "--json" {
+                json = true
+                index += 1
+            } else if arg == "--label" || arg == "--cookie-out" {
+                guard index + 1 < rest.count else {
+                    return failC(deviceAddUsageLine)
+                }
+                if arg == "--label" {
+                    guard label == nil else { return fail("Specify --label only once.") }
+                    label = rest[index + 1]
+                } else {
+                    guard cookieOut == nil else { return fail("Specify --cookie-out only once.") }
+                    cookieOut = rest[index + 1]
+                }
+                index += 2
+            } else if arg == "--allow-http" {
+                return fail("Plaintext access is not supported; HTTPS is required.")
+            } else {
+                return fail("Unknown argument: " + arg)
+            }
+        }
+        guard unattended else {
+            return fail("`access device add` requires --unattended.")
+        }
+        guard let rawLabel = label, let normalizedLabel = AccessValidation.label(rawLabel, maxBytes: 128) else {
+            return fail("Enter a device label of 1 to 128 UTF-8 bytes without control characters.")
+        }
+        guard let cookiePath = cookieOut, !cookiePath.isEmpty, cookiePath != "-", !cookiePath.contains("\0") else {
+            return fail("Provide a cookie output file path with --cookie-out (stdout is not supported).")
+        }
+        let fd = Darwin.open(cookiePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            let reason = String(cString: strerror(errno))
+            return fail("Could not create cookie file at " + cookiePath + ": " + reason + ". It must not already exist or be a symlink.")
+        }
+        var closed = false
+        var unlinkOnExit = true
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+            if unlinkOnExit { _ = Darwin.unlink(cookiePath) }
+        }
+        guard Darwin.fchmod(fd, 0o600) == 0 else {
+            return fail("Could not set cookie file permissions.")
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: [
+            "label": normalizedLabel,
+            "unattended": true
+        ], options: []) else {
+            return fail("Could not encode the device request.")
+        }
+        let result = localRequest(method: "POST", path: "/api/access/devices", body: body, timeout: 10)
+        switch result {
+        case .notRunning:
+            return fail(notRunningMsg)
+        case .transportError(let message):
+            return fail(message)
+        case .response(let code, let data):
+            guard code == 201 else {
+                return failAccess(code: code, data: data, fallback: "Could not create the unattended device.")
+            }
+            guard let object = parseJSON(data),
+                  let cookie = dictVal(object, "cookie"),
+                  let token = rawStr(cookie, "value"),
+                  isLowercaseHex64(token),
+                  let cookieName = rawStr(cookie, "name"), cookieName == "tr_sess",
+                  let cookieAttributes = rawStr(cookie, "attributes"),
+                  let device = dictVal(object, "device"),
+                  let deviceID = rawStr(device, "id"),
+                  AccessValidation.isValidDeviceID(deviceID) else {
+                return fail("The device may have been created, but the host response could not be verified. Run `tailremote access devices` and revoke the newest device if needed.")
+            }
+            var line = Array("tr_sess=".utf8) + Array(token.utf8) + [UInt8(0x0A)]
+            defer {
+                for i in line.indices { line[i] = 0 }
+            }
+            let writeOK = writeAll(fd, line) && Darwin.fsync(fd) == 0
+            let closeOK = Darwin.close(fd) == 0
+            closed = true
+            guard writeOK, closeOK else {
+                let rolledBack = rollbackUnattendedDevice(deviceID)
+                let detail = rolledBack
+                    ? "The device was revoked."
+                    : "Run `tailremote access revoke " + deviceID + "` to remove it."
+                return fail("The cookie file could not be written. " + detail)
+            }
+            unlinkOnExit = false
+            let name = rawStr(device, "name") ?? normalizedLabel
+            if json {
+                return emitJSONObject([
+                    "ok": true,
+                    "device": device,
+                    "cookieOut": cookiePath,
+                    "cookieName": cookieName,
+                    "cookieAttributes": cookieAttributes,
+                    "mode": "0600"
+                ])
+            }
+            out("Device added: " + deviceID + " (" + name + ")")
+            out("Cookie file: " + cookiePath + " (mode 0600)")
+            out("Cookie: " + cookieName + " (" + cookieAttributes + ")")
+            out("The cookie file is as sensitive as a password; do not commit or share it. Revoke with `tailremote access revoke " + deviceID + "`.")
+            return 0
+        }
+    }
+
+    private static func writeAll(_ fd: Int32, _ bytes: [UInt8]) -> Bool {
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+            }
+            if written < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if written == 0 { return false }
+            offset += written
+        }
+        return true
     }
 
     // MARK: - Helpers
@@ -954,16 +930,13 @@ enum TailRemoteCLI {
         #endif
         let codecList = strsVal(status, "codecs").joined(separator: ",")
         outKV("Host:     ", "macOS " + osStr + " (" + arch + "), codecs=" + (codecList.isEmpty ? "none" : codecList))
+        outKV("TailVision: ", boolVal(status, "supportsQualityMode") ? "on" : "off")
         puts(ready ? "Status:   Ready" : "Status:   Action required")
         outKV("URL:      ", url ?? "(unavailable)")
         if directEnabled {
             printSection("Direct:   enabled (port " + String(directPort) + ")", directURLs)
         } else {
             puts("Direct:   disabled")
-        }
-        if let tls = dictVal(direct, "tls") {
-            let certPath = fetchTLSInfo()?.certPath
-            printCertificate(tls: tls, certPath: certPath, includeSubject: false)
         }
         if displays.isEmpty {
             puts("Displays: none")
@@ -1086,59 +1059,6 @@ enum TailRemoteCLI {
     }
 
     @inline(never)
-    private static func localCertificateDate(_ iso8601: String?) -> String? {
-        guard let iso8601, !iso8601.isEmpty else { return nil }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime]
-        guard let date = parser.date(from: iso8601) else { return iso8601 }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
-    }
-
-    @inline(never)
-    private static func printCertificate(
-        sha256: String,
-        shortCode: String?,
-        notAfterText: String?,
-        certPath: String?,
-        subject: String?
-    ) {
-        guard let normalized = HostTLSFingerprint.normalizeSHA256(sha256) else { return }
-        var detail = "self-signed; SHA-256 " + HostTLSFingerprint.display(normalized)
-        if let shortCode, !shortCode.isEmpty {
-            detail += "; code " + shortCode
-        }
-        if let notAfterText, !notAfterText.isEmpty {
-            detail += "; valid until " + notAfterText
-        }
-        outKV("Certificate: ", detail)
-        if let certPath, !certPath.isEmpty {
-            outKV("CertPath:    ", certPath)
-        }
-        if let subject, !subject.isEmpty {
-            outKV("Subject:     ", subject)
-        }
-    }
-
-    @inline(never)
-    private static func printCertificate(
-        tls: NSDictionary,
-        certPath: String?,
-        includeSubject: Bool
-    ) {
-        guard let sha256 = rawStr(tls, "certSha256") ?? rawStr(tls, "sha256") else { return }
-        printCertificate(
-            sha256: sha256,
-            shortCode: rawStr(tls, "shortCode"),
-            notAfterText: localCertificateDate(rawStr(tls, "notAfter")),
-            certPath: certPath,
-            subject: includeSubject ? rawStr(tls, "subject") : nil
-        )
-    }
-
-    @inline(never)
     private static func formatDisplayLine(_ display: NSDictionary) -> String {
         let name = str(display, "name") ?? str(display, "id") ?? "Display"
         let width = intVal(display, "width"), height = intVal(display, "height")
@@ -1168,6 +1088,7 @@ enum TailRemoteCLI {
         if width > 0 && height > 0 { appendMeta(&meta, dims(width, height)) }
         if fps > 0 { appendMeta(&meta, String(fps) + "fps") }
         if let enc = str(session, "encoder") ?? str(session, "codec") { appendMeta(&meta, enc) }
+        if let saver = session["dataSaver"] as? Bool { appendMeta(&meta, saver ? "Data Saver" : "Maxxing") }
         if let path = str(session, "networkPath") { appendMeta(&meta, path) }
         else if isDirect { appendMetaC(&meta, "direct") }
         if let state = str(session, "connectionState") { appendMeta(&meta, state) }
@@ -1197,29 +1118,9 @@ enum TailRemoteCLI {
         return parseJSON(data)
     }
 
-    private struct TLSInfo {
-        let tls: NSDictionary
-        let certPem: String?
-        let certPath: String?
-    }
-
-    @inline(never)
-    private static func fetchTLSInfo() -> TLSInfo? {
-        guard case .response(let code, let data) = localRequest(method: "GET", path: "/api/tls", body: nil),
-              code == 200,
-              let obj = parseJSON(data),
-              let tls = dictVal(obj, "tls") else { return nil }
-        return TLSInfo(
-            tls: tls,
-            certPem: rawStr(obj, "certPem"),
-            certPath: rawStr(obj, "certPath")
-        )
-    }
-
     @inline(never)
     private static func localRequest(method: UnsafePointer<CChar>, path: String, body: Data?, timeout: TimeInterval = 5) -> LocalRequestResult {
-        let localOrigin = "http://127.0.0.1:\(TSAccess.localPort)"
-        guard let url = URL(string: localOrigin + path) else { return .transportError("Invalid local API URL.") }
+        guard let url = URL(string: "http://127.0.0.1:17581" + path) else { return .transportError("Invalid local API URL.") }
         let methodStr = String(cString: method)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = methodStr
@@ -1227,7 +1128,7 @@ enum TailRemoteCLI {
             req.setValue(localKey, forHTTPHeaderField: LocalKeyStore.headerName)
         }
         if methodStr != "GET" && methodStr != "HEAD" {
-            req.setValue(localOrigin, forHTTPHeaderField: "Origin")
+            req.setValue("http://127.0.0.1:17581", forHTTPHeaderField: "Origin")
         }
         if let body {
             req.httpBody = body

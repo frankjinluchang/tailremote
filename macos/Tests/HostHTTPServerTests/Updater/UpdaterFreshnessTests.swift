@@ -12,7 +12,7 @@ extension UpdaterMenuTests {
         try FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
         let downloads = Locked<[String]>([])
         let manifest = webRoot.appendingPathComponent("latest.json")
-        let server = try TailHTTPServer(host: "127.0.0.1", port: 0)
+        let server = TailHTTPServer(host: "127.0.0.1", port: 0)
         let task = Task {
             try await server.run { request in
                 if request.path == "/latest.json" {

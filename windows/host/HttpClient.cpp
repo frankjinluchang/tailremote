@@ -111,14 +111,14 @@ bool openGetRequest(const std::wstring& url,
 
 } // namespace
 
-ClientConnection::ClientConnection(ClientConnection&& other) noexcept
+Connection::Connection(Connection&& other) noexcept
     : ownedSession_(other.ownedSession_), conn_(other.conn_), lastError_(other.lastError_) {
     other.ownedSession_ = nullptr;
     other.conn_ = nullptr;
     other.lastError_ = 0;
 }
 
-ClientConnection& ClientConnection::operator=(ClientConnection&& other) noexcept {
+Connection& Connection::operator=(Connection&& other) noexcept {
     if (this != &other) {
         if (conn_) WinHttpCloseHandle(conn_);
         if (ownedSession_) WinHttpCloseHandle(ownedSession_);
@@ -132,12 +132,12 @@ ClientConnection& ClientConnection::operator=(ClientConnection&& other) noexcept
     return *this;
 }
 
-ClientConnection::~ClientConnection() {
+Connection::~Connection() {
     if (conn_) WinHttpCloseHandle(conn_);
     if (ownedSession_) WinHttpCloseHandle(ownedSession_);
 }
 
-ClientResponse ClientConnection::send(const RequestOptions& opts) const {
+ClientResponse Connection::send(const RequestOptions& opts) const {
     ClientResponse res;
     if (!conn_) {
         res.winHttpError = lastError_;
@@ -237,22 +237,22 @@ Session::~Session() {
     if (session_) WinHttpCloseHandle(session_);
 }
 
-ClientConnection Session::connect(const wchar_t* host, uint16_t port) const {
-    ClientConnection c;
+Connection Session::connect(const wchar_t* host, uint16_t port) const {
+    Connection c;
     if (!session_) return c;
     c.conn_ = WinHttpConnect(session_, host, port, 0);
     if (!c.conn_) c.lastError_ = GetLastError();
     return c;
 }
 
-ClientConnection connectDirect(const wchar_t* host,
-                               uint16_t port,
-                               int resolveTimeoutMs,
-                               int connectTimeoutMs,
-                               int sendTimeoutMs,
-                               int recvTimeoutMs,
-                               const wchar_t* userAgent) {
-    ClientConnection c;
+Connection connectDirect(const wchar_t* host,
+                         uint16_t port,
+                         int resolveTimeoutMs,
+                         int connectTimeoutMs,
+                         int sendTimeoutMs,
+                         int recvTimeoutMs,
+                         const wchar_t* userAgent) {
+    Connection c;
     HINTERNET s = WinHttpOpen(userAgent, WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
     if (!s) {
         c.lastError_ = GetLastError();

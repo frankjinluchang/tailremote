@@ -15,13 +15,15 @@ extern std::vector<Control> controls;
 extern int hovered, pressedControl, focused;
 extern int pressedPeerRelay;
 extern int pressedPeerName;
-extern std::wstring copiedPeerDns;
+extern int hoveredPeerName;
+extern std::wstring copiedPeerUrl;
 constexpr UINT_PTR kPeerNameTooltipId = 9001;
 extern bool keyboardFocus;
 extern float tabAnim;
 extern HWND tooltipHwnd;
 void invalidateControl(int id);
 void applyTextRenderingParams();
+void refreshPeerPointerState();
 void activate(int id);
 void connectPeer(size_t i);
 void wakePeerAt(size_t i);
@@ -37,8 +39,6 @@ extern float toggleAnim;
 extern bool userResized;
 extern LARGE_INTEGER animLastQpc, animQpcFreq;
 extern bool tsCopied, directCopied, tsAiCopied, dirAiCopied;
-extern bool tlsShaCopied, tlsCodeCopied, directTlsRotated;
-extern std::wstring lastDirectTlsFingerprint;
 extern bool hasFetched;
 extern std::optional<bool> pending;
 extern bool discovering, stalePeers;
@@ -57,6 +57,9 @@ struct WakeDonePayload {
 };
 extern tv::FlatMap<std::wstring, bool> wakingPeers;
 extern tv::FlatMap<std::wstring, PeerWakeFeedback> peerWakeFeedback;
+inline bool peerHasAction(const Peer &peer) {
+    return peer.available || peer.canWake;
+}
 inline std::wstring peerFeedbackKey(const Peer &p) {
     return !p.dns.empty() ? p.dns : tv::i18n::toWide(p.id);
 }
@@ -71,9 +74,11 @@ inline HWND &portWindow = dialogs.portWindow;
 inline HWND &vddWindow = dialogs.vddWindow, &vddStatusLbl = dialogs.vddStatusLbl,
             &vddInstallBtn = dialogs.vddInstallBtn, &vddCancelBtn = dialogs.vddCancelBtn;
 inline HWND &accessWindow = dialogs.accessWindow, &accessApproveBtn = dialogs.accessApproveBtn,
-            &accessDenyBtn = dialogs.accessDenyBtn, &accessRevokeBtn = dialogs.accessRevokeBtn,
-            &accessCloseBtn = dialogs.accessCloseBtn, &accessRefreshBtn = dialogs.accessRefreshBtn;
-inline bool &accessBusy = dialogs.accessBusy;
+            &accessOnceBtn = dialogs.accessOnceBtn, &accessDenyBtn = dialogs.accessDenyBtn,
+            &accessRevokeBtn = dialogs.accessRevokeBtn, &accessCloseBtn = dialogs.accessCloseBtn,
+            &accessRefreshBtn = dialogs.accessRefreshBtn;
+inline bool &accessBusy = dialogs.accessBusy, &accessActing = dialogs.accessActing,
+            &accessLoaded = dialogs.accessLoaded, &accessError = dialogs.accessError;
 inline bool &updateCheckBusy = dialogs.updateCheckBusy, &updateApplyBusy = dialogs.updateApplyBusy;
 inline bool &vddBusy = dialogs.vddBusy, &portApplying = dialogs.portApplying;
 inline auto &fmtRegular = theme.fmtRegular, &fmtMedium = theme.fmtMedium, &fmtSemiBold = theme.fmtSemiBold,
@@ -119,7 +124,8 @@ void updateTooltipText(int target, const std::wstring &tipText);
 void apply(Snapshot next);
 
 // PanelActions.cpp
-std::wstring currentDirectUrl();
+std::wstring currentDirectShareUrl();
+std::wstring currentDirectQrUrl();
 void copyTextToClipboard(const std::wstring &text, UINT timerId = 0, UINT durationMs = 1600);
 void copyAiPrompt(const std::wstring &context, const std::wstring &rawError, const std::wstring &status,
                   UINT timerId);
@@ -139,6 +145,7 @@ float peerActionButtonWidth(int rowWidthPx);
 bool peerRelayInfo(const Peer &peer, std::string &regionOut);
 std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut);
 RECT peerRelayLinkRect(size_t index);
+RECT peerActionButtonRect(size_t index);
 RECT peerNameRect(size_t index);
 void openTroubleshootingDocs();
 

@@ -192,10 +192,6 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
     }
     free(req);
 
-    /* Access state can exceed the old 64 KiB fixed response buffer (a full
-     * 64-device registry with maximum-length escaped fields is well over
-     * 100 KiB). Grow the bounded buffer as needed instead of truncating or
-     * failing on valid, larger local admin responses. */
     size_t cap = TR_CLI_HTTP_INITIAL_RESPONSE_CAP;
     char *buf = (char *)malloc(cap);
     if (!buf) {
@@ -336,24 +332,17 @@ bool tr_cli_extract_error(const char *body, size_t body_len, char *out, size_t c
     return found;
 }
 
-void tr_cli_print_direct_details(const tr_jv_t *direct) {
-    if (!tr_jv_is_obj(direct)) return;
-    const char *durl = tr_jv_str(tr_jv_get(direct, "url"), "");
-    if (durl[0]) printf("Direct URL: %s\n", durl);
-    const tr_jv_t *tls = tr_jv_get(direct, "tls");
-    if (!tr_jv_is_obj(tls)) tls = direct;
-    const char *sha = tr_jv_str(tr_jv_get(tls, "certSha256"), "");
-    if (!sha[0]) sha = tr_jv_str(tr_jv_get(tls, "sha256"), "");
-    if (!sha[0]) return;
-    const char *display = tr_jv_str(tr_jv_get(tls, "sha256Display"), "");
-    if (!display[0]) display = sha;
-    const char *code = tr_jv_str(tr_jv_get(tls, "shortCode"), "");
-    const char *not_after = tr_jv_str(tr_jv_get(tls, "notAfter"), "");
-    const char *path = tr_jv_str(tr_jv_get(tls, "certPath"), "");
-    printf("Certificate: self-signed; SHA-256 %s; code %s; valid until %s\n",
-           display, code[0] ? code : "(unknown)",
-           not_after[0] ? not_after : "(unknown)");
-    if (path[0]) printf("Certificate path: %s\n", path);
+void tr_cli_print_direct_urls(uint16_t port, const char *token) {
+    (void)token;
+    char ips[8][64];
+    size_t n = tr_tailscale_local_ipv4s(ips, 8);
+    if (n == 0) return;
+    printf("URLs:\n");
+    for (size_t i = 0; i < n; ++i) {
+        char url[256];
+        tr_host_format_direct_share_url(ips[i], port, token, url, sizeof(url));
+        printf("  - %s\n", url);
+    }
 }
 
 void tr_cli_print_status_summary(const tr_jv_t *status) {
@@ -370,7 +359,7 @@ void tr_cli_print_status_summary(const tr_jv_t *status) {
     printf("URL:        %s\n", url[0] ? url : "(unavailable)");
     if (direct_enabled) {
         printf("Direct:     enabled (port %lld)\n", (long long)direct_port);
-        tr_cli_print_direct_details(direct);
+        tr_cli_print_direct_urls((uint16_t)direct_port, NULL);
     } else {
         printf("Direct:     disabled\n");
     }

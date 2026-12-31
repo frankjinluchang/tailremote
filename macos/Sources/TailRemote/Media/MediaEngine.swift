@@ -5,6 +5,7 @@ import Foundation
 struct MediaTransportOfferOptions {
     var sdp: String
     var fps: Int
+    var dataSaver: Bool = false
     var maxBitrateMbps: Int? = nil
     var codec: String? = nil
     var preferredCodec: String? = nil
@@ -13,6 +14,7 @@ struct MediaTransportOfferOptions {
     var audio: Bool = false
     var hostIPs: [String]
     var direct: Bool = false
+    var allowLAN: Bool = false
     var fixedBenchmarkBitrateBps: Int? = nil
 }
 
@@ -29,6 +31,7 @@ struct MediaTransportSessionSnapshot {
     let height: Int?
     let framesEncoded: Int?
     let fps: Double?
+    var dataSaver: Bool?
 }
 
 @MainActor
@@ -153,9 +156,13 @@ final class MediaEngine {
     var sessionCount: Int { sessions.count }
     var lastSessionError: String?
 
-    func sessionSummaries() async -> [[String: Any]] {
+    func sessionSummaries(visibleTo authorization: DirectAuthorization? = nil, local: Bool = true) async -> [[String: Any]] {
         var summaries: [[String: Any]] = []
         for (id, session) in Array(sessions).insertionSorted(by: { $0.key < $1.key }) {
+            if !local {
+                guard let authorization, authorization.active,
+                      session.authorization?.id == authorization.id else { continue }
+            }
             let snap = await session.transport.snapshot()
             guard sessions[id] === session else { continue }
             var summary: [String: Any] = [
@@ -164,6 +171,7 @@ final class MediaEngine {
                 "connectionState": snap.connectionState,
                 "iceState": snap.iceState
             ]
+            if let saver = snap.dataSaver { summary["dataSaver"] = saver }
             if let encoder = snap.encoder { summary["encoder"] = encoder }
             if let width = snap.width { summary["width"] = width }
             if let height = snap.height { summary["height"] = height }
@@ -187,28 +195,28 @@ final class MediaEngine {
         return sessions.values.contains { $0.viewer?.TailscaleIPs?.contains(address) == true }
     }
 
-    func hasDeviceViewer(deviceID: String) -> Bool {
-        sessions.values.contains { $0.ownerDeviceID == deviceID }
+    func revoke(_ id: String) {
+        for (sessionID, session) in sessions where session.authorization?.credentialID == id {
+            close(sessionID: sessionID)
+        }
     }
 
     func activeDeviceSessionCount(deviceID: String) -> Int {
-        sessions.values.filter { $0.ownerDeviceID == deviceID }.count
+        sessions.values.filter { $0.authorization?.credentialID == deviceID }.count
     }
 
-    func endDirectViewers() {
-        var ids: [String] = []
-        for (id, session) in sessions where session.direct { ids.append(id) }
-        for id in ids { close(sessionID: id) }
-    }
-
-    @discardableResult
     func endDeviceSessions(deviceID: String) -> Int {
-        var ids: [String] = []
-        for (id, session) in sessions where session.ownerDeviceID == deviceID {
-            ids.append(id)
+        let matches = sessions.filter { $0.value.authorization?.credentialID == deviceID }.map(\.key)
+        for sessionID in matches {
+            close(sessionID: sessionID)
         }
-        for id in ids { close(sessionID: id) }
-        return ids.count
+        return matches.count
+    }
+
+    func endDirectViewers(from ip: String? = nil) {
+        for (id, session) in sessions where session.direct && (ip == nil || session.ownerClientIP == ip) {
+            close(sessionID: id)
+        }
     }
 
     func endViewers(address: String?) {
@@ -225,28 +233,22 @@ final class MediaEngine {
         case forbidden
     }
 
-    func sessionAccess(sessionID: String, callerIP: String?, direct: Bool, deviceID: String? = nil) -> SessionAccess {
+    func sessionAccess(sessionID: String, callerIP: String?, direct: Bool, authorization: DirectAuthorization?) -> SessionAccess {
         guard let session = sessions[sessionID] else { return .notFound }
-        guard session.direct == direct else { return .forbidden }
-        if let ownerDeviceID = session.ownerDeviceID {
-            guard let deviceID,
-                  DirectNetworkConfig.constantTimeEqual(ownerDeviceID, deviceID) else {
-                return .forbidden
-            }
-            return .allowed
-        }
-        guard let callerIP else { return .forbidden }
-        if session.ownerClientIP == callerIP { return .allowed }
-        if session.viewer?.TailscaleIPs?.contains(where: { $0.lowercased() == callerIP }) == true {
+        if let authorization {
+            guard authorization.active, session.authorization?.id == authorization.id else { return .forbidden }
             return .allowed
         }
         return .forbidden
     }
 
-    func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
-                preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil, ownerDeviceID: String? = nil, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
+    func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, dataSaver: Bool = false,
+                maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
+                preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil,
+                authorization: DirectAuthorization? = nil, allowLAN: Bool = false, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
         let id = UUID().uuidString
         let transport = try backend.makeSession()
+        try authorization?.bind(id)
         let capture = MediaCapture(transport: transport)
         #if !TAILREMOTE_RELEASE_APP
         if trace, FrameTrace.directory != nil {
@@ -259,8 +261,7 @@ final class MediaEngine {
             displayID: displayID,
             viewer: viewer,
             direct: direct,
-            ownerClientIP: ownerClientIP,
-            ownerDeviceID: ownerDeviceID,
+            ownerClientIP: ownerClientIP, authorization: authorization,
             clientID: clientID
         )
         session.didFinish = { [weak self] in Task { @MainActor in self?.close(sessionID: id) } }
@@ -291,6 +292,7 @@ final class MediaEngine {
             let options = MediaTransportOfferOptions(
                 sdp: sdp,
                 fps: fps,
+                dataSaver: dataSaver,
                 maxBitrateMbps: maxBitrateMbps,
                 codec: codec,
                 preferredCodec: preferredCodec,
@@ -299,6 +301,7 @@ final class MediaEngine {
                 audio: audio,
                 hostIPs: hostIPs,
                 direct: direct,
+                allowLAN: allowLAN,
                 fixedBenchmarkBitrateBps: fixedRateBps
             )
             let result = try await transport.negotiateOffer(options) { limits in
@@ -315,13 +318,13 @@ final class MediaEngine {
         }
     }
 
-    func updateStream(sessionID: String, maxBitrateMbps: Int?, updateBitrate: Bool, fps: Int?, showCursor: Bool? = nil,
+    func updateStream(sessionID: String, dataSaver: Bool? = nil, maxBitrateMbps: Int?, updateBitrate: Bool, fps: Int?, showCursor: Bool? = nil,
                       updateMaxSize: Bool = false, maxSize: (width: Int, height: Int)? = nil) async throws -> Bool {
         guard let session = sessions[sessionID] else { return false }
         if fps != nil || showCursor != nil || updateMaxSize {
             return try await session.serializedSwitch { [weak self] in
                 guard let self, self.sessions[sessionID] === session else { return false }
-                guard session.transport.updateStream(maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps) else {
+                guard session.transport.updateStream(dataSaver: dataSaver, maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps) else {
                     return false
                 }
                 try await session.waitUntilPrepared()
@@ -330,10 +333,11 @@ final class MediaEngine {
                 return true
             }
         }
-        return session.transport.updateStream(maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps)
+        return session.transport.updateStream(dataSaver: dataSaver, maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps)
     }
 
-    func switchDisplay(sessionID: String, displayID: CGDirectDisplayID, maxBitrateMbps: Int?, updateBitrate: Bool,
+    func switchDisplay(sessionID: String, displayID: CGDirectDisplayID, dataSaver: Bool? = nil,
+                       maxBitrateMbps: Int?, updateBitrate: Bool,
                        fps: Int?, showCursor: Bool? = nil) async throws -> Bool {
         guard let session = sessions[sessionID] else { return false }
         return try await session.serializedSwitch { [weak self] in
@@ -346,7 +350,7 @@ final class MediaEngine {
                 try await session.capture.switchDisplay(to: displayID, fps: fps, showCursor: showCursor)
             }
             guard self.sessions[sessionID] === session else { return false }
-            guard session.transport.updateStream(maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps) else {
+            guard session.transport.updateStream(dataSaver: dataSaver, maxBitrateMbps: maxBitrateMbps, updateBitrate: updateBitrate, fps: fps) else {
                 return false
             }
             session.setDisplay(displayID)
@@ -419,6 +423,7 @@ final class MediaEngine {
 
     func close(sessionID: String) {
         let removed = sessions.removeValue(forKey: sessionID)
+        removed?.authorization?.end(sessionID)
         removed?.shutdown()
         updateActivity()
         if removed != nil && sessions.isEmpty {
@@ -438,7 +443,7 @@ private final class ActiveSession {
     let viewer: TSAccess.Node?
     let direct: Bool
     let ownerClientIP: String?
-    let ownerDeviceID: String?
+    let authorization: DirectAuthorization?
     let clientID: String?
     private let controls: PlatformInputSession
 
@@ -453,16 +458,16 @@ private final class ActiveSession {
     private var prepareTask: Task<Void, Error>?
     private var lastSwitchTask: Task<Void, Never>?
     private var cursorTask: Task<Void, Never>?
-    private var lastCursorShape: String = "default"
+    private var lastCursorShape: String?
 
-    init(transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, ownerDeviceID: String? = nil, clientID: String? = nil) {
+    init(transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, authorization: DirectAuthorization?, clientID: String? = nil) {
         self.transport = transport
         self.capture = capture
         self.displayID = displayID
         self.viewer = viewer
         self.direct = direct
         self.ownerClientIP = ownerClientIP
-        self.ownerDeviceID = ownerDeviceID
+        self.authorization = authorization
         self.clientID = clientID
         self.controls = PlatformInputSession(display: displayID)
     }
@@ -615,7 +620,6 @@ private final class ActiveSession {
         transport.onConnected = { [weak self] in
             guard let self, !self.closed, !self.connected else { return }
             self.connected = true
-            self.startCursorPolling()
             if self.captureStarted {
                 self.capture.requestKeyframe()
                 self.didStart?()
@@ -631,6 +635,10 @@ private final class ActiveSession {
             }
         }
         transport.inputSession = controls
+        transport.onDataChannelOpen = { [weak self] label in
+            guard let self, !self.closed, label == "input" else { return }
+            self.startCursorPolling()
+        }
         transport.onDataChannelMessage = { [weak self] data in
             guard let self, !self.closed else { return }
             if data == Self.pictureReady {
@@ -677,17 +685,25 @@ private final class ActiveSession {
         }
     }
 
+    private func syncCursorShape() {
+        let shape = MediaEngine.currentCursorShape()
+        if shape != lastCursorShape,
+           let frame = MediaEngine.cursorFrames[shape],
+           transport.sendDataChannelBinary(frame) {
+            lastCursorShape = shape
+        }
+    }
+
     private func startCursorPolling() {
-        guard cursorTask == nil else { return }
+        lastCursorShape = nil
         MediaEngine.resetCursorShapeCache()
+        syncCursorShape()
+        guard cursorTask == nil else { return }
         cursorTask = Task { @MainActor [weak self] in
-            while let self, !Task.isCancelled, !self.closed {
-                let shape = MediaEngine.currentCursorShape()
-                if shape != self.lastCursorShape {
-                    self.lastCursorShape = shape
-                    self.sendBinary(BinaryControlFrame.encodeCursorShape(shape))
-                }
+            while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(25))
+                guard let self, !self.closed else { return }
+                self.syncCursorShape()
             }
         }
     }

@@ -2,6 +2,7 @@
 #include "tr_capture.h"
 #include "tr_encoder.h"
 #include "host/tr_host.h"
+#include "host/direct/tr_direct.h"
 #include "tr_json.h"
 #include "tr_omarchy.h"
 #include "panel/tr_panel.h"
@@ -13,7 +14,6 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -69,14 +69,22 @@ static void print_help(void) {
         "  tailremote                         Open the native Wayland Hub UI (or 'up' when headless)\n"
         "  tailremote start                   Start tailremote-host.service and wait until ready\n"
         "  tailremote stop                    Stop the running TailRemote host\n"
-        "  tailremote status [--port N] [--json]  Show host status, URL, displays, and diagnostics\n"
+        "  tailremote status                  Show host status, URL, displays, and diagnostics\n"
         "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
         "  tailremote direct off              Disable Direct Network listener\n"
         "  tailremote direct port <N>         Set Direct Network listener port\n"
-        "  tailremote direct status           Show Direct Network status\n"
-        "  tailremote access <command>        Manage approved devices and pending requests\n"
-        "                                     (list/pending/devices/approve/deny/revoke/\n"
-        "                                     device add; see `tailremote access --help`)\n"
+        "  tailremote direct status           Show Direct Network status and share URLs\n"
+        "  tailremote access list             List pending requests and approved devices\n"
+        "  tailremote access approve <id|code> [--once] [--json]\n"
+        "                                     Approve a pending request (default: Always Trust)\n"
+        "  tailremote access deny <id|code>   Deny a pending request\n"
+        "  tailremote access devices [--json] List approved devices\n"
+        "  tailremote access revoke <ID>      Revoke an approved device and close its sessions\n"
+        "  tailremote access device add --label <text> --unattended --cookie-out <path>\n"
+        "                                     Provision an unattended device and write its cookie\n"
+        "  tailremote access pending [--json] List pending approval requests\n"
+        "  tailremote direct credentials      Alias for `tailremote access devices`\n"
+        "  tailremote direct revoke <ID>      Alias for `tailremote access revoke`\n"
         "  tailremote update [--check]        Check for updates and install if available\n"
         "  tailremote wake <peer|mac> [--broadcast <ip>]\n"
         "                                     Send Wake-on-LAN packet to an offline peer or MAC\n"
@@ -88,14 +96,14 @@ static void print_help(void) {
         "  --port <N>                         Local host HTTP port to query (default: 7442)\n"
         "  --theme <colors.toml>              Override Omarchy theme palette file\n"
         "  --render-preview <out.png>         Render headless 2x HiDPI PNG screenshot and exit\n"
-        "  --scale <1..4>                     Scale factor for --render-preview (default: 2)\n\n"
+        "  --scale <1..4>                     Scale factor for --render-preview (default: 2)\n"
+        "  --no-tray                          Disable StatusNotifierItem tray integration\n\n"
         "Options for 'up':\n"
-        "  --port <N>                         Local HTTP listen port (default: 7442)\n"
+        "  --port <N>                         Local HTTP port (7442, or 7444 with --direct)\n"
         "  --https-port <N>                   Tailscale Serve HTTPS port (default: 7443)\n"
         "  --web-dir <DIR>                    Path to web/ static assets\n"
         "  --headless                         Create a headless Hyprland output if no display exists\n"
-        "  --direct                           Headless Direct HTTPS mode (0.0.0.0, approval-only,\n"
-        "                                     local admin listener on loopback)\n"
+        "  --direct                           Direct Network mode (HTTPS listener, approval-based access)\n"
         "  --no-serve                         Do not run 'tailscale serve --bg'\n"
         "  --allow-local                      Allow WebRTC offers from 127.0.0.1 (testing)\n\n"
         "Troubleshooting & agent guide: https://tailremote.com/SKILL.md\n",
@@ -130,7 +138,6 @@ static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
         free(body);
         return NULL;
     }
-
     tr_jv_t *root = tr_json_parse(body, body_len);
     free(body);
     if (root && tr_jv_is_obj(root)) {
@@ -333,11 +340,11 @@ static int cmd_status(int argc, char **argv) {
     int64_t direct_port = tr_jv_i64(tr_jv_get(direct, "port"), 7444);
     if (direct_enabled) {
         printf("Direct:     enabled (port %lld)\n", (long long)direct_port);
-        tr_cli_print_direct_details(direct);
     } else {
         printf("Direct:     disabled\n");
     }
 
+    printf("TailVision: %s\n", tr_jv_bool(tr_jv_get(root, "supportsQualityMode"), false) ? "on" : "off");
     const tr_jv_t *displays = tr_jv_get(root, "displays");
     size_t disp_count = tr_jv_is_arr(displays) ? tr_jv_len(displays) : 0;
     if (disp_count > 0) {
@@ -477,7 +484,7 @@ static int cmd_status(int argc, char **argv) {
 static int cmd_up(int argc, char **argv) {
     tr_host_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.port = 7442;
+    cfg.port = 0;
     cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
 
     char default_web[PATH_MAX];
@@ -509,12 +516,6 @@ static int cmd_up(int argc, char **argv) {
             cfg.no_serve = true;
         } else if (strcmp(argv[i], "--allow-local") == 0) {
             cfg.allow_local_offer = true;
-        } else if (strncmp(argv[i], "--token", 7) == 0 &&
-                   (argv[i][7] == '\0' || argv[i][7] == '=')) {
-            /* Never echo a legacy token supplied on argv. */
-            fprintf(stderr, "The shared Direct token option was removed. "
-                            "Approve devices or create an unattended device with `tailremote access`.\n");
-            return 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_help();
             return 0;
@@ -524,6 +525,7 @@ static int cmd_up(int argc, char **argv) {
         }
     }
 
+    if (!cfg.port) cfg.port = cfg.direct_mode ? TR_DIRECT_DEFAULT_PORT : 7442;
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -537,42 +539,16 @@ static int cmd_up(int argc, char **argv) {
         return 1;
     }
     if (tr_host_start(host) != 0) {
-        if (cfg.direct_mode) {
-            fprintf(stderr,
-                    "Failed to start Direct Network HTTPS server on port %u (self-signed certificate/TLS initialization failed).\n",
-                    (unsigned)cfg.port);
-        } else {
-            fprintf(stderr, "Failed to start HTTP server on port %u\n", (unsigned)cfg.port);
-        }
+        fprintf(stderr, "Failed to start HTTP server on port %u\n", (unsigned)cfg.port);
         tr_host_destroy(host);
         return 1;
     }
 
     printf("TailRemote %s running\n", TAILREMOTE_VERSION);
-    if (cfg.direct_mode) {
-        printf("  Local HTTPS: https://0.0.0.0:%u\n", (unsigned)tr_host_http_port(host));
-    } else {
-        printf("  Local HTTP: http://127.0.0.1:%u\n", (unsigned)tr_host_http_port(host));
-    }
+    printf("  Local HTTP: http://%s:%u\n",
+           cfg.direct_mode ? "0.0.0.0" : "127.0.0.1",
+           (unsigned)tr_host_http_port(host));
     printf("  Viewer URL: %s\n", tr_host_url(host));
-    if (cfg.direct_mode) {
-        tr_host_tls_info_t tls;
-        tr_host_tls_info(host, &tls);
-        if (tls.ready) {
-            printf("  Certificate: self-signed; SHA-256 %s; code %s; valid until %s\n",
-                   tls.sha256_display, tls.short_code, tls.not_after);
-            printf("  Certificate path: %s\n", tls.cert_path);
-        } else {
-            printf("  Certificate: unavailable\n");
-        }
-        char port_path[PATH_MAX] = {0};
-        if (tr_settings_local_admin_port_path(port_path, sizeof(port_path))) {
-            printf("  Local admin: http://127.0.0.1:%u\n", (unsigned)tr_host_admin_port(host));
-            printf("  Admin port file: %s\n", port_path);
-        } else {
-            printf("  Local admin: http://127.0.0.1:%u\n", (unsigned)tr_host_admin_port(host));
-        }
-    }
     printf("Press Ctrl+C to stop.\n");
     fflush(stdout);
 
@@ -589,7 +565,7 @@ static int cmd_up(int argc, char **argv) {
 static int cmd_panel(int argc, char **argv) {
     tr_panel_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.host_port = tr_cli_host_port();
+    cfg.host_port = 7442;
     cfg.preview_scale = 2;
 
     for (int i = 0; i < argc; ++i) {
@@ -606,6 +582,8 @@ static int cmd_panel(int argc, char **argv) {
             cfg.render_preview_path = argv[++i];
         } else if (strcmp(argv[i], "--preview-update-sheet") == 0) {
             cfg.preview_update_sheet = true;
+        } else if (strcmp(argv[i], "--no-tray") == 0) {
+            cfg.no_tray = true;
         } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             int s = atoi(argv[++i]);
             if (s < 1 || s > 4) {
@@ -657,6 +635,7 @@ static int cmd_panel(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--pair-dialog")) return tr_prompt_dialog(argc, argv);
     if (argc < 2) {
         const char *wl = getenv("WAYLAND_DISPLAY");
         if (wl && wl[0] != '\0') {

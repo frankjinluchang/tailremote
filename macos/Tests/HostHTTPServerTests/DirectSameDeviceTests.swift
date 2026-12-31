@@ -51,10 +51,10 @@ final class DirectSameDeviceTests: XCTestCase {
         headers: [String: String] = [:],
         body: Data = Data(),
         on port: UInt16,
-        secure: Bool = true
+        tls: Bool = false
     ) throws -> WireResponse {
-        let client: any HTTPWireClient
-        if secure {
+        let client: HTTPWireClient
+        if tls {
             client = try TLSClient(host: host, port: port)
         } else {
             client = try TCPClient(host: host, port: port)
@@ -74,17 +74,8 @@ final class DirectSameDeviceTests: XCTestCase {
 
     @MainActor
     func testHostControllerStatusAndOfferSameDeviceRules() async throws {
-        let hostRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TailRemote-same-device-host-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: hostRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: hostRoot) }
-        let store = makeTestAccessStore(in: hostRoot)
-        let approved = try await addTestApprovedDevice(to: store, label: "Same Device Browser")
-        let host = HostController(
-            accessStore: store,
-            tlsDirectory: hostRoot.appendingPathComponent("tls", isDirectory: true),
-            settingsURL: hostRoot.appendingPathComponent("settings.json")
-        )
+        let host = HostController()
+        let grant = DirectAuthorization()
         host.directConfig = DirectNetworkConfig(enabled: true, port: 7444)
         host.access = TSAccess(url: URL(string: "https://mac.ts.net:7443")!, addresses: ["100.64.0.10"], peers: [])
 
@@ -95,8 +86,8 @@ final class DirectSameDeviceTests: XCTestCase {
         for ip in directPeerIPs {
             let statusResp = await host.handle(HostRequest(
                 method: "GET", path: "/api/status", body: Data(),
-                local: false, direct: true, clientIP: ip, hostHeader: "example.test:7444",
-                deviceID: approved.device.id
+                local: false, direct: true, authorization: grant,
+                clientIP: ip, hostHeader: "example.test:7444"
             ))
             XCTAssertEqual(statusResp.status, 200)
             let statusJSON = try parseJSON(statusResp.body)
@@ -104,28 +95,29 @@ final class DirectSameDeviceTests: XCTestCase {
             XCTAssertEqual(statusJSON["localSettings"] as? Bool, false)
             let directObj = try XCTUnwrap(statusJSON["direct"] as? [String: Any])
             XCTAssertNil(directObj["token"])
-            XCTAssertEqual(directObj["approvalRequired"] as? Bool, true)
 
             let offerResp = await host.handle(HostRequest(
                 method: "POST", path: "/api/offer", body: Data("{}".utf8),
-                local: false, direct: true, clientIP: ip, hostHeader: "example.test:7444",
-                deviceID: approved.device.id
+                local: false, direct: true, authorization: grant,
+                clientIP: ip, hostHeader: "example.test:7444"
             ))
             XCTAssertEqual(offerResp.status, 400, "Direct offer from \(ip) should pass sameDevice guard to payload validation")
             XCTAssertEqual(host.media.sessionCount, 0)
         }
 
-        // Direct authentication requires an approved device; a former token alone is not enough.
-        let noDeviceResp = await host.handle(HostRequest(
+        // Direct token authentication (401) remains enforced.
+        let badTokenResp = await host.handle(HostRequest(
             method: "POST", path: "/api/offer", body: Data("{}".utf8),
-            local: false, direct: true, clientIP: "127.0.0.2", hostHeader: "127.0.0.1:7444"
+            local: false, direct: true,
+            clientIP: "127.0.0.2", hostHeader: "127.0.0.1:7444"
         ))
-        XCTAssertEqual(noDeviceResp.status, 401)
+        XCTAssertEqual(badTokenResp.status, 401)
 
         // Trusted local listener retains sameDevice == true and 409 offer rejection.
         let localStatus = await host.handle(HostRequest(
             method: "GET", path: "/api/status", body: Data(),
-            local: true, direct: false,             clientIP: "127.0.0.1", hostHeader: "127.0.0.1:17581"
+            local: true, direct: false,
+            clientIP: "127.0.0.1", hostHeader: "127.0.0.1:17581"
         ))
         XCTAssertEqual(localStatus.status, 200)
         let localStatusJSON = try parseJSON(localStatus.body)
@@ -134,32 +126,37 @@ final class DirectSameDeviceTests: XCTestCase {
 
         let localOffer = await host.handle(HostRequest(
             method: "POST", path: "/api/offer", body: Data("{}".utf8),
-            local: true, direct: false,             clientIP: "127.0.0.1", hostHeader: "127.0.0.1:17581"
+            local: true, direct: false,
+            clientIP: "127.0.0.1", hostHeader: "127.0.0.1:17581"
         ))
         XCTAssertEqual(localOffer.status, 409)
 
         // Tailscale requests retain self-vs-remote classification.
         let tsSelf = await host.handle(HostRequest(
             method: "GET", path: "/api/status", body: Data(),
-            local: false, direct: false,             clientIP: "100.64.0.10", hostHeader: "mac.ts.net:7443"
+            local: false, direct: false,
+            clientIP: "100.64.0.10", hostHeader: "mac.ts.net:7443"
         ))
         XCTAssertEqual(try parseJSON(tsSelf.body)["sameDevice"] as? Bool, true)
 
         let tsSelfOffer = await host.handle(HostRequest(
             method: "POST", path: "/api/offer", body: Data("{}".utf8),
-            local: false, direct: false,             clientIP: "100.64.0.10", hostHeader: "mac.ts.net:7443"
+            local: false, direct: false, authorization: DirectAuthorization(transport: .serve),
+            clientIP: "100.64.0.10", hostHeader: "mac.ts.net:7443"
         ))
         XCTAssertEqual(tsSelfOffer.status, 409)
 
         let tsRemote = await host.handle(HostRequest(
             method: "GET", path: "/api/status", body: Data(),
-            local: false, direct: false,             clientIP: "100.64.0.99", hostHeader: "mac.ts.net:7443"
+            local: false, direct: false,
+            clientIP: "100.64.0.99", hostHeader: "mac.ts.net:7443"
         ))
         XCTAssertEqual(try parseJSON(tsRemote.body)["sameDevice"] as? Bool, false)
 
         let tsRemoteOffer = await host.handle(HostRequest(
             method: "POST", path: "/api/offer", body: Data("{}".utf8),
-            local: false, direct: false,             clientIP: "100.64.0.99", hostHeader: "mac.ts.net:7443"
+            local: false, direct: false, authorization: DirectAuthorization(transport: .serve),
+            clientIP: "100.64.0.99", hostHeader: "mac.ts.net:7443"
         ))
         XCTAssertEqual(tsRemoteOffer.status, 400)
     }
@@ -172,23 +169,11 @@ final class DirectSameDeviceTests: XCTestCase {
             .write(to: webRoot.appendingPathComponent("index.html"))
 
         let directPort = try unusedPort()
-        let store = makeTestAccessStore(in: root)
-        let approved = try await addTestApprovedDevice(to: store, label: "Direct Browser")
-        let tlsDirectory = root.appendingPathComponent("tls")
-        let settingsFile = root.appendingPathComponent("settings.json")
-        let pair = try await MainActor.run { () -> (HostController, HostTLSIdentity) in
-            let controller = HostController(
-                accessStore: store,
-                tlsDirectory: tlsDirectory,
-                settingsURL: settingsFile
-            )
+        let host = await MainActor.run { () -> HostController in
+            let controller = HostController()
             controller.directConfig = DirectNetworkConfig(enabled: true, port: directPort)
-            let identity = try controller.prepareDirectTLS()
-            controller.installDirectTLS(identity)
-            return (controller, identity)
+            return controller
         }
-        let host = pair.0
-        let tlsIdentity = pair.1
 
         let srv = HostHTTPServer(
             webRoot: webRoot,
@@ -196,42 +181,35 @@ final class DirectSameDeviceTests: XCTestCase {
             handler: { req in await host.handle(req) },
             createUpload: { _, _, _, _, _, _ in throw PlatformError("unused", status: 500) },
             downloadLookup: { _ in nil },
-            accessStore: store,
-            tlsDirectory: root.appendingPathComponent("tls"),
-            tlsDeviceID: "test-device-same-device"
+            settings: root.appendingPathComponent("settings.json")
         )
         server = srv
         runTask = Task { try await srv.run() }
         try await srv.waitUntilListening()
         let boundPort = await srv.listeningPort
         let localPort = try XCTUnwrap(boundPort)
-        try await srv.configureDirect(
-            DirectNetworkConfig(enabled: true, port: directPort),
-            tlsIdentity: tlsIdentity
-        )
+        try await srv.configureDirect(DirectNetworkConfig(enabled: true, port: directPort))
+        let deviceResult = await srv.addUnattendedDevice(label: "Direct Same Device", secure: true)
+        let cookie = "tr_sess=" + (try deviceResult.get().cookieValue)
 
         // Exercise directPort over loopback TCP with both direct and forwarded Host/Origin authorities.
         for forwardedHost in ["127.0.0.1:\(directPort)", "127.0.0.1:19999"] {
-            let unauth = try request("/api/status", hostHeader: forwardedHost, on: directPort)
+            let unauth = try request("/api/status", hostHeader: forwardedHost, on: directPort, tls: true)
             XCTAssertEqual(unauth.status, 401)
 
-            let page = try request("/", hostHeader: forwardedHost, on: directPort)
+            let authHeaders = ["Cookie": cookie]
+            let page = try request("/", hostHeader: forwardedHost, headers: authHeaders, on: directPort, tls: true)
             XCTAssertEqual(page.status, 200)
-            let pageHTML = String(decoding: page.body, as: UTF8.self)
-            XCTAssertFalse(pageHTML.contains("\"sameDevice\":true"), "approval page must not render the app as same-device")
-            XCTAssertTrue(page.headers["set-cookie"]?.contains("tr_device=") ?? false)
-            XCTAssertFalse(page.headers["set-cookie"]?.contains("tr_direct=") ?? false)
+            let html = String(decoding: page.body, as: UTF8.self)
+            XCTAssertTrue(html.contains("\"sameDevice\":false"), "initial status HTML on direct port should set sameDevice:false")
 
-            let authHeaders = ["Cookie": testDeviceCookie(approved.token)]
-            let statusResp = try request("/api/status", hostHeader: forwardedHost, headers: authHeaders, on: directPort)
+            let statusResp = try request("/api/status", hostHeader: forwardedHost, headers: authHeaders, on: directPort, tls: true)
             XCTAssertEqual(statusResp.status, 200)
             let statusJSON = try parseJSON(statusResp.body)
             XCTAssertEqual(statusJSON["sameDevice"] as? Bool, false)
             XCTAssertEqual(statusJSON["localSettings"] as? Bool, false)
             let directObj = try XCTUnwrap(statusJSON["direct"] as? [String: Any])
             XCTAssertNil(directObj["token"])
-            XCTAssertEqual(directObj["approvalRequired"] as? Bool, true)
-            XCTAssertEqual(directObj["approvalRequired"] as? Bool, true)
 
             var badOriginHeaders = authHeaders
             badOriginHeaders["Origin"] = "http://evil.example"
@@ -241,7 +219,8 @@ final class DirectSameDeviceTests: XCTestCase {
                 hostHeader: forwardedHost,
                 headers: badOriginHeaders,
                 body: Data("{}".utf8),
-                on: directPort
+                on: directPort,
+                tls: true
             )
             XCTAssertEqual(badOriginResp.status, 403)
 
@@ -253,14 +232,15 @@ final class DirectSameDeviceTests: XCTestCase {
                 hostHeader: forwardedHost,
                 headers: goodOriginHeaders,
                 body: Data("{}".utf8),
-                on: directPort
+                on: directPort,
+                tls: true
             )
             XCTAssertEqual(offerResp.status, 400, "direct offer over loopback must pass 409 guard")
         }
 
         // Local listener retains sameDevice == true and 409 offer rejection.
         let localAuth = [LocalKeyStore.headerName: srv.localKey]
-        let localStatus = try request("/api/status", headers: localAuth, on: localPort, secure: false)
+        let localStatus = try request("/api/status", headers: localAuth, on: localPort)
         XCTAssertEqual(localStatus.status, 200)
         XCTAssertEqual(try parseJSON(localStatus.body)["sameDevice"] as? Bool, true)
 
@@ -271,8 +251,7 @@ final class DirectSameDeviceTests: XCTestCase {
             method: "POST",
             headers: localOfferHeaders,
             body: Data("{}".utf8),
-            on: localPort,
-            secure: false
+            on: localPort
         )
         XCTAssertEqual(localOffer.status, 409)
 
@@ -282,14 +261,8 @@ final class DirectSameDeviceTests: XCTestCase {
 
     @MainActor
     func testSameDeviceCoexistenceAndCrossDeviceTakeover() async throws {
-        let root = try accessTestTempDirectory("access-same-device")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeTestAccessStore(in: root)
-        let deviceA = try await addTestApprovedDevice(to: store, label: "Browser A").device
-        let deviceB = try await addTestApprovedDevice(to: store, label: "Browser B").device
-        let deviceLegacy = try await addTestApprovedDevice(to: store, label: "Browser Legacy").device
-        let deviceC = try await addTestApprovedDevice(to: store, label: "Browser C").device
-        let host = HostController(accessStore: store)
+        let host = HostController()
+        let grant = DirectAuthorization()
         host.directConfig = DirectNetworkConfig(enabled: true, port: 7444)
         defer { host.media.endDirectViewers() }
 
@@ -322,7 +295,7 @@ final class DirectSameDeviceTests: XCTestCase {
             ""
         ].joined(separator: "\r\n")
 
-        func sendOffer(clientIP: String, deviceID: String, clientId: String?, sdp: String = sampleSDP) async throws -> HostResponse {
+        func sendOffer(clientIP: String, clientId: String?, sdp: String = sampleSDP) async throws -> HostResponse {
             var payload: [String: Any] = [
                 "sdp": sdp,
                 "displayID": displayID,
@@ -334,61 +307,61 @@ final class DirectSameDeviceTests: XCTestCase {
             let body = try JSONSerialization.data(withJSONObject: payload)
             return await host.handle(HostRequest(
                 method: "POST", path: "/api/offer", body: body,
-                local: false, direct: true, clientIP: clientIP, hostHeader: "192.168.1.10:7444",
-                deviceID: deviceID
+                local: false, direct: true, authorization: grant,
+                clientIP: clientIP, hostHeader: "192.168.1.10:7444"
             ))
         }
 
-        func statsStatus(_ sessionID: String, deviceID: String, clientIP: String) async -> Int {
+        func statsStatus(_ sessionID: String, clientIP: String) async -> Int {
             let resp = await host.handle(HostRequest(
                 method: "GET", path: "/api/sessions/\(sessionID)/stats", body: Data(),
-                local: false, direct: true, clientIP: clientIP, hostHeader: "192.168.1.10:7444",
-                deviceID: deviceID
+                local: false, direct: true, authorization: grant,
+                clientIP: clientIP, hostHeader: "192.168.1.10:7444"
             ))
             return resp.status
         }
 
-        let a1Resp = try await sendOffer(clientIP: "203.0.113.5", deviceID: deviceA.id, clientId: "device-a-11111111")
+        let a1Resp = try await sendOffer(clientIP: "203.0.113.5", clientId: "device-a-11111111")
         XCTAssertEqual(a1Resp.status, 200)
         let a1ID = try XCTUnwrap(try parseJSON(a1Resp.body)["sessionID"] as? String)
 
-        let a2Resp = try await sendOffer(clientIP: "203.0.113.5", deviceID: deviceA.id, clientId: "device-a-11111111")
+        let a2Resp = try await sendOffer(clientIP: "203.0.113.5", clientId: "device-a-11111111")
         XCTAssertEqual(a2Resp.status, 200)
         let a2ID = try XCTUnwrap(try parseJSON(a2Resp.body)["sessionID"] as? String)
         XCTAssertNotEqual(a1ID, a2ID)
         XCTAssertEqual(host.media.sessionCount, 2)
-        let a1Alive = await statsStatus(a1ID, deviceID: deviceA.id, clientIP: "203.0.113.5")
-        let a2Alive = await statsStatus(a2ID, deviceID: deviceA.id, clientIP: "203.0.113.5")
+        let a1Alive = await statsStatus(a1ID, clientIP: "203.0.113.5")
+        let a2Alive = await statsStatus(a2ID, clientIP: "203.0.113.5")
         XCTAssertEqual(a1Alive, 200)
         XCTAssertEqual(a2Alive, 200)
 
-        let badB = try await sendOffer(clientIP: "203.0.113.9", deviceID: deviceB.id, clientId: "device-b-22222222", sdp: "invalid-sdp")
+        let badB = try await sendOffer(clientIP: "203.0.113.9", clientId: "device-b-22222222", sdp: "invalid-sdp")
         XCTAssertNotEqual(badB.status, 200)
         XCTAssertEqual(host.media.sessionCount, 2)
 
-        let bResp = try await sendOffer(clientIP: "203.0.113.9", deviceID: deviceB.id, clientId: "device-b-22222222")
+        let bResp = try await sendOffer(clientIP: "203.0.113.9", clientId: "device-b-22222222")
         XCTAssertEqual(bResp.status, 200)
         let bID = try XCTUnwrap(try parseJSON(bResp.body)["sessionID"] as? String)
         XCTAssertEqual(host.media.sessionCount, 1)
-        let a1After = await statsStatus(a1ID, deviceID: deviceA.id, clientIP: "203.0.113.5")
-        let a2After = await statsStatus(a2ID, deviceID: deviceA.id, clientIP: "203.0.113.5")
-        let bAlive = await statsStatus(bID, deviceID: deviceB.id, clientIP: "203.0.113.9")
+        let a1After = await statsStatus(a1ID, clientIP: "203.0.113.5")
+        let a2After = await statsStatus(a2ID, clientIP: "203.0.113.5")
+        let bAlive = await statsStatus(bID, clientIP: "203.0.113.9")
         XCTAssertEqual(a1After, 404)
         XCTAssertEqual(a2After, 404)
         XCTAssertEqual(bAlive, 200)
 
-        let legacyResp = try await sendOffer(clientIP: "203.0.113.12", deviceID: deviceLegacy.id, clientId: nil)
+        let legacyResp = try await sendOffer(clientIP: "203.0.113.12", clientId: nil)
         XCTAssertEqual(legacyResp.status, 200)
         let legacyID = try XCTUnwrap(try parseJSON(legacyResp.body)["sessionID"] as? String)
         XCTAssertEqual(host.media.sessionCount, 2)
 
-        let cResp = try await sendOffer(clientIP: "203.0.113.15", deviceID: deviceC.id, clientId: "device-c-33333333")
+        let cResp = try await sendOffer(clientIP: "203.0.113.15", clientId: "device-c-33333333")
         XCTAssertEqual(cResp.status, 200)
         let cID = try XCTUnwrap(try parseJSON(cResp.body)["sessionID"] as? String)
         XCTAssertEqual(host.media.sessionCount, 1)
-        let bAfter = await statsStatus(bID, deviceID: deviceB.id, clientIP: "203.0.113.9")
-        let legacyAfter = await statsStatus(legacyID, deviceID: deviceLegacy.id, clientIP: "203.0.113.12")
-        let cAlive = await statsStatus(cID, deviceID: deviceC.id, clientIP: "203.0.113.15")
+        let bAfter = await statsStatus(bID, clientIP: "203.0.113.9")
+        let legacyAfter = await statsStatus(legacyID, clientIP: "203.0.113.12")
+        let cAlive = await statsStatus(cID, clientIP: "203.0.113.15")
         XCTAssertEqual(bAfter, 404)
         XCTAssertEqual(legacyAfter, 404)
         XCTAssertEqual(cAlive, 200)

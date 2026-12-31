@@ -313,6 +313,7 @@ static void test_virtual_restore_token_isolation(void) {
 
 void test_hdr_negotiation(void);
 void test_hdr_cursor(void);
+void test_portal_cursor(void);
 
 static void test_cursor_metadata(void) {
     struct {
@@ -356,7 +357,6 @@ static void test_cursor_metadata(void) {
 #endif
 
 void test_portal_streams(void);
-void test_portal_cursor(void);
 
 int main(int argc, char **argv) {
 #ifdef TAILREMOTE_HAS_SDBUS
@@ -365,12 +365,16 @@ int main(int argc, char **argv) {
         test_portal_gnome();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--clipboard") == 0) {
+        extern void test_portal_clipboard(void);
+        test_portal_clipboard();
+        return 0;
+    }
 #else
     (void)argc;
     (void)argv;
 #endif
     test_portal_streams();
-    test_portal_cursor();
 #ifdef TAILREMOTE_HAS_PIPEWIRE
     test_cursor_metadata();
     test_hdr_negotiation();

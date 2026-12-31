@@ -330,14 +330,14 @@ static int list_displays_wayland(tr_display_t *out, int max_out) {
         tr_display_t disp;
         memset(&disp, 0, sizeof(disp));
         const char *id = e->name[0] ? e->name : e->xdg_name;
-        const char *desc = e->description[0] ? e->description : e->xdg_description;
-        if (tr_portal_virtual_matches_output(id, desc, e->make, e->model)) continue;
+        if (tr_portal_virtual_matches_output(id)) continue;
         if (id[0]) {
             snprintf(disp.id, sizeof(disp.id), "%s", id);
         } else {
             snprintf(disp.id, sizeof(disp.id), "wl_output-%u", e->global_name);
         }
 
+        const char *desc = e->description[0] ? e->description : e->xdg_description;
         if (desc[0]) {
             snprintf(disp.name, sizeof(disp.name), "%s", desc);
         } else if (e->make[0] && e->model[0]) {

@@ -14,7 +14,6 @@ final class LocalKeyBindCollisionTests: XCTestCase {
                 handler: { _ in try .json(["authorized": true]) },
                 createUpload: { _, _, _, _, _, _ in throw CancellationError() },
                 downloadLookup: { _ in nil },
-                accessStore: makeTestAccessStore(in: root, filename: "access-\(UUID().uuidString).json"),
                 localKeyURL: keyURL
             )
         }

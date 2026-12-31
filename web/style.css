@@ -149,6 +149,7 @@ body.view-mode {
   pointer-events: none;
   display: block;
 }
+#screen.hdr-gpu { opacity: 0.998; }
 #screen.kb-pan {
   transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -221,12 +222,25 @@ body.view-mode {
   border-color: rgba(248, 113, 113, 0.32);
   color: #f87171;
 }
-.connectionBadge .alertIcon {
+.connectionBadge .alertIcon,
+.connectionBadge .playIcon {
   display: none;
   width: 22px;
   height: 22px;
 }
+.connectionBadge .playIcon {
+  color: #60a5fa;
+}
 #connection.failed .connectionBadge .alertIcon {
+  display: block;
+}
+#connection.resume-needed {
+  cursor: pointer;
+}
+#connection.resume-needed .spinner {
+  display: none;
+}
+#connection.resume-needed .connectionBadge .playIcon {
   display: block;
 }
 .spinner {
@@ -261,108 +275,7 @@ body.view-mode {
 .connectionSub[hidden] {
   display: none;
 }
-.securityBadge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 5px 10px;
-  border: 1px solid rgba(96, 165, 250, 0.28);
-  border-radius: 999px;
-  background: rgba(59, 130, 246, 0.12);
-  color: #bfdbfe;
-  font: 500 11.5px/1.35 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  text-align: center;
-  cursor: pointer;
-  transition: background 0.12s ease, border-color 0.12s ease;
-}
-.securityBadge:hover {
-  background: rgba(59, 130, 246, 0.2);
-  border-color: rgba(147, 197, 253, 0.5);
-}
-.securityBadge[hidden] {
-  display: none;
-}
-.securityBadge .securityIcon {
-  width: 14px;
-  height: 14px;
-  flex: 0 0 auto;
-}
-.securityBadge[data-kind="self-signed"] {
-  border-color: rgba(251, 191, 36, 0.38);
-  background: rgba(245, 158, 11, 0.13);
-  color: #fde68a;
-}
-.securityBadge[data-kind="self-signed"]:hover {
-  background: rgba(245, 158, 11, 0.2);
-  border-color: rgba(253, 224, 71, 0.55);
-}
-.securityBadge[data-mismatch="true"] {
-  border-color: rgba(248, 113, 113, 0.55);
-  background: rgba(239, 68, 68, 0.16);
-  color: #fecaca;
-}
-.securityBadge[data-mismatch="true"]:hover {
-  background: rgba(239, 68, 68, 0.25);
-  border-color: rgba(252, 165, 165, 0.7);
-}
-.securityDetails {
-  box-sizing: border-box;
-  width: min(340px, 100%);
-  max-width: 100%;
-  max-height: min(46vh, 330px);
-  overflow-y: auto;
-  padding: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.04);
-  text-align: left;
-  touch-action: pan-y;
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: rgba(244, 244, 245, 0.78);
-  overflow-wrap: anywhere;
-}
-.securityDetails[hidden] {
-  display: none;
-}
-.securityTitle {
-  font-size: 12px;
-  font-weight: 600;
-  color: #f4f4f5;
-}
-.securityNote {
-  margin: 6px 0 0;
-}
-.securityRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 8px;
-  margin-top: 5px;
-}
-.securityKey {
-  color: rgba(244, 244, 245, 0.58);
-  font-size: 11px;
-}
-.securityValue {
-  min-width: 0;
-}
-.securityMono {
-  font: 10.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  color: rgba(244, 244, 245, 0.9);
-}
-.securityWarning {
-  margin: 8px 0 0;
-  padding: 7px 9px;
-  border: 1px solid rgba(248, 113, 113, 0.35);
-  border-radius: 8px;
-  background: rgba(239, 68, 68, 0.12);
-  color: #fecaca;
-  font-weight: 550;
-}
-.passwordForm {
+.authForm {
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -370,19 +283,111 @@ body.view-mode {
   width: min(304px, 100%);
   margin-top: 2px;
 }
-.passwordForm[hidden] {
+.authForm[hidden] {
   display: none;
 }
-.connectionCard:has(.passwordForm:not([hidden])) { box-sizing: border-box; width: min(380px, 100%); min-width: 0; padding: 26px 20px 24px; transform: translate3d(0, var(--auth-lift, 0px), 0); }
-.connectionCard:has(.passwordForm:not([hidden])) .connectionBadge,
-.connectionCard:has(.passwordForm:not([hidden])) .connectionBrand span { display: none; }
-.connectionCard:has(.passwordForm:not([hidden])) .connectionBrand img { width: 40px; height: 40px; border-radius: 10px; }
+.connectionCard:has(.authForm:not([hidden])) { box-sizing: border-box; width: min(380px, 100%); min-width: 0; padding: 26px 20px 24px; transform: translate3d(0, var(--auth-lift, 0px), 0); }
+.connectionCard:has(.authForm:not([hidden])) .connectionBadge,
+.connectionCard:has(.authForm:not([hidden])) .connectionBrand span { display: none; }
+.connectionCard:has(.authForm:not([hidden])) .connectionBrand img { width: 40px; height: 40px; border-radius: 10px; }
+.approvalPanel {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  text-align: center;
+}
+.approvalStatus {
+  font-size: 13px;
+  line-height: 1.45;
+  color: rgba(244, 244, 245, 0.78);
+}
+.approvalCodeWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(244, 244, 245, 0.6);
+}
+.approvalCodeWrap[hidden] {
+  display: none;
+}
+.approvalCode {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 176px;
+  min-height: 52px;
+  padding: 6px 18px;
+  border: 1px solid #52525b;
+  border-radius: 12px;
+  background: #27272a;
+  color: #fafafa;
+  font: 600 25px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.18em;
+  text-indent: 0.18em;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.approvalInstructions {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgba(244, 244, 245, 0.65);
+}
+.approvalInstructions[hidden] {
+  display: none;
+}
+.approvalActions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.approvalActions:not(:has(> :not([hidden]))) {
+  display: none;
+}
+#approvalRetry {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+  padding: 8px 20px;
+  font-size: 13.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  transition: opacity 0.15s ease, transform 0.08s ease;
+}
+#approvalRetry:hover {
+  background: #1d4ed8;
+  border-color: #60a5fa;
+}
+#approvalCancel {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 16px;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: #f4f4f5;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+  text-decoration: none;
+  opacity: 0.86;
+  transition: opacity 0.15s ease, transform 0.08s ease;
+}
+#approvalCancel:hover {
+  opacity: 1;
+}
 @keyframes authShake {
   25%, 75% { transform: translateX(-4px); }
   50% { transform: translateX(4px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .passwordForm.invalid #unlockInput { animation: none; }
+  .authForm.invalid #unlockInput { animation: none; }
 }
 #unlockSubmit {
   min-height: 44px;
@@ -399,7 +404,7 @@ body.view-mode {
   background: #1d4ed8;
   border-color: #60a5fa;
 }
-.formError {
+.authError {
   margin: 0;
   font-size: 12px;
   color: #fca5a5;
@@ -417,7 +422,7 @@ body.view-mode {
   outline: none;
 }
 #unlockInput:focus { border-color: #60a5fa; box-shadow: 0 0 0 3px #60a5fa33; }
-.passwordForm.invalid #unlockInput { border-color: #f87171; box-shadow: none; animation: authShake 0.28s ease; }
+.authForm.invalid #unlockInput { border-color: #f87171; box-shadow: none; animation: authShake 0.28s ease; }
 .connectionActions {
   display: flex;
   align-items: center;
@@ -429,7 +434,7 @@ body.view-mode {
 .connectionActions:not(:has(> :not([hidden]))) {
   display: none;
 }
-#connection :is(#reconnect, #switchDirection, #dataSaverButton, #fallbackH264Button) {
+#connection :is(#resumeVideo, #reconnect, #switchDirection, #dataSaverButton, #fallbackH264Button) {
   background: #2563eb;
   border-color: #3b82f6;
   color: #ffffff;
@@ -439,7 +444,7 @@ body.view-mode {
   border-radius: 999px;
   transition: opacity 0.15s ease, transform 0.08s ease;
 }
-#connection :is(#reconnect, #switchDirection, #dataSaverButton, #fallbackH264Button):hover {
+#connection :is(#resumeVideo, #reconnect, #switchDirection, #dataSaverButton, #fallbackH264Button):hover {
   background: #1d4ed8;
   border-color: #60a5fa;
 }
@@ -464,6 +469,10 @@ body.view-mode {
   background: rgba(34, 197, 94, 0.18);
   border-color: rgba(34, 197, 94, 0.42);
   color: #86efac;
+}
+#toolbar, #revealBar {
+  touch-action: none;
+  translate: var(--bar-x, 0px);
 }
 #toolbar {
   position: absolute;
@@ -1612,6 +1621,8 @@ dialog {
   z-index: 3;
   top: calc(max(12px, env(safe-area-inset-top)) + 52px);
   left: 50%;
+  --panel-limit: max(0px, 50vw - 50% - 12px);
+  translate: clamp(calc(-1 * var(--panel-limit)), var(--bar-x, 0px), var(--panel-limit));
   transform: translateX(-50%);
   margin: 0;
   color: var(--ink);

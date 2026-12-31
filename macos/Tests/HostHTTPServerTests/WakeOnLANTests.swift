@@ -166,21 +166,17 @@ final class WakeOnLANTests: XCTestCase {
     }
 
     @MainActor
-    func testWakeEndpointRejectsDirectNetworkAndInvalidInput() async throws {
-        let root = try accessTestTempDirectory("wake-direct")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeTestAccessStore(in: root)
-        let approved = try await addTestApprovedDevice(to: store, label: "Wake Browser")
-        let host = HostController(accessStore: store)
+    func testWakeEndpointRejectsDirectNetworkAndInvalidInput() async {
+        let host = HostController()
         let directReq = HostRequest(
             method: "POST",
             path: "/api/wake",
             body: Data("{\"mac\":\"AA:BB:CC:DD:EE:01\"}".utf8),
             local: false,
             direct: true,
+            authorization: DirectAuthorization(),
             clientIP: "192.168.1.50",
-            hostHeader: "192.168.1.10:7444",
-            deviceID: approved.device.id
+            hostHeader: "192.168.1.10:7444"
         )
         let directResp = await host.handle(directReq)
         XCTAssertEqual(directResp.status, 403)

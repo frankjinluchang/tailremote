@@ -101,7 +101,8 @@ final class MainWindowController: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         if !uiTestMode { startPolling() }
         if shouldRefresh && !uiTestMode {
-            model.refreshPeers()
+            model.updater.checkIfStale()
+            model.refreshPeers(background: true)
         }
     }
 
@@ -124,7 +125,11 @@ final class MainWindowController: NSObject {
         }
         model.refreshLocal()
         model.refreshViewingPeers()
-        model.refreshPeers()
+        model.refreshPeers(background: true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.model.refreshAccess()
+        }
     }
 
     @objc private func windowWillStartLiveResize(_ notification: Notification) {
@@ -163,6 +168,7 @@ final class MainWindowController: NSObject {
         pollTimer = nil
         peerTimer?.invalidate()
         peerTimer = nil
+        model.stopAccessPolling()
         let closingWindow = notification.object as? NSWindow ?? window
         // Hide Dock icon again once closed.
         DispatchQueue.main.async {
@@ -184,6 +190,7 @@ final class MainWindowController: NSObject {
         peerTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.refreshPeers(background: true) }
         }
+        model.startAccessPolling()
     }
 }
 

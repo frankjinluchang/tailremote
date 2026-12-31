@@ -21,9 +21,7 @@ final class HostHTTPServerTests: XCTestCase {
     private var server: HostHTTPServer!
     private var task: Task<Void, Error>!
     private var port: UInt16 = 0
-    private var directPorts = Set<UInt16>()
-    private var accessStore: HostAccessStore!
-    private var serveDeviceToken = ""
+    private let secret = "A3K9M7"
     private var authority: String { "127.0.0.1:\(port)" }
     var origin: String { "http://\(authority)" }
     private let index = Data("<!doctype html><title>HTTP contract fixture</title>".utf8)
@@ -36,21 +34,18 @@ final class HostHTTPServerTests: XCTestCase {
         try FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
         try Data("private parent resource".utf8).write(to: root.appendingPathComponent("Info.plist"))
         try index.write(to: webRoot.appendingPathComponent("index.html"))
-        for file in ["app.js", "style.css", "image.webp", "icon.png", "icon.svg", "app.webmanifest"] {
+        for file in ["app.js", "approval.js", "style.css", "image.webp", "icon.png", "icon.svg", "app.webmanifest"] {
             try Data("fixture:\(file)".utf8).write(to: webRoot.appendingPathComponent(file))
         }
         let directory = uploads!
         let download = root.appendingPathComponent("download.bin")
         let transfer = await MainActor.run { PlatformTransfer() }
-        let store = makeTestAccessStore(in: root)
-        accessStore = store
-        serveDeviceToken = try await addTestApprovedDevice(to: store, label: "Contract Serve Browser").token
         server = HostHTTPServer(webRoot: webRoot, port: 0, handler: { request in
             try .json([
                 "method": request.method, "path": request.path, "size": request.body.count,
                 "sha256": digest(request.body), "local": request.local, "direct": request.direct,
                 "clientIP": request.clientIP ?? "", "host": request.hostHeader ?? "",
-                "device": request.deviceID ?? ""
+                "authorized": request.authorization != nil
             ])
         }, createUpload: { name, destination, relPath, transferId, isDirectory, destinationPath in
             try await HTTPFileIO.run {
@@ -67,9 +62,7 @@ final class HostHTTPServerTests: XCTestCase {
         }, downloadLookup: { token in
             token == "known" ? (download, "文件 café.png") : nil
         }, tailscaleProxyVerifier: { _, _, _ in true },
-           accessStore: store,
-           tlsDirectory: root.appendingPathComponent("tls"),
-           tlsDeviceID: "test-device-contract")
+           settings: root.appendingPathComponent("settings.json"))
         let instance = server!
         task = Task { try await instance.run() }
         try await instance.waitUntilListening()
@@ -85,10 +78,10 @@ final class HostHTTPServerTests: XCTestCase {
     }
 
     func request(_ path: String = "/", method: String = "GET", headers: [String: String] = [:],
-                 body: Data = Data(), on targetPort: UInt16? = nil) throws -> WireResponse {
+                 body: Data = Data(), on targetPort: UInt16? = nil, tls: Bool = false) throws -> WireResponse {
         let target = targetPort ?? port
-        let client: any HTTPWireClient
-        if directPorts.contains(target) {
+        let client: HTTPWireClient
+        if tls {
             client = try TLSClient(port: target)
         } else {
             client = try TCPClient(port: target)
@@ -109,13 +102,14 @@ final class HostHTTPServerTests: XCTestCase {
         return try client.response(head: method == "HEAD")
     }
 
-    private func direct(_ newPort: UInt16) async throws {
-        try await server.configureDirect(DirectNetworkConfig(enabled: true, port: newPort))
-        directPorts.insert(newPort)
+    private func mintUnattended() async throws -> (id: String, token: String) {
+        let result = await server.addUnattendedDevice(label: "Test Device", secure: true)
+        let added = try result.get()
+        return (added.device.id, added.cookieValue)
     }
 
-    private var serveAuth: [String: String] {
-        ["Cookie": testDeviceCookie(serveDeviceToken)]
+    private func direct(_ newPort: UInt16) async throws {
+        try await server.configureDirect(DirectNetworkConfig(enabled: true, port: newPort))
     }
 
     /// Reserve an OS-assigned free port. Held listeners also exercise bind failure.
@@ -172,7 +166,6 @@ final class HostHTTPServerTests: XCTestCase {
             downloadLookup: downloadLookup,
             appleTouchIconProvider: appleTouchIconProvider,
             pacer: pacer,
-            accessStore: makeTestAccessStore(in: root, filename: "access-with-server-\(UUID().uuidString).json"),
             localKey: server.localKey
         )
         let serverTask = Task { try await instance.run() }
@@ -375,25 +368,21 @@ final class HostHTTPServerTests: XCTestCase {
 
     func testLoopbackHostOriginAndFunnelSecurity() async throws {
         await server.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
+        let remoteCookie = "tr_sess=" + (try await mintUnattended().token)
         XCTAssertEqual(try request(headers: ["Tailscale-Funnel-Request": "true"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "unknown.test"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "unknown.test", "X-Forwarded-For": "100.64.0.9"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "host.tailnet.test:7443"]).status, 403)
-        let accepted = try request("/api/state", headers: [
-            "host": "host.tailnet.test:7443", "x-forwarded-for": "100.64.0.9",
-            "Cookie": testDeviceCookie(serveDeviceToken)
-        ])
+        let accepted = try request("/api/state", headers: ["host": "host.tailnet.test:7443", "x-forwarded-for": "100.64.0.9", "Cookie": remoteCookie])
         XCTAssertEqual(accepted.status, 200)
         XCTAssertEqual(accepted.json["clientIP"] as? String, "100.64.0.9")
         XCTAssertEqual(accepted.json["local"] as? Bool, false)
         XCTAssertEqual(try request("/api/offer", method: "POST", headers: [
             "Host": "host.tailnet.test:7443", "X-Forwarded-For": "100.64.0.9",
-            "Origin": "https://host.tailnet.test:7443",
-            "Cookie": testDeviceCookie(serveDeviceToken)
+            "Origin": "https://host.tailnet.test:7443", "Cookie": remoteCookie
         ]).status, 200)
         XCTAssertEqual(try request("/api/offer", method: "POST", headers: [
-            "Host": "host.tailnet.test:7443", "X-Forwarded-For": "100.64.0.9",
-            "Cookie": testDeviceCookie(serveDeviceToken)
+            "Host": "host.tailnet.test:7443", "X-Forwarded-For": "100.64.0.9", "Cookie": remoteCookie
         ]).status, 403)
         for badOrigin in [[:], ["Origin": "http://attacker.test"]] {
             XCTAssertEqual(try request("/api/offer", method: "POST", headers: badOrigin).status, 403)
@@ -411,8 +400,7 @@ final class HostHTTPServerTests: XCTestCase {
             webRoot: webRoot, port: 0,
             handler: { try .json(["path": $0.path, "local": $0.local, "clientIP": $0.clientIP ?? ""]) },
             createUpload: { _, _, _, _, _, _ in throw SocketFailure("unused") },
-            downloadLookup: { _ in nil },
-            accessStore: accessStore!
+            downloadLookup: { _ in nil }
         )
         let strictTask = Task { try await strictServer.run() }
         defer { strictTask.cancel() }
@@ -452,7 +440,7 @@ final class HostHTTPServerTests: XCTestCase {
                 lock.lock(); observed = (clientIP, clientPort, serverPort); lock.unlock()
                 return true
             },
-            accessStore: accessStore!
+            settings: root.appendingPathComponent("verified-settings.json")
         )
         let verifiedTask = Task { try await verifiedServer.run() }
         defer { verifiedTask.cancel() }
@@ -460,11 +448,13 @@ final class HostHTTPServerTests: XCTestCase {
         let verifiedBoundPort = await verifiedServer.listeningPort
         let verifiedPort = try XCTUnwrap(verifiedBoundPort)
         await verifiedServer.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
+        let verifiedResult = await verifiedServer.addUnattendedDevice(label: "Proxy Test", secure: true)
+        let verifiedCookie = "tr_sess=" + (try verifiedResult.get().cookieValue)
 
         let ok = try request("/api/state", headers: [
             "Host": "host.tailnet.test:7443",
             "X-Forwarded-For": "100.64.0.9",
-            "Cookie": testDeviceCookie(serveDeviceToken)
+            "Cookie": verifiedCookie
         ], on: verifiedPort)
         XCTAssertEqual(ok.status, 200)
         XCTAssertEqual(ok.json["local"] as? Bool, false)
@@ -481,58 +471,27 @@ final class HostHTTPServerTests: XCTestCase {
         _ = await verifiedTask.result
     }
 
-    func testDirectApprovalAndSpoofedForwarding() async throws {
+    func testDirectCookieAuthenticationAndSpoofedForwarding() async throws {
         let directPort = try unusedPort()
         try await direct(directPort)
-        let legacySecret = "contract-test-passcode"
-        let approvedDeviceID = await accessStore.snapshot().devices.first?.id
-
-        let denied = try request("/api/state", on: directPort)
+        let cookie = "tr_sess=" + (try await mintUnattended().token)
+        let denied = try request("/api/state", on: directPort, tls: true)
         XCTAssertEqual(denied.status, 401)
         XCTAssertEqual(denied.json["authRequired"] as? Bool, true)
-        XCTAssertEqual(denied.json["approvalRequired"] as? Bool, true)
-
-        let page = try request("/?token=\(legacySecret)&other=value", headers: ["Accept": "text/html"], on: directPort)
-        XCTAssertEqual(page.status, 200)
-        XCTAssertEqual(page.headers["referrer-policy"], "no-referrer")
-        XCTAssertEqual(page.headers["cache-control"], "no-store")
-        let pageCookie = try XCTUnwrap(page.headers["set-cookie"])
-        XCTAssertTrue(pageCookie.contains("tr_device="))
-        XCTAssertTrue(pageCookie.contains("HttpOnly"))
-        XCTAssertTrue(pageCookie.contains("Secure"))
-        XCTAssertTrue(pageCookie.contains("SameSite=Lax"))
-        XCTAssertFalse(pageCookie.contains("tr_direct="))
-
-        let retired = try request("/api/state", headers: [
-            "Cookie": "other=a; tr_direct=\(legacySecret)", "x-forwarded-for": "203.0.113.5"
-        ], on: directPort)
-        XCTAssertEqual(retired.status, 401)
-
-        let authenticated = try request("/api/state", headers: [
-            "Cookie": "other=a; \(testDeviceCookie(serveDeviceToken))", "x-forwarded-for": "203.0.113.5"
-        ], on: directPort)
+        let authenticated = try request("/api/state", headers: ["cookie": "other=a; \(cookie)", "x-forwarded-for": "203.0.113.5"], on: directPort, tls: true)
         XCTAssertEqual(authenticated.status, 200)
         XCTAssertEqual(authenticated.json["direct"] as? Bool, true)
         XCTAssertEqual(authenticated.json["local"] as? Bool, false)
         XCTAssertEqual(authenticated.json["clientIP"] as? String, "127.0.0.1")
-        XCTAssertEqual(authenticated.json["device"] as? String, approvedDeviceID)
-        XCTAssertEqual(try request(headers: ["Tailscale-Funnel-Request": "true"], on: directPort).status, 403)
-
+        XCTAssertEqual(authenticated.json["authorized"] as? Bool, true)
+        XCTAssertEqual(try request(headers: ["Tailscale-Funnel-Request": "true"], on: directPort, tls: true).status, 403)
         let directOrigin = "https://127.0.0.1:\(directPort)"
-        let auth = serveAuth
-        for headers in [auth, auth.merging(["Origin": "http://wrong.test"]) { $1 }] {
-            XCTAssertEqual(try request("/api/offer", method: "POST", headers: headers, on: directPort).status, 403)
+        for headers in [["Cookie": cookie], ["Cookie": cookie, "Origin": "https://wrong.test"]] {
+            XCTAssertEqual(try request("/api/offer", method: "POST", headers: headers, on: directPort, tls: true).status, 403)
         }
-        let validOffer = try request("/api/offer", method: "POST", headers: auth.merging([
-            "Origin": directOrigin
-        ]) { $1 }, body: Data("{}".utf8), on: directPort)
-        XCTAssertEqual(validOffer.status, 200)
-
-        let legacyAuth = try request("/api/auth", method: "POST", headers: [
-            "origin": directOrigin
-        ], body: Data("{\"token\":\"\(legacySecret)\"}".utf8), on: directPort)
-        XCTAssertEqual(legacyAuth.status, 401)
-        XCTAssertEqual(legacyAuth.json["approvalRequired"] as? Bool, true)
+        let auth = try request("/api/auth", method: "POST", headers: ["origin": directOrigin], body: Data("{\"method\":\"code\",\"code\":\"A3K9M7\"}".utf8), on: directPort, tls: true)
+        XCTAssertEqual(auth.status, 400)
+        XCTAssertEqual(try request("/T/\(secret)", on: directPort, tls: true).status, 404)
     }
 
     func testDirectFileRoutesRequireCookieAndMatchingOrigin() async throws {
@@ -543,57 +502,51 @@ final class HostHTTPServerTests: XCTestCase {
         try body.write(to: root.appendingPathComponent("download.bin"))
         for path in ["/api/files/upload", "/api/files/download?token=known"] {
             let response = try request(path, method: path.contains("upload") ? "POST" : "GET",
-                                       headers: ["Origin": directOrigin], on: directPort)
+                                       headers: ["Origin": directOrigin], on: directPort, tls: true)
             XCTAssertEqual(response.status, 401)
             XCTAssertEqual(response.json["authRequired"] as? Bool, true)
         }
-        let cookie = testDeviceCookie(serveDeviceToken)
-        XCTAssertEqual(try request("/api/files/upload", method: "POST", headers: ["Cookie": cookie], on: directPort).status, 403)
+        let cookie = "tr_sess=" + (try await mintUnattended().token)
+        XCTAssertEqual(try request("/api/files/upload", method: "POST", headers: ["Cookie": cookie], on: directPort, tls: true).status, 403)
         let uploaded = try request("/api/files/upload", method: "POST", headers: [
             "cookie": cookie, "origin": directOrigin, "x-filename": "direct.bin"
-        ], body: body, on: directPort)
+        ], body: body, on: directPort, tls: true)
         XCTAssertEqual(uploaded.status, 200)
         XCTAssertEqual(uploaded.json["size"] as? Int, body.count)
         XCTAssertEqual(try Data(contentsOf: uploads.appendingPathComponent("direct.bin")), body)
-        let downloaded = try request("/api/files/download?token=known", headers: ["Cookie": cookie], on: directPort)
+        let downloaded = try request("/api/files/download?token=known", headers: ["Cookie": cookie], on: directPort, tls: true)
         XCTAssertEqual(downloaded.status, 200)
         XCTAssertEqual(downloaded.body, body)
-        XCTAssertEqual(try request("/api/files/download?token=unknown", headers: ["Cookie": cookie], on: directPort).status, 404)
+        XCTAssertEqual(try request("/api/files/download?token=unknown", headers: ["Cookie": cookie], on: directPort, tls: true).status, 404)
     }
 
-    func testDirectUnapprovedAPIRequestsAreRejectedWithoutRetiredTokenRateLimit() async throws {
+    func testDirectAuthRateLimitUsesPeerNotSpoofedForwardedFor() async throws {
         let directPort = try unusedPort()
         try await direct(directPort)
-        let before = await accessStore.snapshot()
+        let origin = "https://127.0.0.1:\(directPort)"
+        let body = Data("{\"method\":\"credential\",\"id\":\"\(UUID().uuidString.lowercased())\",\"credential\":\"wrong\"}".utf8)
         for attempt in 0..<6 {
             let response = try request("/api/auth", method: "POST", headers: [
-                "Origin": "https://127.0.0.1:\(directPort)", "X-Forwarded-For": "203.0.113.\(attempt)"
-            ], body: Data("{\"token\":\"wrong\"}".utf8), on: directPort)
-            XCTAssertEqual(response.status, 401)
+                "Origin": origin, "X-Forwarded-For": "203.0.113.\(attempt)"
+            ], body: body, on: directPort, tls: true)
+            XCTAssertEqual(response.status, attempt < 5 ? 401 : 429)
             XCTAssertEqual(response.json["authRequired"] as? Bool, true)
-            XCTAssertEqual(response.json["approvalRequired"] as? Bool, true)
-            XCTAssertNil(response.headers["retry-after"])
         }
-        let after = await accessStore.snapshot()
-        XCTAssertEqual(after.pending.count, before.pending.count)
     }
 
     func testChunkedJSONBodyLimits() async throws {
         let directPort = try unusedPort()
         try await direct(directPort)
         func post(_ path: String, port: UInt16, chunks: [String], ending: String = "0\r\n\r\n") throws -> WireResponse {
-            let secure = port != self.port
-            let client: any HTTPWireClient
-            if secure {
-                client = try TLSClient(port: port)
-            } else {
+            let client: HTTPWireClient
+            if port == self.port {
                 client = try TCPClient(port: port)
+            } else {
+                client = try TLSClient(port: port)
             }
             let host = "127.0.0.1:\(port)"
-            let extra = port == self.port
-                ? "\(LocalKeyStore.headerName): \(server.localKey)\r\n"
-                : "Cookie: \(testDeviceCookie(serveDeviceToken))\r\n"
-            let scheme = secure ? "https" : "http"
+            let extra = port == self.port ? "\(LocalKeyStore.headerName): \(server.localKey)\r\n" : ""
+            let scheme = port == self.port ? "http" : "https"
             try client.write("POST \(path) HTTP/1.1\r\nHost: \(host)\r\nOrigin: \(scheme)://\(host)\r\n\(extra)Transfer-Encoding: chunked\r\n\r\n")
             for chunk in chunks {
                 try client.write("\(String(chunk.utf8.count, radix: 16))\r\n\(chunk)\r\n")
@@ -602,12 +555,10 @@ final class HostHTTPServerTests: XCTestCase {
             return try client.response()
         }
 
-        let json = "{\"hello\":\"chunked\"}"
-        XCTAssertEqual(try post("/api/state", port: directPort, chunks: [json]).status, 200)
-        XCTAssertEqual(
-            try post("/api/state", port: directPort, chunks: ["{}", String(repeating: " ", count: 512 * 1024)], ending: "").status,
-            413
-        )
+        let json = "{\"method\":\"credential\",\"id\":\"\(UUID().uuidString.lowercased())\",\"credential\":\"wrong\"}"
+        XCTAssertEqual(try post("/api/auth", port: directPort, chunks: [json]).status, 401)
+        XCTAssertEqual(try post("/api/auth", port: directPort, chunks: ["{}", String(repeating: " ", count: 4095)], ending: "").status, 413)
+        XCTAssertEqual(try post("/api/auth", port: directPort, chunks: ["{"]).status, 400)
         let response = try post("/api/offer", port: port, chunks: ["{", "}"])
         XCTAssertEqual(response.status, 200)
         XCTAssertEqual(response.json["sha256"] as? String, digest(Data("{}".utf8)))
@@ -636,7 +587,7 @@ final class HostHTTPServerTests: XCTestCase {
             XCTAssertEqual(response.headers["x-frame-options"], "DENY")
             XCTAssertEqual(response.headers["x-content-type-options"], "nosniff")
         }
-        for (file, mime) in ["app.js": "text/javascript", "style.css": "text/css", "image.webp": "image/webp", "icon.png": "image/png", "icon.svg": "image/svg+xml", "app.webmanifest": "application/manifest+json"] {
+        for (file, mime) in ["app.js": "text/javascript", "approval.js": "text/javascript", "style.css": "text/css", "image.webp": "image/webp", "icon.png": "image/png", "icon.svg": "image/svg+xml", "app.webmanifest": "application/manifest+json"] {
             let response = try request("/\(file)")
             XCTAssertEqual(response.status, 200)
             XCTAssertEqual(response.headers["content-type"], mime)
@@ -653,21 +604,22 @@ final class HostHTTPServerTests: XCTestCase {
     func testDirectHotPortSwapAndOccupiedPortRollback() async throws {
         let firstPort = try unusedPort()
         try await direct(firstPort)
-        XCTAssertEqual(try request(on: firstPort).status, 200)
-        let secondPort = try unusedPort()
-        try await direct(secondPort)
-        XCTAssertEqual(try request(on: secondPort).status, 200)
+        XCTAssertEqual(try request(on: firstPort, tls: true).status, 200)
+        try await direct(0)
+        let secondPort = await server.directBoundPort
+        XCTAssertEqual(try request(on: secondPort, tls: true).status, 200)
         XCTAssertThrowsError(try TCPClient(port: firstPort))
+        let session = "tr_sess=" + (try await mintUnattended().token)
         let (occupiedFD, occupiedPort) = try reservePort()
         defer { Darwin.close(occupiedFD) }
         do {
             try await server.configureDirect(DirectNetworkConfig(enabled: true, port: occupiedPort))
             XCTFail("configuring an occupied port must throw")
         } catch {}
-        XCTAssertEqual(try request("/api/state", headers: serveAuth, on: secondPort).status, 200)
-        XCTAssertEqual(try request("/api/state", headers: ["Cookie": "tr_direct=replacement-token"], on: secondPort).status, 401)
+        XCTAssertEqual(try request("/api/state", headers: ["Cookie": session], on: secondPort, tls: true).status, 200)
+        XCTAssertEqual(try request("/api/state", headers: ["Cookie": "tr_sess=\(String(repeating: "0", count: 64))"], on: secondPort, tls: true).status, 401)
         try await server.configureDirect(DirectNetworkConfig())
-        XCTAssertThrowsError(try TCPClient(port: secondPort))
+        XCTAssertThrowsError(try TLSClient(port: secondPort))
         XCTAssertEqual(try request().status, 200)
     }
 
@@ -708,21 +660,18 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertThrowsError(try rejected.response())
     }
 
-    func testWrongEmptyAndRetiredDirectCookies() async throws {
+    func testWrongEmptyAndUnknownDirectCookies() async throws {
         let directPort = try unusedPort()
         try await direct(directPort)
-        let approvedDeviceID = await accessStore.snapshot().devices.first?.id
-        for cookie in ["tr_direct=wrong", "tr_direct=", "tr_device=wrong", "tr_device="] {
-            let response = try request("/api/state", headers: ["Cookie": cookie], on: directPort)
-            XCTAssertEqual(response.status, 401, cookie)
-            XCTAssertEqual(response.json["approvalRequired"] as? Bool, true, cookie)
+        let session = "tr_sess=" + (try await mintUnattended().token)
+        let unknown = "tr_sess=" + String(repeating: "a", count: 64)
+        for cookie in ["tr_sess=wrong", "tr_sess="] {
+            XCTAssertEqual(try request("/api/state", headers: ["Cookie": cookie], on: directPort, tls: true).status, 401)
         }
-        // Reconfiguring the listener does not rotate or invalidate approvals.
-        try await server.configureDirect(DirectNetworkConfig(enabled: true, port: directPort))
-        let response = try request("/api/state", headers: serveAuth, on: directPort)
+        XCTAssertEqual(try request("/api/state", headers: ["Cookie": unknown], on: directPort, tls: true).status, 401)
+        let response = try request("/api/state", headers: ["Cookie": session], on: directPort, tls: true)
         XCTAssertEqual(response.status, 200)
-        XCTAssertEqual(response.json["device"] as? String, approvedDeviceID)
-        XCTAssertNil(response.json["token"])
+        XCTAssertEqual(response.json["authorized"] as? Bool, true)
     }
 
     func testChunkedPrematureEOFCleansPartialFile() async throws {
@@ -790,16 +739,11 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
         XCTAssertEqual(openTransfers(), 1, "download must remain stalled while status completes")
         client.close(reset: true)
-        // The reset can take a moment to fail the server's blocked send on a
-        // busy runner; allow ample time for that task to close the file.
-        let releaseDeadline = Date().addingTimeInterval(10)
-        while openTransfers() > 0 && Date() < releaseDeadline {
+        for _ in 0..<100 {
+            if openTransfers() == 0 { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(
-            openTransfers(), 0,
-            "download file descriptor was not released after the client reset"
-        )
+        XCTAssertEqual(openTransfers(), 0)
         XCTAssertEqual(try request("/api/status").status, 200)
     }
 

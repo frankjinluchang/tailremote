@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { accessSync, constants } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -23,164 +23,6 @@ function findChrome() {
   throw new Error('Chromium not found; set WEB_E2E_CHROME');
 }
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const CHROME_CLOSE_TIMEOUT_MS = 3000;
-const CHROME_EXIT_TIMEOUT_MS = 5000;
-const CHROME_KILL_TIMEOUT_MS = 3000;
-const CHROME_GROUP_TIMEOUT_MS = 3000;
-const PROFILE_REMOVE_ATTEMPTS = 8;
-const PROFILE_REMOVE_BASE_DELAY_MS = 100;
-const PROFILE_REMOVE_MAX_DELAY_MS = 2000;
-const TRANSIENT_REMOVE_CODES = new Set(['ENOTEMPTY', 'EBUSY', 'EPERM', 'EMFILE', 'ENFILE']);
-
-const chromeExited = (proc) => proc.exitCode !== null || proc.signalCode !== null;
-
-function waitForChromeExit(proc, timeoutMs) {
-  if (chromeExited(proc)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      proc.off('exit', onExit);
-      resolve(value);
-    };
-    const onExit = () => finish(true);
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    proc.once('exit', onExit);
-  });
-}
-
-function signalChromeTree(proc, signal) {
-  if (!proc?.pid) return;
-  if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
-    return;
-  }
-  try {
-    // The browser is spawned detached, so its helpers share this process group.
-    process.kill(-proc.pid, signal);
-  } catch (error) {
-    if (error.code !== 'ESRCH') throw error;
-  }
-}
-
-async function waitForChromeGroupExit(pid, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      process.kill(-pid, 0);
-    } catch (error) {
-      if (error.code === 'ESRCH') return true;
-      if (error.code !== 'EPERM') throw error;
-    }
-    if (Date.now() >= deadline) return false;
-    await delay(50);
-  }
-}
-
-async function requestBrowserClose(browserWsUrl, timeoutMs = CHROME_CLOSE_TIMEOUT_MS) {
-  if (!browserWsUrl) return false;
-  return new Promise((resolve) => {
-    let settled = false;
-    let socket;
-    let timer;
-    const finish = (closed) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { socket?.close(); } catch {}
-      resolve(closed);
-    };
-    timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      socket = new WebSocket(browserWsUrl);
-    } catch {
-      finish(false);
-      return;
-    }
-    socket.addEventListener('open', () => {
-      try {
-        socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
-      } catch {
-        finish(false);
-      }
-    });
-    socket.addEventListener('message', ({ data }) => {
-      try {
-        const message = JSON.parse(data);
-        if (message.id === 1) finish(!message.error);
-      } catch {}
-    });
-    socket.addEventListener('close', () => finish(true));
-    socket.addEventListener('error', () => finish(false));
-  });
-}
-
-async function stopChrome(proc, browserWsUrl) {
-  const errors = [];
-  if (!proc?.pid) return errors;
-
-  // Ask Chromium to shut down cleanly first so it flushes and closes its profile.
-  if (!chromeExited(proc)) await requestBrowserClose(browserWsUrl);
-  let exited = await waitForChromeExit(proc, CHROME_EXIT_TIMEOUT_MS);
-
-  // Graceful close failed or timed out: signal the whole process group so
-  // helpers still writing into the profile are terminated too.
-  if (!exited) {
-    try { signalChromeTree(proc, 'SIGTERM'); } catch (error) { errors.push(error); }
-    exited = await waitForChromeExit(proc, CHROME_KILL_TIMEOUT_MS);
-  }
-  if (!exited) {
-    try { signalChromeTree(proc, 'SIGKILL'); } catch (error) { errors.push(error); }
-    exited = await waitForChromeExit(proc, CHROME_KILL_TIMEOUT_MS);
-  }
-  if (!exited) {
-    errors.push(new Error(`Chromium process ${proc.pid} did not exit after SIGKILL`));
-    return errors;
-  }
-  if (process.platform === 'win32') return errors;
-
-  // The main process can exit before its helpers finish with the profile.
-  // Wait for the group to empty, escalating to SIGKILL if needed.
-  let groupGone = await waitForChromeGroupExit(proc.pid, CHROME_GROUP_TIMEOUT_MS);
-  if (!groupGone) {
-    try { signalChromeTree(proc, 'SIGKILL'); } catch (error) { errors.push(error); }
-    groupGone = await waitForChromeGroupExit(proc.pid, CHROME_KILL_TIMEOUT_MS);
-  }
-  if (!groupGone) {
-    errors.push(new Error(`Chromium helper processes in group ${proc.pid} did not exit`));
-  }
-  return errors;
-}
-
-async function closeServer(server) {
-  if (!server) return;
-  server.closeAllConnections();
-  await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
-}
-
-async function removeProfile(profile, {
-  remove = rm,
-  attempts = PROFILE_REMOVE_ATTEMPTS,
-  baseDelayMs = PROFILE_REMOVE_BASE_DELAY_MS,
-  maxDelayMs = PROFILE_REMOVE_MAX_DELAY_MS,
-} = {}) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await remove(profile, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      // A late Chromium helper can still be dropping files into the profile.
-      // Retry only transient filesystem errors with bounded exponential backoff;
-      // anything else (or a persistent error) surfaces from the test.
-      if (!TRANSIENT_REMOVE_CODES.has(error.code) || attempt >= attempts - 1) throw error;
-      const waitMs = Math.min(baseDelayMs * 2 ** attempt, maxDelayMs);
-      await delay(waitMs);
-    }
-  }
-}
 
 function installPeer() {
   const originalFetch = window.fetch.bind(window);
@@ -305,7 +147,7 @@ async function connectCdp(proc) {
     }
     throw new Error(`Timed out: ${expression}`);
   };
-  return { ws, browserUrl: address, send, evaluate, wait };
+  return { ws, send, evaluate, wait };
 }
 
 const ready = `(() => {
@@ -318,40 +160,20 @@ const ready = `(() => {
 
 test('real DataChannel loss recovers input while RTP stays connected', { timeout: 45000 }, async (t) => {
   const chrome = findChrome();
+  const server = await startServer();
   const profile = await mkdtemp(path.join(tmpdir(), 'tailremote-dc-'));
-  let server;
-  let proc;
+  const proc = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
+    '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   let cdp;
-  let primaryError = null;
-  const subtest = async (name, fn) => {
-    await t.test(name, async (st) => {
-      try {
-        await fn(st);
-      } catch (error) {
-        // Remember the first functional failure so a teardown error cannot
-        // replace it in the parent test's report.
-        primaryError ??= error;
-        throw error;
-      }
-    });
-  };
   try {
-    server = await startServer();
-    proc = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
-      '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required',
-      '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-      // Give Chromium and its helpers their own process group so teardown can
-      // wait for or signal the entire browser tree.
-      detached: process.platform !== 'win32',
-    });
     cdp = await connectCdp(proc);
     await cdp.send('Page.enable');
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installPeer.toString()})()` });
     await cdp.send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
     await cdp.wait(ready);
 
-    await subtest('remote input close starts a new session and restores key delivery', async (st) => {
+    await t.test('remote input close starts a new session and restores key delivery', async () => {
       const before = await cdp.evaluate(`(() => {
         const peer = window.peers.at(-1);
         window.closedPeer = peer;
@@ -373,10 +195,10 @@ test('real DataChannel loss recovers input while RTP stays connected', { timeout
       await cdp.wait(`window.inputPackets.some(p => p[0] === 5) && window.inputPackets.some(p => p[0] === 6)`);
       await delay(600);
       assert.equal(await cdp.evaluate('window.peers.length'), before.offers + 1);
-      st.diagnostic(JSON.stringify({ before, framesAfterClose: frames, offersAfterRecovery: before.offers + 1 }));
+      t.diagnostic(JSON.stringify({ before, framesAfterClose: frames, offersAfterRecovery: before.offers + 1 }));
     });
 
-    await subtest('keypress resumes paused video and preserves input recovery', async () => {
+    await t.test('keypress resumes paused video and preserves input recovery', async () => {
       const offers = await cdp.evaluate(`(() => {
         const video = document.getElementById('screen');
         video.pause();
@@ -402,7 +224,7 @@ test('real DataChannel loss recovers input while RTP stays connected', { timeout
       await cdp.wait(`window.inputPackets.some(p => p[0] === 5) && window.inputPackets.some(p => p[0] === 6)`);
     });
 
-    await subtest('intentional reconnect retires old channels without extra offers', async () => {
+    await t.test('intentional reconnect retires old channels without extra offers', async () => {
       const offers = await cdp.evaluate('window.peers.length');
       await cdp.evaluate(`document.getElementById('reconnect').click()`);
       await cdp.wait(`window.peers.length === ${offers + 1} && (${ready})`);
@@ -410,7 +232,7 @@ test('real DataChannel loss recovers input while RTP stays connected', { timeout
       assert.equal(await cdp.evaluate('window.peers.length'), offers + 1);
     });
 
-    await subtest('mouse close keeps reliable input available', async () => {
+    await t.test('mouse close keeps reliable input available', async () => {
       const offers = await cdp.evaluate('window.peers.length');
       await cdp.evaluate(`window.peers.at(-1).channels.mouse.close()`);
       await cdp.wait(`window.peers.at(-1).channels.mouse.readyState === 'closed'`);
@@ -419,7 +241,7 @@ test('real DataChannel loss recovers input while RTP stays connected', { timeout
       assert.equal(await cdp.evaluate(`window.peers.at(-1).channels.input.readyState`), 'open');
     });
 
-    await subtest('empty-code Right Shift delivers ShiftRight and resets cleanly on DataChannel close', async () => {
+    await t.test('empty-code Right Shift delivers ShiftRight and resets cleanly on DataChannel close', async () => {
       await cdp.evaluate(`(() => {
         const stage = document.getElementById('stage');
         stage.focus();
@@ -474,63 +296,13 @@ test('real DataChannel loss recovers input while RTP stays connected', { timeout
         { op: 6, mods: 0, code: 'ShiftLeft' },
       ]);
     });
-  } catch (error) {
-    primaryError ??= error;
-    throw error;
   } finally {
-    const cleanupErrors = [];
-    try { cdp?.ws.close(); } catch (error) { cleanupErrors.push(error); }
-    try {
-      cleanupErrors.push(...(await stopChrome(proc, cdp?.browserUrl)));
-    } catch (error) {
-      cleanupErrors.push(error);
-    }
-    try { await closeServer(server); } catch (error) { cleanupErrors.push(error); }
-    try { await removeProfile(profile); } catch (error) { cleanupErrors.push(error); }
-
-    if (cleanupErrors.length > 0) {
-      const detail = cleanupErrors.map((error) => error?.message || String(error)).join('; ');
-      if (primaryError) {
-        // The functional failure is the useful result; keep teardown details
-        // visible without replacing it.
-        t.diagnostic(`Chromium teardown failed after test error: ${detail}`);
-      } else {
-        throw new AggregateError(cleanupErrors, `Chromium teardown failed: ${detail}`);
-      }
-    }
+    cdp?.ws.close();
+    const exited = once(proc, 'exit');
+    proc.kill('SIGTERM');
+    await exited;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(profile, { recursive: true, force: true });
   }
-});
-
-test('profile removal retries transient errors with a bound and surfaces persistent ones', async () => {
-  let calls = 0;
-  const transientTwice = async () => {
-    calls += 1;
-    if (calls < 3) {
-      throw Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' });
-    }
-  };
-  await removeProfile('/unused-profile', { remove: transientTwice, attempts: 4, baseDelayMs: 1, maxDelayMs: 2 });
-  assert.equal(calls, 3);
-
-  calls = 0;
-  const alwaysTransient = async () => {
-    calls += 1;
-    throw Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' });
-  };
-  await assert.rejects(
-    removeProfile('/unused-profile', { remove: alwaysTransient, attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }),
-    /ENOTEMPTY/,
-  );
-  assert.equal(calls, 4);
-
-  calls = 0;
-  const permanent = async () => {
-    calls += 1;
-    throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-  };
-  await assert.rejects(
-    removeProfile('/unused-profile', { remove: permanent, attempts: 4, baseDelayMs: 1, maxDelayMs: 2 }),
-    /EACCES/,
-  );
-  assert.equal(calls, 1);
 });

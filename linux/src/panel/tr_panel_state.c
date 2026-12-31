@@ -1,11 +1,11 @@
 #include "tr_panel_state.h"
-#include "host/tr_tailscale_proxy_peer.h"
 #include "host/tr_update.h"
+#include "host/tr_host.h"
+#include "host/tr_tailscale_proxy_peer.h"
 #include "tr_capture.h"
 #include "tr_json.h"
 #include "tr_proc.h"
 #include "tr_settings.h"
-#include "tailtls/tailtls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -26,10 +26,9 @@ int64_t tr_panel_monotonic_ms(void) {
 }
 
 const char *tr_panel_access_display_label(const char *name, const char *login,
-                                          const char *peer, const char *ip) {
+                                          const char *ip) {
     if (name && name[0]) return name;
     if (login && login[0]) return login;
-    if (peer && peer[0]) return peer;
     if (ip && ip[0]) return ip;
     return "Unknown device";
 }
@@ -52,70 +51,6 @@ static void update_qr_cache(tr_panel_state_t *st) {
     }
 }
 
-static bool panel_tls_sha_is_valid(const char *sha) {
-    if (!sha || strlen(sha) != TAILTLS_SHA256_HEX_LEN) return false;
-    for (size_t i = 0; i < TAILTLS_SHA256_HEX_LEN; ++i) {
-        char c = sha[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
-/* Parse self-signed certificate metadata from a status "tls" object (or a
- * direct object carrying TLS fields directly, for older payloads/tests). */
-static void panel_parse_direct_tls(tr_panel_state_t *st, const tr_jv_t *holder) {
-    st->direct_tls_ready = false;
-    st->direct_tls_sha256[0] = '\0';
-    st->direct_tls_sha256_display[0] = '\0';
-    st->direct_tls_short_code[0] = '\0';
-    st->direct_tls_not_after[0] = '\0';
-    st->direct_tls_cert_path[0] = '\0';
-    st->direct_tls_rotated = false;
-
-    if (!tr_jv_is_obj(holder)) return;
-    const tr_jv_t *tls = tr_jv_get(holder, "tls");
-    if (!tr_jv_is_obj(tls)) {
-        const char *direct_sha = tr_jv_str(tr_jv_get(holder, "certSha256"), NULL);
-        if (!direct_sha || !direct_sha[0]) {
-            direct_sha = tr_jv_str(tr_jv_get(holder, "sha256"), NULL);
-        }
-        tls = (direct_sha && direct_sha[0]) ? holder : NULL;
-    }
-    if (!tr_jv_is_obj(tls)) return;
-
-    const char *sha = tr_jv_str(tr_jv_get(tls, "certSha256"), NULL);
-    if (!sha || !sha[0]) sha = tr_jv_str(tr_jv_get(tls, "sha256"), NULL);
-    if (!panel_tls_sha_is_valid(sha)) return;
-    st->direct_tls_ready = true;
-    snprintf(st->direct_tls_sha256, sizeof(st->direct_tls_sha256), "%s", sha);
-
-    const char *display = tr_jv_str(tr_jv_get(tls, "sha256Display"), NULL);
-    if (display && display[0]) {
-        snprintf(st->direct_tls_sha256_display,
-                 sizeof(st->direct_tls_sha256_display), "%s", display);
-    } else {
-        (void)tailtls_display_from_hex(sha, st->direct_tls_sha256_display);
-    }
-    const char *code = tr_jv_str(tr_jv_get(tls, "shortCode"), NULL);
-    if (code && code[0]) {
-        snprintf(st->direct_tls_short_code, sizeof(st->direct_tls_short_code),
-                 "%s", code);
-    } else {
-        (void)tailtls_short_code_from_hex(sha, st->direct_tls_short_code);
-    }
-    const char *not_after = tr_jv_str(tr_jv_get(tls, "notAfter"), NULL);
-    if (not_after && not_after[0]) {
-        snprintf(st->direct_tls_not_after, sizeof(st->direct_tls_not_after),
-                 "%s", not_after);
-    }
-    const char *path = tr_jv_str(tr_jv_get(tls, "certPath"), NULL);
-    if (path && path[0]) {
-        snprintf(st->direct_tls_cert_path, sizeof(st->direct_tls_cert_path),
-                 "%s", path);
-    }
-    st->direct_tls_rotated = tr_jv_bool(tr_jv_get(tls, "rotated"), false);
-}
-
 void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
     if (st->direct_port == 0) st->direct_port = 7444;
 
@@ -128,25 +63,22 @@ void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st) {
     if (st->direct_addr_index >= st->direct_addr_count) {
         st->direct_addr_index = 0;
     }
+    /* Direct links are origin-only HTTPS URLs: browser access is always
+     * approval-based and no token or secret belongs in the URL.  The host
+     * builder keeps its token argument for backwards compatibility and
+     * ignores it; the panel never passes one. */
     const char *addr = st->direct_addrs[st->direct_addr_index];
-    /* Browser access is approval-only; direct links are base HTTPS URLs plus
-     * the non-secret certificate fingerprint fragment. */
-    char base[220];
-    snprintf(base, sizeof(base), "https://%s:%u/", addr, (unsigned)st->direct_port);
-    if (st->direct_tls_ready && panel_tls_sha_is_valid(st->direct_tls_sha256)) {
-        snprintf(st->direct_url, sizeof(st->direct_url), "%s#cert=%s",
-                 base, st->direct_tls_sha256);
-    } else {
-        snprintf(st->direct_url, sizeof(st->direct_url), "%s", base);
-    }
+    tr_host_format_direct_share_url(addr, st->direct_port, NULL,
+                                    st->direct_url, sizeof(st->direct_url));
+    const char *qr_target = st->direct_url;
 
-    if (st->direct_qr_valid && strcmp(st->direct_qr_url, st->direct_url) == 0) {
+    if (st->direct_qr_valid && strcmp(st->direct_qr_url, qr_target) == 0) {
         return;
     }
-    size_t len = strlen(st->direct_url);
-    st->direct_qr_valid = miniqr_encode((const uint8_t *)st->direct_url, len, st->direct_qr_buf);
+    size_t len = strlen(qr_target);
+    st->direct_qr_valid = miniqr_encode((const uint8_t *)qr_target, len, st->direct_qr_buf);
     if (st->direct_qr_valid) {
-        snprintf(st->direct_qr_url, sizeof(st->direct_qr_url), "%s", st->direct_url);
+        snprintf(st->direct_qr_url, sizeof(st->direct_qr_url), "%s", qr_target);
     } else {
         st->direct_qr_url[0] = '\0';
     }
@@ -440,12 +372,13 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
     return status > 0;
 }
 
-static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
+static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st, bool check_update) {
     char buf[32768];
     const char *body = NULL;
     size_t blen = 0;
     int status = 0;
-    if (!tr_panel_local_http_request(port, "GET", "/api/status", NULL, 350,
+    const char *path = check_update ? "/api/status?checkUpdate=1" : "/api/status";
+    if (!tr_panel_local_http_request(port, "GET", path, NULL, 350,
                                      buf, sizeof(buf), &body, &blen, &status) ||
         status != 200 || blen == 0) {
         return false;
@@ -491,13 +424,9 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         st->direct_enabled = tr_jv_bool(tr_jv_get(dn, "enabled"), false);
         int64_t dp = tr_jv_i64(tr_jv_get(dn, "port"), 7444);
         if (dp > 0 && dp <= 65535) st->direct_port = (uint16_t)dp;
-        st->direct_approval = tr_jv_bool(tr_jv_get(dn, "approvalRequired"),
-                                         tr_jv_bool(tr_jv_get(dn, "approval"), false));
         const char *derr = tr_jv_str(tr_jv_get(dn, "error"), NULL);
         snprintf(st->direct_error, sizeof(st->direct_error), "%s", derr ? derr : "");
     }
-    panel_parse_direct_tls(st, dn);
-    if (!st->direct_tls_ready) panel_parse_direct_tls(st, root);
 
     const tr_jv_t *embedded_cursor = tr_jv_get(root, "embeddedCursor");
     if (tr_jv_is_bool(embedded_cursor)) {
@@ -579,8 +508,6 @@ bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_s
     st->direct_enabled = tr_jv_bool(tr_jv_get(root, "enabled"), false);
     int64_t dp = tr_jv_i64(tr_jv_get(root, "port"), TR_DIRECT_DEFAULT_PORT);
     if (dp > 0 && dp <= 65535) st->direct_port = (uint16_t)dp;
-    st->direct_approval = tr_jv_bool(tr_jv_get(root, "approvalRequired"),
-                                     tr_jv_bool(tr_jv_get(root, "approval"), false));
     st->direct_error[0] = '\0';
     tr_json_free(root);
     return true;
@@ -595,7 +522,10 @@ static void access_copy_field(const tr_jv_t *obj, const char *key, char *dst, si
     }
 }
 
-/* Local-key admin endpoint for device approval: GET /api/access */
+/* Local-key admin endpoint for device approval: GET /api/access.  Response
+ * shape is defined by the host: pending rows expose the display-only 6-letter
+ * code and device rows expose transport/security metadata; no raw secrets or
+ * credentials ever appear here. */
 static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
     if (!st || port == 0) return false;
 
@@ -635,11 +565,11 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                 memset(&rec, 0, sizeof(rec));
                 access_copy_field(item, "id", rec.id, sizeof(rec.id));
                 if (!rec.id[0]) continue;
-                access_copy_field(item, "login", rec.login, sizeof(rec.login));
                 access_copy_field(item, "name", rec.name, sizeof(rec.name));
-                access_copy_field(item, "peer", rec.peer, sizeof(rec.peer));
+                access_copy_field(item, "platform", rec.platform, sizeof(rec.platform));
+                access_copy_field(item, "transport", rec.transport, sizeof(rec.transport));
                 access_copy_field(item, "ip", rec.ip, sizeof(rec.ip));
-                access_copy_field(item, "userAgent", rec.user_agent, sizeof(rec.user_agent));
+                access_copy_field(item, "login", rec.login, sizeof(rec.login));
                 access_copy_field(item, "code", rec.code, sizeof(rec.code));
                 rec.created_at = tr_jv_i64(tr_jv_get(item, "createdAt"), 0);
                 rec.expires_at = tr_jv_i64(tr_jv_get(item, "expiresAt"), 0);
@@ -656,16 +586,17 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                 memset(&rec, 0, sizeof(rec));
                 access_copy_field(item, "id", rec.id, sizeof(rec.id));
                 if (!rec.id[0]) continue;
-                access_copy_field(item, "login", rec.login, sizeof(rec.login));
                 access_copy_field(item, "name", rec.name, sizeof(rec.name));
-                access_copy_field(item, "peer", rec.peer, sizeof(rec.peer));
+                access_copy_field(item, "platform", rec.platform, sizeof(rec.platform));
+                access_copy_field(item, "transport", rec.transport, sizeof(rec.transport));
                 access_copy_field(item, "ip", rec.ip, sizeof(rec.ip));
-                access_copy_field(item, "userAgent", rec.user_agent, sizeof(rec.user_agent));
+                access_copy_field(item, "login", rec.login, sizeof(rec.login));
                 rec.created_at = tr_jv_i64(tr_jv_get(item, "createdAt"), 0);
                 rec.last_seen = tr_jv_i64(tr_jv_get(item, "lastSeen"), 0);
                 int64_t sessions = tr_jv_i64(tr_jv_get(item, "activeSessions"), 0);
                 rec.active_sessions = sessions > 0 ? (int)sessions : 0;
                 rec.unattended = tr_jv_bool(tr_jv_get(item, "unattended"), false);
+                rec.secure = tr_jv_bool(tr_jv_get(item, "secure"), true);
                 st->access_devices[st->access_device_count++] = rec;
             }
         }
@@ -717,20 +648,20 @@ static void populate_sample_access(tr_panel_state_t *st) {
 
     tr_panel_access_pending_t *p0 = &st->access_pending[0];
     snprintf(p0->id, sizeof(p0->id), "req-7f3a9c21");
-    snprintf(p0->login, sizeof(p0->login), "frank@example.com");
     snprintf(p0->name, sizeof(p0->name), "Frank's Laptop");
-    snprintf(p0->peer, sizeof(p0->peer), "laptop.tail9a2f.ts.net");
+    snprintf(p0->platform, sizeof(p0->platform), "linux");
+    snprintf(p0->transport, sizeof(p0->transport), "serve");
     snprintf(p0->ip, sizeof(p0->ip), "100.64.0.12");
-    snprintf(p0->user_agent, sizeof(p0->user_agent),
-             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-             "Chrome/131.0.0.0 Safari/537.36");
+    snprintf(p0->login, sizeof(p0->login), "frank@example.com");
     snprintf(p0->code, sizeof(p0->code), "KQMWXA");
     p0->created_at = now - 120;
     p0->expires_at = now + 480;
 
     tr_panel_access_pending_t *p1 = &st->access_pending[1];
     snprintf(p1->id, sizeof(p1->id), "req-2b8e4d10");
-    snprintf(p1->peer, sizeof(p1->peer), "iphone.tail9a2f.ts.net");
+    snprintf(p1->name, sizeof(p1->name), "iPhone");
+    snprintf(p1->platform, sizeof(p1->platform), "ios");
+    snprintf(p1->transport, sizeof(p1->transport), "direct");
     snprintf(p1->ip, sizeof(p1->ip), "100.64.0.23");
     snprintf(p1->code, sizeof(p1->code), "HFRDZU");
     p1->created_at = now - 35;
@@ -738,24 +669,29 @@ static void populate_sample_access(tr_panel_state_t *st) {
 
     tr_panel_access_device_t *d0 = &st->access_devices[0];
     snprintf(d0->id, sizeof(d0->id), "dev-91c4e7aa");
-    snprintf(d0->login, sizeof(d0->login), "frank@example.com");
     snprintf(d0->name, sizeof(d0->name), "Frank's Laptop");
-    snprintf(d0->peer, sizeof(d0->peer), "laptop.tail9a2f.ts.net");
+    snprintf(d0->platform, sizeof(d0->platform), "linux");
+    snprintf(d0->transport, sizeof(d0->transport), "serve");
     snprintf(d0->ip, sizeof(d0->ip), "100.64.0.12");
-    snprintf(d0->user_agent, sizeof(d0->user_agent),
-             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-             "Chrome/131.0.0.0 Safari/537.36");
+    snprintf(d0->login, sizeof(d0->login), "frank@example.com");
     d0->created_at = now - 3 * 86400;
     d0->last_seen = now - 45;
     d0->active_sessions = 1;
+    d0->unattended = false;
+    d0->secure = true;
 
     tr_panel_access_device_t *d1 = &st->access_devices[1];
     snprintf(d1->id, sizeof(d1->id), "dev-3af8c620");
+    snprintf(d1->name, sizeof(d1->name), "Office Mac");
+    snprintf(d1->platform, sizeof(d1->platform), "macos");
+    snprintf(d1->transport, sizeof(d1->transport), "direct");
     snprintf(d1->ip, sizeof(d1->ip), "100.64.0.44");
-    snprintf(d1->user_agent, sizeof(d1->user_agent), "TailRemote/2.5.1");
+    snprintf(d1->login, sizeof(d1->login), "frank@example.com");
     d1->created_at = now - 10 * 86400;
     d1->last_seen = now - 7200;
     d1->active_sessions = 0;
+    d1->unattended = true;
+    d1->secure = true;
 }
 
 void tr_panel_init_state_defaults(tr_panel_state_t *st) {
@@ -786,7 +722,8 @@ void tr_panel_init_state_defaults(tr_panel_state_t *st) {
     }
 }
 
-void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode) {
+void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode,
+                                 bool check_update) {
     if (!st->version[0]) {
         snprintf(st->version, sizeof(st->version), "%s", TAILREMOTE_VERSION);
     }
@@ -800,7 +737,7 @@ void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool 
 
     st->host_running = false;
     uint16_t p1 = host_port ? host_port : 7442;
-    (void)fetch_local_status_port(p1, st);
+    (void)fetch_local_status_port(p1, st, check_update);
 
     if (!fuzz_mode && st->host_running) {
         (void)fetch_local_access_port(st->host_port, st);
@@ -889,31 +826,8 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
             changed = true;
         }
         if (dst->direct_enabled != src->direct_enabled) { dst->direct_enabled = src->direct_enabled; changed = true; }
-        if (dst->direct_approval != src->direct_approval) { dst->direct_approval = src->direct_approval; changed = true; }
         if (dst->direct_port != src->direct_port) { dst->direct_port = src->direct_port; changed = true; }
         changed |= copy_str_changed(dst->direct_error, sizeof(dst->direct_error), src->direct_error);
-        if (dst->direct_tls_ready != src->direct_tls_ready) {
-            dst->direct_tls_ready = src->direct_tls_ready;
-            changed = true;
-        }
-        changed |= copy_str_changed(dst->direct_tls_sha256,
-                                    sizeof(dst->direct_tls_sha256), src->direct_tls_sha256);
-        changed |= copy_str_changed(dst->direct_tls_sha256_display,
-                                    sizeof(dst->direct_tls_sha256_display),
-                                    src->direct_tls_sha256_display);
-        changed |= copy_str_changed(dst->direct_tls_short_code,
-                                    sizeof(dst->direct_tls_short_code),
-                                    src->direct_tls_short_code);
-        changed |= copy_str_changed(dst->direct_tls_not_after,
-                                    sizeof(dst->direct_tls_not_after),
-                                    src->direct_tls_not_after);
-        changed |= copy_str_changed(dst->direct_tls_cert_path,
-                                    sizeof(dst->direct_tls_cert_path),
-                                    src->direct_tls_cert_path);
-        if (dst->direct_tls_rotated != src->direct_tls_rotated) {
-            dst->direct_tls_rotated = src->direct_tls_rotated;
-            changed = true;
-        }
 
         if (dst->incoming_ip_count != src->incoming_ip_count) {
             dst->incoming_ip_count = src->incoming_ip_count;
@@ -1039,26 +953,30 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
         st->embedded_cursor = false;
     }
     const char *preview_cursor_busy = getenv("TAILREMOTE_PREVIEW_EMBEDDED_CURSOR_BUSY");
-    if (preview_cursor_busy && preview_cursor_busy[0] == '1') {
+    if (preview_cursor_busy && preview_cursor_busy[0] &&
+        strcmp(preview_cursor_busy, "0") != 0 && strcmp(preview_cursor_busy, "off") != 0) {
         st->embedded_cursor_busy = true;
     }
     const char *preview_cursor_error = getenv("TAILREMOTE_PREVIEW_EMBEDDED_CURSOR_ERROR");
-    if (preview_cursor_error && preview_cursor_error[0] == '1' && !st->embedded_cursor_busy) {
+    if (preview_cursor_error && preview_cursor_error[0] &&
+        strcmp(preview_cursor_error, "0") != 0 && strcmp(preview_cursor_error, "off") != 0) {
         snprintf(st->embedded_cursor_error, sizeof(st->embedded_cursor_error),
-                 "Failed to persist the embedded cursor setting.");
+                 "%s", preview_cursor_error);
     }
     const char *preview_scroll = getenv("TAILREMOTE_PREVIEW_SCROLL_DIRECTION");
     if (preview_scroll && strcmp(preview_scroll, "traditional") == 0) {
         st->scroll_direction = TR_SCROLL_DIRECTION_TRADITIONAL;
     }
     const char *preview_scroll_busy = getenv("TAILREMOTE_PREVIEW_SCROLL_DIRECTION_BUSY");
-    if (preview_scroll_busy && preview_scroll_busy[0] == '1') {
+    if (preview_scroll_busy && preview_scroll_busy[0] &&
+        strcmp(preview_scroll_busy, "0") != 0 && strcmp(preview_scroll_busy, "off") != 0) {
         st->scroll_direction_busy = true;
     }
     const char *preview_scroll_error = getenv("TAILREMOTE_PREVIEW_SCROLL_DIRECTION_ERROR");
-    if (preview_scroll_error && preview_scroll_error[0] == '1' && !st->scroll_direction_busy) {
+    if (preview_scroll_error && preview_scroll_error[0] &&
+        strcmp(preview_scroll_error, "0") != 0 && strcmp(preview_scroll_error, "off") != 0) {
         snprintf(st->scroll_direction_error, sizeof(st->scroll_direction_error),
-                 "Failed to persist the scroll direction setting.");
+                 "%s", preview_scroll_error);
     }
 
     const char *preview_upd = getenv("TAILREMOTE_PREVIEW_UPDATE");
@@ -1077,27 +995,9 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     snprintf(st->direct_addrs[0], sizeof(st->direct_addrs[0]), "192.168.1.42");
     st->direct_addr_count = 1;
     st->direct_addr_index = 0;
-    /* Preview-only Direct fixtures for TLS/QR screenshots; live state still
-     * comes exclusively from /api/status and /api/direct. */
     const char *preview_direct = getenv("TAILREMOTE_PREVIEW_DIRECT");
     if (preview_direct && preview_direct[0] == '1') {
         st->direct_enabled = true;
-    }
-    const char *preview_direct_tls = getenv("TAILREMOTE_PREVIEW_DIRECT_TLS");
-    if (preview_direct && preview_direct[0] == '1' &&
-        preview_direct_tls && preview_direct_tls[0] == '1') {
-        static const char fixture_sha[] =
-            "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41";
-        st->direct_tls_ready = true;
-        snprintf(st->direct_tls_sha256, sizeof(st->direct_tls_sha256), "%s", fixture_sha);
-        (void)tailtls_display_from_hex(fixture_sha, st->direct_tls_sha256_display);
-        (void)tailtls_short_code_from_hex(fixture_sha, st->direct_tls_short_code);
-        snprintf(st->direct_tls_not_after, sizeof(st->direct_tls_not_after),
-                 "2028-01-30T06:22:47Z");
-        snprintf(st->direct_tls_cert_path, sizeof(st->direct_tls_cert_path),
-                 "~/.config/tailremote/tls/cert.pem");
-        const char *preview_rotated = getenv("TAILREMOTE_PREVIEW_DIRECT_TLS_ROTATED");
-        st->direct_tls_rotated = preview_rotated && preview_rotated[0] == '1';
     }
 
     st->peer_count = 3;
@@ -1135,6 +1035,40 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
         st->access_enabled = false;
         st->access_pending_count = 0;
         st->access_device_count = 0;
+    } else {
+        const char *preview_access_empty = getenv("TAILREMOTE_PREVIEW_ACCESS_EMPTY");
+        if (preview_access_empty && preview_access_empty[0] == '1') {
+            st->access_pending_count = 0;
+            st->access_device_count = 0;
+        }
+        const char *preview_access_error = getenv("TAILREMOTE_PREVIEW_ACCESS_ERROR");
+        if (preview_access_error && preview_access_error[0] &&
+            strcmp(preview_access_error, "0") != 0) {
+            snprintf(st->access_error, sizeof(st->access_error), "%s", preview_access_error);
+        }
+        const char *preview_access_busy = getenv("TAILREMOTE_PREVIEW_ACCESS_BUSY");
+        if (preview_access_busy && preview_access_busy[0]) {
+            tr_access_action_t busy_kind = TR_ACCESS_ACT_NONE;
+            const char *busy_id = NULL;
+            if (strcmp(preview_access_busy, "approve_once") == 0 && st->access_pending_count > 0) {
+                busy_kind = TR_ACCESS_ACT_APPROVE_ONCE;
+                busy_id = st->access_pending[0].id;
+            } else if (strcmp(preview_access_busy, "trust") == 0 && st->access_pending_count > 0) {
+                busy_kind = TR_ACCESS_ACT_APPROVE_TRUST;
+                busy_id = st->access_pending[0].id;
+            } else if (strcmp(preview_access_busy, "deny") == 0 && st->access_pending_count > 0) {
+                busy_kind = TR_ACCESS_ACT_DENY;
+                busy_id = st->access_pending[0].id;
+            } else if (strcmp(preview_access_busy, "revoke") == 0 && st->access_device_count > 0) {
+                busy_kind = TR_ACCESS_ACT_REVOKE;
+                busy_id = st->access_devices[0].id;
+            }
+            if (busy_id && busy_kind != TR_ACCESS_ACT_NONE) {
+                snprintf(st->access_busy_id, sizeof(st->access_busy_id), "%s", busy_id);
+                st->access_busy_kind = busy_kind;
+                st->access_busy_until_ms = tr_panel_monotonic_ms() + 60000;
+            }
+        }
     }
     const char *preview_tab = getenv("TAILREMOTE_PREVIEW_TAB");
     if (preview_tab && preview_tab[0]) {

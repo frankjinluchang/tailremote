@@ -73,22 +73,18 @@ enum ID {
     DirCopyAiBtn = 33,
     TsGetTailscale = 34,
     AccessBtn = 35,
-    TlsCopyShaBtn = 36,
-    TlsCopyCodeBtn = 37,
-    TlsSaveBtn = 38,
-    TlsTrustBtn = 39,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
-    TlsTitle, TlsNotice, TlsRotation, TlsSha, TlsCode, TlsValid, TlsPath,
     PeersTitle, EmptyLabel, FirewallNote, FirstPeer
 };
 enum PortPopID { PortEdit = 151, PortApply = 152 };
 enum VddID { VddInstall = 301, VddCancel = 302 };
 enum AccessID {
     AccessApprove = 401,
-    AccessDeny = 402,
-    AccessRevoke = 403,
-    AccessClose = 404,
-    AccessRefresh = 405
+    AccessOnce = 402,
+    AccessDeny = 403,
+    AccessRevoke = 404,
+    AccessClose = 405,
+    AccessRefresh = 406
 };
 
 enum class ShareTab { Tailscale, Direct };
@@ -116,6 +112,7 @@ struct ThemeState {
     ComPtr<IDWriteFactory> dwFactory;
     ComPtr<IDWriteTextFormat> fmtRegular, fmtMedium, fmtSemiBold, fmtSmall, fmtHost, fmtPeer, fmtMono,
         fmtTabMedium, fmtTabSemiBold;
+    float peerCopyLabelWidth = 0.0f;
     ComPtr<ID2D1Bitmap> cardShadowBmp, btnGlowBmp, greenGlowBmp, compactGlowBmp;
     int shadowDpi = 0;
     bool shadowDark = false;
@@ -145,8 +142,9 @@ struct DialogState {
     HWND vddWindow = nullptr, vddStatusLbl = nullptr, vddInstallBtn = nullptr, vddCancelBtn = nullptr;
     bool vddBusy = false;
 
-    HWND accessWindow = nullptr, accessApproveBtn = nullptr, accessDenyBtn = nullptr, accessRevokeBtn = nullptr,
-         accessCloseBtn = nullptr, accessRefreshBtn = nullptr;
+    HWND accessWindow = nullptr, accessApproveBtn = nullptr, accessOnceBtn = nullptr,
+         accessDenyBtn = nullptr, accessRevokeBtn = nullptr, accessCloseBtn = nullptr,
+         accessRefreshBtn = nullptr;
     bool accessBusy = false, accessActing = false, accessLoaded = false, accessError = false;
     std::wstring accessErrorText;
     AccessSnapshot access;

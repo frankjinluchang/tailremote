@@ -1,6 +1,5 @@
 #include "SettingsStore.h"
 #include "WinFs.h"
-#include "ProtectedFs.h"
 #include <windows.h>
 #include <aclapi.h>
 #include <bcrypt.h>
@@ -17,7 +16,7 @@ namespace {
 
 std::mutex gSettingsMutex;
 
-bool isRunningAsSystemImpl() {
+bool isRunningAsSystem() {
     SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
     PSID sysSid = nullptr;
     if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sysSid))
@@ -41,7 +40,7 @@ std::wstring knownFolderPath(REFKNOWNFOLDERID id, HANDLE token = nullptr) {
 // Resolves the logged-in user's LocalAppData settings path even when running as SYSTEM
 // (used for one-time migration into ProgramData).
 std::wstring legacyUserSettingsPath() {
-    if (!isRunningAsSystemImpl()) {
+    if (!isRunningAsSystem()) {
         return knownFolderPath(FOLDERID_LocalAppData, nullptr);
     }
     HANDLE userToken = nullptr;
@@ -152,7 +151,7 @@ std::vector<BYTE> interactiveUserSid() {
 }
 
 std::vector<BYTE> authorizedUserSidBytes() {
-    if (!isRunningAsSystemImpl()) {
+    if (!isRunningAsSystem()) {
         HANDLE token = nullptr;
         if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
         auto sid = tokenUserSidBytes(token);
@@ -185,6 +184,17 @@ std::wstring buildPrivateSddl(bool isDirectory, const std::vector<BYTE>& userSid
 bool isPathReparsePoint(const std::wstring& path) {
     const DWORD attrs = GetFileAttributesW(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool isPathOrAncestorReparsePoint(const std::wstring& path) {
+    std::wstring current = path;
+    for (int depth = 0; depth < 64 && !current.empty(); ++depth) {
+        if (isPathReparsePoint(current)) return true;
+        const std::wstring parent = fs::parentPath(current);
+        if (parent.empty() || parent == current) break;
+        current = parent;
+    }
+    return false;
 }
 
 bool isTrustedSid(PSID sid, const std::vector<BYTE>& authorizedUserSid) {
@@ -248,7 +258,7 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
 bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead = false,
                       const std::vector<BYTE>* userOverride = nullptr) {
     if (path.empty()) return false;
-    const bool elevated = isRunningAsSystemImpl() || isRunningAsAdmins();
+    const bool elevated = isRunningAsSystem() || isRunningAsAdmins();
     const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL);
     const DWORD desired = READ_CONTROL | WRITE_DAC | (elevated ? WRITE_OWNER : 0u);
     HANDLE h = CreateFileW(path.c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -387,94 +397,6 @@ std::string readSettingsBytes(const std::wstring& primary) {
 
 } // namespace
 
-bool isRunningAsSystem() {
-    return isRunningAsSystemImpl();
-}
-
-bool createPrivateExclusiveFile(const std::wstring& path, std::string* err) {
-    auto fail = [&](const char* msg) {
-        if (err) *err = msg;
-        return false;
-    };
-    if (path.empty() || !fs::isAbsolute(path) || fs::isPathOrAncestorReparsePoint(path))
-        return fail("Invalid cookie output path");
-    const std::wstring parent = fs::parentPath(path);
-    const std::wstring name = fs::filename(path);
-    if (parent.empty() || name.empty() || name == L"." || name == L".." ||
-        !fs::isDirectory(parent) || fs::isPathOrAncestorReparsePoint(parent))
-        return fail("Cookie output directory is unavailable or untrusted");
-
-    const std::wstring sddl = buildPrivateSddl(false);
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
-                                                              nullptr) ||
-        !sd)
-        return fail("Could not build the cookie file security descriptor");
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = sd;
-    sa.bInheritHandle = FALSE;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE | READ_CONTROL, 0, &sa, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    const DWORD createErr = GetLastError();
-    LocalFree(sd);
-    if (file == INVALID_HANDLE_VALUE) {
-        return fail(createErr == ERROR_FILE_EXISTS || createErr == ERROR_ALREADY_EXISTS
-                        ? "Cookie output file already exists; refusing to overwrite"
-                        : "Could not create the cookie output file");
-    }
-    BY_HANDLE_FILE_INFORMATION info{};
-    bool ok = GetFileInformationByHandle(file, &info) &&
-              (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-              (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
-              info.nFileSizeHigh == 0 && info.nFileSizeLow == 0 &&
-              verifyHandleSecurity(file, authorizedUserSidBytes(), true);
-    CloseHandle(file);
-    if (!ok) {
-        DeleteFileW(path.c_str());
-        return fail("Cookie output file is not a private regular file");
-    }
-    return true;
-}
-
-bool writeCreatedPrivateFile(const std::wstring& path, std::string_view payload,
-                             std::string* err) {
-    auto fail = [&](const char* msg) {
-        if (err) *err = msg;
-        return false;
-    };
-    if (path.empty() || !fs::isAbsolute(path) || fs::isPathOrAncestorReparsePoint(path))
-        return fail("Invalid cookie output path");
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE | READ_CONTROL, 0, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return fail("Could not reopen the cookie output file");
-    BY_HANDLE_FILE_INFORMATION info{};
-    bool ok = GetFileInformationByHandle(file, &info) &&
-              (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-              (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
-              info.nFileSizeHigh == 0 && info.nFileSizeLow == 0 &&
-              verifyHandleSecurity(file, authorizedUserSidBytes(), true);
-    if (!ok) {
-        CloseHandle(file);
-        return fail("Cookie output file is not a private empty regular file");
-    }
-    size_t written = 0;
-    while (written < payload.size()) {
-        const DWORD chunk = static_cast<DWORD>(
-            std::min<size_t>(payload.size() - written, 1024u * 1024u));
-        DWORD wrote = 0;
-        if (!WriteFile(file, payload.data() + written, chunk, &wrote, nullptr) || wrote == 0) {
-            ok = false;
-            break;
-        }
-        written += wrote;
-    }
-    if (ok && !FlushFileBuffers(file)) ok = false;
-    if (!CloseHandle(file)) ok = false;
-    if (!ok) return fail("Could not write the cookie output file");
-    return true;
-}
-
 bool preserveServiceUser() {
     std::lock_guard lock(gSettingsMutex);
     const auto path = resolveSettingsPath();
@@ -508,7 +430,7 @@ bool restoreServiceUserAccess() {
     if (dir.empty()) return false;
     if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
         if (!securePathHandle(dir, true, true, &sid)) return false;
-        for (const auto& file : {path, fs::join(dir, L"local.key")}) {
+        for (const auto& file : {path, fs::join(dir, L"local.key"), fs::join(dir, L"direct.key"), fs::join(dir, L"trusted.json")}) {
             if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES &&
                 !securePathHandle(file, false, true, &sid)) return false;
         }
@@ -632,6 +554,108 @@ bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
     return true;
 }
 
+bool readPrivateFile(const std::wstring& path, std::string& data) {
+    std::lock_guard lock(gSettingsMutex);
+    if (path.empty() || isPathReparsePoint(fs::parentPath(path))) return false;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    if (!securePathHandle(path, false, true)) return false;
+    data = readFileBytes(path);
+    return !data.empty();
+}
+
+bool writePrivateFile(const std::wstring& path, std::string_view data) {
+    std::lock_guard lock(gSettingsMutex);
+    return !path.empty() && !isPathReparsePoint(fs::parentPath(path)) &&
+           writeAtomicNoReparse(path, data, "Direct identity", nullptr) && securePathHandle(path, false, true);
+}
+
+bool createPrivateExclusiveFile(const std::wstring& path, std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    std::lock_guard lock(gSettingsMutex);
+    if (path.empty() || !fs::isAbsolute(path) || isPathOrAncestorReparsePoint(path))
+        return fail("Invalid cookie output path");
+    const std::wstring parent = fs::parentPath(path);
+    const std::wstring name = fs::filename(path);
+    if (parent.empty() || name.empty() || name == L"." || name == L".." ||
+        !fs::isDirectory(parent) || isPathOrAncestorReparsePoint(parent))
+        return fail("Cookie output directory is unavailable or untrusted");
+
+    const std::wstring sddl = buildPrivateSddl(false);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
+                                                              nullptr) ||
+        !sd)
+        return fail("Could not build the cookie file security descriptor");
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE | READ_CONTROL, 0, &sa, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const DWORD createErr = GetLastError();
+    LocalFree(sd);
+    if (file == INVALID_HANDLE_VALUE) {
+        return fail(createErr == ERROR_FILE_EXISTS || createErr == ERROR_ALREADY_EXISTS
+                        ? "Cookie output file already exists; refusing to overwrite"
+                        : "Could not create the cookie output file");
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    bool ok = GetFileInformationByHandle(file, &info) &&
+              (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+              (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+              info.nFileSizeHigh == 0 && info.nFileSizeLow == 0 &&
+              verifyHandleSecurity(file, authorizedUserSidBytes(), true);
+    CloseHandle(file);
+    if (!ok) {
+        DeleteFileW(path.c_str());
+        return fail("Cookie output file is not a private regular file");
+    }
+    return true;
+}
+
+bool writeCreatedPrivateFile(const std::wstring& path, std::string_view payload,
+                             std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    std::lock_guard lock(gSettingsMutex);
+    if (path.empty() || !fs::isAbsolute(path) || isPathOrAncestorReparsePoint(path))
+        return fail("Invalid cookie output path");
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE | READ_CONTROL, 0, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return fail("Could not reopen the cookie output file");
+    BY_HANDLE_FILE_INFORMATION info{};
+    bool ok = GetFileInformationByHandle(file, &info) &&
+              (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+              (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+              info.nFileSizeHigh == 0 && info.nFileSizeLow == 0 &&
+              verifyHandleSecurity(file, authorizedUserSidBytes(), true);
+    if (!ok) {
+        CloseHandle(file);
+        return fail("Cookie output file is not a private empty regular file");
+    }
+    size_t written = 0;
+    while (written < payload.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<size_t>(payload.size() - written, 1024u * 1024u));
+        DWORD wrote = 0;
+        if (!WriteFile(file, payload.data() + written, chunk, &wrote, nullptr) || wrote == 0) {
+            ok = false;
+            break;
+        }
+        written += wrote;
+    }
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    if (!CloseHandle(file)) ok = false;
+    if (!ok) return fail("Could not write the cookie output file");
+    return true;
+}
+
 std::string generateLocalKey() {
     uint8_t bytes[kLocalKeyBytes]{};
     if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
@@ -748,7 +772,7 @@ bool refreshLocalKeyAcl(const std::wstring& pathOverride, bool onlyIfUserChanged
     static bool hasRefreshedSid = false;
     const auto curSid = authorizedUserSidBytes();
     if (onlyIfUserChanged && pathOverride.empty()) {
-        if (!isRunningAsSystemImpl()) return true;
+        if (!isRunningAsSystem()) return true;
         if (hasRefreshedSid && curSid == lastRefreshedSid) return true;
     }
     const std::wstring path = pathOverride.empty() ? defaultLocalKeyPath() : pathOverride;
@@ -785,116 +809,6 @@ bool verifyLocalKeyAcl(const std::wstring& path, bool checkRead) {
     return verifyHandleSecurity(h, authorizedUserSidBytes(), checkRead);
 }
 
-std::wstring defaultDataPath(std::wstring_view name) {
-    if (name.empty() || name == L"." || name == L".." ||
-        name.find(L'/') != std::wstring_view::npos ||
-        name.find(L'\\') != std::wstring_view::npos) {
-        return {};
-    }
-    const auto settingsPath = resolveSettingsPath();
-    if (settingsPath.empty()) return {};
-    const auto dir = fs::parentPath(settingsPath);
-    if (dir.empty()) return {};
-    return fs::join(dir, std::wstring(name));
-}
-
-bool ensurePrivateDirectory(const std::wstring& path) {
-    if (path.empty()) return false;
-    const std::wstring norm = fs::stripTrailingSeparators(fs::normalize(path));
-    if (norm.empty() || !fs::isAbsolute(norm) || fs::isPathOrAncestorReparsePoint(norm)) return false;
-    if (GetFileAttributesW(norm.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        if (!createPrivateDirectory(norm)) return false;
-    }
-    const DWORD attrs = GetFileAttributesW(norm.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return false;
-    }
-    std::lock_guard lock(gSettingsMutex);
-    return securePathHandle(norm, true, true);
-}
-
-bool readPrivateFile(const std::wstring& path, std::string& out, size_t maxBytes, std::string* err) {
-    out.clear();
-    auto fail = [&](const char* msg) {
-        if (err) *err = msg;
-        return false;
-    };
-    if (path.empty()) return fail("Private file path is unavailable");
-    const auto parent = fs::parentPath(path);
-    if (parent.empty() || isPathReparsePoint(parent) || isPathReparsePoint(path)) {
-        return fail("Private file path is not trusted");
-    }
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return fail("Could not open private file");
-    struct HandleGuard {
-        HANDLE h;
-        ~HandleGuard() { CloseHandle(h); }
-    } guard{h};
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-        return fail("Private file has an invalid type");
-    }
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 ||
-        size.QuadPart > static_cast<LONGLONG>(maxBytes)) {
-        return fail("Private file is too large");
-    }
-    if (!verifyHandleSecurity(h, authorizedUserSidBytes(), true)) {
-        return fail("Private file permissions are not trusted");
-    }
-    out.resize(static_cast<size_t>(size.QuadPart));
-    size_t done = 0;
-    while (done < out.size()) {
-        DWORD got = 0;
-        const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size() - done, 1024u * 1024u));
-        if (!ReadFile(h, out.data() + done, want, &got, nullptr)) {
-            out.clear();
-            return fail("Could not read private file");
-        }
-        if (got == 0) {
-            out.resize(done);
-            break;
-        }
-        done += got;
-    }
-    return true;
-}
-
-bool writePrivateFileAtomic(const std::wstring& path, std::string_view payload, std::string* err) {
-    auto fail = [&](const char* msg) {
-        if (err) *err = msg;
-        return false;
-    };
-    if (path.empty()) return fail("Private file path is unavailable");
-    const auto parent = fs::parentPath(path);
-    if (parent.empty() || isPathReparsePoint(parent) || isPathReparsePoint(path)) {
-        return fail("Private file path is not trusted");
-    }
-    std::lock_guard lock(gSettingsMutex);
-    const auto defaultDir = fs::parentPath(resolveSettingsPath());
-    if (defaultDir.empty()) return fail("Could not resolve the private data directory");
-    if (parent == defaultDir) {
-        if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path, true)) {
-            return fail("Could not secure the private data directory");
-        }
-    } else {
-        bool created = false;
-        fs::createDirectories(parent, &created);
-        if (isPathReparsePoint(parent)) return fail("Private file directory is not trusted");
-    }
-    if (!writeAtomicNoReparse(path, payload, "private file", err)) return false;
-    if (!securePathHandle(path, false, true)) {
-        fs::removePath(path);
-        return fail("Could not secure the private file");
-    }
-    return true;
-}
-
 bool isValidDeviceId(std::string_view id) {
     if (id.size() < 16 || id.size() >= 64) return false;
     for (unsigned char c : id) {
@@ -905,7 +819,16 @@ bool isValidDeviceId(std::string_view id) {
     return true;
 }
 
-std::string loadOrCreateDeviceId() {
+std::string loadOrCreateDeviceId(const std::wstring& pathOverride) {
+    if (!pathOverride.empty()) {
+        std::string id;
+        if (!readPrivateFile(pathOverride, id)) return {};
+        if (id.empty()) {
+            id = generateLocalKey().substr(0, 32);
+            if (id.empty() || !writePrivateFile(pathOverride, id)) return {};
+        }
+        return isValidDeviceId(id) ? id : std::string{};
+    }
     static std::mutex idMu;
     static std::string cached;
     std::lock_guard lock(idMu);

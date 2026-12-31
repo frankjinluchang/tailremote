@@ -6,8 +6,6 @@
 #include "tr_tailscale.h"
 #include "wol/tr_wol.h"
 
-#include <limits.h>
-
 #ifndef TAILREMOTE_VERSION
 #define TAILREMOTE_VERSION "2.0.0"
 #endif
@@ -18,23 +16,24 @@ typedef enum {
     TR_TAB_ACCESS = 2,
 } tr_share_tab_t;
 
-#define TR_PANEL_ACCESS_MAX_PENDING 32
+#define TR_PANEL_ACCESS_MAX_PENDING 16
 #define TR_PANEL_ACCESS_MAX_DEVICES 64
 
 typedef enum {
     TR_ACCESS_ACT_NONE = 0,
-    TR_ACCESS_ACT_APPROVE = 1,
-    TR_ACCESS_ACT_DENY = 2,
-    TR_ACCESS_ACT_REVOKE = 3,
+    TR_ACCESS_ACT_APPROVE_ONCE = 1,
+    TR_ACCESS_ACT_APPROVE_TRUST = 2,
+    TR_ACCESS_ACT_DENY = 3,
+    TR_ACCESS_ACT_REVOKE = 4,
 } tr_access_action_t;
 
 typedef struct {
     char id[128];
-    char login[128];
     char name[128];
-    char peer[128];
+    char platform[32];
+    char transport[16];
     char ip[64];
-    char user_agent[256];
+    char login[128];
     char code[16];
     int64_t created_at;
     int64_t expires_at;
@@ -42,15 +41,16 @@ typedef struct {
 
 typedef struct {
     char id[128];
-    char login[128];
     char name[128];
-    char peer[128];
+    char platform[32];
+    char transport[16];
     char ip[64];
-    char user_agent[256];
+    char login[128];
     int64_t created_at;
     int64_t last_seen;
     int active_sessions;
     bool unattended;
+    bool secure;
 } tr_panel_access_device_t;
 
 typedef struct {
@@ -115,9 +115,6 @@ typedef struct {
     /* Share tab & Direct Network (LAN / VPN) */
     tr_share_tab_t share_tab;
     bool direct_enabled;
-    /* Direct Network browser access is approval-only; the Hub shares the
-     * base HTTPS URL plus the non-secret certificate fingerprint. */
-    bool direct_approval;
     uint16_t direct_port;
     char direct_addrs[8][64];
     size_t direct_addr_count;
@@ -126,15 +123,6 @@ typedef struct {
     uint8_t direct_qr_buf[MINIQR_BUF_LEN];
     bool direct_qr_valid;
     char direct_qr_url[300];
-    /* Self-signed Direct Network certificate metadata (from status direct.tls
-     * or the top-level tls object for older/synthetic status payloads). */
-    bool direct_tls_ready;
-    char direct_tls_sha256[65];
-    char direct_tls_sha256_display[96];
-    char direct_tls_short_code[10];
-    char direct_tls_not_after[64];
-    char direct_tls_cert_path[PATH_MAX];
-    bool direct_tls_rotated;
     int64_t direct_copied_until_ms;
     char direct_error[128];
     bool port_editing;
@@ -194,9 +182,10 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
 bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_state_t *st,
                                 char *err_out, size_t err_cap);
 const char *tr_panel_access_display_label(const char *name, const char *login,
-                                          const char *peer, const char *ip);
+                                          const char *ip);
 void tr_panel_init_state_defaults(tr_panel_state_t *st);
-void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode);
+void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode,
+                                 bool check_update);
 bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *src);
 void tr_panel_populate_preview_state(tr_panel_state_t *st);
 void tr_panel_apply_preview_update_sheet(tr_panel_state_t *st, bool force_open);

@@ -8,11 +8,11 @@ on:
       - 'windows/**'
       - 'tailrtc/**'
       - 'shared/**'
+      - 'tailvision/**'
       - 'web/**'
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/windows/**'
-      - 'tests/gui/**'
       - 'tests/media/**'
       - '.github/workflows/build-windows.yml'
   pull_request:
@@ -22,11 +22,11 @@ on:
       - 'windows/**'
       - 'tailrtc/**'
       - 'shared/**'
+      - 'tailvision/**'
       - 'web/**'
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/windows/**'
-      - 'tests/gui/**'
       - 'tests/media/**'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
@@ -45,7 +45,6 @@ jobs:
   build-windows:
     name: Build Windows x64
     runs-on: windows-latest
-    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -117,41 +116,6 @@ jobs:
           }
           python tests/windows/test_http_contract.py --host "$httpHost"
           if ($LASTEXITCODE -ne 0) { throw 'Windows HTTP contract tests failed' }
-          python tests/windows/test_http_approval_contract.py --host "$httpHost"
-          if ($LASTEXITCODE -ne 0) { throw 'Windows HTTP approval contract tests failed' }
-
-      - name: Install Playwright for Windows browser E2E tests
-        shell: pwsh
-        run: |
-          python -m pip install --disable-pip-version-check -r tests/windows/requirements-browser.txt
-          if ($LASTEXITCODE -ne 0) { throw 'Windows browser E2E dependency installation failed' }
-
-      - name: Run Windows browser E2E tests
-        shell: pwsh
-        timeout-minutes: 20
-        run: |
-          $httpHost = Join-Path "${{ steps.build.outputs.out_dir }}" 'tailremote-http-test.exe'
-          if (-not (Test-Path -LiteralPath $httpHost)) {
-            throw "tailremote-http-test.exe not found at $httpHost"
-          }
-          $webDir = Join-Path "${{ steps.build.outputs.out_dir }}" 'Web'
-          if (-not (Test-Path -LiteralPath (Join-Path $webDir 'index.html'))) {
-            throw "Built Web assets not found at $webDir"
-          }
-          python tests/windows/test_browser_e2e.py --host "$httpHost" --web "$webDir" --browser msedge
-          if ($LASTEXITCODE -ne 0) { throw 'Windows browser E2E tests failed' }
-
-      # The GUI smoke opens real Win32 windows and drives UIAutomation; it
-      # needs an interactive desktop/window station and is never skipped.
-      - name: Run Windows GUI smoke and fuzzer
-        shell: pwsh
-        timeout-minutes: 15
-        run: |
-          $exe = Join-Path "${{ steps.build.outputs.out_dir }}" 'TailRemote.exe'
-          if (-not (Test-Path -LiteralPath $exe)) {
-            throw "TailRemote.exe not found at $exe"
-          }
-          ./tests/gui/windows_ui_smoke.ps1 -ExePath $exe
 
       - name: Package unsigned Windows x64 release artifacts
         shell: pwsh

@@ -138,6 +138,7 @@ int tr_panel_render_preview(const tr_panel_config_t *cfg) {
         st.shadow_pad = TR_SHADOW_PAD;
     }
 
+    tr_panel_preferred_size(&st, &w, &h);
     tr_layout_t layout;
     tr_panel_compute_layout(&gfx, w, h, &st, &layout);
 
@@ -290,8 +291,8 @@ static void fuzz_check_body_scroll(tr_wl_panel_t *p) {
         }
         tr_rect_t row = tr_panel_peer_row_rect(l, 15, 0.0);
         tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
-        p->scroll_y = btn.y + btn.h * 0.5 - (l->footer.y + 2.0);
-        fuzz_click_rect(p, (tr_rect_t){ btn.x, l->footer.y + 1.5, 2.0, 1.0 });
+        p->scroll_y = btn.y + btn.h * 0.5 - (l->host_options.y + 2.0);
+        fuzz_click_rect(p, (tr_rect_t){ btn.x, l->host_options.y + 1.5, 2.0, 1.0 });
         SCROLL_CHECK(p->state.direct_enabled == direct_before);
         SCROLL_CHECK(p->state.toast_until_ms == toast_before);
         SCROLL_CHECK(unsetenv("TAILREMOTE_PANEL_INPUT_PHASE") == 0);
@@ -387,7 +388,8 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
         if (!p->state.direct_enabled) fuzz_click_body_rect(p, p->layout.direct_toggle);
         if (p->state.direct_enabled) {
             tr_rect_t t[4] = { p->layout.direct_copy, p->layout.direct_qr,
-                               p->layout.direct_addr, p->layout.direct_port_pill };
+                               p->layout.direct_addr,
+                               p->layout.direct_port_pill };
             uint64_t pick = fuzz_next(rng) % 4U;
             fuzz_click_body_rect(p, t[pick]);
             if (pick == 3U && p->state.port_editing) {
@@ -412,16 +414,18 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
         if (p->state.share_tab == TR_TAB_ACCESS && p->state.access_enabled) {
             uint64_t pn = p->state.access_pending_count;
             uint64_t dn = p->state.access_device_count;
-            uint64_t pick = fuzz_next(rng) % (pn * 2U + dn + 1U);
+            uint64_t pick = fuzz_next(rng) % (pn * 3U + dn + 1U);
             p->scroll_y = 0.0;
-            if (pn > 0 && pick < pn * 2U) {
-                size_t idx = (size_t)(pick / 2U);
+            if (pn > 0 && pick < pn * 3U) {
+                size_t idx = (size_t)(pick / 3U);
                 tr_rect_t row = tr_panel_access_pending_row_rect(&p->layout, idx, 0.0);
-                tr_rect_t btn = (pick & 1U) ? tr_panel_access_deny_btn_rect(&row)
-                                            : tr_panel_access_approve_btn_rect(&row);
+                unsigned which = (unsigned)(pick % 3U);
+                tr_rect_t btn = which == 0 ? tr_panel_access_approve_once_btn_rect(&row)
+                              : which == 1 ? tr_panel_access_approve_trust_btn_rect(&row)
+                                           : tr_panel_access_deny_btn_rect(&row);
                 fuzz_click_rect(p, btn);
-            } else if (dn > 0 && pick >= pn * 2U && pick < pn * 2U + dn) {
-                size_t idx = (size_t)(pick - pn * 2U);
+            } else if (dn > 0 && pick >= pn * 3U && pick < pn * 3U + dn) {
+                size_t idx = (size_t)(pick - pn * 3U);
                 tr_rect_t row = tr_panel_access_device_row_rect(&p->layout, idx, 0.0);
                 fuzz_click_rect(p, tr_panel_access_revoke_btn_rect(&row));
             }

@@ -1,7 +1,6 @@
 #include "BrowserSelect.h"
 #include "PanelState.h"
 #include "WinFs.h"
-#include <commdlg.h>
 
 namespace panel_ui {
 namespace {
@@ -189,11 +188,22 @@ void refresh() {
     }).detach();
 }
 
-std::wstring currentDirectUrl() {
+std::wstring currentDirectShareUrl() {
     if (model.directAddresses.empty())
         return {};
     int idx = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
-    return model.directAddresses[idx].url;
+    const auto &a = model.directAddresses[idx];
+    return a.shareUrl.empty() ? a.url : a.shareUrl;
+}
+
+std::wstring currentDirectQrUrl() {
+    if (model.directAddresses.empty())
+        return {};
+    int idx = std::clamp(directAddrIndex, 0, int(model.directAddresses.size()) - 1);
+    const auto &a = model.directAddresses[idx];
+    if (!a.qrUrl.empty())
+        return a.qrUrl;
+    return a.shareUrl.empty() ? a.url : a.shareUrl;
 }
 
 void copyTextToClipboard(const std::wstring &text, UINT timerId, UINT durationMs) {
@@ -217,10 +227,6 @@ void copyTextToClipboard(const std::wstring &text, UINT timerId, UINT durationMs
                         tsAiCopied = true;
                     if (timerId == 13)
                         dirAiCopied = true;
-                    if (timerId == 15)
-                        tlsShaCopied = true;
-                    if (timerId == 16)
-                        tlsCodeCopied = true;
                     if (timerId) {
                         SetTimer(window, timerId, durationMs, nullptr);
                         render();
@@ -354,6 +360,7 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
         stalePeers = false;
         peers = std::move(*result);
         render(true);
+        refreshPeerPointerState();
         return;
     }
     const bool prevStale = stalePeers;
@@ -366,7 +373,8 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
             : L"";
         peers = std::move(*result);
         if (focused >= FirstPeer) {
-            auto peer = std::find_if(peers.begin(), peers.end(), [&](const Peer &p) { return p.dns == dns; });
+            auto peer = std::find_if(peers.begin(), peers.end(),
+                                     [&](const Peer &p) { return p.dns == dns && peerHasAction(p); });
             focused = peer == peers.end() ? Login : FirstPeer + int(peer - peers.begin());
         }
         if (hovered >= FirstPeer) hovered = 0;
@@ -375,6 +383,7 @@ void showPeers(std::optional<std::vector<Peer>> &result, bool complete) {
         pressedPeerName = -1;
     }
     render(changed);
+    if (changed) refreshPeerPointerState();
 }
 
 bool openUrl(const std::wstring &url, bool appMode) {
@@ -455,52 +464,6 @@ void wakePeerAt(size_t i) {
         }
         payload.release();
     }).detach();
-}
-
-static void saveDirectCertificate() {
-    const std::wstring pemWide = model.directTls.certPem;
-    if (pemWide.empty()) {
-        MessageBoxW(window, T(tv::i18n::Key::TlsSaveFailed).c_str(), T(tv::i18n::Key::AppTitle).c_str(),
-                    MB_ICONWARNING);
-        return;
-    }
-    wchar_t file[MAX_PATH]{};
-    std::wstring suggested = model.directTls.shortCode.empty()
-        ? std::wstring(L"TailRemote.crt")
-        : (L"TailRemote-" + model.directTls.shortCode + L".crt");
-    wcsncpy_s(file, suggested.c_str(), _TRUNCATE);
-    OPENFILENAMEW ofn{sizeof(ofn)};
-    ofn.hwndOwner = window;
-    ofn.lpstrFilter = L"Certificate (*.crt)\0*.crt\0PEM (*.pem)\0*.pem\0All files (*.*)\0*.*\0";
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = ARRAYSIZE(file);
-    ofn.lpstrDefExt = L"crt";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER;
-    if (!GetSaveFileNameW(&ofn)) return;
-    const std::string pem = tv::i18n::toUtf8(pemWide);
-    if (pem.empty()) {
-        MessageBoxW(window, T(tv::i18n::Key::TlsSaveFailed).c_str(), T(tv::i18n::Key::AppTitle).c_str(),
-                    MB_ICONWARNING);
-        return;
-    }
-    HANDLE out = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    bool ok = out != INVALID_HANDLE_VALUE;
-    if (ok) {
-        DWORD written = 0;
-        ok = WriteFile(out, pem.data(), static_cast<DWORD>(pem.size()), &written, nullptr) != FALSE &&
-             written == pem.size();
-        CloseHandle(out);
-        if (!ok) DeleteFileW(file);
-    }
-    if (!ok) {
-        MessageBoxW(window, T(tv::i18n::Key::TlsSaveFailed).c_str(), T(tv::i18n::Key::AppTitle).c_str(),
-                    MB_ICONWARNING);
-    }
-}
-
-static void showDirectTlsTrustHelp() {
-    MessageBoxW(window, T(tv::i18n::Key::TlsTrustHelp).c_str(), T(tv::i18n::Key::TlsTrustTitle).c_str(),
-                MB_ICONINFORMATION | MB_OK);
 }
 
 void activate(int id) {
@@ -631,23 +594,7 @@ void activate(int id) {
         return;
     }
     case DirCopyBtn: {
-        copyTextToClipboard(currentDirectUrl(), 4);
-        return;
-    }
-    case TlsCopyShaBtn: {
-        copyTextToClipboard(model.directTls.certSha256Display, 15, 2000);
-        return;
-    }
-    case TlsCopyCodeBtn: {
-        copyTextToClipboard(model.directTls.shortCode, 16, 2000);
-        return;
-    }
-    case TlsSaveBtn: {
-        saveDirectCertificate();
-        return;
-    }
-    case TlsTrustBtn: {
-        showDirectTlsTrustHelp();
+        copyTextToClipboard(currentDirectShareUrl(), 4);
         return;
     }
     case AccessBtn: {

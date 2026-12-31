@@ -59,10 +59,14 @@ static void print_direct_summary(bool enabled, uint16_t port, bool offline) {
         printf("Direct:   %s (port %u)\n",
                enabled ? "enabled" : "disabled", (unsigned)port);
     }
+    if (enabled) tr_cli_print_direct_urls(port, NULL);
 }
 
 static void print_direct_usage(FILE *stream) {
-    fprintf(stream, "Usage: tailremote direct on [--port N] | off | port <N> | status\n");
+    fprintf(stream,
+            "Usage: tailremote direct on [--port N] | off | port <N> | status\n"
+            "       tailremote direct credentials|trusted   Alias for `access devices`\n"
+            "       tailremote direct revoke <ID>          Alias for `access revoke`\n");
 }
 
 int tr_cli_cmd_direct(int argc, char **argv) {
@@ -74,6 +78,22 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     if (strcmp(action, "--help") == 0 || strcmp(action, "-h") == 0) {
         print_direct_usage(stdout);
         return 0;
+    }
+    if (strcmp(action, "credentials") == 0 || strcmp(action, "trusted") == 0) {
+        if (argc > 1) return tr_cli_fail("Unexpected argument for `tailremote direct credentials`.");
+        char *access_argv[] = { (char *)"devices", NULL };
+        return tr_cli_cmd_access(1, access_argv);
+    }
+    if (strcmp(action, "revoke") == 0) {
+        if (argc != 2) return tr_cli_fail("Usage: tailremote direct revoke <device-id>");
+        char *access_argv[] = { (char *)"revoke", argv[1], NULL };
+        return tr_cli_cmd_access(2, access_argv);
+    }
+    if (strcmp(action, "token") == 0 || strcmp(action, "rotate-token") == 0 ||
+        strcmp(action, "rotate") == 0) {
+        return tr_cli_fail("Direct Network tokens were removed. Approve new devices with "
+                           "`tailremote access` or provision an unattended device with "
+                           "`tailremote access device add`.");
     }
 
     uint16_t host_port = tr_cli_host_port();

@@ -1,3 +1,4 @@
+#include "cli/CliInternal.h"
 #include "DirectNetwork.h"
 #include "mdns/DirectMdns.h"
 #include "SettingsStore.h"
@@ -6,6 +7,7 @@
 #include <windns.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <string>
@@ -66,80 +68,6 @@ int main() {
     CHECK(resolveDirectHostIP("192.168.1.20:7444", "192.168.1.55", active, linkLocal) == "192.168.1.20");
     CHECK(resolveDirectHostIP("host.local:7444", "192.168.1.55", emptyActive, linkLocal).empty());
 
-    // 2b. Direct Network is HTTPS-only: origins, base URLs and #cert fragment.
-    const std::string fixtureSha = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41";
-    const std::string shortSha = "7WFX-9CTF";
-    CHECK(directUsesHttps());
-    CHECK(directScheme() == "https://");
-    CHECK(directOriginForHost("192.168.1.20:7444") == "https://192.168.1.20:7444");
-    CHECK(directOriginForHost("[::ffff:192.168.1.20]:7444") == "https://[::ffff:192.168.1.20]:7444");
-    CHECK(directOriginForHost("127.0.0.1:7444") == "https://127.0.0.1:7444");
-    CHECK(directBaseURL("192.168.1.20", 7444).find("https://192.168.1.20:7444") == 0);
-    CHECK(directBaseURL("192.168.1.20", 7444) == "https://192.168.1.20:7444");
-    CHECK(directBaseURL("192.168.1.20", 7444, fixtureSha) ==
-          "https://192.168.1.20:7444#cert=" + fixtureSha);
-    CHECK(directBaseURL("192.168.1.20", 7444, fixtureSha).find('#') ==
-          directBaseURL("192.168.1.20", 7444, fixtureSha).find("#cert="));
-    CHECK(!constantTimeEqual("", ""));
-    CHECK(!constantTimeEqual("", "a"));
-    CHECK(constantTimeEqual(fixtureSha, fixtureSha));
-    CHECK(!constantTimeEqual(fixtureSha, shortSha));
-    CHECK(!constantTimeEqual(fixtureSha, fixtureSha.substr(0, 63)));
-
-    // /api/status direct payload: approval-only, https base URLs with #cert fragment.
-    DirectConfig statusCfg;
-    statusCfg.enabled = true;
-    statusCfg.port = 7444;
-    auto statusDoc = directStatusDoc(statusCfg, {}, fixtureSha);
-    auto root = statusDoc.root().view();
-    CHECK(root.boolean("enabled", false));
-    CHECK(root.i32("port", 0) == 7444);
-    CHECK(root.boolean("approvalRequired", false));
-    CHECK(!root.contains("token"));
-    CHECK(!root.contains("shareUrl"));
-    CHECK(!root.contains("qrUrl"));
-    bool sawAddress = false;
-    bool statusUrlsOk = true;
-    int addressCount = 0;
-    root["addresses"].forEachArray([&](JsonVal row) {
-        if (!row.isObject()) {
-            statusUrlsOk = false;
-            return;
-        }
-        ++addressCount;
-        if (row.contains("shareUrl") || row.contains("qrUrl") || row.contains("token")) {
-            statusUrlsOk = false;
-        }
-        const std::string address = row.str("address");
-        if (address.empty()) return;
-        sawAddress = true;
-        if (row.str("url") != "https://" + address + ":7444#cert=" + fixtureSha ||
-            row.str("label").empty()) {
-            statusUrlsOk = false;
-        }
-    });
-    CHECK(statusUrlsOk);
-    (void)sawAddress; // Interface enumeration may legitimately be empty on a build host.
-    auto urls = root["urls"];
-    CHECK(urls.isArray() && urls.size() == static_cast<size_t>(addressCount));
-    bool urlsOk = true;
-    urls.forEachArray([&](JsonVal u) {
-        if (!u.isString() || !u.str().starts_with("https://") ||
-            u.str().find("#cert=" + fixtureSha) == std::string::npos) {
-            urlsOk = false;
-        }
-    });
-    CHECK(urlsOk);
-    auto withError = directStatusDoc(statusCfg, "driver error", fixtureSha);
-    CHECK(withError.root().view().str("error") == "driver error");
-    CHECK(withError.root().view().boolean("approvalRequired", false));
-    DirectConfig disabledCfg;
-    disabledCfg.enabled = false;
-    auto disabledDoc = directStatusDoc(disabledCfg, {});
-    CHECK(!disabledDoc.root().view().boolean("enabled", true));
-    CHECK(disabledDoc.root().view().boolean("approvalRequired", false));
-    CHECK(!disabledDoc.root().view().contains("token"));
-
     // 3. Per-boot local management key persistence & safe removal
     {
         wchar_t tempRoot[MAX_PATH]{};
@@ -197,7 +125,7 @@ int main() {
 
     // 4. Direct Network mDNS TXT contract and live Windows DNS-SD publish/resolve/withdraw
     {
-        auto props = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, {});
+        auto props = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "https");
         CHECK(props.size() == 5);
         CHECK(props[0].first == "name" && props[0].second == "Workstation");
         CHECK(props[1].first == "os" && props[1].second == "Windows");
@@ -214,7 +142,7 @@ int main() {
 
         DirectMdnsAdvertiser adv;
         CHECK(!adv.isAdvertising());
-        const bool started = adv.start(instanceLabel, "192.168.1.42", 17444, {});
+        const bool started = adv.start(instanceLabel, "192.168.1.42", 17444, "https");
         CHECK(started);
         CHECK(adv.isAdvertising());
 
@@ -339,8 +267,11 @@ int main() {
             CHECK(k != "host" && k != "port" && k != "scheme" && k != "token");
         }
 
-        auto dualProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "https", serveUrl, "dev-win-0123456789");
-        CHECK(dualProps.size() == 7);
+        const std::string hostKey(43, 'K');
+        auto dualProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "https", serveUrl,
+                                                       "dev-win-0123456789", hostKey);
+        CHECK(dualProps.size() == 8);
+        CHECK(std::find(dualProps.begin(), dualProps.end(), std::make_pair(std::string("k"), hostKey)) != dualProps.end());
         bool sawDualUrl = false, sawDualHost = false, sawDualPort = false, sawDualScheme = false, sawDualId = false;
         for (const auto& [k, v] : dualProps) {
             if (k == "url" && v == serveUrl) sawDualUrl = true;
@@ -476,6 +407,68 @@ int main() {
         auto explicitTrueWithTS = parseDirectConfig(explicitTrueDoc.root(), true);
         CHECK(explicitTrueWithTS.enabled);
         CHECK(explicitTrueWithTS.port == 8444);
+    }
+
+    // Share URLs and QR payloads are origin-only HTTPS; the retired shared token is never appended.
+    CHECK(directBaseURL("192.168.1.42", 7444) == "https://192.168.1.42:7444");
+    CHECK(directShareURL("192.168.1.42", 7444) == "https://192.168.1.42:7444/");
+    CHECK(directQRURL("192.168.1.42", 7444) == "https://192.168.1.42:7444/");
+    {
+        DirectConfig cfg;
+        cfg.enabled = true;
+        cfg.port = 7444;
+        auto doc = directStatusDoc(cfg, {});
+        auto root = doc.root();
+        CHECK(root.boolean("enabled", false));
+        bool sawAddress = false;
+        bool addressOk = true;
+        auto addresses = root["addresses"];
+        if (addresses.isArray()) {
+            addresses.forEachArray([&](JsonVal row) {
+                sawAddress = true;
+                addressOk = addressOk &&
+                            row.str("url").rfind("https://", 0) == 0 &&
+                            row.str("shareUrl").rfind("https://", 0) == 0 &&
+                            row.str("qrUrl").rfind("https://", 0) == 0 &&
+                            row.str("shareUrl").find("token=") == std::string::npos &&
+                            row.str("shareUrl").find("/T/") == std::string::npos;
+            });
+        }
+        CHECK(sawAddress == !listDirectInterfaces().empty());
+        CHECK(addressOk);
+        bool urlOk = true;
+        root["urls"].forEachArray([&](JsonVal u) {
+            urlOk = urlOk && u.str().find("token=") == std::string::npos;
+        });
+        CHECK(urlOk);
+    }
+
+    // CLI status action selection for Direct Network bind errors
+    {
+        auto actionsFor = [](const char* json) {
+            auto doc = JsonDoc::parse(json);
+            return cli::collectStatusActions(doc);
+        };
+        auto a1 = actionsFor(R"({"url":"","networkError":"Tailscale is not connected","displays":[{"id":"d1"}],"direct":{"enabled":false,"port":7444,"error":"Could not bind Direct Network port 7444"}})");
+        CHECK(a1.size() == 1 && a1[0] == "Could not bind Direct Network port 7444");
+
+        auto a2 = actionsFor(R"({"url":"https://pc.ts.net:7443","networkError":"","displays":[{"id":"d1"}],"direct":{"enabled":false,"port":7444,"error":"Could not bind Direct Network port 7444"}})");
+        CHECK(a2.empty());
+
+        auto a3 = actionsFor(R"({"url":"","networkError":"Tailscale is not connected","displays":[{"id":"d1"}],"direct":{"enabled":false,"port":7444}})");
+        CHECK(a3.size() == 1 && a3[0] == "Tailscale is not connected");
+
+        auto a4 = actionsFor(R"({"url":"","networkError":"","displays":[{"id":"d1"}],"direct":{"enabled":false}})");
+        CHECK(a4.size() == 1 && a4[0] == "Connect Tailscale and enable HTTPS on your tailnet.");
+
+        auto a5 = actionsFor(R"({"url":"","networkError":"Tailscale is not installed","displays":[{"id":"d1"}],"direct":{"enabled":true,"port":8444}})");
+        CHECK(a5.empty());
+
+        auto a6 = actionsFor(R"({"url":"","networkError":"Tailscale is not connected","displays":[{"id":"d1"}],"direct":{"enabled":true,"port":7444,"error":"Could not bind Direct Network port 7444"}})");
+        CHECK(a6.size() == 1 && a6[0] == "Could not bind Direct Network port 7444");
+
+        auto a7 = actionsFor(R"({"url":"","networkError":"Tailscale is not connected","displays":[],"direct":{"enabled":false,"port":7444,"error":"Could not bind Direct Network port 7444"}})");
+        CHECK(a7.size() == 2 && a7[0] == "Could not bind Direct Network port 7444");
     }
 
     std::puts("test_direct_network: ALL PASSED");

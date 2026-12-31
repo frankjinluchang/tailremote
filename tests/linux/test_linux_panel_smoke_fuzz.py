@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Suite 3: Linux Wayland Hub UI L1 (Lifecycle), L2 (Fuzzer), L3 (Direct approval-only preview/QR)."""
+"""Suite 3: Linux Wayland Hub UI L1 (Lifecycle), L2 (Fuzzer), L3 (Tray), L4 (Access/toggle previews)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 DEFAULT_SEED = 0x5441494C52454D31
@@ -36,10 +37,23 @@ FATAL_RE = re.compile(
 )
 
 PASS_RE = re.compile(r"\[panel-fuzz\] PASS seed=(\d+) steps=(\d+) frames=(\d+)")
-DIRECT_TLS_SHA256 = "3f1fd4b34fbcead61565bd9c67fffc84da3476e9d7dcc9b6688ce100cd8e9b41"
-DIRECT_URL_RE = re.compile(r"^https://[^/\s]+:\d+/#cert=([0-9a-f]{64})$")
-LEGACY_DIRECT_URL_RE = re.compile(r"^https://[^/\s]+:\d+/(?:\?token=|t/|T/)")
+
+FIREWALL_TAILSCALE_LINES = (
+    "Firewall: allow inbound TCP 7443",
+    "and UDP 1024–65535 from your tailnet,",
+    "or trust the Tailscale interface (tailscale0 on Linux).",
+)
+FIREWALL_DIRECT_LINES = (
+    "Firewall: allow inbound TCP 7444",
+    "(Direct port, or your custom port if changed)",
+    "and UDP 1024–65535 (media) in the host firewall.",
+)
 DIRECT_PREVIEW_QR_RECT = (338, 163, 88, 88)
+TAILSCALE_PREVIEW_H = 618
+DIRECT_PREVIEW_H = 680
+ACCESS_PREVIEW_H = 656
+ACCESS_EMPTY_PREVIEW_H = 448
+ACCESS_PREVIEW_W = 460
 
 
 class MockHostState:
@@ -48,14 +62,100 @@ class MockHostState:
         self.direct_enabled = False
         self.direct_port = 7444
         self.status_hits = 0
+        self.access_hits = 0
         self.direct_toggles = 0
-        self.direct_rotates = 0
+        self.direct_rotate_attempts = 0
+        self.embedded_cursor = True
+        self.scroll_direction = "natural"
+        self.embedded_cursor_posts = 0
+        self.scroll_direction_posts = 0
+        self.access_approve_once = 0
+        self.access_approve_trust = 0
+        self.access_deny = 0
+        self.access_revoke = 0
+        self.access_bad_requests = 0
+        self.uid_mismatch_fixture = ""
+        self.uid_mismatch_connections = 0
+        now = int(time.time())
+        self.access_pending: list[dict[str, object]] = [
+            {
+                "id": "req-mock-pending-1",
+                "code": "KQMWXA",
+                "name": "Mock Pending Linux",
+                "platform": "linux",
+                "transport": "serve",
+                "ip": "100.64.0.12",
+                "login": "frank@example.com",
+                "createdAt": now - 120,
+                "expiresAt": now + 480,
+            },
+            {
+                "id": "req-mock-pending-2",
+                "code": "HFRDZU",
+                "name": "Mock Pending iPhone",
+                "platform": "ios",
+                "transport": "direct",
+                "ip": "100.64.0.23",
+                "login": "",
+                "createdAt": now - 35,
+                "expiresAt": now + 565,
+            },
+        ]
+        self.access_devices: list[dict[str, object]] = [
+            {
+                "id": "dev-mock-approved-1",
+                "name": "Mock Approved Linux",
+                "platform": "linux",
+                "unattended": False,
+                "transport": "serve",
+                "ip": "100.64.0.12",
+                "login": "frank@example.com",
+                "createdAt": now - 3 * 86400,
+                "lastSeen": now - 45,
+                "activeSessions": 1,
+                "secure": True,
+            },
+            {
+                "id": "dev-mock-approved-2",
+                "name": "Mock Approved Mac",
+                "platform": "macos",
+                "unattended": True,
+                "transport": "unattended",
+                "ip": "100.64.0.44",
+                "login": "",
+                "createdAt": now - 10 * 86400,
+                "lastSeen": now - 7200,
+                "activeSessions": 0,
+                "secure": True,
+            },
+        ]
 
 
 def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServer, int]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
             return
+
+        def setup(self) -> None:
+            super().setup()
+            fixture = state.uid_mismatch_fixture
+            if not fixture:
+                return
+            local = self.connection.getsockname()
+            peer = self.connection.getpeername()
+            # Mirror the panel-side socket as if it belonged to another local
+            # user. The atomically installed fixture is what the panel's
+            # /proc/net/tcp lookup must treat as the loopback server socket.
+            row = (
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                f"   0: 0100007F:{local[1]:04X} 0100007F:{peer[1]:04X} 01 00000000:00000000 00:00000000 00000000 "
+                f"{(os.geteuid() ^ 1) & 0xFFFFFFFF:5d}        0 12345\n"
+            )
+            tmp = f"{fixture}.{os.getpid()}.{threading.get_ident()}.tmp"
+            Path(tmp).write_text(row, encoding="ascii")
+            os.replace(tmp, fixture)
+            with state.lock:
+                state.uid_mismatch_connections += 1
 
         def _send_json(self, code: int, payload: dict[str, object]) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -67,64 +167,175 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path.startswith("/api/status"):
+            path = self.path.split("?", 1)[0]
+            if path == "/api/status":
                 with state.lock:
                     state.status_hits += 1
                     payload = {
                         "name": "omarchy-fuzz-host",
                         "url": "https://omarchy-fuzz-host.tail9a2f.ts.net:7443",
                         "connections": 0,
+                        "embeddedCursor": state.embedded_cursor,
+                        "scrollDirection": state.scroll_direction,
                         "direct": {
                             "enabled": state.direct_enabled,
                             "port": state.direct_port,
-                            "approvalRequired": True,
-                            "tls": {
-                                "transport": "https-direct",
-                                "selfSigned": True,
-                                "certSha256": DIRECT_TLS_SHA256,
-                                "sha256": DIRECT_TLS_SHA256,
-                                "sha256Display": ":".join(
-                                    DIRECT_TLS_SHA256[i : i + 2].upper()
-                                    for i in range(0, len(DIRECT_TLS_SHA256), 2)
-                                ),
-                                "shortCode": "7WFX-9CTF",
-                                "notAfter": "2028-01-30T06:22:47Z",
-                                "certPath": "~/.config/tailremote/tls/cert.pem",
-                                "rotated": False,
-                            },
                         },
                         "update": {"current": "1.3.0-dev"},
                         "displays": [{"id": "eDP-1", "isVirtual": False, "headless": False}],
                     }
                 self._send_json(200, payload)
                 return
+            if path == "/api/access":
+                with state.lock:
+                    state.access_hits += 1
+                    payload = {
+                        "enabled": True,
+                        "limits": {
+                            "maxPending": 32,
+                            "maxPendingPerIp": 8,
+                            "maxDevices": 64,
+                            "pendingTtlSec": 600,
+                        },
+                        "pending": [dict(p) for p in state.access_pending],
+                        "devices": [dict(d) for d in state.access_devices],
+                    }
+                self._send_json(200, payload)
+                return
             self._send_json(404, {"error": "not found"})
+
+        def _pop_pending(self, rid: str) -> dict[str, object] | None:
+            for idx, item in enumerate(state.access_pending):
+                if item.get("id") == rid:
+                    return state.access_pending.pop(idx)
+            return None
+
+        def _pop_device(self, did: str) -> dict[str, object] | None:
+            for idx, item in enumerate(state.access_devices):
+                if item.get("id") == did:
+                    return state.access_devices.pop(idx)
+            return None
 
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(max(0, min(length, 65536)))
-            if self.path.startswith("/api/direct"):
-                try:
-                    data = json.loads(body.decode("utf-8") or "{}")
-                except json.JSONDecodeError:
+            path = self.path.split("?", 1)[0]
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                data = None
+
+            if path == "/api/direct":
+                if not isinstance(data, dict):
                     self._send_json(400, {"error": "invalid json"})
-                    return
-                if data.get("rotate") is True or data.get("rotateToken") is True:
-                    with state.lock:
-                        state.direct_rotates += 1
-                    self._send_json(400, {"error": "Direct token rotation is not supported."})
                     return
                 with state.lock:
                     if isinstance(data.get("enabled"), bool):
                         state.direct_enabled = data["enabled"]
                         state.direct_toggles += 1
+                    if data.get("rotate") is True:
+                        # Legacy token rotation must never be requested by the
+                        # approval-only panel; count attempts so tests can assert it.
+                        state.direct_rotate_attempts += 1
                     payload = {
                         "enabled": state.direct_enabled,
                         "port": state.direct_port,
-                        "approvalRequired": True,
                     }
                 self._send_json(200, payload)
                 return
+
+            if path == "/api/embedded-cursor":
+                if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+                    with state.lock:
+                        state.access_bad_requests += 1
+                    self._send_json(400, {"ok": False, "error": "enabled must be a boolean"})
+                    return
+                with state.lock:
+                    state.embedded_cursor = bool(data["enabled"])
+                    state.embedded_cursor_posts += 1
+                    enabled = state.embedded_cursor
+                self._send_json(200, {"ok": True, "enabled": enabled})
+                return
+
+            if path == "/api/scroll-direction":
+                direction = data.get("direction") if isinstance(data, dict) else None
+                if direction not in ("natural", "traditional"):
+                    with state.lock:
+                        state.access_bad_requests += 1
+                    self._send_json(400, {"ok": False, "error": "invalid scroll direction"})
+                    return
+                with state.lock:
+                    state.scroll_direction = direction
+                    state.scroll_direction_posts += 1
+                    current = state.scroll_direction
+                self._send_json(200, {"ok": True, "direction": current})
+                return
+
+            if path.startswith("/api/access/pending/"):
+                rest = urllib.parse.unquote(path[len("/api/access/pending/"):])
+                if rest.endswith("/approve"):
+                    rid = rest[:-len("/approve")]
+                    scope = data.get("scope") if isinstance(data, dict) else None
+                    if scope not in ("once", "persistent"):
+                        with state.lock:
+                            state.access_bad_requests += 1
+                        self._send_json(400, {"error": "scope must be once or persistent"})
+                        return
+                    with state.lock:
+                        req = self._pop_pending(rid)
+                        if req is None:
+                            payload = None
+                        elif scope == "once":
+                            state.access_approve_once += 1
+                            payload = {"ok": True, "scope": "once"}
+                        else:
+                            dev_id = f"dev-{rid}-trusted"
+                            now = int(time.time())
+                            state.access_devices.append({
+                                "id": dev_id,
+                                "name": req.get("name", ""),
+                                "platform": req.get("platform", ""),
+                                "unattended": False,
+                                "transport": req.get("transport", "serve"),
+                                "ip": req.get("ip", ""),
+                                "login": req.get("login", ""),
+                                "createdAt": now,
+                                "lastSeen": now,
+                                "activeSessions": 0,
+                                "secure": True,
+                            })
+                            state.access_approve_trust += 1
+                            payload = {"ok": True, "scope": "persistent", "deviceId": dev_id}
+                    if payload is None:
+                        self._send_json(404, {"error": "Approval request not found", "code": "not-found"})
+                    else:
+                        self._send_json(200, payload)
+                    return
+                if rest.endswith("/deny"):
+                    rid = rest[:-len("/deny")]
+                    with state.lock:
+                        req = self._pop_pending(rid)
+                        if req is not None:
+                            state.access_deny += 1
+                    if req is None:
+                        self._send_json(404, {"error": "Approval request not found", "code": "not-found"})
+                    else:
+                        self._send_json(200, {"ok": True})
+                    return
+
+            if path.startswith("/api/access/devices/") and path.endswith("/revoke"):
+                did = urllib.parse.unquote(path[len("/api/access/devices/"):-len("/revoke")])
+                with state.lock:
+                    dev = self._pop_device(did)
+                    sessions = int(dev.get("activeSessions", 0)) if dev is not None else 0
+                    if dev is not None:
+                        state.access_revoke += 1
+                if dev is None:
+                    self._send_json(404, {"error": "Device not found", "code": "not-found"})
+                else:
+                    self._send_json(200, {"ok": True, "sessionsClosed": sessions})
+                return
+
             self._send_json(404, {"error": "not found"})
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -151,20 +362,42 @@ def read_proc_metrics(pid: int) -> tuple[int, int] | None:
         return None
 
 
+def _hypr_sig_live(sig: str, env: dict[str, str]) -> bool:
+    if not sig or not shutil.which("hyprctl"):
+        return False
+    probe_env = env.copy()
+    probe_env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+    try:
+        r = subprocess.run(
+            ["hyprctl", "clients", "-j"],
+            env=probe_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def detect_hyprland_sig(env: dict[str, str]) -> str | None:
     if env.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        return env["HYPRLAND_INSTANCE_SIGNATURE"]
+        sig = env["HYPRLAND_INSTANCE_SIGNATURE"]
+        return sig if _hypr_sig_live(sig, env) else None
     xdg_rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     hypr_dir = Path(xdg_rt) / "hypr"
     if not hypr_dir.is_dir():
         return None
-    entries = sorted(p.name for p in hypr_dir.iterdir() if p.is_dir())
-    return entries[0] if entries else None
+    for entry in sorted(hypr_dir.iterdir()):
+        if entry.is_dir() and _hypr_sig_live(entry.name, env):
+            return entry.name
+    return None
 
 
-def hypr_window_exists(pid: int, env: dict[str, str]) -> bool:
+def hypr_window_exists(pid: int, env: dict[str, str]) -> bool | None:
     if not shutil.which("hyprctl") or not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        return False
+        return None
     try:
         out = subprocess.check_output(
             ["hyprctl", "clients", "-j"],
@@ -174,9 +407,11 @@ def hypr_window_exists(pid: int, env: dict[str, str]) -> bool:
             text=True,
         )
         clients = json.loads(out)
-        return any(int(c.get("pid", -1)) == pid for c in clients)
+        if not isinstance(clients, list):
+            return None
+        return any(isinstance(c, dict) and int(c.get("pid", -1)) == pid for c in clients)
     except Exception:
-        return False
+        return None
 
 
 def hypr_close_window(pid: int, env: dict[str, str]) -> bool:
@@ -191,7 +426,18 @@ def hypr_close_window(pid: int, env: dict[str, str]) -> bool:
             timeout=2.0,
             check=False,
         )
-        return r.returncode == 0
+        if r.returncode == 0:
+            return True
+        lua = f"local w=hl.get_window('pid:{pid}'); if w then hl.dispatch(hl.dsp.window.close({{window=w}})) end"
+        r2 = subprocess.run(
+            ["hyprctl", "eval", lua],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return r2.returncode == 0
     except Exception:
         return False
 
@@ -241,15 +487,6 @@ def build_isolated_env(tmp_dir: Path) -> dict[str, str]:
                 f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{tmp_dir / 'webapp_launches.log'}'\nexit 0\n",
                 encoding="utf-8",
             )
-        elif tool == "wl-copy":
-            stub.write_text(
-                "#!/bin/sh\n"
-                f'f="{tmp_dir}/clip.$$"\n'
-                'printf \'ARGV:%s\\nSTDIN:\' "$*" > "$f"\n'
-                'cat >> "$f"\n'
-                "exit 0\n",
-                encoding="utf-8",
-            )
         else:
             stub.write_text("#!/bin/sh\ncat >/dev/null 2>&1 || true\nexit 0\n", encoding="utf-8")
         script = stub.read_text(encoding="utf-8")
@@ -280,13 +517,14 @@ def run_l1_lifecycle(
     fd_samples: list[int] = []
     rss_samples: list[int] = []
     status_before = state.status_hits
+    access_before = state.access_hits
 
     for idx in range(cycles):
         if time.monotonic() >= deadline:
             raise RuntimeError(f"L1 timed out before cycle {idx + 1}/{cycles}")
         with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
             proc = subprocess.Popen(
-                [str(binary), "panel", "--port", str(mock_port)],
+                [str(binary), "panel", "--no-tray", "--port", str(mock_port)],
                 env=env,
                 stdout=out_f,
                 stderr=err_f,
@@ -299,7 +537,7 @@ def run_l1_lifecycle(
                     if proc.poll() is not None:
                         break
                     if has_hypr:
-                        if hypr_window_exists(proc.pid, env):
+                        if hypr_window_exists(proc.pid, env) is True:
                             mapped = True
                             break
                         time.sleep(0.025)
@@ -369,6 +607,7 @@ def run_l1_lifecycle(
     fd_delta = max(fd_samples) - min(fd_samples)
     rss_delta_kb = max(rss_samples) - min(rss_samples)
     status_delta = state.status_hits - status_before
+    access_delta = state.access_hits - access_before
 
     if fd_delta > 4:
         raise RuntimeError(f"L1 FD instability: min={min(fd_samples)} max={max(fd_samples)} delta={fd_delta}")
@@ -376,6 +615,8 @@ def run_l1_lifecycle(
         raise RuntimeError(f"L1 RSS instability: min={min(rss_samples)}KiB max={max(rss_samples)}KiB")
     if status_delta < cycles:
         raise RuntimeError(f"L1 expected >= {cycles} /api/status hits, got {status_delta}")
+    if access_delta < cycles:
+        raise RuntimeError(f"L1 expected >= {cycles} /api/access hits, got {access_delta}")
 
     return {
         "cycles": cycles,
@@ -387,6 +628,159 @@ def run_l1_lifecycle(
         "rss_max_kb": max(rss_samples),
         "rss_delta_kb": rss_delta_kb,
         "status_hits": status_delta,
+        "access_hits": access_delta,
+    }
+
+
+_PROC_NET_TCP_PRELOAD_C = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef FILE *(*fopen_fn)(const char *, const char *);
+
+FILE *fopen(const char *path, const char *mode) {
+    static fopen_fn real_fopen;
+    if (!real_fopen) real_fopen = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
+    if (!real_fopen) return NULL;
+    if (path && strcmp(path, "/proc/net/tcp") == 0) {
+        const char *override = getenv("TAILREMOTE_PANEL_TEST_PROC_TCP");
+        if (override && override[0]) path = override;
+    }
+    return real_fopen(path, mode);
+}
+"""
+
+
+def run_l1_uid_mismatch_guard(
+    binary: Path,
+    env: dict[str, str],
+    tmp_dir: Path,
+    deadline: float,
+) -> dict[str, object]:
+    """The panel must fail closed when /proc/net/tcp says the server socket is foreign.
+
+    A tiny LD_PRELOAD helper redirects the panel's /proc/net/tcp reads to a
+    fixture whose UID is deliberately different from the panel's EUID. The mock
+    server records whether any HTTP request (and therefore X-TailRemote-Local)
+    reached it; with the same-UID guard in place there must be none.
+    """
+    t0 = time.monotonic()
+    compiler = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
+    if not compiler:
+        raise RuntimeError(
+            "L1b same-UID guard test requires a C compiler (set CC or install cc/gcc)"
+        )
+    preload_src = tmp_dir / "panel_proc_net_tcp_preload.c"
+    preload_so = tmp_dir / "panel_proc_net_tcp_preload.so"
+    preload_src.write_text(_PROC_NET_TCP_PRELOAD_C, encoding="utf-8")
+    cc = subprocess.run(
+        [compiler, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-o", str(preload_so),
+         str(preload_src), "-ldl"],
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    if cc.returncode != 0 or not preload_so.is_file():
+        raise RuntimeError(f"L1b preload build failed: {(cc.stderr or cc.stdout).strip()}")
+
+    fixture = tmp_dir / "proc-net-tcp-uid-mismatch"
+    state = MockHostState()
+    state.uid_mismatch_fixture = str(fixture)
+    server, mock_port = start_mock_host(state)
+    test_env = env.copy()
+    preload = test_env.get("LD_PRELOAD", "")
+    test_env["LD_PRELOAD"] = f"{preload_so}:{preload}" if preload else str(preload_so)
+    test_env["TAILREMOTE_PANEL_TEST_PROC_TCP"] = str(fixture)
+    try:
+        with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+            proc = subprocess.Popen(
+                [str(binary), "panel", "--no-tray", "--port", str(mock_port)],
+                env=test_env,
+                stdout=out_f,
+                stderr=err_f,
+                start_new_session=True,
+            )
+            try:
+                mapped = False
+                wait_deadline = min(time.monotonic() + 3.0, deadline)
+                while time.monotonic() < wait_deadline:
+                    if proc.poll() is not None:
+                        break
+                    if not mapped:
+                        out_f.seek(0)
+                        if b"[panel] mapped\n" in out_f.read():
+                            mapped = True
+                    with state.lock:
+                        connections = state.uid_mismatch_connections
+                    if mapped and connections >= 1:
+                        break
+                    time.sleep(0.025)
+
+                if proc.poll() is not None:
+                    out_f.seek(0)
+                    err_f.seek(0)
+                    out = out_f.read().decode("utf-8", errors="replace")
+                    err = err_f.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"L1b panel exited early (rc={proc.returncode}): {(err or out).strip()}"
+                    )
+                if not mapped:
+                    raise RuntimeError("L1b panel Wayland window did not map before timeout")
+                with state.lock:
+                    connections = state.uid_mismatch_connections
+                if connections < 1:
+                    raise RuntimeError("L1b panel never attempted a loopback HTTP connection")
+
+                # Give an unguarded panel time to send its request. The handler
+                # would increment status_hits/access_hits if any request arrived.
+                time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
+                if proc.poll() is not None:
+                    raise RuntimeError(f"L1b panel exited during guard check (rc={proc.returncode})")
+                with state.lock:
+                    hits = (state.status_hits, state.access_hits,
+                            state.embedded_cursor_posts, state.scroll_direction_posts)
+                if hits != (0, 0, 0, 0):
+                    raise RuntimeError(
+                        "L1b same-UID guard leaked local HTTP request(s): "
+                        f"status_hits={hits[0]} access_hits={hits[1]} "
+                        f"cursor_posts={hits[2]} scroll_posts={hits[3]}"
+                    )
+
+                kill_process_group(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=min(4.0, max(0.05, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("L1b panel did not exit after SIGTERM")
+            finally:
+                if proc.poll() is None:
+                    kill_process_group(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=2.0)
+                else:
+                    kill_process_group(proc.pid, signal.SIGKILL)
+
+            out_f.seek(0)
+            err_f.seek(0)
+            out = out_f.read().decode("utf-8", errors="replace")
+            err = err_f.read().decode("utf-8", errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"L1b panel non-zero exit (rc={proc.returncode}): {(err or out).strip()}"
+                )
+            if FATAL_RE.search(err) or FATAL_RE.search(out):
+                raise RuntimeError(f"L1b panel fatal output: {(err or out).strip()}")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    return {
+        "elapsed_s": time.monotonic() - t0,
+        "connections": connections,
+        "status_hits": 0,
+        "access_hits": 0,
     }
 
 
@@ -417,7 +811,7 @@ def run_l2_fuzz(
     start_fd = end_fd = peak_fd = 0
     start_rss = end_rss = peak_rss = 0
     toggles_before = state.direct_toggles
-    rotates_before = state.direct_rotates
+    rotate_attempts_before = state.direct_rotate_attempts
 
     for s_idx, (s_seed, s_steps) in enumerate(sessions):
         if time.monotonic() >= deadline:
@@ -508,7 +902,7 @@ def run_l2_fuzz(
     fd_delta = end_fd - start_fd
     rss_delta_kb = end_rss - start_rss
     direct_toggles = state.direct_toggles - toggles_before
-    direct_rotates = state.direct_rotates - rotates_before
+    direct_rotate_attempts = state.direct_rotate_attempts - rotate_attempts_before
 
     if total_done < 200:
         raise RuntimeError(f"L2 executed only {total_done} steps (< 200)")
@@ -518,48 +912,14 @@ def run_l2_fuzz(
         raise RuntimeError(f"L2 RSS growth exceeded 32 MiB: start={start_rss}KiB end={end_rss}KiB")
     if direct_toggles <= 0:
         raise RuntimeError("L2 did not exercise Direct Network toggle endpoint")
+    if direct_rotate_attempts != 0:
+        raise RuntimeError("L2 issued legacy Direct Network token rotation requests")
     launch_log = Path(env["XDG_CONFIG_HOME"]).parent / "webapp_launches.log"
     webapp_launches = [
         line.strip() for line in launch_log.read_text(encoding="utf-8").splitlines() if line.strip()
     ] if launch_log.is_file() else []
     if not webapp_launches or not all(u.startswith("https://") for u in webapp_launches):
         raise RuntimeError(f"L2 expected valid https:// peer Connect launches, got {webapp_launches!r}")
-    if direct_rotates != 0:
-        raise RuntimeError("L2 exercised the removed Direct Network token rotation endpoint")
-
-    time.sleep(0.15)  # Let short-lived wl-copy stubs finish writing their stdin capture.
-    clipboard_argvs: list[str] = []
-    clipboard_texts: list[str] = []
-    for clip_path in sorted(Path(env["XDG_CONFIG_HOME"]).parent.glob("clip.*")):
-        text = clip_path.read_text(encoding="utf-8", errors="replace")
-        head, sep, stdin = text.partition("STDIN:")
-        if not sep:
-            continue
-        if head.startswith("ARGV:"):
-            clipboard_argvs.append(head[len("ARGV:"):].strip())
-        clipboard_texts.append(stdin)
-    copied_https: list[str] = []
-    for text in clipboard_texts:
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("https://"):
-                copied_https.append(line)
-    argv_blob = "\n".join(clipboard_argvs)
-    if "token=" in argv_blob or "cert=" in argv_blob:
-        raise RuntimeError("wl-copy argv leaked the Direct URL credential or fragment")
-    if any(url in argv_blob for url in copied_https):
-        raise RuntimeError("wl-copy argv leaked a copied URL")
-    for url in copied_https:
-        if LEGACY_DIRECT_URL_RE.match(url) or "?token=" in url or "/t/" in url or "/T/" in url:
-            raise RuntimeError(f"legacy token-bearing Direct URL copied: {url}")
-    direct_copies = [url for url in copied_https if DIRECT_URL_RE.fullmatch(url)]
-    if not direct_copies:
-        raise RuntimeError("L2 did not exercise a Direct approval-only URL clipboard/QR copy")
-    for url in direct_copies:
-        match = DIRECT_URL_RE.fullmatch(url)
-        assert match is not None
-        if match.group(1) != DIRECT_TLS_SHA256:
-            raise RuntimeError(f"copied Direct URL has wrong certificate fingerprint: {url}")
 
     return {
         "sessions": len(sessions),
@@ -575,8 +935,7 @@ def run_l2_fuzz(
         "rss_end_kb": end_rss,
         "rss_delta_kb": rss_delta_kb,
         "direct_toggles": direct_toggles,
-        "direct_rotates": direct_rotates,
-        "direct_copies": len(direct_copies),
+        "direct_rotate_attempts": direct_rotate_attempts,
         "webapp_launches": len(webapp_launches),
     }
 
@@ -626,8 +985,9 @@ def read_png_rows(path: Path) -> tuple[int, list[bytes]]:
 
 def verify_body_scroll_images(directory: Path) -> None:
     # Mirrors tr_panel_view.h / fuzz_check_body_scroll(): 460x448 viewport,
-    # 46px header, 42px footer, 86px host-options strip (34px embedded-cursor
-    # row + 44px mouse-scroll row + 2*4px padding).
+    # 46px header, 42px footer, and the fixed 86px host-options strip directly
+    # above the footer (34px embedded-cursor row + 44px mouse-scroll row +
+    # 2*4px padding). The scrollable body viewport stops at host_options.y.
     height = 448
     body_top = 46
     footer_top = height - 42
@@ -638,7 +998,7 @@ def verify_body_scroll_images(directory: Path) -> None:
         assert len(top) == height and len(top[0]) == 460 * channels
         for _, rows in images[1:]:
             assert rows[:body_top] == top[:body_top], "header moved with body"
-            assert rows[footer_top:] == top[footer_top:], "footer moved with body"
+            assert rows[body_bottom:] == top[body_bottom:], "host options/footer moved with body"
         assert images[3][1] != top, "share focus ring missing"
         assert images[4][1] != images[2][1], "peer focus ring missing"
         shifted = images[1][1]
@@ -649,87 +1009,233 @@ def verify_body_scroll_images(directory: Path) -> None:
             )
 
 
-def render_direct_preview(binary: Path, env: dict[str, str], out_path: Path,
-                          with_tls: bool) -> None:
-    preview_env = env.copy()
-    for key in list(preview_env):
-        if key.startswith("TAILREMOTE_PREVIEW_"):
-            del preview_env[key]
-    preview_env["HOME"] = str(out_path.parent)
-    preview_env["TAILREMOTE_PREVIEW_TAB"] = "direct"
-    preview_env["TAILREMOTE_PREVIEW_DIRECT"] = "1"
-    if with_tls:
-        preview_env["TAILREMOTE_PREVIEW_DIRECT_TLS"] = "1"
-    result = subprocess.run(
-        [str(binary), "panel", "--render-preview", str(out_path), "--scale", "1"],
-        env=preview_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=20.0,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Direct preview render failed (tls={with_tls}) "
-            f"(rc={result.returncode}): {result.stdout.strip()}"
-        )
+def png_dimensions(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()[:24]
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError(f"Not a PNG preview: {path}")
+    return struct.unpack(">II", data[16:24])
 
 
-def direct_qr_pixel_counts(path: Path) -> tuple[int, int]:
-    channels, rows = read_png_rows(path)
-    if len(rows) != 532 or len(rows[0]) != 460 * channels:
-        raise RuntimeError("Direct preview has unexpected dimensions")
-    x0, y0, w, h = DIRECT_PREVIEW_QR_RECT
+def luma_counts(
+    rows: list[bytes],
+    channels: int,
+    rect: tuple[int, int, int, int],
+    bright_threshold: float,
+    dark_threshold: float,
+) -> tuple[int, int, int]:
+    x0, y0, w, h = rect
     bright = dark = 0
     for y in range(y0, y0 + h):
         row = rows[y]
         for x in range(x0, x0 + w):
             r, g, b = row[x * channels:x * channels + 3]
             lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-            if lum > 200:
+            if lum > bright_threshold:
                 bright += 1
-            elif lum < 60:
+            elif lum < dark_threshold:
                 dark += 1
-    return bright, dark
+    return bright, dark, w * h
 
 
-def verify_direct_preview_urls(
+def render_panel_preview(
+    binary: Path,
+    env: dict[str, str],
+    preview_home: Path,
+    out_path: Path,
+    extra_env: dict[str, str] | None = None,
+) -> Path:
+    preview_env = {k: v for k, v in env.items() if not k.startswith("TAILREMOTE_PREVIEW_")}
+    preview_home.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    preview_env["HOME"] = str(preview_home)
+    if extra_env:
+        preview_env.update(extra_env)
+    result = subprocess.run(
+        [str(binary), "panel", "--render-preview", str(out_path), "--scale", "1"],
+        env=preview_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=25.0,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Preview render failed for {out_path.name} "
+            f"(rc={result.returncode}): {result.stdout.strip()}"
+        )
+    if not out_path.is_file():
+        raise RuntimeError(f"Preview render did not produce {out_path}")
+    return out_path
+
+
+def verify_panel_previews(
     binary: Path, env: dict[str, str], tmp_dir: Path
-) -> dict[str, tuple[int, int]]:
-    fixtures = {
-        "base": (tmp_dir / "preview-direct-base.png", False),
-        "cert": (tmp_dir / "preview-direct-cert.png", True),
+) -> dict[str, object]:
+    previews = tmp_dir / "previews"
+    home = tmp_dir / "preview-home"
+
+    blob = binary.read_bytes()
+    for line in FIREWALL_TAILSCALE_LINES + FIREWALL_DIRECT_LINES:
+        if line.encode("utf-8") not in blob:
+            raise RuntimeError(f"Firewall guidance missing from panel binary: {line!r}")
+    for legacy in ("Rotate Token", "Direct Network token rotated", "Auth Token:"):
+        if legacy.encode("utf-8") in blob:
+            raise RuntimeError(f"Legacy token UI still present in panel binary: {legacy!r}")
+
+    default_png = render_panel_preview(binary, env, home, previews / "default.png")
+    default_again = render_panel_preview(binary, env, home, previews / "default-again.png")
+    if default_png.read_bytes() != default_again.read_bytes():
+        raise RuntimeError("Preview rendering is not deterministic for identical state")
+    if png_dimensions(default_png) != (ACCESS_PREVIEW_W, TAILSCALE_PREVIEW_H):
+        raise RuntimeError(f"Tailscale preview has unexpected dimensions: {png_dimensions(default_png)}")
+    channels, rows = read_png_rows(default_png)
+    note_bright, _, _ = luma_counts(rows, channels, (34, 210, 392, 48), 90.0, 40.0)
+    if note_bright < 300:
+        raise RuntimeError(f"Tailscale firewall note not visible (bright pixels={note_bright})")
+
+    direct_png = render_panel_preview(
+        binary, env, home, previews / "direct.png",
+        {"TAILREMOTE_PREVIEW_TAB": "direct", "TAILREMOTE_PREVIEW_DIRECT": "1"},
+    )
+    if png_dimensions(direct_png) != (ACCESS_PREVIEW_W, DIRECT_PREVIEW_H):
+        raise RuntimeError(f"Direct preview has unexpected dimensions: {png_dimensions(direct_png)}")
+    channels, rows = read_png_rows(direct_png)
+    direct_note_bright, _, _ = luma_counts(rows, channels, (34, 277, 392, 48), 90.0, 40.0)
+    if direct_note_bright < 300:
+        raise RuntimeError(f"Direct firewall note not visible (bright pixels={direct_note_bright})")
+    x0, y0, qw, qh = DIRECT_PREVIEW_QR_RECT
+    qr_bright, qr_dark, _ = luma_counts(rows, channels, (x0, y0, qw, qh), 200.0, 60.0)
+    if qr_bright < 1500 or qr_dark < 1200:
+        raise RuntimeError(
+            f"Direct origin-only URL QR missing or too sparse in 88px badge: "
+            f"bright={qr_bright} dark={qr_dark}"
+        )
+
+    access_png = render_panel_preview(
+        binary, env, home, previews / "access.png",
+        {"TAILREMOTE_PREVIEW_TAB": "access"},
+    )
+    if png_dimensions(access_png) != (ACCESS_PREVIEW_W, ACCESS_PREVIEW_H):
+        raise RuntimeError(f"Access preview has unexpected dimensions: {png_dimensions(access_png)}")
+    access_bytes = access_png.read_bytes()
+    channels, rows = read_png_rows(access_png)
+    # Approval rows put their three action buttons on the bottom line;
+    # approved devices put Revoke at the top-right. Verify each control
+    # actually renders inside the panel (no clipping / missing labels).
+    once_bright, _, _ = luma_counts(rows, channels, (172, 144, 92, 28), 90.0, 40.0)
+    trust_bright, _, _ = luma_counts(rows, channels, (272, 144, 92, 28), 90.0, 40.0)
+    deny_bright, _, _ = luma_counts(rows, channels, (372, 144, 54, 28), 90.0, 40.0)
+    revoke_bright, _, _ = luma_counts(rows, channels, (362, 330, 64, 28), 90.0, 40.0)
+    if once_bright < 500 or trust_bright < 80 or deny_bright < 40 or revoke_bright < 40:
+        raise RuntimeError(
+            "Access action controls missing/clipped in preview: "
+            f"once={once_bright} trust={trust_bright} deny={deny_bright} revoke={revoke_bright}"
+        )
+
+    def render_access_variant(name: str, extra: dict[str, str]) -> tuple[Path, bytes]:
+        base = {"TAILREMOTE_PREVIEW_TAB": "access"}
+        base.update(extra)
+        path = render_panel_preview(binary, env, home, previews / name, base)
+        return path, path.read_bytes()
+
+    busy_trust_path, busy_trust_bytes = render_access_variant(
+        "access-busy-trust.png", {"TAILREMOTE_PREVIEW_ACCESS_BUSY": "trust"}
+    )
+    if png_dimensions(busy_trust_path) != (ACCESS_PREVIEW_W, ACCESS_PREVIEW_H):
+        raise RuntimeError("Busy Access preview changed panel dimensions")
+    if busy_trust_bytes == access_bytes:
+        raise RuntimeError("Access busy state did not change the pending-request controls")
+    busy_revoke_path, busy_revoke_bytes = render_access_variant(
+        "access-busy-revoke.png", {"TAILREMOTE_PREVIEW_ACCESS_BUSY": "revoke"}
+    )
+    if png_dimensions(busy_revoke_path) != (ACCESS_PREVIEW_W, ACCESS_PREVIEW_H):
+        raise RuntimeError("Busy revoke Access preview changed panel dimensions")
+    if busy_revoke_bytes in (access_bytes, busy_trust_bytes):
+        raise RuntimeError("Access busy revoke state did not render distinctly")
+
+    empty_path, empty_bytes = render_access_variant(
+        "access-empty.png", {"TAILREMOTE_PREVIEW_ACCESS_EMPTY": "1"}
+    )
+    if png_dimensions(empty_path) != (ACCESS_PREVIEW_W, ACCESS_EMPTY_PREVIEW_H):
+        raise RuntimeError(f"Empty Access preview has unexpected dimensions: {png_dimensions(empty_path)}")
+    error_path, error_bytes = render_access_variant(
+        "access-error.png",
+        {
+            "TAILREMOTE_PREVIEW_ACCESS_EMPTY": "1",
+            "TAILREMOTE_PREVIEW_ACCESS_ERROR": "Could not load device approval",
+        },
+    )
+    if png_dimensions(error_path) != (ACCESS_PREVIEW_W, ACCESS_EMPTY_PREVIEW_H):
+        raise RuntimeError("Access error preview changed panel dimensions")
+    if error_bytes == empty_bytes:
+        raise RuntimeError("Access error state did not render distinctly from the empty state")
+
+    no_access = render_panel_preview(
+        binary, env, home, previews / "no-access.png",
+        {"TAILREMOTE_PREVIEW_ACCESS": "0"},
+    )
+    no_access_bytes = no_access.read_bytes()
+    if png_dimensions(no_access) != (ACCESS_PREVIEW_W, TAILSCALE_PREVIEW_H):
+        raise RuntimeError("No-access preview has unexpected dimensions")
+    if no_access_bytes == default_png.read_bytes():
+        raise RuntimeError("Two-tab header did not differ from the three-tab Access header")
+    access_disabled = render_panel_preview(
+        binary, env, home, previews / "access-disabled.png",
+        {"TAILREMOTE_PREVIEW_ACCESS": "0", "TAILREMOTE_PREVIEW_TAB": "access"},
+    )
+    if access_disabled.read_bytes() != no_access_bytes:
+        raise RuntimeError("Access tab did not fall back to Tailscale when /api/access is disabled")
+
+    toggle_default = default_png.read_bytes()
+    toggle_variants = {
+        "cursor-off.png": {"TAILREMOTE_PREVIEW_EMBEDDED_CURSOR": "0"},
+        "scroll-traditional.png": {"TAILREMOTE_PREVIEW_SCROLL_DIRECTION": "traditional"},
+        "cursor-busy.png": {"TAILREMOTE_PREVIEW_EMBEDDED_CURSOR_BUSY": "1"},
+        "scroll-busy.png": {"TAILREMOTE_PREVIEW_SCROLL_DIRECTION_BUSY": "1"},
+        "cursor-error.png": {"TAILREMOTE_PREVIEW_EMBEDDED_CURSOR_ERROR": "Could not save"},
+        "scroll-error.png": {"TAILREMOTE_PREVIEW_SCROLL_DIRECTION_ERROR": "Could not save"},
     }
-    stats: dict[str, tuple[int, int]] = {}
-    for label, (out_path, with_tls) in fixtures.items():
-        render_direct_preview(binary, env, out_path, with_tls)
-        stats[label] = direct_qr_pixel_counts(out_path)
-    for label in ("base", "cert"):
-        bright, dark = stats[label]
-        if bright < 1500 or dark < 1200:
-            raise RuntimeError(
-                f"{label} Direct approval URL QR missing or too sparse in 88px badge: "
-                f"bright={bright} dark={dark}"
-            )
-    return stats
+    for name, extra in toggle_variants.items():
+        path = render_panel_preview(binary, env, home, previews / name, extra)
+        if png_dimensions(path) != (ACCESS_PREVIEW_W, TAILSCALE_PREVIEW_H):
+            raise RuntimeError(f"Host-options preview {name} changed panel dimensions")
+        if path.read_bytes() == toggle_default:
+            raise RuntimeError(f"Host-options preview {name} did not change the host-options strip")
+
+    return {
+        "previews": len(toggle_variants) + 10,
+        "tailscale_note_bright": note_bright,
+        "direct_note_bright": direct_note_bright,
+        "direct_qr_bright": qr_bright,
+        "direct_qr_dark": qr_dark,
+        "access_once_bright": once_bright,
+        "access_trust_bright": trust_bright,
+        "access_deny_bright": deny_bright,
+        "access_revoke_bright": revoke_bright,
+    }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Linux Wayland Hub UI L1/L2/L3 Smoke, Fuzzer & Direct checks.")
+    parser = argparse.ArgumentParser(
+        description="Linux Wayland Hub UI L1/L2/L3 Smoke, Fuzzer, Tray & L4 Preview checks."
+    )
     parser.add_argument("--bin", default="/tmp/tailremote-build/tailremote", help="Path to tailremote binary")
     parser.add_argument("--l1-cycles", type=int, default=DEFAULT_L1_CYCLES, help="L1 open/close cycle count")
     parser.add_argument("--l2-steps", type=int, default=DEFAULT_L2_STEPS, help="L2 seeded fuzz action count")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic 64-bit PRNG seed")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="Total timeout budget in seconds")
-    parser.add_argument("--mode", choices=("all", "l1", "l2", "l3"), default="all", help="Layers to execute")
+    parser.add_argument(
+        "--mode", choices=("all", "l1", "l2", "l3", "l4"), default="all",
+        help="Layers to execute (l4 = approval/toggle preview checks; requires no Wayland display)",
+    )
     ns = parser.parse_args()
 
     binary = Path(ns.bin).resolve()
     if not binary.is_file():
         sys.stderr.write(f"FAIL: tailremote binary not found at {binary}\n")
         return 1
-    if not os.environ.get("WAYLAND_DISPLAY"):
+    if ns.mode in ("all", "l1", "l2", "l3") and not os.environ.get("WAYLAND_DISPLAY"):
         sys.stderr.write("FAIL: WAYLAND_DISPLAY is not set\n")
         return 1
     if ns.mode in ("all", "l2") and ns.l2_steps < 200:
@@ -757,7 +1263,14 @@ def main() -> int:
                 f"    L1 PASS: cycles={l1['cycles']}/{l1['cycles']} "
                 f"fd={l1['fd_min']}..{l1['fd_max']} (delta={l1['fd_delta']}) "
                 f"rss={l1['rss_min_kb']}..{l1['rss_max_kb']}KiB (delta={l1['rss_delta_kb']}KiB) "
-                f"status_hits={l1['status_hits']} ({l1['elapsed_s']:.2f}s)"
+                f"status_hits={l1['status_hits']} access_hits={l1['access_hits']} "
+                f"({l1['elapsed_s']:.2f}s)"
+            )
+            print("==> L1b: Linux Wayland Panel same-UID loopback guard")
+            l1b = run_l1_uid_mismatch_guard(binary, env, tmp_dir, deadline)
+            print(
+                f"    L1b PASS: foreign server uid rejected, attempts={l1b['connections']} "
+                f"requests=0 key_sent=0 ({l1b['elapsed_s']:.2f}s)"
             )
 
         if ns.mode in ("all", "l2"):
@@ -773,18 +1286,32 @@ def main() -> int:
                 f"fd={l2['fd_start']}->{l2['fd_end']} (peak={l2['fd_peak']}, delta={l2['fd_delta']:+d}) "
                 f"rss={l2['rss_start_kb']}->{l2['rss_end_kb']}KiB "
                 f"(peak={l2['rss_peak_kb']}KiB, delta={l2['rss_delta_kb']:+d}KiB) "
-                f"direct_toggles={l2['direct_toggles']} direct_rotates={l2['direct_rotates']} "
-                f"direct_copies={l2['direct_copies']} "
+                f"direct_toggles={l2['direct_toggles']} "
                 f"({l2['elapsed_s']:.2f}s)"
             )
 
         if ns.mode in ("all", "l3"):
-            print("==> L3: Direct approval-only 88px preview QR checks")
-            qr_stats = verify_direct_preview_urls(binary, env, tmp_dir)
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from panel_tray_e2e import run_l3_tray_lifecycle
+
+            print("==> L3: Linux Wayland Panel Live-Compositor Tray Lifecycle (unmap/remap/fallback)")
+            l3 = run_l3_tray_lifecycle(
+                binary, mock_port, env, hypr_window_exists, hypr_close_window, deadline
+            )
             print(
-                f"    L3 PASS: base Direct URL QR bright={qr_stats['base'][0]} "
-                f"dark={qr_stats['base'][1]}; certificate-fragment URL QR "
-                f"bright={qr_stats['cert'][0]} dark={qr_stats['cert'][1]}"
+                f"    L3 PASS: wm_close={l3['closed_via_wm']} hypr_verified={l3['has_hypr']} "
+                f"({l3['elapsed_s']:.2f}s)"
+            )
+
+        if ns.mode in ("all", "l4"):
+            print("==> L4: Approval-only previews (firewall notes, Access tab, host options)")
+            l4 = verify_panel_previews(binary, env, tmp_dir)
+            print(
+                f"    L4 PASS: previews={l4['previews']} "
+                f"firewall_note_bright={l4['tailscale_note_bright']}/{l4['direct_note_bright']} "
+                f"direct_qr={l4['direct_qr_bright']}/{l4['direct_qr_dark']} "
+                f"access_buttons={l4['access_once_bright']}/{l4['access_trust_bright']}/"
+                f"{l4['access_deny_bright']}/{l4['access_revoke_bright']}"
             )
     except Exception as exc:
         sys.stderr.write(f"FAIL: {exc}\n")

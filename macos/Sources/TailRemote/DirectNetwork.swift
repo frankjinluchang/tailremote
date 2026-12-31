@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Security
+import Network
 
 struct DirectNetworkConfig: Equatable, Sendable {
     static let defaultPort: UInt16 = 7444
@@ -70,13 +71,7 @@ enum DirectNetwork {
         if value.hasPrefix("["), value.hasSuffix("]") {
             value = String(value.dropFirst().dropLast())
         }
-        if value.lowercased().hasPrefix("::ffff:") {
-            let tail = String(value.dropFirst(7))
-            let parts = tail.split(separator: ".")
-            if parts.count == 4, parts.allSatisfy({ Int($0).map({ (0...255).contains($0) }) ?? false }) {
-                return tail
-            }
-        }
+        if let ip = IPv6Address(value), ip.isIPv4Mapped, let v4 = ip.asIPv4 { return v4.debugDescription }
         return value
     }
 
@@ -179,15 +174,17 @@ enum DirectNetwork {
         return (sortedActive, sortedLinkLocal)
     }
 
-    static func baseURL(ip: String, port: UInt16, certSHA256: String? = nil) -> String {
-        "https://\(ip):\(port)/" + certFragment(certSHA256)
+    static func shareURL(ip: String, port: UInt16, token: String = "") -> String {
+        baseURL(ip: ip, port: port) + "/"
     }
 
-    /// The fragment is public certificate metadata, never a secret. It is
-    /// advertising-only and is never sent in HTTP requests.
-    static func certFragment(_ certSHA256: String?) -> String {
-        guard let normalized = HostTLSFingerprint.normalizeSHA256(certSHA256) else { return "" }
-        return "#cert=\(normalized)"
+    static func qrURL(ip: String, port: UInt16, token: String = "") -> String? {
+        shareURL(ip: ip, port: port)
+    }
+
+    static func baseURL(ip: String, port: UInt16) -> String {
+        let host = ip.contains(":") && !ip.hasPrefix("[") ? "[\(ip)]" : ip
+        return "https://\(host):\(port)"
     }
 
     static func isLinkLocalIPv4(_ ip: String) -> Bool {
@@ -291,7 +288,7 @@ enum JSONObject {
     }
 }
 
-func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
+private func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
     let dir = url.deletingLastPathComponent()
     let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
     let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -346,7 +343,7 @@ func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
 @_silgen_name("flock")
 private func posixFlock(_ fd: Int32, _ op: Int32) -> Int32
 
-func acquirePrivateFileLock(for url: URL, createDir: Bool) throws -> Int32 {
+private func acquirePrivateFileLock(for url: URL, createDir: Bool) throws -> Int32 {
     let dir = url.deletingLastPathComponent()
     if createDir {
         try FileManager.default.createDirectory(
@@ -395,7 +392,7 @@ func acquirePrivateFileLock(for url: URL, createDir: Bool) throws -> Int32 {
     return fd
 }
 
-func releasePrivateFileLock(_ fd: Int32) {
+private func releasePrivateFileLock(_ fd: Int32) {
     _ = posixFlock(fd, LOCK_UN)
     _ = Darwin.close(fd)
 }
@@ -414,38 +411,6 @@ enum SettingsStore {
         }
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return support.appending(path: "TailRemote/settings.json")
-    }
-
-    /// Hash-only approved-device registry for LAN / VPN browser approval.
-    /// Derived from the settings directory so test/smoke overrides of
-    /// TAILREMOTE_SETTINGS_PATH isolate it too.
-    static var defaultAccessURL: URL {
-        if let override = ProcessInfo.processInfo.environment["TAILREMOTE_ACCESS_PATH"],
-           !override.isEmpty,
-           override.hasPrefix("/"),
-           !override.contains("/../"),
-           !override.contains("/./"),
-           !override.hasSuffix("/.."),
-           !override.hasSuffix("/.") {
-            return URL(fileURLWithPath: override)
-        }
-        return defaultURL.deletingLastPathComponent().appendingPathComponent("access.json")
-    }
-
-    /// Private storage for the self-signed Direct HTTPS leaf. The default is a
-    /// sibling of settings.json/access.json so tests and smoke runs that
-    /// override TAILREMOTE_SETTINGS_PATH never touch the real identity.
-    static var defaultTLSDirectory: URL {
-        if let override = ProcessInfo.processInfo.environment["TAILREMOTE_TLS_DIR"],
-           !override.isEmpty,
-           override.hasPrefix("/"),
-           !override.contains("/../"),
-           !override.contains("/./"),
-           !override.hasSuffix("/.."),
-           !override.hasSuffix("/.") {
-            return URL(fileURLWithPath: override, isDirectory: true)
-        }
-        return defaultURL.deletingLastPathComponent().appendingPathComponent("tls", isDirectory: true)
     }
 
     static func isValidDeviceID(_ raw: String?) -> Bool {
@@ -513,8 +478,6 @@ enum SettingsStore {
             if let enabled = JSONObject.bool(sub, "enabled") {
                 let port = JSONObject.int(sub, "port").flatMap { (1...65535).contains($0) ? UInt16($0) : nil }
                     ?? DirectNetworkConfig.defaultPort
-                // Legacy `directNetwork.token` is deliberately ignored. The
-                // next save omits it; there is no token-to-device migration.
                 return DirectNetworkConfig(enabled: enabled, port: port)
             }
         }

@@ -7,8 +7,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
     private var server: HostHTTPServer!
     private var task: Task<Void, Error>!
     private var port: UInt16 = 0
-    private var store: HostAccessStore!
-    private var serveCookie = ""
+    private var remoteCookie = ""
 
     private let serveHost = "mac.tail12345.ts.net:7443"
     private var serveURL: URL { URL(string: "https://\(serveHost)")! }
@@ -25,9 +24,6 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         let uploads = root.appendingPathComponent("uploads", isDirectory: true)
         try FileManager.default.createDirectory(at: uploads, withIntermediateDirectories: true)
         let transfer = await MainActor.run { PlatformTransfer() }
-        let accessStore = makeTestAccessStore(in: root)
-        store = accessStore
-        serveCookie = testDeviceCookie(try await addTestApprovedDevice(to: accessStore, label: "Serve Availability Browser").token)
 
         server = HostHTTPServer(
             webRoot: webRoot,
@@ -50,13 +46,15 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             },
             downloadLookup: { _ in nil },
             tailscaleProxyVerifier: { _, _, _ in true },
-            accessStore: accessStore
+            settings: root.appendingPathComponent("settings.json")
         )
         let instance = server!
         task = Task { try await instance.run() }
         try await instance.waitUntilListening()
         let boundPort = await instance.listeningPort
         port = try XCTUnwrap(boundPort)
+        let created = await instance.addUnattendedDevice(label: "Serve Test", secure: true)
+        remoteCookie = "tr_sess=" + (try created.get().cookieValue)
     }
 
     override func tearDown() async throws {
@@ -82,10 +80,10 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             fields.first(where: { $0.key.lowercased() == "host" })?.value == "127.0.0.1:\(port)" {
             fields[LocalKeyStore.headerName] = server.localKey
         }
-        let host = fields.first(where: { $0.key.lowercased() == "host" })?.value ?? ""
-        if host != "127.0.0.1:\(port)",
-           !fields.keys.contains(where: { $0.lowercased() == "cookie" }) {
-            fields["Cookie"] = serveCookie
+        if !fields.keys.contains(where: { $0.lowercased() == "cookie" }),
+           fields.first(where: { $0.key.lowercased() == "host" })?.value == serveHost,
+           !remoteCookie.isEmpty {
+            fields["Cookie"] = remoteCookie
         }
         if !fields.keys.contains(where: { $0.lowercased() == "content-length" }) {
             fields["Content-Length"] = String(body.count)
@@ -98,10 +96,6 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         return try client.response(head: method == "HEAD")
     }
 
-    private func setServe(_ url: URL?) async {
-        await server.setRemoteURL(url)
-    }
-
     private func serveHeaders(origin: String? = nil, extra: [String: String] = [:]) -> [String: String] {
         var headers = [
             "Host": serveHost,
@@ -112,8 +106,38 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         return headers
     }
 
+    @MainActor
+    func testDirectTabRecoveryWhileServeRetainsOrigin() async throws {
+        let host = HostController()
+        host.directConfig.enabled = true
+        let access = TSAccess(url: serveURL, addresses: ["100.64.0.10"], peers: [])
+        let restored = expectation(description: "Serve recovers automatically")
+        let recovery = TailnetRecoveryController(
+            fastRetryInterval: .zero,
+            shouldAutoRecover: { HubViewModel.shouldPoll(host: host, tab: .direct, hasPeers: false) },
+            sync: {
+                await host.applyTailnetResult(.success(access), server: self.server)
+                restored.fulfill()
+                return true
+            }
+        )
+        defer { recovery.stop() }
+        await host.applyTailnetResult(.success(access), server: server)
+        await host.applyTailnetResult(.failure(TSAccess.AccessError.reconnecting), server: server)
+        XCTAssertNil(host.access)
+        XCTAssertEqual(try send("/", headers: serveHeaders()).status, 503)
+        recovery.updateConnectionState(connected: false)
+        XCTAssertTrue(recovery.isRecovering)
+        await fulfillment(of: [restored], timeout: 2)
+        XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
+        await host.applyTailnetResult(.failure(TSAccess.AccessError.notInstalled), server: server)
+        recovery.updateConnectionState(connected: false)
+        XCTAssertFalse(recovery.isRecovering)
+        XCTAssertEqual(try send("/", headers: serveHeaders()).status, 403)
+    }
+
     func testReadyTransientUnavailableAndRecoveryLifecycle() async throws {
-        await setServe(serveURL)
+        await server.setRemoteURL(serveURL)
 
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
         XCTAssertEqual(try send("/api/status", headers: serveHeaders()).status, 200)
@@ -135,7 +159,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             XCTAssertEqual(resp.json["error"] as? String, "Tailscale is reconnecting...")
         }
 
-        await setServe(serveURL)
+        await server.setRemoteURL(serveURL)
 
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
         XCTAssertEqual(try send("/api/status", headers: serveHeaders()).status, 200)
@@ -146,7 +170,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
     }
 
     func testSecurityGuardsStillRejectWith403WhileUnavailable() async throws {
-        await setServe(serveURL)
+        await server.setRemoteURL(serveURL)
         await server.markRemoteUnavailable()
 
         // Unknown host (with and without X-Forwarded-For) -> 403.
@@ -192,16 +216,16 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         XCTAssertEqual(neverValidated.json["error"] as? String, "Unknown host.")
 
         // Ready -> setRemoteURL(nil) -> 403.
-        await setServe(serveURL)
+        await server.setRemoteURL(serveURL)
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
-        await setServe(nil)
+        await server.setRemoteURL(nil)
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 403)
 
         // Ready -> markRemoteUnavailable -> setRemoteURL(nil) -> 403.
-        await setServe(serveURL)
+        await server.setRemoteURL(serveURL)
         await server.markRemoteUnavailable()
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 503)
-        await setServe(nil)
+        await server.setRemoteURL(nil)
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 403)
     }
 
@@ -209,13 +233,17 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         let newHost = "renamed.tail12345.ts.net:7443"
         let newURL = URL(string: "https://\(newHost)")!
 
-        await setServe(serveURL)
+        await server.setRemoteURL(serveURL)
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
 
-        await setServe(newURL)
+        await server.setRemoteURL(newURL)
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 403)
         XCTAssertEqual(
-            try send("/", headers: ["Host": newHost, "X-Forwarded-For": "100.64.0.99"]).status,
+            try send("/", headers: [
+                "Host": newHost,
+                "X-Forwarded-For": "100.64.0.99",
+                "Cookie": remoteCookie
+            ]).status,
             200
         )
     }

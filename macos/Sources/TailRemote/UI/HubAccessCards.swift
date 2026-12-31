@@ -1,10 +1,13 @@
 import AppKit
 
+// MARK: - Access View (pending requests + approved devices)
+
 @MainActor
 final class HubAccessView {
     let content = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 9)
 
-    var onApprove: ((String) -> Void)?
+    var onApproveOnce: ((String) -> Void)?
+    var onApproveTrust: ((String) -> Void)?
     var onDeny: ((String) -> Void)?
     var onRevoke: ((String) -> Void)?
 
@@ -27,36 +30,39 @@ final class HubAccessView {
         devicesCard.addSubview(devicesStack)
         devicesStack.pinEdges(to: devicesCard)
         errorLabel.maximumNumberOfLines = 2
+        errorLabel.isHidden = true
     }
 
     func update(state: HubState, lang: AppLanguage) {
         pendingTitleLabel.stringValue = lang.t("access.pendingTitle")
         devicesTitleLabel.stringValue = lang.t("access.devicesTitle")
 
-        for view in pendingStack.arrangedSubviews {
-            pendingStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
+        reset(pendingStack)
         let pendingItems = state.accessPending
-        if pendingItems.isEmpty {
+        if !state.accessLoaded {
+            pendingStack.addArrangedSubview(Self.emptyLabel(lang.t("access.loading")))
+        } else if pendingItems.isEmpty {
             pendingStack.addArrangedSubview(Self.emptyLabel(lang.t("access.noPending")))
         } else {
             for (index, item) in pendingItems.enumerated() {
-                if index > 0 { pendingStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.35, leadingInset: 12)) }
+                if index > 0 {
+                    pendingStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.35, leadingInset: 12))
+                }
                 pendingStack.addArrangedSubview(makePendingRow(item: item, state: state, lang: lang))
             }
         }
 
-        for view in devicesStack.arrangedSubviews {
-            devicesStack.removeArrangedSubview(view)
-            view.removeFromSuperview()
-        }
+        reset(devicesStack)
         let devices = state.accessDevices
-        if devices.isEmpty {
+        if !state.accessLoaded {
+            devicesStack.addArrangedSubview(Self.emptyLabel(lang.t("access.loading")))
+        } else if devices.isEmpty {
             devicesStack.addArrangedSubview(Self.emptyLabel(lang.t("access.noDevices")))
         } else {
             for (index, item) in devices.enumerated() {
-                if index > 0 { devicesStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.35, leadingInset: 12)) }
+                if index > 0 {
+                    devicesStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.35, leadingInset: 12))
+                }
                 devicesStack.addArrangedSubview(makeDeviceRow(item: item, state: state, lang: lang))
             }
         }
@@ -67,6 +73,13 @@ final class HubAccessView {
         } else {
             errorLabel.stringValue = ""
             errorLabel.isHidden = true
+        }
+    }
+
+    private func reset(_ stack: NSStackView) {
+        for view in stack.arrangedSubviews {
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
         }
     }
 
@@ -82,7 +95,7 @@ final class HubAccessView {
     private func makeMetaLabel(_ text: String) -> NSTextField {
         let label = HubTheme.makeLabel(text, size: 11.5, color: .secondaryLabelColor, singleLine: false)
         label.maximumNumberOfLines = 2
-        label.lineBreakMode = .byTruncatingTail
+        label.lineBreakMode = .byWordWrapping
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return label
     }
@@ -95,21 +108,48 @@ final class HubAccessView {
         return container
     }
 
-    private func makePendingRow(item: HostAccessPending, state: HubState, lang: AppLanguage) -> NSView {
-        let busy = state.accessBusyID == item.id
-        let codeLabel = HubTheme.makeLabel(item.code, size: 17, weight: .bold, monospaced: true)
-        let metaText = lang.t("access.pendingMeta", [
-            "ip": item.ip.isEmpty ? "unknown" : item.ip,
+    private func displayName(name: String, login: String?, ip: String, lang: AppLanguage) -> String {
+        if !name.isEmpty { return name }
+        if let login, !login.isEmpty { return login }
+        if !ip.isEmpty { return ip }
+        return lang.t("access.unknownDevice")
+    }
+
+    private func makePendingRow(item: AccessPending, state: HubState, lang: AppLanguage) -> NSView {
+        let busy = state.accessBusyID != nil
+        let code = item.code.isEmpty ? "—" : item.code
+        let titleText = displayName(name: item.name, login: item.login, ip: item.ip, lang: lang)
+
+        let codeLabel = HubTheme.makeLabel(code, size: 17, weight: .bold, monospaced: true)
+        codeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        codeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        codeLabel.toolTip = lang.t("access.codeA11y", ["code": code])
+
+        let titleLabel = HubTheme.makeLabel(titleText, size: 13, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let ip = item.ip.isEmpty ? lang.t("access.unknownIP") : item.ip
+        var metaText = lang.t("access.pendingMeta", [
+            "ip": ip,
             "time": lang.relativeTime(from: item.createdAt)
         ])
-        let uaText = item.userAgent.isEmpty ? metaText : metaText + " · " + item.userAgent
-        let metaLabel = makeMetaLabel(uaText)
+        if !item.platform.isEmpty {
+            metaText += " · " + item.platform
+        }
+        let metaLabel = makeMetaLabel(metaText)
 
-        let approveButton = ModernButton(
+        let onceButton = ModernButton(
+            variant: .secondary,
+            compact: true,
+            title: lang.t("access.once"),
+            onClick: { [weak self] in self?.onApproveOnce?(item.id) }
+        )
+        let trustButton = ModernButton(
             variant: .primary,
             compact: true,
-            title: lang.t("access.approve"),
-            onClick: { [weak self] in self?.onApprove?(item.id) }
+            title: lang.t("access.trust"),
+            onClick: { [weak self] in self?.onApproveTrust?(item.id) }
         )
         let denyButton = ModernButton(
             variant: .secondary,
@@ -117,32 +157,70 @@ final class HubAccessView {
             title: lang.t("access.deny"),
             onClick: { [weak self] in self?.onDeny?(item.id) }
         )
-        approveButton.isEnabled = !busy
-        denyButton.isEnabled = !busy
-        approveButton.customAccessibilityLabel = lang.t("access.approve") + " " + item.code
-        denyButton.customAccessibilityLabel = lang.t("access.deny") + " " + item.code
 
+        let atDeviceLimit = state.accessDevices.count >= state.accessMaxDevices
+        onceButton.isEnabled = !busy
+        trustButton.isEnabled = !busy && !atDeviceLimit
+        denyButton.isEnabled = !busy
+        if atDeviceLimit {
+            trustButton.toolTip = lang.t("access.deviceLimit")
+        } else {
+            trustButton.toolTip = lang.t("access.approve")
+        }
+        onceButton.customAccessibilityLabel = lang.t("access.once") + " " + titleText
+        trustButton.customAccessibilityLabel = lang.t("access.trust") + " " + titleText
+        denyButton.customAccessibilityLabel = lang.t("access.deny") + " " + titleText
+
+        let titleStack = HubTheme.makeStack(
+            [titleLabel, metaLabel],
+            orientation: .vertical,
+            alignment: .leading,
+            spacing: 2
+        )
         let topRow = HubTheme.makeStack(
-            [codeLabel, HubTheme.makeSpacer(), approveButton, denyButton],
+            [codeLabel, titleStack],
+            orientation: .horizontal,
+            alignment: .centerY,
+            spacing: 10
+        )
+        let buttonsRow = HubTheme.makeStack(
+            [HubTheme.makeSpacer(), onceButton, trustButton, denyButton],
             orientation: .horizontal,
             alignment: .centerY,
             spacing: 6
         )
         let stack = HubTheme.makeStack(
-            [topRow, metaLabel],
+            [topRow, buttonsRow],
             orientation: .vertical,
             alignment: .width,
-            spacing: 4
+            spacing: 8
         )
         return wrapRow(stack)
     }
 
-    private func makeDeviceRow(item: HostAccessDevice, state: HubState, lang: AppLanguage) -> NSView {
-        let busy = state.accessBusyID == item.id
-        let titleText = item.name.isEmpty
-            ? (item.login.isEmpty ? (item.peer.isEmpty ? item.ip : item.peer) : item.login)
-            : item.name
-        let titleLabel = HubTheme.makeLabel(titleText.isEmpty ? "Device" : titleText, size: 13, weight: .semibold)
+    private func makeDeviceRow(item: AccessDevice, state: HubState, lang: AppLanguage) -> NSView {
+        let busy = state.accessBusyID != nil
+        let titleText = displayName(name: item.name, login: item.login, ip: item.ip, lang: lang)
+
+        let titleLabel = HubTheme.makeLabel(titleText, size: 13, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let ip = item.ip.isEmpty ? lang.t("access.unknownIP") : item.ip
+        let sessionsText = lang.t("access.sessions", ["count": "\(item.activeSessions)"])
+        var metaText = lang.t("access.deviceMeta", [
+            "ip": ip,
+            "sessions": sessionsText,
+            "time": lang.relativeTime(from: item.lastSeen)
+        ])
+        if item.unattended {
+            metaText = lang.t("access.unattended") + " · " + metaText
+        }
+        if !item.platform.isEmpty {
+            metaText += " · " + item.platform
+        }
+        let metaLabel = makeMetaLabel(metaText)
+
         let revokeButton = ModernButton(
             variant: .secondary,
             compact: true,
@@ -152,15 +230,6 @@ final class HubAccessView {
         revokeButton.isEnabled = !busy
         revokeButton.customAccessibilityLabel = lang.t("access.revoke") + " " + titleText
 
-        var metaText = lang.t("access.deviceMeta", [
-            "ip": item.ip.isEmpty ? "unknown" : item.ip,
-            "sessions": "\(item.activeSessions)",
-            "time": lang.relativeTime(from: item.lastSeen)
-        ])
-        if item.unattended {
-            metaText = lang.t("access.unattended") + " · " + metaText
-        }
-        let metaLabel = makeMetaLabel(item.userAgent.isEmpty ? metaText : metaText + " · " + item.userAgent)
         let topRow = HubTheme.makeStack(
             [titleLabel, HubTheme.makeSpacer(), revokeButton],
             orientation: .horizontal,

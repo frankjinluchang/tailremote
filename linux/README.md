@@ -17,13 +17,13 @@ Native C11 Wayland host with PipeWire audio, Wayland/portal capture and input, h
 
 Enable HTTPS Certificates in your [Tailscale Admin Console](https://login.tailscale.com/admin/dns) (or switch TailRemote to **LAN / VPN** mode), then run `tailremote status` or open the Hub UI (`tailremote`) to connect.
 
-Browser access over Tailscale Serve, in **LAN / VPN** mode, and on headless Direct mode is **approval-only**. Each browser is approved once from the Hub's **Access** tab or with `tailremote access`. Opening a Serve or Direct Network URL shows a pairing code on the viewer and the same pending request on the host; approve it to grant that browser access. The Direct URL is the base HTTPS origin plus the non-secret certificate fingerprint fragment (`#cert=<sha256>`); it carries no access token. The retired shared token and all of its surfaces (`?token=`, `/T/`, `/t/`, `tr_auth`, `/api/auth`, token export/rotation) are rejected and do not authenticate. Use LAN / VPN mode only on a trusted private network or inside an encrypted VPN.
+Browser access over Tailscale Serve, in **LAN / VPN** mode, and on headless Direct mode is **approval-only**. Each browser must be approved once from the Hub's **Access** tab or with `tailremote access`. Opening a Serve or Direct Network URL shows a waiting page with a display-only six-letter pairing code; the host shows the same pending request and code, and approving it grants access. The Direct share URL and QR code contain only the HTTPS origin (`https://<ip>:<port>/`), never an access token. The retired shared token and its surfaces (`?token=`, `/T/` and `/t/` links, `tr_auth`, token export/rotation) are rejected and do not authenticate. Legacy `access.json` state, `tr_device` cookies, and previously trusted devices are not migrated: re-approve browsers and re-provision unattended devices. Use LAN / VPN mode only on a trusted private network or inside an encrypted VPN.
 
-On the Linux host, a browser running on the host itself can open this node's own Tailscale Serve URL. It follows the same flow as any other tailnet browser: it gets the normal waiting page and six-letter pairing code, has no access to data routes until approved, and appears as a pending request in the Hub's **Access** tab. Approve it there (matching the pairing code) or with `tailremote access approve <id|code>` to turn it into a normal approved device; it can be revoked from **Approved Devices** at any time.
+On the Linux host, a browser running on the host itself can open this node's own Tailscale Serve URL. It follows the same flow as any other tailnet browser: it gets the waiting page and pairing code, has no access to data routes until approved, and appears as a pending request in the Hub's **Access** tab. Approve it there (matching the pairing code) or with `tailremote access approve <id|code>` to turn it into an approved device; it can be revoked at any time.
 
 ### Headless Direct mode and the `access` CLI
 
-`tailremote up --direct` runs the public Direct listener as HTTPS-only on `0.0.0.0`, with the same approved-device gate and no Hub UI. It also starts a plain-HTTP loopback admin listener on an ephemeral port. The admin port and local key are published with mode `0600` as `<config>/local-admin.port` and `<config>/local.key`; the CLI discovers them automatically and verifies that the loopback server socket belongs to the same user before sending the key. The public Direct listener rejects local-key admin routes.
+`tailremote up --direct` runs the public Direct listener as HTTPS-only on `0.0.0.0` with the same approved-device gate. Remote requests must use TLS; same-UID loopback admin and CLI requests authenticate with the local key, and the public listener rejects local-key admin routes from non-local clients. The admin port and local key are published with mode `0600` as `<config>/local-admin.port` and `<config>/local.key`; the CLI discovers them automatically and verifies that the loopback server socket belongs to the same user before sending the key.
 
 ```sh
 tailremote up --direct --web-dir /usr/share/tailremote/web
@@ -32,19 +32,20 @@ tailremote up --direct --web-dir /usr/share/tailremote/web
 tailremote status
 tailremote access pending                 # requests show a pairing code
 tailremote access approve <id|code>       # resolves codes client-side
+tailremote access approve <id|code> --once
 tailremote access deny <id|code>
 tailremote access devices
 tailremote access revoke <device-id>
 ```
 
-For automation, create an **unattended** approved device. The host generates the device id and bearer cookie, stores only its SHA-256 hash, and returns the raw value once. The CLI writes it to a new exclusive `0600` file as `tr_device=<64hex>`; it never prints the cookie and refuses to overwrite an existing path. Provision that cookie into the target browser context for each host origin the device will use (for example with a browser profile/cookie-store tool); `tailremote access` does not modify browsers.
+For automation, create an **unattended** approved device. The host generates the device id and bearer token, stores only its SHA-256 hashes, and returns the raw token once. The CLI writes it to a new exclusive `0600` file as `tr_sess=<64hex>`; it never prints the token and refuses to overwrite an existing path. Provision that cookie into the target browser context for each host origin the device will use (for example with a browser profile/cookie-store tool); `tailremote access` does not modify browsers.
 
 ```sh
 tailremote access device add --label "Living room TV" --unattended --cookie-out ./tv.cookie
-# file mode 0600, content: tr_device=<64hex>
+# file mode 0600, content: tr_sess=<64hex>
 ```
 
-Run `access` commands as the exact host user, for example `sudo -u <host-user> tailremote access pending`; do not run them as plain root or another account, because the admin listener only accepts same-UID loopback clients and its files are not readable by other users. Revoking a device immediately invalidates its cookie.
+Run `access` commands as the exact host user, for example `sudo -u <host-user> tailremote access pending`; do not run them as plain root or another account, because the admin listener only accepts same-UID loopback clients and its files are not readable by other users. Revoking a device immediately invalidates its cookie and closes its sessions.
 
 ## Support Matrix
 

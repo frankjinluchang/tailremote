@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Raw TCP contract, security, and chaos stress suite for Linux tailhttp."""
 
+import base64
 import concurrent.futures
+import contextlib
+import http.client
+import select
+import ssl
 import hashlib
 import json
 import os
@@ -644,6 +649,192 @@ class TailHTTPContractTest(unittest.TestCase):
         )
         self.assertEqual(fd_after - fd_before, 0)
         self.assertLess(rss_delta_kb, 8192)
+
+
+class DirectTransportTest(unittest.TestCase):
+    @contextlib.contextmanager
+    def standalone(self, root):
+        env = dict(
+            os.environ,
+            HOME=str(root),
+            TAILREMOTE_SETTINGS_PATH=str(root / 'settings.json'),
+            XDG_CONFIG_HOME=str(root / 'xdg'),
+            XDG_RUNTIME_DIR=str(root),
+            TAILREMOTE_WOL_CACHE_PATH=str(root / 'wol-cache.json'),
+        )
+        for name in ('DISPLAY', 'WAYLAND_DISPLAY', 'HYPRLAND_INSTANCE_SIGNATURE',
+                     'TAILREMOTE_HOST_PORT'):
+            env.pop(name, None)
+        key_file = root / 'local.key'
+        if key_file.exists():
+            key_file.unlink()
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        args = [HOST_BIN.with_name('tailremote'), 'up', '--direct', '--port', str(port),
+                '--no-serve', '--web-dir', str(root / 'web')]
+        host = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if host.poll() is not None:
+                    self.fail('tailremote exited: ' + host.stderr.read())
+                if key_file.exists() and key_file.stat().st_size >= 64:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail('timed out waiting for Direct host startup')
+            self.local_key = key_file.read_text().strip()
+            yield port
+        finally:
+            host.terminate()
+            try:
+                rc = host.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                host.kill()
+                host.wait(timeout=5)
+                raise
+            finally:
+                host.stderr.close()
+            self.assertEqual(rc, 0)
+
+    def call(self, port, method, path, payload=None, tls=True, headers=None,
+             local_key=None, status=200, context=None, with_origin=True):
+        if tls:
+            ctx = context or ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=5, context=ctx)
+        else:
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        hdrs = dict(headers or {})
+        body = None
+        if payload is not None:
+            body = json.dumps(payload)
+            hdrs.setdefault('Content-Type', 'application/json')
+        if local_key is not None:
+            hdrs['X-TailRemote-Local'] = local_key
+        if body is not None and with_origin:
+            origin = ('http' if local_key is not None else 'https') + f'://127.0.0.1:{port}'
+            hdrs.setdefault('Origin', origin)
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            reply = conn.getresponse()
+            data = reply.read()
+            status_got = reply.status
+            resp_headers = {k.lower(): v for k, v in reply.getheaders()}
+        finally:
+            conn.close()
+        self.assertEqual(status_got, status, (method, path, data))
+        return data, resp_headers
+
+    def test_direct_transport_and_persistent_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'web').mkdir()
+            asset = make_payload(320000)
+            (root / 'web' / 'test.js').write_bytes(asset)
+            with self.standalone(root) as port:
+                # Plaintext Direct is only accepted from the same-UID loopback
+                # admin with the local key; everything else needs TLS.
+                self.call(port, 'GET', '/api/auth-info', tls=False, status=403)
+                self.assertIn('HTTPS required', json.loads(self.call(
+                    port, 'GET', '/api/status', tls=False, status=403)[0])['error'])
+                self.call(port, 'GET', '/api/status', tls=False,
+                          local_key='0' * 64, status=403)
+                status, _ = self.call(port, 'GET', '/api/status', tls=False,
+                                      local_key=self.local_key)
+                self.assertTrue(json.loads(status)['deviceId'])
+
+                info = json.loads(self.call(port, 'GET', '/api/auth-info')[0])
+                self.assertEqual(info['methods'], ['approval', 'credential'])
+                self.assertRegex(info['hostKey'], '^[A-Za-z0-9_-]{43}$')
+                self.assertRegex(info['deviceId'], '^[0-9a-f]{32}$')
+                self.assertNotIn('code', info)
+
+                self.call(port, 'GET', '/api/device', status=401)
+                self.call(port, 'GET', '/api/device', headers={'Cookie': 'tr_auth=A3K9M7'}, status=401)
+                self.call(port, 'GET', '/api/device', headers={'Cookie': 'tr_sess=A3K9M7'}, status=401)
+                for path in ('/T/pair', '/t/A3K9M7', '/T/A3K9M7?id=' + info['deviceId'] + '&k=' + info['hostKey']):
+                    self.call(port, 'GET', path, status=404)
+                self.call(port, 'POST', '/api/auth', {'method': 'code', 'code': 'A3K9M7'}, status=400)
+                self.call(port, 'POST', '/api/auth', {'token': 'A3K9M7'}, status=400)
+
+                handle = json.loads(self.call(
+                    port, 'POST', '/api/pair-request',
+                    {'name': 'Test', 'platform': 'Linux'}, status=202)[0])
+                self.assertEqual(handle['expiresIn'], 600)
+                pending = json.loads(self.call(
+                    port, 'GET', '/api/access', tls=False,
+                    local_key=self.local_key)[0])['pending']
+                self.assertEqual([row['id'] for row in pending], [handle['request']])
+                self.call(port, 'POST', f"/api/access/pending/{handle['request']}/approve",
+                          {'scope': 'persistent'}, tls=False,
+                          local_key=self.local_key, status=403, with_origin=False)
+                approved, _ = self.call(
+                    port, 'POST', f"/api/access/pending/{handle['request']}/approve",
+                    {'scope': 'persistent'}, tls=False, local_key=self.local_key)
+                self.assertTrue(json.loads(approved)['ok'])
+
+                result, rh = self.call(port, 'POST', '/api/pair-result',
+                                       {'request': handle['request']})
+                result = json.loads(result)
+                self.assertEqual(result['scope'], 'persistent')
+                self.assertRegex(result['credentialId'], '^[0-9a-f]{32}$')
+                self.assertRegex(result['credential'], '^[0-9a-f]{64}$')
+                self.assertRegex(rh['set-cookie'],
+                                 r'^tr_sess=[0-9a-f]{64}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure$')
+                cookie = rh['set-cookie'].split(';', 1)[0]
+                for path in ('/api/device', '/api/status'):
+                    data = json.loads(self.call(port, 'GET', path, headers={'Cookie': cookie})[0])
+                    self.assertEqual(data['deviceId'], info['deviceId'])
+                    self.assertEqual(data['hostKey'], info['hostKey'])
+                self.assertEqual(self.call(port, 'GET', '/test.js')[0], asset)
+
+                login, lh = self.call(port, 'POST', '/api/auth', {
+                    'method': 'credential', 'id': result['credentialId'],
+                    'credential': result['credential']})
+                self.assertEqual(json.loads(login), {'ok': True})
+                self.assertIn('tr_sess=', lh['set-cookie'])
+                self.call(port, 'POST', '/api/auth', {
+                    'method': 'credential', 'id': result['credentialId'],
+                    'credential': '0' * 64}, status=401)
+
+                for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+                    ctx = ssl._create_unverified_context()
+                    ctx.minimum_version = ctx.maximum_version = version
+                    if version == ssl.TLSVersion.TLSv1_2:
+                        ctx.set_ciphers('ECDHE-ECDSA-AES128-GCM-SHA256')
+                    ctx.set_ecdh_curve('prime256v1')
+                    data = json.loads(self.call(port, 'GET', '/api/auth-info', context=ctx)[0])
+                    self.assertEqual(data, info)
+                    self.assertEqual(self.call(port, 'GET', '/test.js', context=ctx)[0], asset)
+                    conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=5, context=ctx)
+                    with contextlib.closing(conn):
+                        conn.connect()
+                        cert = conn.sock.getpeercert(binary_form=True)
+                    public = subprocess.check_output(
+                        ['openssl', 'x509', '-inform', 'DER', '-pubkey', '-noout'], input=cert)
+                    der = subprocess.check_output(
+                        ['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=public)
+                    key = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip('=')
+                    self.assertEqual(key, info['hostKey'])
+
+                for name in ('direct.pem', 'settings.json', 'local.key', 'local-admin.port'):
+                    self.assertEqual((root / name).stat().st_mode & 0o777, 0o600, name)
+                self.assertEqual(int((root / 'local-admin.port').read_text().strip()), port)
+
+            with self.standalone(root) as port:
+                restarted = json.loads(self.call(port, 'GET', '/api/auth-info')[0])
+                self.assertEqual(restarted, info)
+                data = json.loads(self.call(
+                    port, 'GET', '/api/device', headers={'Cookie': cookie})[0])
+                self.assertEqual(data['deviceId'], info['deviceId'])
+                listing = json.loads(self.call(
+                    port, 'GET', '/api/access', tls=False,
+                    local_key=self.local_key)[0])
+                self.assertEqual(len(listing['devices']), 1)
+                self.assertNotIn(result['credential'], json.dumps(listing))
+                self.assertNotIn(cookie.split('=', 1)[1], json.dumps(listing))
 
 
 if __name__ == '__main__':

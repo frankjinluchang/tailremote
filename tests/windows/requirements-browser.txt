@@ -1,5 +1,0 @@
-# Real-browser Windows E2E test (tests/windows/test_browser_e2e.py).
-# The browser itself is Microsoft Edge (preinstalled on windows-latest); use
-# `python -m playwright install chromium` with --browser chromium as an
-# alternative. Keep this pin in sync with docs and CI.
-playwright==1.66.1

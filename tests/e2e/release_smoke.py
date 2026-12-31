@@ -5,6 +5,7 @@ Verifies release-blocking invariants against a running TailRemote host
 using Headless Chrome over CDP (zero third-party Python dependencies):
 
   1. Page & Assets  - no console, page or HTTP errors with browser storage blocked
+  1a. Direct        - --direct checks TLS 1.2 SPKI and browser approval on one port
   1b. Device ID     - matching 32-hex or UUID deviceId on /api/device and /api/status
   2. Video WebRTC   - inbound-rtp video framesDecoded >= 15,
                       frameWidth >= min(1920, expected_pixel_width), and
@@ -25,9 +26,15 @@ using Headless Chrome over CDP (zero third-party Python dependencies):
                       paste-sync preservation (plus native HTML & PNG on local hosts)
 
 Usage:
+  python3 tests/e2e/release_smoke.py --url http://127.0.0.1:17581 --direct --skip-virtual-display
   python3 tests/e2e/release_smoke.py --url http://127.0.0.1:17581
   python3 tests/e2e/release_smoke.py --url https://<host>.ts.net:7443 --skip-audio-tone
   python3 tests/e2e/release_smoke.py --url https://<host>.ts.net:7443 --tone-cmd "ssh host ..."
+
+Browser access requires host approval on Serve and Direct. When the local
+lifecycle API is reachable, the smoke runner approves its own pending request
+from that browser. Otherwise provision an unattended device and pass its
+`tr_sess` cookie with TAILREMOTE_SESSION_COOKIE (or approve it from the host).
 """
 
 from __future__ import annotations
@@ -57,6 +64,7 @@ if __package__:
     from .smoke.stream_mode import run_stream_mode_upgrade_smoke
     from .smoke.video_cadence import run_video_cadence_smoke
     from .smoke.virtual_display import run_virtual_display_smoke
+    from .smoke.web_auth_checks import verify_direct_auth
     from .smoke.web_harness import find_chrome, launch_chrome
 else:
     from smoke import CheckResult, is_loopback_url
@@ -66,30 +74,26 @@ else:
     from smoke.stream_mode import run_stream_mode_upgrade_smoke
     from smoke.video_cadence import run_video_cadence_smoke
     from smoke.virtual_display import run_virtual_display_smoke
+    from smoke.web_auth_checks import verify_direct_auth
     from smoke.web_harness import find_chrome, launch_chrome
 
 
-def _local_config_dirs() -> list[Path]:
-    dirs: list[Path] = []
+def _read_local_key() -> str | None:
+    candidates: list[Path] = []
     override = os.environ.get("TAILREMOTE_SETTINGS_PATH")
     if override:
-        dirs.append(Path(override).parent)
+        candidates.append(Path(override).parent / "local.key")
     system = platform.system()
     if system == "Darwin":
-        dirs.append(Path.home() / "Library/Application Support/TailRemote")
+        candidates.append(Path.home() / "Library/Application Support/TailRemote/local.key")
     elif system == "Windows":
         prog_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
-        dirs.append(Path(prog_data) / "TailRemote")
+        candidates.append(Path(prog_data) / "TailRemote" / "local.key")
     else:
         xdg = os.environ.get("XDG_CONFIG_HOME")
         base = Path(xdg) if xdg else (Path.home() / ".config")
-        dirs.append(base / "tailremote")
-    return dirs
-
-
-def _read_local_key() -> str | None:
-    for cfg_dir in _local_config_dirs():
-        path = cfg_dir / "local.key"
+        candidates.append(base / "tailremote" / "local.key")
+    for path in candidates:
         try:
             if path.is_symlink() or not path.is_file():
                 continue
@@ -99,30 +103,6 @@ def _read_local_key() -> str | None:
         except OSError:
             continue
     return None
-
-
-def _read_local_admin_port() -> int | None:
-    for cfg_dir in _local_config_dirs():
-        path = cfg_dir / "local-admin.port"
-        try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            raw = path.read_text(encoding="utf-8").strip()
-            port = int(raw)
-            if 0 < port <= 65535:
-                return port
-        except (OSError, ValueError):
-            continue
-    return None
-
-
-def _read_cookie_file(path: str) -> str:
-    raw = Path(path).read_text(encoding="utf-8").strip()
-    if raw.startswith("tr_device="):
-        raw = raw[len("tr_device="):].strip()
-    if re.fullmatch(r"[0-9a-f]{64}", raw) is None:
-        raise ValueError(f"cookie file {path} must contain tr_device=<64 lowercase hex>")
-    return raw
 
 
 def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
@@ -142,136 +122,135 @@ def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = N
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _provision_viewer_device(viewer_url: str) -> tuple[str, str, str] | None:
-    """Create an approved unattended device for the browser and return (cookie, id, base).
-
-    Only local hosts are auto-provisioned: a loopback viewer URL or a host
-    publishing local-admin.port in this user's config directory. A remote
-    viewer must be provisioned explicitly and passed with --cookie-file.
-    """
-    admin_port = _read_local_admin_port()
-    loopback_viewer = is_loopback_url(viewer_url)
-    if not loopback_viewer and admin_port is None:
+def _session_cookie() -> str | None:
+    """Read an unattended tr_sess cookie value from TAILREMOTE_SESSION_COOKIE."""
+    raw = os.environ.get("TAILREMOTE_SESSION_COOKIE", "").strip()
+    if not raw:
         return None
-    if _read_local_key() is None:
-        return None
-
-    bases: list[str] = []
-    if admin_port is not None:
-        bases.append(f"http://127.0.0.1:{admin_port}")
-    if loopback_viewer:
-        parsed = urllib.parse.urlparse(viewer_url)
-        bases.append(f"{parsed.scheme}://{parsed.netloc}")
-    env_port = os.environ.get("TAILREMOTE_HOST_PORT", "").strip()
-    if env_port.isdigit():
-        bases.append(f"http://127.0.0.1:{int(env_port)}")
-    bases.append("http://127.0.0.1:7442")
-    seen: set[str] = set()
-    for base in bases:
-        if base in seen:
-            continue
-        seen.add(base)
-        try:
-            created = _http_json(
-                f"{base}/api/access/devices",
-                method="POST",
-                body={"label": "Release smoke", "unattended": True},
-                origin=base,
-            )
-        except Exception:
-            continue
-        cookie = created.get("cookie") or {}
-        device = created.get("device") or {}
-        value = cookie.get("value")
-        device_id = device.get("id")
-        if (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
-                and isinstance(device_id, str) and re.fullmatch(r"[0-9a-f]{32}", device_id)):
-            return value, device_id, base
-    return None
+    if raw.lower().startswith("tr_sess="):
+        raw = raw.split("=", 1)[1]
+    return raw.split(";", 1)[0].strip() or None
 
 
-def _revoke_viewer_device(base: str, device_id: str) -> None:
+def _pending_ids(admin_origin: str) -> set[str]:
+    """Snapshot pending request ids already queued before the smoke browser opens."""
     try:
-        _http_json(
-            f"{base}/api/access/devices/{device_id}/revoke",
-            method="POST",
-            origin=base,
-        )
+        access = _http_json(f"{admin_origin}/api/access")
     except Exception:
-        pass
+        return set()
+    pending = access.get("pending") if isinstance(access, dict) else None
+    return {
+        str(row["id"])
+        for row in (pending or [])
+        if isinstance(row, dict) and row.get("id")
+    }
 
 
-def resolve_viewer_target(
-    url: str, cookie_override: str | None = None,
-) -> tuple[str, str | None, Callable[[], None]]:
-    """Resolve the viewer URL, approve a local browser cookie, and return restore()."""
-    noop: Callable[[], None] = lambda: None
-    target_url = url
-    direct_restore: Callable[[], None] = noop
-
-    if is_loopback_url(url):
-        parsed = urllib.parse.urlparse(url)
-        origin = f"{parsed.scheme}://{parsed.netloc}"
+def _approve_pending_browser(
+    admin_origin: str,
+    timeout: float,
+    exclude: set[str] | None = None,
+) -> dict[str, Any]:
+    """Approve the smoke browser's new pending request through the local admin API."""
+    deadline = time.monotonic() + timeout
+    last_error = ""
+    skipped = {str(item) for item in (exclude or set())}
+    while time.monotonic() < deadline:
         try:
-            status = _http_json(f"{origin}/api/status")
-        except Exception:
-            status = None
+            access = _http_json(f"{admin_origin}/api/access")
+        except Exception as exc:
+            last_error = str(exc)
+            time.sleep(.25)
+            continue
+        pending = access.get("pending") if isinstance(access, dict) else None
+        rows = [
+            row for row in (pending or [])
+            if isinstance(row, dict) and row.get("id") and str(row["id"]) not in skipped
+        ]
+        browser_rows = [
+            row for row in rows
+            if str(row.get("platform", "")).lower() in ("web", "chrome", "chromium", "edge", "firefox", "safari")
+        ]
+        candidates = browser_rows or rows
+        if not candidates:
+            time.sleep(.25)
+            continue
+        row = candidates[0]
+        request_id = urllib.parse.quote(str(row["id"]), safe="")
+        _http_json(
+            f"{admin_origin}/api/access/pending/{request_id}/approve",
+            method="POST",
+            body={"scope": "once"},
+            origin=admin_origin,
+        )
+        return row
+    raise RuntimeError(
+        "Timed out waiting for the browser approval request"
+        + (f" ({last_error})" if last_error else "")
+        + "; approve it on the host, pass --admin-url, or set TAILREMOTE_SESSION_COOKIE"
+    )
 
-        if status and status.get("sameDevice") and status.get("localSettings"):
-            direct = status.get("direct") or {}
-            was_enabled = bool(direct.get("enabled"))
 
-            def restore_direct() -> None:
-                if not was_enabled:
-                    try:
-                        _http_json(
-                            f"{origin}/api/direct",
-                            method="POST",
-                            body={"enabled": False},
-                            origin=origin,
-                        )
-                    except Exception:
-                        pass
+def resolve_viewer_target(url: str, check_direct: bool) -> tuple[str, str | None, Callable[[], None]]:
+    """Resolve the viewer URL (origin-only https Direct) and return (url, admin_origin, restore)."""
+    noop: Callable[[], None] = lambda: None
+    if not is_loopback_url(url):
+        return url, None, noop
 
-            mutated = False
-            try:
-                if not was_enabled or not direct.get("url"):
-                    mutated = True
-                    _http_json(
-                        f"{origin}/api/direct",
-                        method="POST",
-                        body={"enabled": True},
-                        origin=origin,
-                    )
-                    status = _http_json(f"{origin}/api/status")
-                    direct = status.get("direct") or {}
+    parsed = urllib.parse.urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        status = _http_json(f"{origin}/api/status")
+    except Exception:
+        return url, None, noop
 
-                direct_url = direct.get("url")
-                if not isinstance(direct_url, str) or not direct_url.startswith("https://"):
-                    raise RuntimeError(
-                        "Local host has sameDevice=true and no approved Direct Network HTTPS URL "
-                        "available after enabling /api/direct."
-                    )
-                target_url = direct_url
-            except Exception:
-                if mutated:
-                    restore_direct()
-                raise
-            direct_restore = restore_direct
+    if not (status.get("sameDevice") and status.get("localSettings")):
+        return url, origin, noop
 
-    provisioned: tuple[str, str, str] | None = None
-    cookie = cookie_override
-    if cookie is None:
-        provisioned = _provision_viewer_device(url)
-        if provisioned is not None:
-            cookie = provisioned[0]
+    direct = status.get("direct") or {}
+    was_enabled = bool(direct.get("enabled"))
 
     def restore() -> None:
-        if provisioned is not None:
-            _revoke_viewer_device(provisioned[2], provisioned[1])
-        direct_restore()
+        if not was_enabled:
+            try:
+                _http_json(
+                    f"{origin}/api/direct",
+                    method="POST",
+                    body={"enabled": False},
+                    origin=origin,
+                )
+            except Exception:
+                pass
 
-    return target_url, cookie, restore
+    mutated = False
+    try:
+        if not was_enabled or not direct.get("listening"):
+            mutated = True
+            direct = _http_json(
+                f"{origin}/api/direct",
+                method="POST",
+                body={"enabled": True},
+                origin=origin,
+            )
+
+        if check_direct:
+            return f"https://127.0.0.1:{direct['port']}", origin, restore
+        urls = [
+            str(item) for item in (direct.get("urls") or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        if not urls and direct.get("port"):
+            urls = [f"https://127.0.0.1:{direct['port']}"]
+        if not urls:
+            raise RuntimeError(
+                "Local host has sameDevice=true and no Direct Network URLs available after enabling /api/direct."
+            )
+    except Exception:
+        if mutated:
+            restore()
+        raise
+
+    return str(urls[0]), origin, restore
 
 
 # ---------------------------------------------------------------------------
@@ -299,6 +278,12 @@ PRELOAD_SCRIPT = r"""
     const resp = await origFetch(...args);
     try {
       const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+      if (resp.ok && resp.url === location.origin + '/api/auth-info' && (args[1]?.method || 'GET') === 'GET') {
+        window.__smoke.authInfo = await resp.clone().json();
+      }
+      if (resp.ok && resp.url === location.origin + '/api/auth' && args[1]?.method === 'POST') {
+        window.__smoke.auth = { request: JSON.parse(args[1].body), response: await resp.clone().json() };
+      }
       if (url.includes('/api/offer') && resp.ok) {
         const body = await resp.clone().json();
         const sid = body?.sessionID || body?.id;
@@ -334,6 +319,8 @@ PRELOAD_SCRIPT = r"""
 
 @dataclass
 class PageDiagnostics:
+    direct_origin: str | None = None
+    challenged: bool = False
     console_errors: list[str] = field(default_factory=list)
     page_errors: list[str] = field(default_factory=list)
     http_errors: list[str] = field(default_factory=list)
@@ -361,6 +348,14 @@ class PageDiagnostics:
             resp = params.get("response") or {}
             status = int(resp.get("status") or 0)
             url = str(resp.get("url") or "")
+            if self.direct_origin:
+                if status == 401 and not self.challenged and url == f"{self.direct_origin}/api/status":
+                    self.challenged = True
+                    return
+                if status in (403, 409, 429) and url == f"{self.direct_origin}/api/pair-request":
+                    return
+                if status in (403, 410, 429) and url == f"{self.direct_origin}/api/pair-result":
+                    return
             if status >= 400:
                 with self.lock:
                     self.http_errors.append(f"HTTP {status} {url}")
@@ -388,8 +383,28 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
     results: list[CheckResult] = []
 
     try:
-        cookie_override = _read_cookie_file(args.cookie_file) if args.cookie_file else None
-        target_url, device_cookie, restore_direct = resolve_viewer_target(args.url, cookie_override)
+        target_url, admin_origin, restore_direct = resolve_viewer_target(args.url, args.direct)
+        admin_origin = (args.admin_url or os.environ.get("TAILREMOTE_ADMIN_URL") or admin_origin or "").rstrip("/") or None
+        if args.direct:
+            parsed = urllib.parse.urlsplit(target_url)
+            if parsed.scheme != "https" or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                raise RuntimeError("--direct needs a local management URL or an HTTPS Direct origin URL without path/query")
+            target_url = target_url.rstrip("/")
+        parsed_target = urllib.parse.urlsplit(target_url)
+        target_origin = f"{parsed_target.scheme}://{parsed_target.netloc}"
+        session_cookie = _session_cookie()
+        if args.direct and not session_cookie and not admin_origin:
+            raise RuntimeError(
+                "--direct needs a local management URL, --admin-url/TAILREMOTE_ADMIN_URL, "
+                "or TAILREMOTE_SESSION_COOKIE to approve browser access"
+            )
+        if not session_cookie and not admin_origin:
+            print(
+                "release_smoke: no local admin origin or TAILREMOTE_SESSION_COOKIE; "
+                "approve this browser on the host if the waiting page appears",
+                file=sys.stderr,
+            )
+        pending_before = _pending_ids(admin_origin) if admin_origin and not session_cookie else set()
         chrome_proc, ws_url = launch_chrome(
             chrome_path,
             profile_dir,
@@ -408,31 +423,22 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
             {"targetId": page_target["targetId"], "flatten": True},
         )["sessionId"]
 
-        diag = PageDiagnostics()
+        diag = PageDiagnostics(direct_origin=target_origin)
         cdp.on_event(diag.handle_event)
 
         cdp.call("Page.enable", session_id=session_id)
         cdp.call("Runtime.enable", session_id=session_id)
         cdp.call("Network.enable", session_id=session_id)
-        if device_cookie:
-            parsed_target = urllib.parse.urlparse(target_url)
-            target_origin = f"{parsed_target.scheme}://{parsed_target.netloc}"
-            cookie_result = cdp.call(
-                "Network.setCookie",
-                {
-                    "name": "tr_device",
-                    "value": device_cookie,
-                    "url": target_origin,
-                    "path": "/",
-                    "secure": parsed_target.scheme == "https",
-                    "httpOnly": True,
-                    "sameSite": "Lax",
-                    "expires": int(time.time()) + 31536000,
-                },
-                session_id=session_id,
-            )
-            if not cookie_result.get("success"):
-                raise RuntimeError("Chrome rejected the approved tr_device cookie")
+        if session_cookie:
+            cdp.call("Network.setCookie", {
+                "name": "tr_sess",
+                "value": session_cookie,
+                "url": target_origin,
+                "path": "/",
+                "httpOnly": True,
+                "secure": target_origin.startswith("https://"),
+                "sameSite": "Strict",
+            }, session_id=session_id)
         cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": PRELOAD_SCRIPT}, session_id=session_id)
 
         load_event = threading.Event()
@@ -444,6 +450,12 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         cdp.on_event(on_load)
         cdp.call("Page.navigate", {"url": target_url}, session_id=session_id)
         load_event.wait(timeout=args.timeout)
+        if session_cookie is None and admin_origin:
+            _approve_pending_browser(admin_origin, args.timeout, exclude=pending_before)
+        if args.direct:
+            results.append(verify_direct_auth(cdp, session_id, target_origin, args.timeout))
+            if not diag.challenged:
+                raise RuntimeError("Missing initial Direct HTTP 401 challenge")
 
         # Wait for WebRTC before checking page diagnostics.
         deadline = time.monotonic() + args.timeout
@@ -704,7 +716,7 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
             n_http = len(diag.http_errors)
             sample_errs = (diag.http_errors + diag.page_errors + diag.console_errors)[:3]
         c1_ok = (n_console == 0 and n_page == 0 and n_http == 0)
-        c1_detail = f"storage blocked, console.error={n_console}, pageerror={n_page}, http>=400={n_http}"
+        c1_detail = f"storage blocked, console.error={n_console}, pageerror={n_page}, unexpected HTTP>=400={n_http}"
         if sample_errs:
             c1_detail += f" ({'; '.join(sample_errs)})"
         results.insert(0, CheckResult("1. Page & Assets", c1_ok, c1_detail))
@@ -713,7 +725,10 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         results.append(run_cli_smoke(args))
 
         # ---- Check 6: Virtual Display /mode ----
-        results.append(run_virtual_display_smoke(cdp, session_id))
+        if args.skip_virtual_display:
+            results.append(CheckResult("6. Virtual /mode", True, "--skip-virtual-display", skipped=True, status_label="SKIP"))
+        else:
+            results.append(run_virtual_display_smoke(cdp, session_id))
 
         # ---- Check 7 (optional): Clipboard Roundtrip & Preservation ----
         if args.clipboard:
@@ -750,6 +765,8 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
 
 def run_cli_smoke(args: argparse.Namespace) -> CheckResult:
     """Verify `tailremote status` outputs human-readable text (never raw JSON)."""
+    if is_loopback_url(args.url) and urllib.parse.urlsplit(args.url).port != 17581:
+        return CheckResult("5. CLI 0-JSON", True, "isolated host port", skipped=True, status_label="SKIP")
     if not args.cli and not is_loopback_url(args.url):
         return CheckResult(
             "5. CLI 0-JSON",
@@ -818,9 +835,11 @@ def print_summary(url: str, results: list[CheckResult], elapsed_s: float, expect
 def main() -> int:
     parser = argparse.ArgumentParser(description="TailRemote pre-release E2E smoke gate")
     parser.add_argument("--url", required=True, help="Viewer URL (e.g. http://127.0.0.1:17581 or https://<host>.ts.net:7443)")
+    parser.add_argument("--direct", action="store_true", help="Check Direct TLS and browser approval via a local management URL or HTTPS Direct origin URL")
+    parser.add_argument("--admin-url", default=None, help="Local lifecycle/admin origin for approving the smoke browser (e.g. http://127.0.0.1:17581)")
+    parser.add_argument("--skip-virtual-display", action="store_true", help="Skip virtual display creation and mode changes")
     parser.add_argument("--skip-audio-tone", action="store_true", help="Skip playing the 440Hz tone (e.g. remote host without audio playback)")
     parser.add_argument("--clipboard", action="store_true", help="Run optional Check 7 (/api/clipboard roundtrip and preservation; mutates host clipboard)")
-    parser.add_argument("--cookie-file", default=None, help="Approved device cookie file (tr_device=<64hex>) for a remote viewer; local hosts are auto-provisioned")
     parser.add_argument("--tone-cmd", default=None, help="Custom shell command to play a 440Hz tone on the host (e.g. over SSH)")
     parser.add_argument("--cli", default=None, help="Explicit path to tailremote CLI binary for Check 5")
     parser.add_argument("--chrome", default=None, help="Explicit path to Chrome/Chromium executable")
@@ -836,7 +855,7 @@ def main() -> int:
         return 1
 
     elapsed = time.monotonic() - start
-    expected_checks = 10 if args.clipboard else 9
+    expected_checks = 9 + args.clipboard + args.direct
     print_summary(args.url, results, elapsed, expected_checks)
     return 0 if (len(results) == expected_checks and all(r.passed for r in results)) else 1
 

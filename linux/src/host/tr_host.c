@@ -4,11 +4,7 @@
 #include "wol/tr_wol.h"
 
 #include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#ifdef __linux__
-#include <sys/random.h>
-#endif
+#include <openssl/rand.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,54 +58,11 @@ uint64_t tr_host_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
-static int read_csprng_bytes(uint8_t *buf, size_t len) {
-    size_t got = 0;
-#ifdef __linux__
-    while (got < len) {
-        ssize_t r = getrandom(buf + got, len - got, 0);
-        if (r > 0) {
-            got += (size_t)r;
-            continue;
-        }
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0 && errno == ENOSYS) break;
-        return -1;
-    }
-    if (got == len) return 0;
-#endif
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) return -1;
-    while (got < len) {
-        ssize_t r = read(fd, buf + got, len - got);
-        if (r > 0) {
-            got += (size_t)r;
-            continue;
-        }
-        if (r < 0 && errno == EINTR) continue;
-        close(fd);
-        return -1;
-    }
-    close(fd);
-    return 0;
-}
-
-bool tr_host_generate_random_hex(char *out, size_t nbytes) {
-    if (!out || nbytes == 0 || nbytes > 32) {
-        if (out) out[0] = '\0';
-        return false;
-    }
-    uint8_t raw[32];
-    if (read_csprng_bytes(raw, nbytes) != 0) {
-        out[0] = '\0';
-        return false;
-    }
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < nbytes; ++i) {
-        out[i * 2]     = hex[raw[i] >> 4];
-        out[i * 2 + 1] = hex[raw[i] & 0xF];
-    }
-    out[nbytes * 2] = '\0';
-    return true;
+void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
+                                     char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    (void)token;
+    snprintf(out, cap, "https://%s:%u/", ip, (unsigned)port);
 }
 
 static bool host_any_session_connected_locked(const tr_host_t *host) {
@@ -144,6 +97,7 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s) {
     if (!host || !s) return false;
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         if (host->sessions[i] == s) {
+            if (s->authenticated) tr_auth_end_locked(host, s->owner, s->id);
             host->sessions[i] = NULL;
             atomic_store(&s->tearing_down, true);
             atomic_store(&s->connected, false);
@@ -156,6 +110,7 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s) {
 void tr_host_wake_reaper(tr_host_t *host) {
     if (!host) return;
     pthread_mutex_lock(&host->reaper_mu);
+    host->reaper_wake = true;
     pthread_cond_signal(&host->reaper_cv);
     pthread_mutex_unlock(&host->reaper_mu);
 }
@@ -176,12 +131,17 @@ bool tr_host_update_idle_state_locked(tr_host_t *host) {
 
 void tr_host_reap_stale_sessions(tr_host_t *host) {
     if (!host) return;
+    pthread_mutex_lock(&host->mu);
+    tr_auth_poll_locked(host);
+    tr_host_reap_and_unlock(host);
+}
+
+void tr_host_reap_and_unlock(tr_host_t *host) {
     uint64_t now = tr_host_now_ms();
     tr_session_t *dead[TR_MAX_SESSIONS];
     int dead_count = 0;
     bool need_wake = false;
 
-    pthread_mutex_lock(&host->mu);
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         tr_session_t *s = host->sessions[i];
         if (!s) continue;
@@ -191,7 +151,11 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
             atomic_store(&s->startup_failed, true);
         }
         pthread_mutex_unlock(&s->media_mu);
-        if (atomic_load(&s->connected) && !atomic_load(&s->startup_failed)) continue;
+        bool revoked = s->authenticated &&
+            !tr_auth_valid_locked(host, s->owner,
+                                  s->direct ? TR_AUTH_TRANSPORT_DIRECT : TR_AUTH_TRANSPORT_SERVE,
+                                  s->client_ip);
+        if (!revoked && atomic_load(&s->connected) && !atomic_load(&s->startup_failed)) continue;
         uint64_t disc = atomic_load(&s->disconnected_ms);
         bool expired = false;
         if (disc > 0) {
@@ -205,10 +169,8 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
             pthread_mutex_unlock(&s->media_mu);
             expired = true;
         }
-        if (expired) {
-            host->sessions[i] = NULL;
-            atomic_store(&s->tearing_down, true);
-            atomic_store(&s->connected, false);
+        if (expired || revoked) {
+            tr_host_detach_session_locked(host, s);
             dead[dead_count++] = s;
         }
     }
@@ -247,24 +209,20 @@ static void cleanup_idle_virtual_display(tr_host_t *host) {
     pthread_mutex_unlock(&host->vdisp_mu);
 }
 
-static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
-    pthread_mutex_lock(&host->mu);
-    tr_update_info_t info = host->update;
-    uint64_t checked = host->update_checked_ms;
-    host->update_checked_ms = now;
-    pthread_mutex_unlock(&host->mu);
-    if (!tr_update_refresh_if_stale(TAILREMOTE_VERSION, &host->update_stop, &info, &checked, now, 0))
-        return now + 30ULL * 60ULL * 1000ULL;
+static void run_update_check(tr_host_t *host, tr_update_info_t *info, uint64_t checked, uint64_t now) {
+    bool ok = tr_update_refresh_if_stale(TAILREMOTE_VERSION, &host->update_stop, info, &checked, now, 0);
 
     char notify_ver[64] = {0};
     pthread_mutex_lock(&host->mu);
-    if (!host->stopping) {
-        host->update = info;
-        if (info.available && info.latest[0] &&
-            strcmp(host->notified_update_version, info.latest) != 0) {
+    host->update_check_in_flight = false;
+    host->update_checked_ms = tr_host_now_ms();
+    if (ok && !host->stopping) {
+        host->update = *info;
+        if (info->available && info->latest[0] &&
+            strcmp(host->notified_update_version, info->latest) != 0) {
             snprintf(host->notified_update_version, sizeof(host->notified_update_version),
-                     "%s", info.latest);
-            snprintf(notify_ver, sizeof(notify_ver), "%s", info.latest);
+                     "%s", info->latest);
+            snprintf(notify_ver, sizeof(notify_ver), "%s", info->latest);
         }
     }
     pthread_mutex_unlock(&host->mu);
@@ -276,16 +234,12 @@ static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
                  notify_ver);
         (void)tr_omarchy_notify("TailRemote update available", body);
     }
-    return now + 6ULL * 3600ULL * 1000ULL;
 }
 
 static void *reaper_thread_main(void *arg) {
     tr_host_t *host = (tr_host_t *)arg;
     uint64_t start_ms = tr_host_now_ms();
     uint64_t last_ts_check_ms = start_ms;
-    uint64_t last_tls_check_ms = start_ms;
-    const char *upd_env = getenv("TAILREMOTE_UPDATE_URL");
-    uint64_t next_update_check_ms = start_ms + ((upd_env && upd_env[0]) ? 1000ULL : 5000ULL);
     bool ts_needs_recovery = false;
 
     pthread_mutex_lock(&host->mu);
@@ -305,22 +259,19 @@ static void *reaper_thread_main(void *arg) {
         pthread_mutex_lock(&host->reaper_mu);
         if (host->reaper_stop) break;
 
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t cur_ms = tr_host_now_ms();
-        bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
-        ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
-        pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
-        if (host->reaper_stop) break;
+        if (!host->reaper_wake) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += idle_pending ? 1 : (ts_needs_recovery ? 4 : 5);
+            pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
+            if (host->reaper_stop) break;
+        }
+        host->reaper_wake = false;
         pthread_mutex_unlock(&host->reaper_mu);
 
         tr_host_reap_stale_sessions(host);
         cleanup_idle_virtual_display(host);
         uint64_t now = tr_host_now_ms();
-        if (now - last_tls_check_ms >= 60000ULL) {
-            last_tls_check_ms = now;
-            tr_host_tls_reaper_check(host);
-        }
         bool periodic_check = (now >= last_ts_check_ms && (now - last_ts_check_ms) >= 30000ULL);
         if (ts_needs_recovery || periodic_check) {
             last_ts_check_ms = now;
@@ -333,9 +284,16 @@ static void *reaper_thread_main(void *arg) {
         host->update_refresh_requested = false;
         host->update_install_requested = false;
         bool stale_install = !host->update_checked_ms || now - host->update_checked_ms >= 60000ULL;
+        bool do_update_check = refresh_update || (install_update && stale_install);
+        tr_update_info_t upd_info = host->update;
+        uint64_t upd_checked = host->update_checked_ms;
+        if (do_update_check) {
+            host->update_check_in_flight = true;
+            host->update_checked_ms = now;
+        }
         pthread_mutex_unlock(&host->mu);
-        if (now >= next_update_check_ms || refresh_update || (install_update && stale_install)) {
-            next_update_check_ms = run_update_check(host, tr_host_now_ms());
+        if (do_update_check) {
+            run_update_check(host, &upd_info, upd_checked, now);
         }
 
         if (install_update) {
@@ -345,9 +303,9 @@ static void *reaper_thread_main(void *arg) {
             bool launched = upd.available && tr_update_launch_terminal(upd.latest, upd.pkg_url, upd.sha256);
             const char *err = launched
                 ? ""
-                : (tr_update_platform_key()
+                : (upd.available && upd.sha256[0] && tr_update_platform_key()
                        ? "Could not open a terminal on the host."
-                       : "Automatic updates are not available on this system. Download the latest release from GitHub.");
+                       : "Automatic update unavailable. Download the latest release from GitHub.");
             pthread_mutex_lock(&host->mu);
             host->update_launching = false;
             snprintf(host->update_error, sizeof(host->update_error), "%s", err);
@@ -366,8 +324,10 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     if (!host) return NULL;
 
     host->cfg = *cfg;
+    const char *vision = getenv("TAILREMOTE_TAILVISION");
+    host->tailvision = !vision || strcmp(vision, "0") != 0;
     if (host->cfg.https_port == 0) host->cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
-    if (host->cfg.port == 0) host->cfg.port = 7442;
+    if (host->cfg.port == 0) host->cfg.port = cfg->direct_mode ? TR_DIRECT_DEFAULT_PORT : 7442;
 
     if (cfg->web_dir && cfg->web_dir[0]) {
         snprintf(host->web_dir, sizeof(host->web_dir), "%s", cfg->web_dir);
@@ -381,6 +341,8 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     host->device_type = detect_device_type();
 
     host->direct_port = TR_DIRECT_DEFAULT_PORT;
+    host->embedded_cursor = tr_settings_load_embedded_cursor();
+    host->scroll_direction = tr_settings_load_scroll_direction();
     if (!cfg->direct_mode) {
         tr_direct_settings_t ds;
         tr_settings_load_direct(&ds);
@@ -389,8 +351,6 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
             host->direct_port = ds.port;
         }
     }
-    host->embedded_cursor = tr_settings_load_embedded_cursor();
-    host->scroll_direction = tr_settings_load_scroll_direction();
 
     pthread_mutex_init(&host->mu, NULL);
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
@@ -402,16 +362,6 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
     pthread_cond_init(&host->reaper_cv, &cv_attr);
     pthread_condattr_destroy(&cv_attr);
-    if (!tr_host_access_init(host)) {
-        pthread_cond_destroy(&host->reaper_cv);
-        pthread_mutex_destroy(&host->reaper_mu);
-        pthread_mutex_destroy(&host->sleep_inhibit_mu);
-        pthread_mutex_destroy(&host->vdisp_mu);
-        pthread_mutex_destroy(&host->direct_ctrl_mu);
-        pthread_mutex_destroy(&host->mu);
-        free(host);
-        return NULL;
-    }
     tr_sleep_inhibit_init(&host->sleep_inhibit);
     host->transfer = tr_transfer_create();
     host->input = tr_input_create();
@@ -424,31 +374,20 @@ int tr_host_start(tr_host_t *host) {
 
     pthread_mutex_lock(&host->mu);
     host->stopping = false;
-    host->local_key[0] = '\0';
-    host->local_key_written = false;
     pthread_mutex_unlock(&host->mu);
 
-    /* Generate and publish the key in memory before the HTTP worker threads
-     * can serve requests, so no request can observe an empty or torn key.
-     * The key is only persisted after the listener has bound: a bind collision
-     * must not overwrite or remove another instance's key. */
-    char pending_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
-    if (!tr_host_generate_random_hex(pending_key, TR_LOCAL_KEY_BYTES)) {
+    if (!tr_host_generate_random_hex(host->local_key, TR_LOCAL_KEY_BYTES)) {
+        host->local_key[0] = '\0';
         return -1;
     }
-    pthread_mutex_lock(&host->mu);
-    memcpy(host->local_key, pending_key, sizeof(host->local_key));
-    pthread_mutex_unlock(&host->mu);
 
     if (host->cfg.headless) {
         tr_display_t d[4];
         if (tr_capture_list_displays(d, 4) <= 0) {
             char name[64] = {0};
-            pthread_mutex_lock(&host->mu);
-            bool embedded_cursor = host->embedded_cursor;
-            pthread_mutex_unlock(&host->mu);
             if (tr_capture_ensure_headless(1920, 1080, 60, 1.0f,
-                                           name, sizeof(name), NULL, embedded_cursor) == 0) {
+                                           name, sizeof(name), NULL,
+                                           host->embedded_cursor) == 0) {
                 tr_vdisp_record_startup(&host->vdisp, name);
             }
         }
@@ -460,93 +399,21 @@ int tr_host_start(tr_host_t *host) {
     }
 
     tr_host_lock_start(host);
-    if (tr_host_start_http(host) != 0) {
-        pthread_mutex_lock(&host->mu);
-        host->local_key[0] = '\0';
-        host->local_key_written = false;
-        pthread_mutex_unlock(&host->mu);
+    if (tr_host_start_http(host) != 0 || !tr_settings_write_local_key(host->local_key)) {
+        tailhttp_destroy(host->http);
+        host->http = NULL;
         tr_host_lock_stop(host);
         return -1;
     }
-
-    if (!tr_settings_write_local_key(pending_key)) {
-        if (host->http) {
-            tailhttp_stop(host->http);
-            tailhttp_destroy(host->http);
-            host->http = NULL;
-        }
-        pthread_mutex_lock(&host->mu);
-        host->local_key[0] = '\0';
-        host->local_key_written = false;
-        pthread_mutex_unlock(&host->mu);
-        tr_host_lock_stop(host);
-        return -1;
-    }
-    pthread_mutex_lock(&host->mu);
     host->local_key_written = true;
-    pthread_mutex_unlock(&host->mu);
 
     uint16_t bound_port = tailhttp_port(host->http);
-    uint16_t admin_port = bound_port;
+    (void)tr_settings_write_local_admin_port(bound_port);
     if (host->cfg.direct_mode) {
-        if (tr_host_start_admin_http(host) != 0) {
-            if (host->http) {
-                tailhttp_stop(host->http);
-                tailhttp_destroy(host->http);
-                host->http = NULL;
-            }
-            pthread_mutex_lock(&host->mu);
-            host->local_key_written = false;
-            char key_rollback[TR_LOCAL_KEY_HEX_LEN + 1];
-            memcpy(key_rollback, host->local_key, sizeof(key_rollback));
-            host->local_key[0] = '\0';
-            pthread_mutex_unlock(&host->mu);
-            tr_settings_remove_local_key(key_rollback);
-            memset(key_rollback, 0, sizeof(key_rollback));
-            tr_host_lock_stop(host);
-            return -1;
-        }
-        admin_port = host->admin_port;
-    } else {
-        pthread_mutex_lock(&host->mu);
-        host->admin_port = bound_port;
-        pthread_mutex_unlock(&host->mu);
-    }
-    if (admin_port == 0 || !tr_settings_write_local_admin_port(admin_port)) {
-        if (host->admin_http) tr_host_stop_admin_http(host);
-        if (host->http) {
-            tailhttp_stop(host->http);
-            tailhttp_destroy(host->http);
-            host->http = NULL;
-        }
-        char key_rollback[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
-        pthread_mutex_lock(&host->mu);
-        if (host->local_key_written) {
-            memcpy(key_rollback, host->local_key, sizeof(key_rollback));
-            host->local_key_written = false;
-            host->local_key[0] = '\0';
-        }
-        host->admin_port = 0;
-        pthread_mutex_unlock(&host->mu);
-        if (key_rollback[0]) tr_settings_remove_local_key(key_rollback);
-        memset(key_rollback, 0, sizeof(key_rollback));
-        tr_host_lock_stop(host);
-        return -1;
-    }
-    pthread_mutex_lock(&host->mu);
-    host->port_file_written = true;
-    host->port_file_port = admin_port;
-    pthread_mutex_unlock(&host->mu);
-
-    if (host->cfg.direct_mode) {
-        char ips[8][64];
-        size_t n = tr_tailscale_local_ipv4s(ips, 8);
-        char sha[65] = {0};
-        pthread_mutex_lock(&host->mu);
-        snprintf(sha, sizeof(sha), "%s", host->tls.sha256);
-        pthread_mutex_unlock(&host->mu);
+        char ips[4][64];
+        size_t n = tr_tailscale_local_ipv4s(ips, 4);
         tr_host_format_direct_share_url(n > 0 ? ips[0] : "127.0.0.1", bound_port,
-                                        sha[0] ? sha : NULL, host->url, sizeof(host->url));
+                                        NULL, host->url, sizeof(host->url));
     } else if (host->ts.running && host->ts.url[0] && !host->cfg.no_serve) {
         char serr[256] = {0};
         if (tr_tailscale_serve_start(bound_port, host->cfg.https_port, serr, sizeof(serr)) == 0) {
@@ -579,10 +446,8 @@ int tr_host_start(tr_host_t *host) {
             host->direct_port = tailhttp_port(srv);
             host->direct_error[0] = '\0';
         } else {
-            if (!host->direct_error[0]) {
-                snprintf(host->direct_error, sizeof(host->direct_error),
-                         "Failed to bind Direct Network port %u.", (unsigned)dp);
-            }
+            snprintf(host->direct_error, sizeof(host->direct_error),
+                     "Failed to bind Direct Network port %u.", (unsigned)dp);
         }
         pthread_mutex_unlock(&host->mu);
     }
@@ -595,18 +460,15 @@ int tr_host_start(tr_host_t *host) {
         host->reaper_started = true;
     }
 
-    char public_url[sizeof(host->url)];
-    snprintf(public_url, sizeof(public_url), "%s", host->url);
-    char *url_query = strchr(public_url, '?');
-    if (url_query) *url_query = '\0';
     char note[384];
-    snprintf(note, sizeof(note), "Listening at %s", public_url);
+    snprintf(note, sizeof(note), "Listening at %s", host->url);
     tr_omarchy_notify("TailRemote ready", note);
     return 0;
 }
 
 void tr_host_stop(tr_host_t *host) {
     if (!host) return;
+    uint16_t main_port = host->http ? tailhttp_port(host->http) : 0;
     atomic_store(&host->update_stop, true);
     pthread_mutex_lock(&host->mu);
     host->stopping = true;
@@ -628,38 +490,17 @@ void tr_host_stop(tr_host_t *host) {
         pthread_join(host->reaper_thread, NULL);
         host->reaper_started = false;
     }
-    /* Stop order reverses start: admin listener, port file, public listener,
-     * local key, then the optional add-on Direct listener. */
-    tr_host_stop_admin_http(host);
-    uint16_t published_admin_port = 0;
-    bool remove_port_file = false;
-    pthread_mutex_lock(&host->mu);
-    if (host->port_file_written) {
-        published_admin_port = host->port_file_port;
-        host->port_file_written = false;
-        host->port_file_port = 0;
-        remove_port_file = true;
-    }
-    pthread_mutex_unlock(&host->mu);
-    if (remove_port_file) tr_settings_remove_local_admin_port(published_admin_port);
     /* Stop main control server before direct_http */
     if (host->http) {
         tailhttp_stop(host->http);
         tailhttp_destroy(host->http);
         host->http = NULL;
     }
-    char key_to_remove[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
-    bool remove_key = false;
-    pthread_mutex_lock(&host->mu);
+    if (main_port) tr_settings_remove_local_admin_port(main_port);
     if (host->local_key_written) {
-        snprintf(key_to_remove, sizeof(key_to_remove), "%s", host->local_key);
+        tr_settings_remove_local_key(host->local_key);
         host->local_key_written = false;
-        host->local_key[0] = '\0';
-        remove_key = true;
     }
-    host->admin_port = 0;
-    pthread_mutex_unlock(&host->mu);
-    if (remove_key) tr_settings_remove_local_key(key_to_remove);
     tr_host_sync_direct_mdns(host);
     if (host->direct_http) {
         tailhttp_stop(host->direct_http);
@@ -701,8 +542,7 @@ void tr_host_stop(tr_host_t *host) {
 void tr_host_destroy(tr_host_t *host) {
     if (!host) return;
     tr_host_stop(host);
-    tr_host_tls_free(host);
-    tr_host_access_destroy(host);
+    tr_direct_destroy(host);
     if (host->input) tr_input_destroy(host->input);
     if (host->transfer) tr_transfer_destroy(host->transfer);
     pthread_cond_destroy(&host->reaper_cv);
@@ -782,9 +622,8 @@ void tr_host_sync_direct_mdns(tr_host_t *host) {
     tr_mdns_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     snprintf(cfg.display_name, sizeof(cfg.display_name), "%s", hostname);
-    if (!host->cfg.direct_mode) {
-        (void)tr_settings_load_or_create_device_id(cfg.device_id, sizeof(cfg.device_id));
-    }
+    snprintf(cfg.device_id, sizeof(cfg.device_id), "%s", host->device_id);
+    snprintf(cfg.host_key, sizeof(cfg.host_key), "%s", host->host_key);
     cfg.port = port;
     if (ts_url[0]) snprintf(cfg.url, sizeof(cfg.url), "%s", ts_url);
     if (advertise_direct) {
@@ -796,10 +635,4 @@ void tr_host_sync_direct_mdns(tr_host_t *host) {
         host->direct_mdns = tr_mdns_start(&cfg);
     }
     pthread_mutex_unlock(&host->direct_ctrl_mu);
-}
-
-uint16_t tr_host_admin_port(const tr_host_t *host) {
-    if (!host) return 0;
-    if (host->admin_http) return tailhttp_port(host->admin_http);
-    return host->admin_port;
 }

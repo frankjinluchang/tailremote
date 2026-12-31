@@ -1,9 +1,9 @@
 #include "host/tr_update.h"
 #include "tr_json.h"
-#include "test_tls_http.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -18,7 +18,6 @@
 #include <unistd.h>
 
 static int g_checks = 0;
-static const char kLegacyToken[] = "0123456789abcdef0123456789abcdef";
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -107,18 +106,18 @@ static void test_manifest_parsing(void) {
         "    \"linux-deb-amd64\": {"
         "      \"version\": \"2.2.0\","
         "      \"urls\": [\"https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote_2.2.0_amd64.deb\"],"
-        "      \"sha256\": \"fedcba9876543210\""
+        "      \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\""
         "    },"
         "    \"linux-deb-arm64\": {"
         "      \"version\": \"2.2.1\","
         "      \"urls\": [\"https://dl.tailremote.com/releases/v2.2.1/tailremote_2.2.1_arm64.deb\"],"
-        "      \"sha256\": \"1122334455667788\""
+        "      \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
         "    }"
         "  }"
         "}";
     CHECK(tr_update_parse_manifest(full_json, strlen(full_json), "2.1.0", &info));
     CHECK(info.available == true);
-    CHECK((tr_update_platform_key() != NULL) ? (info.pkg_url[0] != '\0') : (info.pkg_url[0] == '\0'));
+    CHECK((info.pkg_url[0] != '\0') == (info.sha256[0] != '\0'));
 
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.1.0", "linux-arch-x86_64", &info));
     CHECK(info.available == true);
@@ -132,7 +131,7 @@ static void test_manifest_parsing(void) {
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.1.0", "linux-deb-amd64", &info));
     CHECK(info.available == true);
     CHECK(strcmp(info.latest, "2.2.0") == 0);
-    CHECK(strcmp(info.pkg_url, "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote_2.2.0_amd64.deb") == 0);
+    CHECK(info.pkg_url[0] == '\0');
     CHECK(info.sha256[0] == '\0');
 
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.2.0", "linux-deb-arm64", &info));
@@ -162,6 +161,7 @@ static void test_manifest_parsing(void) {
     CHECK(tr_update_parse_manifest_for_platform(plat_override, strlen(plat_override), "2.1.0", "linux-arch-x86_64", &info));
     CHECK(info.available == true);
     CHECK(strcmp(info.latest, "2.2.3") == 0);
+    CHECK(info.pkg_url[0] == '\0' && info.sha256[0] == '\0');
 
     /* Unsafe releaseUrl is ignored and falls back to GitHub tag URL */
     const char *unsafe_url_json =
@@ -181,9 +181,8 @@ static void test_manifest_parsing(void) {
 
 static void test_command_formatting(void) {
     char cmd[768];
-    const char *good_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
+    const char *good_sha = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
 
-    /* Arch: downloads into private mktemp -d, verifies sha256sum when provided, installs local file with pacman -U */
     CHECK(tr_update_format_command_for_platform(
         "2.2.0",
         "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst?download=1",
@@ -201,41 +200,41 @@ static void test_command_formatting(void) {
     CHECK(strstr(cmd, "systemctl --user reenable tailremote-host.service") != NULL);
     CHECK(strstr(cmd, "systemctl --user restart tailremote-host.service") != NULL);
 
-    /* Arch without sha256 or with malformed/injection sha256 omits sha256sum cleanly */
-    CHECK(tr_update_format_command_for_platform(
-        "2.2.0", NULL, "bad;rm -rf /", "linux-arch-x86_64", cmd, sizeof(cmd)));
-    CHECK(strstr(cmd, "d=$(mktemp -d)") != NULL);
-    CHECK(strstr(cmd, "/tmp/tailremote") == NULL);
-    CHECK(strstr(cmd, "sha256sum") == NULL);
-    CHECK(strstr(cmd, "rm -rf /") == NULL);
-    CHECK(strstr(cmd, "sudo pacman -U \"$f\"") != NULL);
+    const char *hashes[] = { NULL, "", "0123",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg" };
+    const char *platforms[] = { "linux-arch-x86_64", "linux-deb-amd64", "linux-deb-arm64" };
+    for (size_t i = 0; i < sizeof(platforms) / sizeof(platforms[0]); ++i) {
+        for (size_t j = 0; j < sizeof(hashes) / sizeof(hashes[0]); ++j) {
+            cmd[0] = 'x';
+            CHECK(!tr_update_format_command_for_platform("2.2.0", NULL, hashes[j], platforms[i], cmd, sizeof(cmd)));
+            CHECK(cmd[0] == '\0');
+        }
+    }
 
-    /* Single quote in pkg URL is rejected and falls back to canonical GitHub URL */
     CHECK(!tr_update_is_safe_url("https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/a'b.pkg.tar.zst"));
     CHECK(tr_update_format_command_for_platform(
         "2.2.0",
         "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/a'b.pkg.tar.zst",
-        NULL,
+        good_sha,
         "linux-arch-x86_64",
         cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "a'b") == NULL);
     CHECK(strstr(cmd, "'https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst'") != NULL);
 
-    /* Untrusted / shell-injection pkg URL falls back to canonical GitHub URL */
     CHECK(tr_update_format_command_for_platform(
         "2.2.0",
         "https://evil.example.com/pkg;rm -rf /",
-        NULL,
+        good_sha,
         "linux-arch-x86_64",
         cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "evil.example.com") == NULL);
     CHECK(strstr(cmd, "'https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst'") != NULL);
 
-    /* Debian/Ubuntu amd64: private mktemp -d + trusted URL + sha256sum + apt-get install */
     CHECK(tr_update_format_command_for_platform(
         "2.4.0",
         "https://dl.tailremote.com/releases/v2.4.0/tailremote_2.4.0_amd64.deb",
-        good_sha,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "linux-deb-amd64",
         cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "d=$(mktemp -d)") != NULL);
@@ -249,11 +248,10 @@ static void test_command_formatting(void) {
     CHECK(strstr(cmd, "systemctl --user reenable tailremote-host.service") != NULL);
     CHECK(strstr(cmd, "systemctl --user restart tailremote-host.service") != NULL);
 
-    /* Debian/Ubuntu arm64: untrusted URL falls back to canonical GitHub arm64 .deb URL */
     CHECK(tr_update_format_command_for_platform(
         "2.4.0",
         "https://evil.example.com/bad.deb",
-        NULL,
+        good_sha,
         "linux-deb-arm64",
         cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "evil.example.com") == NULL);
@@ -263,21 +261,19 @@ static void test_command_formatting(void) {
     CHECK(strstr(cmd, "'https://github.com/LewisOrton/tailremote/releases/download/v2.4.0/tailremote_2.4.0_arm64.deb'") != NULL);
     CHECK(strstr(cmd, "sudo apt-get install -y \"$f\"") != NULL);
 
-    /* Default platform key is either a supported key or NULL on unsupported distros */
     const char *plat = tr_update_platform_key();
     if (plat) {
         CHECK(strcmp(plat, "linux-arch-x86_64") == 0 ||
               strcmp(plat, "linux-deb-amd64") == 0 ||
               strcmp(plat, "linux-deb-arm64") == 0);
-        CHECK(tr_update_format_command("2.4.0", NULL, NULL, cmd, sizeof(cmd)));
+        CHECK(tr_update_format_command("2.4.0", NULL, good_sha, cmd, sizeof(cmd)));
         CHECK(strstr(cmd, "systemctl --user restart tailremote-host.service") != NULL);
     } else {
-        CHECK(!tr_update_format_command("2.4.0", NULL, NULL, cmd, sizeof(cmd)));
+        CHECK(!tr_update_format_command("2.4.0", NULL, good_sha, cmd, sizeof(cmd)));
     }
 
-    /* Invalid version fails */
-    CHECK(!tr_update_format_command("2.2.0;id", NULL, NULL, cmd, sizeof(cmd)));
-    CHECK(!tr_update_format_command("", NULL, NULL, cmd, sizeof(cmd)));
+    CHECK(!tr_update_format_command_for_platform("2.2.0;id", NULL, good_sha, platforms[0], cmd, sizeof(cmd)));
+    CHECK(!tr_update_format_command_for_platform("", NULL, good_sha, platforms[0], cmd, sizeof(cmd)));
 }
 
 typedef struct {
@@ -344,9 +340,8 @@ static void write_exec_script(const char *path, const char *body) {
 
 typedef struct {
     int srv_fd;
-    atomic_bool allow_manifest;
-    atomic_int release;
-    atomic_bool stop;
+    atomic_bool allow_manifest, stop;
+    atomic_int release, req_count;
 } manifest_srv_ctx_t;
 
 static void *manifest_server_thread(void *arg) {
@@ -361,16 +356,22 @@ static void *manifest_server_thread(void *arg) {
         if (poll(&pfd, 1, 50) <= 0) continue;
         int cfd = accept(ctx->srv_fd, NULL, NULL);
         if (cfd < 0) continue;
+        atomic_fetch_add(&ctx->req_count, 1);
         char req_buf[1024];
         (void)recv(cfd, req_buf, sizeof(req_buf), 0);
         while (!atomic_load(&ctx->allow_manifest) && !atomic_load(&ctx->stop)) nap_ms(20);
         if (!atomic_load(&ctx->stop)) {
-            char advancing_body[256];
+            char advancing_body[512];
             const char *body = kBody;
             int release = atomic_load(&ctx->release);
             if (release) {
-                snprintf(advancing_body, sizeof(advancing_body), "{\"version\":\"%s\"}",
-                         release == 231 ? "2.3.1" : "2.4.0");
+                const char *sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                snprintf(advancing_body, sizeof(advancing_body),
+                         "{\"version\":\"%s\",\"platforms\":{"
+                         "\"linux-arch-x86_64\":{\"sha256\":\"%s\"},"
+                         "\"linux-deb-amd64\":{\"sha256\":\"%s\"},"
+                         "\"linux-deb-arm64\":{\"sha256\":\"%s\"}}}",
+                         release == 231 ? "2.3.1" : "2.4.0", sha, sha, sha);
                 body = advancing_body;
             }
             char resp[2048];
@@ -439,6 +440,8 @@ static void test_advancing_manifest_refresh(void) {
     unsetenv("TAILREMOTE_UPDATE_URL");
 }
 
+static const char *g_http_local_key = NULL;
+
 static int http_req(uint16_t port, const char *method, const char *path,
                     const char *origin, const char *cookie, const char *body,
                     char *resp_buf, size_t resp_cap, const char **json_out) {
@@ -452,24 +455,37 @@ static int http_req(uint16_t port, const char *method, const char *path,
         .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(port)
     };
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
-    char req[1024];
-    int n = snprintf(req, sizeof(req),
-                     "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s%s%s%s%s%s%s%zu\r\n"
-                     "Connection: close\r\n\r\n%s",
-                     method, path, (unsigned)port,
-                     origin ? "Origin: " : "", origin ? origin : "", origin ? "\r\n" : "",
-                     cookie ? "Cookie: tr_device=" : "", cookie ? cookie : "", cookie ? "\r\n" : "",
-                     body ? "Content-Type: application/json\r\nContent-Length: " : "Content-Length: ",
-                     body ? strlen(body) : (size_t)0, body ? body : "");
-    CHECK(n > 0 && (size_t)n < sizeof(req));
-    int tls_ok = 0;
-    size_t total = 0;
-    tls_ok = test_tls_http_exchange_fd(fd, req, resp_buf, resp_cap, &total);
-    close(fd);
-    if (!tls_ok) {
-        resp_buf[0] = '\0';
-        return -1;
+    char req[2048];
+    int off = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n",
+                       method, path, (unsigned)port);
+    if (origin) {
+        off += snprintf(req + off, sizeof(req) - (size_t)off, "Origin: %s\r\n", origin);
     }
+    if (cookie) {
+        off += snprintf(req + off, sizeof(req) - (size_t)off, "Cookie: tr_sess=%s\r\n", cookie);
+    }
+    if (g_http_local_key) {
+        off += snprintf(req + off, sizeof(req) - (size_t)off,
+                        "X-TailRemote-Local: %s\r\n", g_http_local_key);
+    }
+    if (body) {
+        off += snprintf(req + off, sizeof(req) - (size_t)off,
+                        "Content-Type: application/json\r\nContent-Length: %zu\r\n",
+                        strlen(body));
+    } else {
+        off += snprintf(req + off, sizeof(req) - (size_t)off, "Content-Length: 0\r\n");
+    }
+    off += snprintf(req + off, sizeof(req) - (size_t)off, "Connection: close\r\n\r\n");
+    if (body) off += snprintf(req + off, sizeof(req) - (size_t)off, "%s", body);
+    CHECK(off > 0 && (size_t)off < sizeof(req));
+    CHECK(send(fd, req, (size_t)off, 0) == (ssize_t)off);
+    size_t total = 0;
+    while (total + 1 < resp_cap) {
+        ssize_t r = recv(fd, resp_buf + total, resp_cap - 1 - total, 0);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    close(fd);
     resp_buf[total] = '\0';
     int status = -1;
     (void)sscanf(resp_buf, "HTTP/%*d.%*d %d", &status);
@@ -501,14 +517,13 @@ static void cleanup_http_contract(void) {
         close(g_http_cleanup.mctx.srv_fd);
         g_http_cleanup.mctx.srv_fd = -1;
     }
+    g_http_local_key = NULL;
     if (g_http_cleanup.tmpdir[0]) {
         static const char *const kFiles[] = {
-            "launched", "fail_term", "settings.json", "settings.json.lock",
-            "local.key", "local.key.lock", "local-admin.port", "local-admin.port.lock",
-            "access.json", "access.json.lock", "cookie", "tls/cert.pem", "tls/key.pem",
-            "tls/meta.json",
-            "bin/omarchy-launch-floating-terminal-with-presentation", "bin/curl",
-            "web/index.html"
+            "launched", "fail_term", "settings.json", "settings.json.lock", "direct.pem",
+            "direct.pem.lock", "local.key", "local.key.lock", "local-admin.port",
+            "local-admin.port.lock", "bin/omarchy-launch-floating-terminal-with-presentation",
+            "bin/curl", "web/index.html"
         };
         char p[384];
         for (size_t i = 0; i < sizeof(kFiles) / sizeof(kFiles[0]); ++i) {
@@ -519,30 +534,63 @@ static void cleanup_http_contract(void) {
         (void)rmdir(p);
         snprintf(p, sizeof(p), "%s/web", g_http_cleanup.tmpdir);
         (void)rmdir(p);
-        snprintf(p, sizeof(p), "%s/tls", g_http_cleanup.tmpdir);
-        (void)rmdir(p);
         (void)rmdir(g_http_cleanup.tmpdir);
         g_http_cleanup.tmpdir[0] = '\0';
     }
 }
 
+static const char *find_curl_path(char *out, size_t cap) {
+    const char *env = getenv("TAILREMOTE_CURL");
+    if (env && env[0] && access(env, X_OK) == 0) {
+        snprintf(out, cap, "%s", env);
+        return out;
+    }
+    static const char *const kFixed[] = { "/usr/bin/curl", "/bin/curl" };
+    for (size_t i = 0; i < sizeof(kFixed) / sizeof(kFixed[0]); ++i) {
+        if (access(kFixed[i], X_OK) == 0) {
+            snprintf(out, cap, "%s", kFixed[i]);
+            return out;
+        }
+    }
+    const char *path = getenv("PATH");
+    if (!path) return NULL;
+    const char *p = path;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t len = colon ? (size_t)(colon - p) : strlen(p);
+        if (len > 0 && len + 6 < cap) {
+            char dir[PATH_MAX];
+            if (len < sizeof(dir)) {
+                memcpy(dir, p, len);
+                dir[len] = '\0';
+                snprintf(out, cap, "%s/curl", dir);
+                if (access(out, X_OK) == 0) return out;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return NULL;
+}
+
 static void test_http_update_contract(const char *host_bin) {
+    char curl_path[PATH_MAX];
+    if (!find_curl_path(curl_path, sizeof(curl_path))) {
+        printf("[test_update_check] skipping HTTP update contract: curl not found\n");
+        return;
+    }
     char tmpdir[] = "/tmp/tr-update-http-XXXXXX";
     CHECK(mkdtemp(tmpdir) != NULL);
     snprintf(g_http_cleanup.tmpdir, sizeof(g_http_cleanup.tmpdir), "%s", tmpdir);
     atexit(cleanup_http_contract);
 
-    char bin_dir[256], web_dir[256], idx_path[300], settings_path[300], access_path[300];
-    char port_file[300], key_file[300], cookie_path[300];
-    char curl_link[300], term_path[320], fail_path[300], marker_path[300];
+    char bin_dir[256], web_dir[256], idx_path[300], settings_path[300];
+    char local_key_path[320], curl_link[300], term_path[320], fail_path[300], marker_path[300];
     snprintf(bin_dir, sizeof(bin_dir), "%s/bin", tmpdir);
     snprintf(web_dir, sizeof(web_dir), "%s/web", tmpdir);
     snprintf(idx_path, sizeof(idx_path), "%s/index.html", web_dir);
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", tmpdir);
-    snprintf(access_path, sizeof(access_path), "%s/access.json", tmpdir);
-    snprintf(port_file, sizeof(port_file), "%s/local-admin.port", tmpdir);
-    snprintf(key_file, sizeof(key_file), "%s/local.key", tmpdir);
-    snprintf(cookie_path, sizeof(cookie_path), "%s/cookie", tmpdir);
+    snprintf(local_key_path, sizeof(local_key_path), "%s/local.key", tmpdir);
     snprintf(curl_link, sizeof(curl_link), "%s/curl", bin_dir);
     snprintf(term_path, sizeof(term_path), "%s/omarchy-launch-floating-terminal-with-presentation", bin_dir);
     snprintf(fail_path, sizeof(fail_path), "%s/fail_term", tmpdir);
@@ -551,18 +599,10 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(mkdir(bin_dir, 0755) == 0);
     CHECK(mkdir(web_dir, 0755) == 0);
     write_exec_script(idx_path, "<!doctype html><script></script>");
-    const char *curl_candidates[] = {
-        "/usr/bin/curl", "/bin/curl", "/run/current-system/sw/bin/curl"
-    };
-    const char *curl_real = NULL;
-    for (size_t i = 0; i < sizeof(curl_candidates) / sizeof(curl_candidates[0]); ++i) {
-        if (access(curl_candidates[i], X_OK) == 0) {
-            curl_real = curl_candidates[i];
-            break;
-        }
-    }
-    CHECK(curl_real != NULL);
-    CHECK(symlink(curl_real, curl_link) == 0);
+    CHECK(symlink(curl_path, curl_link) == 0);
+    /* Keep the update contract test on the plaintext local listener (no Direct
+     * listener, no Tailscale Serve) and authenticate with the local key. */
+    write_exec_script(settings_path, "{\"directNetwork\":{\"enabled\":false}}\n");
 
     char term_script[768];
     snprintf(term_script, sizeof(term_script),
@@ -575,6 +615,7 @@ static void test_http_update_contract(const char *host_bin) {
     uint16_t host_port = bind_ephemeral_port(NULL);
 
     atomic_store(&g_http_cleanup.mctx.allow_manifest, false);
+    atomic_store(&g_http_cleanup.mctx.req_count, 0);
     atomic_store(&g_http_cleanup.mctx.stop, false);
     CHECK(pthread_create(&g_http_cleanup.mth, NULL, manifest_server_thread, &g_http_cleanup.mctx) == 0);
     g_http_cleanup.mth_started = true;
@@ -582,7 +623,7 @@ static void test_http_update_contract(const char *host_bin) {
     char port_str[16], upd_url[128], origin[64];
     snprintf(port_str, sizeof(port_str), "%u", (unsigned)host_port);
     snprintf(upd_url, sizeof(upd_url), "http://127.0.0.1:%u/latest.json", (unsigned)manifest_port);
-    snprintf(origin, sizeof(origin), "https://127.0.0.1:%u", (unsigned)host_port);
+    snprintf(origin, sizeof(origin), "http://127.0.0.1:%u", (unsigned)host_port);
 
     pid_t pid = fork();
     CHECK(pid >= 0);
@@ -595,14 +636,12 @@ static void test_http_update_contract(const char *host_bin) {
         }
         setenv("TAILREMOTE_UPDATE_URL", upd_url, 1);
         setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
-        setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
         setenv("PATH", bin_dir, 1);
         setenv("XDG_RUNTIME_DIR", tmpdir, 1);
-        unsetenv("TAILREMOTE_HOST_PORT");
         unsetenv("WAYLAND_DISPLAY");
         unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
         char *const argv[] = {
-            (char *)host_bin, "up", "--direct", "--port", port_str,
+            (char *)host_bin, "up", "--port", port_str,
             "--no-serve", "--web-dir", web_dir, NULL
         };
         execv(host_bin, argv);
@@ -613,95 +652,55 @@ static void test_http_update_contract(const char *host_bin) {
     char resp[8192];
     const char *body = NULL;
     int st = -1;
-    bool published = false;
-    for (int i = 0; i < 100; ++i) {
-        if (access(port_file, F_OK) == 0 && access(key_file, F_OK) == 0) {
-            published = true;
-            break;
+    char local_key[128] = {0};
+    bool ready = false;
+    for (int i = 0; i < 200; ++i) {
+        FILE *kf = fopen(local_key_path, "r");
+        if (kf) {
+            char got[128] = {0};
+            if (fscanf(kf, "%127[0-9a-f]", got) == 1 && strlen(got) == 64) {
+                memcpy(local_key, got, 65);
+                g_http_local_key = local_key;
+                st = http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
+                              resp, sizeof(resp), &body);
+                if (st == 200) ready = true;
+            }
+            fclose(kf);
         }
+        if (ready) break;
         nap_ms(50);
     }
-    CHECK(published);
-    for (int i = 0; i < 100; ++i) {
-        st = http_req(host_port, "GET", "/api/status", NULL, NULL, NULL, resp, sizeof(resp), &body);
-        if (st == 401) break;
-        nap_ms(50);
-    }
-    CHECK(st == 401);
+    CHECK(ready);
 
-    /* Provision an approved unattended device through the same CLI an
-     * administrator uses; its raw cookie is only in a 0600 file. */
-    pid_t cli_pid = fork();
-    CHECK(cli_pid >= 0);
-    if (cli_pid == 0) {
-        int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) {
-            dup2(dn, STDIN_FILENO);
-            dup2(dn, STDOUT_FILENO);
-            dup2(dn, STDERR_FILENO);
-            close(dn);
-        }
-        setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
-        setenv("TAILREMOTE_ACCESS_PATH", access_path, 1);
-        setenv("XDG_RUNTIME_DIR", tmpdir, 1);
-        unsetenv("TAILREMOTE_HOST_PORT");
-        char *const cargv[] = {
-            (char *)host_bin, "access", "device", "add", "--label", "Update test",
-            "--unattended", "--cookie-out", cookie_path, "--json", NULL
-        };
-        execv(host_bin, cargv);
-        _exit(127);
-    }
-    int cli_status = 0;
-    CHECK(waitpid(cli_pid, &cli_status, 0) == cli_pid);
-    CHECK(WIFEXITED(cli_status) && WEXITSTATUS(cli_status) == 0);
-    char cookie_raw[128] = {0};
-    FILE *cfp = fopen(cookie_path, "rb");
-    CHECK(cfp != NULL);
-    size_t cn = fread(cookie_raw, 1, sizeof(cookie_raw) - 1, cfp);
-    fclose(cfp);
-    CHECK(cn == 75 && strncmp(cookie_raw, "tr_device=", 10) == 0 && cookie_raw[74] == '\n');
-    cookie_raw[cn] = '\0';
-    char device_token[65];
-    memcpy(device_token, cookie_raw + 10, 64);
-    device_token[64] = '\0';
-    for (size_t i = 0; i < 64; ++i) {
-        CHECK((device_token[i] >= '0' && device_token[i] <= '9') ||
-              (device_token[i] >= 'a' && device_token[i] <= 'f'));
-    }
-
-    char auth_body[160];
-    snprintf(auth_body, sizeof(auth_body), "{\"token\":\"%s\"}", kLegacyToken);
-
-    /* Auth and Origin guards on POST /api/update/install */
-    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", NULL, NULL,
-                   resp, sizeof(resp), &body) == 403);
+    /* Unauthenticated loopback requests are not local admin and cannot run
+     * state-changing update calls. */
+    g_http_local_key = NULL;
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
-                   resp, sizeof(resp), &body) == 401);
-    /* The retired token bootstrap never authenticates. */
-    CHECK(http_req(host_port, "POST", "/api/auth", origin, NULL, auth_body,
-                   resp, sizeof(resp), &body) == 401);
-    CHECK(strstr(resp, "Set-Cookie: tr_auth=") == NULL);
+                   resp, sizeof(resp), &body) == 403);
+    CHECK(http_req(host_port, "GET", "/api/device", NULL, NULL, NULL,
+                   resp, sizeof(resp), &body) == 403);
+    g_http_local_key = local_key;
 
-    /* Idle /api/status omits "available" and /api/update/install returns 409 */
-    CHECK(http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
+    /* Passive /api/status omits "available", /api/update/install returns 409,
+     * and neither triggers a fetch. */
+    CHECK(http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     tr_jv_t *root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
     const tr_jv_t *upd = tr_jv_get(root, "update");
-    CHECK(upd != NULL);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "idle") == 0);
+    CHECK(upd != NULL && strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "idle") == 0);
     CHECK(tr_jv_get(upd, "available") == NULL);
     tr_json_free(root);
 
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 409);
-
-    /* Release manifest and wait for update availability */
+    nap_ms(300);
+    CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 0);
     atomic_store(&g_http_cleanup.mctx.allow_manifest, true);
+    CHECK(http_req(host_port, "GET", "/", NULL, NULL, NULL, resp, sizeof(resp), &body) == 200);
     bool got_avail = false;
     for (int i = 0; i < 80; ++i) {
-        st = http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
+        st = http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
                       resp, sizeof(resp), &body);
         if (st == 200 && body) {
             root = tr_json_parse(body, strlen(body));
@@ -719,22 +718,21 @@ static void test_http_update_contract(const char *host_bin) {
         nap_ms(50);
     }
     CHECK(got_avail);
+    CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 1);
 
-    /* Wrong Origin is rejected even when authenticated */
-    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", device_token, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", NULL, NULL,
                    resp, sizeof(resp), &body) == 403);
 
     /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
     if (!tr_update_platform_key()) {
-        CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
+        CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                        resp, sizeof(resp), &body) == 409);
         CHECK(access(marker_path, F_OK) != 0);
         cleanup_http_contract();
         return;
     }
 
-    /* Terminal work is queued without blocking the HTTP handler. */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -744,7 +742,7 @@ static void test_http_update_contract(const char *host_bin) {
     tr_json_free(root);
     bool failed_launch = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -758,7 +756,7 @@ static void test_http_update_contract(const char *host_bin) {
 
     /* Terminal launch success returns 200 with state "available" */
     CHECK(unlink(fail_path) == 0);
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -783,22 +781,22 @@ static void test_http_update_contract(const char *host_bin) {
     }
     CHECK(launched);
     off_t first_size = mst.st_size;
-    bool ready = false;
+    bool ready_after = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, device_token, NULL,
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
         CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
-        ready = !tr_jv_bool(tr_jv_get(upd, "launching"), true);
+        ready_after = !tr_jv_bool(tr_jv_get(upd, "launching"), true);
         tr_json_free(root);
-        if (ready) break;
+        if (ready_after) break;
         nap_ms(10);
     }
-    CHECK(ready);
+    CHECK(ready_after);
 
     /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, device_token, NULL,
+    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);

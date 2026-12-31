@@ -13,10 +13,10 @@
     <link rel="stylesheet" href="/style.css" />
     <link rel="modulepreload" href="/app.js" />
     <link rel="modulepreload" href="/api.js" />
+    <link rel="modulepreload" href="/approval.js" />
     <link rel="modulepreload" href="/codec.js" />
     <link rel="modulepreload" href="/display-mode.js" />
     <link rel="modulepreload" href="/display-switcher.js" />
-    <link rel="modulepreload" href="/device-approval.js" />
     <link rel="modulepreload" href="/i18n.js" />
     <link rel="modulepreload" href="/input.js" />
     <link rel="modulepreload" href="/input-sender.js" />
@@ -29,12 +29,16 @@
     <link rel="modulepreload" href="/presentation-watchdog.js" />
     <link rel="modulepreload" href="/rtc-stats.js" />
     <link rel="modulepreload" href="/session.js" />
-    <link rel="modulepreload" href="/tls-info.js" />
     <link rel="modulepreload" href="/transfer.js" />
     <link rel="modulepreload" href="/transfer-clipboard.js" />
     <link rel="modulepreload" href="/transfer-queue.js" />
     <link rel="modulepreload" href="/zoom.js" />
     <script>
+      if (/[?&](token|id|k)=/.test(location.search)) {
+        const u = new URL(location.href);
+        for (const key of ['token', 'id', 'k']) u.searchParams.delete(key);
+        history.replaceState(null, '', u.pathname + u.search + u.hash);
+      }
       if (!window.__trInitialStatus) {
         window.__trStatusFetch = fetch('/api/status', { cache: 'no-store' });
         window.__trStatusFetch.catch(() => {});
@@ -143,23 +147,34 @@
               <circle cx="10" cy="10" r="7.5" />
               <path d="M10 6.5v4.2M10 13.5h.01" />
             </svg>
+            <svg class="playIcon" viewBox="0 0 20 20" fill="currentColor">
+              <path d="M7.5 5.4c0-.9.97-1.45 1.75-1l6.1 3.6c.76.45.76 1.55 0 2l-6.1 3.6c-.78.45-1.75-.1-1.75-1V5.4Z" />
+            </svg>
           </div>
           <div id="connectionTitle" data-i18n="conn.connecting">Connecting to your desktop…</div>
           <div id="connectionSub" class="connectionSub" hidden></div>
-          <button id="securityButton" class="securityBadge" type="button" aria-expanded="false" aria-controls="securityDetails" hidden>
-            <svg class="securityIcon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="8" cy="8" r="6.25" />
-              <path d="M8 7.2v3.4M8 5.1h.01" />
-            </svg>
-            <span id="securityBadgeLabel">Connection security</span>
-          </button>
-          <div id="securityDetails" class="securityDetails" hidden></div>
-          <form id="unlockForm" class="passwordForm" hidden>
+          <form id="authForm" class="authForm" hidden>
+            <div id="approvalPanel" class="approvalPanel" role="group" aria-labelledby="connectionTitle">
+              <p id="approvalStatus" class="approvalStatus" role="status" aria-live="polite" data-i18n="conn.approvalPending">Waiting for host approval…</p>
+              <div id="approvalCodeWrap" class="approvalCodeWrap" hidden>
+                <span data-i18n="conn.approvalCode">Pairing code</span>
+                <strong id="approvalCode" class="approvalCode" aria-live="polite"></strong>
+              </div>
+              <p id="approvalInstructions" class="approvalInstructions" data-i18n="conn.approvalInstructions">Ask the host to approve this browser from the TailRemote Access view or run `tailremote access approve`.</p>
+              <div class="approvalActions">
+                <button id="approvalRetry" type="button" hidden data-i18n="conn.reconnect">Reconnect</button>
+                <button id="approvalCancel" type="button" hidden data-i18n="conn.cancel">Cancel</button>
+              </div>
+            </div>
+            <p id="authError" class="authError" role="alert" hidden></p>
+          </form>
+          <form id="unlockForm" class="authForm" hidden>
             <input id="unlockInput" type="password" data-i18n-placeholder="unlock.password" data-i18n-aria="unlock.password" placeholder="Password" aria-label="Password" aria-describedby="unlockError" autocomplete="current-password" required />
             <button id="unlockSubmit" type="submit" data-i18n="unlock.submit">Unlock</button>
-            <p id="unlockError" class="formError" role="alert" hidden></p>
+            <p id="unlockError" class="authError" role="alert" hidden></p>
           </form>
           <div class="connectionActions">
+            <button id="resumeVideo" type="button" hidden data-i18n="conn.resumeButton">Resume video</button>
             <button id="switchDirection" hidden data-i18n="conn.switchDirection">Disconnect and switch</button>
             <button id="keepDirection" hidden data-i18n="conn.cancel">Cancel</button>
             <button id="reconnect" hidden data-i18n="conn.reconnect">Reconnect</button>

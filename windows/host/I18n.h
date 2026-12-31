@@ -16,6 +16,12 @@ enum class Key {
     TrayOpen,
     TrayUpdateAvailableFmt, // "Update Available (v{version})…"
     TrayQuit,
+    PairTitle,
+    PairContent,
+    PairCode,
+    PairOnce,
+    PairTrust,
+    PairDeny,
 
     // Panel header & status
     StatusStarting,
@@ -43,6 +49,7 @@ enum class Key {
     DirectPortPopoverTitle,
     DirectPortHint,
     DirectApplyBtn,
+    DirectRotateTooltip,
     DirectInvalidPort,
 
     // My Devices section
@@ -124,6 +131,8 @@ enum class Key {
     TimeMinAgoFmt,
     TimeHourAgoFmt,
     TimeDayAgoFmt,
+    ErrRemoteUnlockFolder,
+    InstRemoteUnlockFolder,
 
     // English-only technical errors (non-English tables omit these and fall back to kEn)
     DirectStatusNoInterface,
@@ -140,7 +149,7 @@ enum class Key {
     AiDirectFailed,
     AiTailscaleFailed,
 
-    // Device approval / Access window (English-only technical UI)
+    // Device approval / Access window (English-only technical UI).
     AccessBtn,
     AccessTooltip,
     AccessWindowTitle,
@@ -150,6 +159,7 @@ enum class Key {
     AccessPendingEmpty,
     AccessDevicesEmpty,
     AccessApprove,
+    AccessOnce,
     AccessDeny,
     AccessRevoke,
     AccessRefresh,
@@ -157,30 +167,13 @@ enum class Key {
     AccessLoading,
     AccessUnavailable,
     AccessBusy,
-    AccessSelectHint,
     AccessLoadFailed,
     AccessActionFailed,
     AccessSessions,
     AccessUnknownDevice,
     AccessPendingHint,
-
-    // Direct Network HTTPS connection security (English-only technical UI)
-    TlsSectionTitle,
-    TlsSelfSignedNotice,
-    TlsCopyShaBtn,
-    TlsCopyCodeBtn,
-    TlsCompareCodeFmt,
-    TlsValidUntilFmt,
-    TlsCertPathFmt,
-    TlsSaveBtn,
-    TlsTrustBtn,
-    TlsRotationNotice,
-    TlsTrustTitle,
-    TlsTrustHelp,
-    TlsSaveFailed,
-
-    // Unattended devices.
     AccessUnattended,
+    AccessDeviceLimit,
 
     // Firewall port guidance shown in the Share panel (English-only).
     FirewallTailscaleNote,

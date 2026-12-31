@@ -500,17 +500,6 @@ static void test_settings_persistence(void) {
     tr_settings_load_direct(&loaded);
     CHECK(loaded.enabled == true);
     CHECK(loaded.port == 8444);
-    /* Legacy directNetwork.token is retired: never persisted or surfaced. */
-    {
-        FILE *sfp = fopen(settings_tmp, "rb");
-        CHECK(sfp != NULL);
-        char sraw[1024] = {0};
-        size_t sn = fread(sraw, 1, sizeof(sraw) - 1, sfp);
-        fclose(sfp);
-        sraw[sn] = '\0';
-        CHECK(strstr(sraw, "\"token\"") == NULL);
-        CHECK(strstr(sraw, "0123456789abcdef0123456789abcdef") == NULL);
-    }
 
     CHECK(tr_settings_save_share_tab_is_direct(false));
     CHECK(!tr_settings_load_share_tab_is_direct());

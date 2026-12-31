@@ -3,7 +3,7 @@ import Foundation
 import Network
 import Security
 
-struct WireResponse: Sendable {
+struct WireResponse {
     let status: Int
     let headers: [String: String]
     let body: Data
@@ -96,6 +96,17 @@ final class TCPClient: HTTPWireClient {
         return poll(&descriptor, 1, milliseconds) > 0
     }
 
+    func readUntilClosed() throws -> Data {
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        var result = Data()
+        while true {
+            let n = recv(fd, &bytes, bytes.count, 0)
+            if n == 0 || (n < 0 && errno == ECONNRESET) { return result }
+            guard n > 0 else { throw SocketFailure("recv") }
+            result.append(contentsOf: bytes.prefix(n))
+        }
+    }
+
     private func receive() throws {
         var bytes = [UInt8](repeating: 0, count: 64 * 1024)
         let count = recv(fd, &bytes, bytes.count, 0)
@@ -119,7 +130,7 @@ final class TCPClient: HTTPWireClient {
         return result
     }
 
-    func response(head: Bool) throws -> WireResponse {
+    func response(head: Bool = false) throws -> WireResponse {
         let statusLine = try line()
         guard let status = Int(statusLine.split(separator: " ").dropFirst().first ?? "") else {
             throw SocketFailure("invalid HTTP status: \(statusLine)")
@@ -155,6 +166,14 @@ final class TCPClient: HTTPWireClient {
     }
 }
 
+extension WireResponse {
+    func sessionCookie() throws -> String {
+        guard let cookie = headers["set-cookie"]?.split(separator: ";").first,
+              cookie.hasPrefix("tr_sess="), cookie.count == 72 else { throw SocketFailure("session cookie") }
+        return String(cookie)
+    }
+}
+
 private final class LockedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Value?
@@ -172,19 +191,10 @@ private final class LockedBox<Value>: @unchecked Sendable {
     }
 }
 
-/// HTTPS test client. It intentionally overrides TLS trust because the server
-/// presents a per-host self-signed leaf; identity tests verify the leaf DER and
-/// fingerprint separately.
+/// HTTPS test client. It accepts the host's self-signed leaf; certificate
+/// shape is verified separately in the identity tests.
 final class TLSClient: HTTPWireClient {
-    private struct HandshakeResult {
-        let failure: String?
-    }
-
-    private struct SendResult {
-        let failure: String?
-    }
-
-    private struct ReceiveResult {
+    private struct OperationResult {
         let data: Data?
         let complete: Bool
         let failure: String?
@@ -215,18 +225,18 @@ final class TLSClient: HTTPWireClient {
         self.connection = connection
 
         let semaphore = DispatchSemaphore(value: 0)
-        let result = LockedBox<HandshakeResult>()
+        let result = LockedBox<OperationResult>()
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                result.set(HandshakeResult(failure: nil))
+                result.set(OperationResult(data: nil, complete: false, failure: nil))
                 semaphore.signal()
             case .failed(let error):
-                result.set(HandshakeResult(failure: error.localizedDescription))
+                result.set(OperationResult(data: nil, complete: false, failure: error.localizedDescription))
                 semaphore.signal()
             case .cancelled:
                 if result.get() == nil {
-                    result.set(HandshakeResult(failure: "cancelled"))
+                    result.set(OperationResult(data: nil, complete: false, failure: "cancelled"))
                     semaphore.signal()
                 }
             default:
@@ -244,23 +254,17 @@ final class TLSClient: HTTPWireClient {
         }
     }
 
-    deinit {
-        connection.cancel()
-    }
+    deinit { connection.cancel() }
 
-    func close() {
-        connection.cancel()
-    }
+    func close() { connection.cancel() }
 
-    func write(_ string: String) throws {
-        try write(Data(string.utf8))
-    }
+    func write(_ string: String) throws { try write(Data(string.utf8)) }
 
     func write(_ data: Data) throws {
         let semaphore = DispatchSemaphore(value: 0)
-        let result = LockedBox<SendResult>()
+        let result = LockedBox<OperationResult>()
         connection.send(content: data, completion: .contentProcessed { error in
-            result.set(SendResult(failure: error?.localizedDescription))
+            result.set(OperationResult(data: nil, complete: false, failure: error?.localizedDescription))
             semaphore.signal()
         })
         if semaphore.wait(timeout: .now() + 10) == .timedOut {
@@ -274,13 +278,9 @@ final class TLSClient: HTTPWireClient {
     private func receive() throws {
         guard !eof else { throw ConnectionFailure("connection closed") }
         let semaphore = DispatchSemaphore(value: 0)
-        let result = LockedBox<ReceiveResult>()
+        let result = LockedBox<OperationResult>()
         connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, complete, error in
-            result.set(ReceiveResult(
-                data: data,
-                complete: complete,
-                failure: error?.localizedDescription
-            ))
+            result.set(OperationResult(data: data, complete: complete, failure: error?.localizedDescription))
             semaphore.signal()
         }
         if semaphore.wait(timeout: .now() + 10) == .timedOut {

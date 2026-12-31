@@ -18,6 +18,57 @@ final class TSAccessTUNTests: XCTestCase {
         }
     }
 
+    @MainActor
+    private func makeHubState(
+        directEnabled: Bool,
+        shareTab: HubViewModel.ShareTab = .tailscale,
+        accessLoaded: Bool = true,
+        accessPending: [AccessPending] = [],
+        accessDevices: [AccessDevice] = [],
+        accessError: String? = nil,
+        accessBusyID: String? = nil
+    ) -> HubState {
+        let tunError = TSAccess.AccessError.tunRequired.errorDescription
+        return HubState(
+            languageCode: "en",
+            deviceName: "Test Mac",
+            remoteURL: nil,
+            networkError: tunError,
+            displayError: nil,
+            screenRecording: true,
+            accessibility: true,
+            launchAtLogin: false,
+            lockScreenAccess: false,
+            connections: 0,
+            peers: [],
+            incomingPeerIDs: [],
+            connectingPeerIDs: [],
+            wakingPeerIDs: [],
+            peerWakeFeedback: [:],
+            copiedPeerID: nil,
+            discovering: false,
+            discoveryError: tunError,
+            copied: false,
+            directEnabled: directEnabled,
+            directPort: 7444,
+            directInterfaces: [],
+            selectedDirectAddress: "",
+            directError: nil,
+            directCopied: false,
+            accessEnabled: true,
+            accessLoaded: accessLoaded,
+            accessPending: accessPending,
+            accessDevices: accessDevices,
+            accessMaxDevices: 64,
+            accessError: accessError,
+            accessBusyID: accessBusyID,
+            shareTab: shareTab,
+            aiCopiedTarget: nil,
+            updaterState: .idle,
+            appVersion: "2.1.0"
+        )
+    }
+
     private func statusJSON(
         backendState: String = "Running",
         tunField: String? = "\"TUN\": true",
@@ -180,55 +231,8 @@ final class TSAccessTUNTests: XCTestCase {
         let vc = HubViewController(model: model)
         _ = vc.view
 
-        let tunError = TSAccess.AccessError.tunRequired.errorDescription
         let lang = AppLanguage.shared
         let expectedSubtitle = lang.t("tailscale.tunRequired")
-
-        func makeState(directEnabled: Bool) -> HubState {
-            HubState(
-                languageCode: "en",
-                deviceName: "Test Mac",
-                remoteURL: nil,
-                networkError: tunError,
-                displayError: nil,
-                screenRecording: true,
-                accessibility: true,
-                launchAtLogin: false,
-                lockScreenAccess: false,
-                connections: 0,
-                peers: [],
-                incomingPeerIDs: [],
-                connectingPeerIDs: [],
-                wakingPeerIDs: [],
-                peerWakeFeedback: [:],
-                copiedPeerID: nil,
-                discovering: false,
-                discoveryError: tunError,
-                copied: false,
-                directEnabled: directEnabled,
-                directPort: 7444,
-                directInterfaces: [],
-                selectedDirectAddress: "",
-                directError: nil,
-                directCopied: false,
-                directTLSSHA256: "",
-                directTLSShortCode: "",
-                directTLSNotAfter: nil,
-                directTLSCertPath: "",
-                directTLSRotated: false,
-                directTLSCopiedKind: nil,
-                accessEnabled: false,
-                accessPending: [],
-                accessDevices: [],
-                accessError: nil,
-                accessBusyID: nil,
-                accessBusyAction: nil,
-                shareTab: .tailscale,
-                aiCopiedTarget: nil,
-                updaterState: .idle,
-                appVersion: "2.1.0"
-            )
-        }
 
         func visibleLabels(in view: NSView) -> [String] {
             if view.isHidden { return [] }
@@ -242,15 +246,117 @@ final class TSAccessTUNTests: XCTestCase {
             return out
         }
 
-        vc.render(makeState(directEnabled: false), force: true)
+        vc.render(makeHubState(directEnabled: false), force: true)
         XCTAssertEqual(vc.statusLabel.stringValue, lang.t("status.offline"))
         let tsLabels = visibleLabels(in: vc.tailscaleCard.view)
         XCTAssertTrue(tsLabels.contains(expectedSubtitle))
         XCTAssertTrue(tsLabels.contains(lang.t("ai.copy")))
         XCTAssertFalse(tsLabels.contains(lang.t("share.copyLink")))
+        XCTAssertTrue(tsLabels.contains(lang.t("firewall.tailscale")))
         XCTAssertTrue(visibleLabels(in: vc.emptyCard).contains(expectedSubtitle))
 
-        vc.render(makeState(directEnabled: true), force: true)
+        vc.render(makeHubState(directEnabled: true, shareTab: .direct), force: true)
         XCTAssertEqual(vc.statusLabel.stringValue, lang.t("status.ready"))
+        XCTAssertTrue(visibleLabels(in: vc.directCard.view).contains(lang.t("firewall.direct")))
+    }
+
+    @MainActor
+    func testHubUIFirewallNotesAndAccessCards() {
+        _ = NSApplication.shared
+        let model = HubViewModel(
+            host: HostController(),
+            onSyncTailnet: { $0() },
+            onOpenPeer: { _ in },
+            onPeersUpdated: { _ in },
+            readRecent: { [:] }
+        )
+        let vc = HubViewController(model: model)
+        _ = vc.view
+
+        let lang = AppLanguage.shared
+        let now = Date()
+        let pending = AccessPending(
+            id: "pending-1",
+            code: "ABC123",
+            name: "Browser Mac",
+            platform: "macOS",
+            transport: "serve",
+            ip: "100.64.0.9",
+            login: "owner@example.com",
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(600)
+        )
+        let device = AccessDevice(
+            id: "device-1",
+            name: "Laptop",
+            platform: "Linux",
+            unattended: true,
+            secure: true,
+            transport: "direct",
+            ip: "192.168.1.20",
+            login: nil,
+            createdAt: now,
+            lastSeen: now,
+            activeSessions: 2
+        )
+
+        func visibleLabels(in view: NSView) -> [String] {
+            if view.isHidden { return [] }
+            var out: [String] = []
+            if let tf = view as? NSTextField, !tf.stringValue.isEmpty {
+                out.append(tf.stringValue)
+            }
+            for child in view.subviews {
+                out.append(contentsOf: visibleLabels(in: child))
+            }
+            return out
+        }
+
+        vc.render(makeHubState(directEnabled: false, shareTab: .tailscale), force: true)
+        XCTAssertTrue(visibleLabels(in: vc.tailscaleCard.view).contains(lang.t("firewall.tailscale")))
+
+        vc.render(makeHubState(directEnabled: true, shareTab: .direct), force: true)
+        XCTAssertTrue(visibleLabels(in: vc.directCard.view).contains(lang.t("firewall.direct")))
+
+        vc.render(
+            makeHubState(
+                directEnabled: true,
+                shareTab: .access,
+                accessLoaded: true,
+                accessPending: [pending],
+                accessDevices: [device]
+            ),
+            force: true
+        )
+        XCTAssertTrue(vc.isAccessSectionVisible)
+        XCTAssertEqual(vc.accessTabBtn.control.customAccessibilityLabel ?? "", "\(lang.t("access.title")) (1)")
+        let labels = visibleLabels(in: vc.accessView.content)
+        let joined = labels.joined(separator: "\n")
+        XCTAssertTrue(labels.contains("ABC123"))
+        XCTAssertTrue(labels.contains("Browser Mac"))
+        XCTAssertTrue(joined.contains("macOS"))
+        XCTAssertTrue(joined.contains("100.64.0.9"))
+        XCTAssertTrue(joined.contains("192.168.1.20"))
+        XCTAssertTrue(labels.contains(lang.t("access.once")))
+        XCTAssertTrue(labels.contains(lang.t("access.trust")))
+        XCTAssertTrue(labels.contains(lang.t("access.deny")))
+        XCTAssertTrue(labels.contains(lang.t("access.revoke")))
+        XCTAssertTrue(joined.contains(lang.t("access.unattended")))
+        XCTAssertTrue(joined.contains(lang.t("access.sessions", ["count": "2"])))
+
+        // Empty state and error state.
+        vc.render(
+            makeHubState(
+                directEnabled: true,
+                shareTab: .access,
+                accessLoaded: true,
+                accessError: "Device limit reached."
+            ),
+            force: true
+        )
+        let emptyLabels = visibleLabels(in: vc.accessView.content)
+        XCTAssertTrue(emptyLabels.contains(lang.t("access.noPending")))
+        XCTAssertTrue(emptyLabels.contains(lang.t("access.noDevices")))
+        XCTAssertTrue(emptyLabels.contains("Device limit reached."))
     }
 }

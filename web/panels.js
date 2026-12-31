@@ -1,9 +1,14 @@
+import { installBarDrag } from './mobile-ui.js';
 import { api } from './api.js';
 import {
-  APPROVAL_REQUIRED_MESSAGE_KEY,
-  isApprovalRequired,
-  takeApprovalReload,
-} from './device-approval.js';
+  APPROVAL_POLL_INTERVAL_MS,
+  APPROVAL_REQUEST_MAX_ATTEMPTS,
+  approvalExpiryMs,
+  approvalRequestOutcome,
+  approvalRequestRetryDelayMs,
+  approvalResultOutcome,
+  approvalResultRetryDelayMs,
+} from './approval.js';
 import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { localizeError, onLanguageChange, t } from './i18n.js';
 import { el, formatNetworkPath, renderStreamPanel, segmentedField } from './panel-stream.js';
@@ -51,6 +56,7 @@ export function installPanels({
   getCurrent,
   save,
   streamMode,
+  enqueueStreamUpdate,
   selectDisplay,
   beginSelection,
   getSelectionGeneration,
@@ -61,6 +67,7 @@ export function installPanels({
   load,
   refreshBadges,
   refreshHud,
+  onDataSaverDisabled,
   subscribeRtcStats,
   getLatestRtcStats,
   scheduleHide,
@@ -69,10 +76,10 @@ export function installPanels({
   showToast,
   restoreStageFocus,
 }) {
+  installBarDrag(toolbar, clearHideTimer, scheduleHide, restoreStageFocus);
   const content = $('panelContent');
   let activeTrigger = null;
   let disposeStream = null;
-  let streamUpdates = Promise.resolve();
   let disposeModes = () => {};
   let syncDataSaverUi = null;
   let syncOpenDisplayPanel = null;
@@ -254,7 +261,7 @@ export function installPanels({
                 const fallback = refreshed.displays.find((item) => item.primary) || refreshed.displays[0];
                 if (fallback) await selectDisplay(fallback, true);
                 else {
-                  history.replaceState(null, '', '/' + location.hash);
+                  history.replaceState(null, '', '/');
                   await load();
                 }
               }
@@ -441,9 +448,20 @@ export function installPanels({
 
   function updateLiveStream(payload, onSuccess) {
     const session = getCurrent();
-    streamUpdates = streamUpdates.then(async () => {
-      if (getCurrent() !== session) return;
-      await applyLiveStream(payload, onSuccess);
+    if (session) session.pendingFps = payload.fps;
+    enqueueStreamUpdate(session, async () => {
+      try {
+        while (session?.switching) {
+          await session.switching;
+          if (getCurrent() !== session) return;
+        }
+        await applyLiveStream(payload, (cur) => {
+          if (cur.pendingFps === payload.fps) cur.pendingFps = null;
+          onSuccess?.(cur);
+        });
+      } finally {
+        if (session && session.pendingFps === payload.fps) session.pendingFps = null;
+      }
     });
   }
 
@@ -478,15 +496,14 @@ export function installPanels({
     if (hdrChanged()) return connect();
     const nextMaxSize = resolveOfferMaxSize(touchViewer, getDisplay(), currentPrefs.dataSaver);
     updateLiveStream({
-      fps: mode.fps,
-      updateBitrate: true,
-      maxBitrateMbps: mode.maxBitrateMbps,
+      ...mode,
       updateMaxSize: true,
       maxWidth: nextMaxSize?.maxWidth ?? 0,
       maxHeight: nextMaxSize?.maxHeight ?? 0,
     }, (session) => {
       session.offerMaxSize = nextMaxSize;
       session.fps = mode.fps;
+      if (!enabled && !getPrefs()?.dataSaver) onDataSaverDisabled?.();
     });
   }
 
@@ -516,11 +533,22 @@ export function installPanels({
   return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
 }
 
+function viewerName() {
+  const ua = navigator.userAgent;
+  const browser = /Edg/.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' :
+    /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : 'Web Viewer';
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' :
+    /Macintosh/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' :
+    /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : '';
+  return os ? browser + ' on ' + os : browser;
+}
+
 export function initConnectionAuth({ showConnection, getHost, load }) {
+  const authForm = $('authForm');
   const connection = $('connection');
   const syncAuthViewport = () => {
     const vv = window.visualViewport;
-    if (!vv || connection.hidden || $('unlockForm').hidden) {
+    if (!vv || connection.hidden || (authForm.hidden && $('unlockForm').hidden)) {
       connection.style.removeProperty('--auth-lift');
       return;
     }
@@ -536,25 +564,258 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
   new MutationObserver(syncAuthViewport).observe(connection, {
     attributes: true, attributeFilter: ['hidden'], subtree: true,
   });
-  const handleAuthError = (error) => {
-    if (isApprovalRequired(error)) {
-      if (takeApprovalReload()) {
-        location.reload();
-        return;
-      }
-      showConnection(t(APPROVAL_REQUIRED_MESSAGE_KEY), true);
-      return;
-    }
-    // Browser authentication is approval-only. Without approvalRequired this
-    // is an unexpected host 401; surface the failure without a credential form.
-    showConnection(t('conn.failed'), true, {
-      context: 'Authentication',
-      error: error?.detail || error?.message || String(error),
-    });
+  const approvalStatus = $('approvalStatus');
+  const approvalCodeWrap = $('approvalCodeWrap');
+  const approvalCode = $('approvalCode');
+  const approvalInstructions = $('approvalInstructions');
+  const approvalRetry = $('approvalRetry');
+  const approvalCancel = $('approvalCancel');
+  let gate;
+  let approvalController = null;
+  let approvalRequest = '';
+  let approvalCodeValue = '';
+  let approvalTimer = 0;
+  let expiryTimer = 0;
+  let approvalText = { target: 'status', key: 'conn.approvalPending' };
+
+  const clearApprovalTimers = () => {
+    clearTimeout(approvalTimer);
+    clearTimeout(expiryTimer);
+    approvalTimer = 0;
+    expiryTimer = 0;
+  };
+  const abortApproval = () => {
+    clearApprovalTimers();
+    approvalController?.abort();
+    approvalController = null;
+    approvalRequest = '';
+  };
+  const setApprovalCode = code => {
+    approvalCodeValue = typeof code === 'string' ? code : '';
+    approvalCode.textContent = approvalCodeValue;
+    approvalCodeWrap.hidden = !approvalCodeValue;
+  };
+  const setApprovalControls = ({ instructions = true, retry = false, cancel = true } = {}) => {
+    approvalInstructions.hidden = !instructions;
+    approvalRetry.hidden = !retry;
+    approvalCancel.hidden = !cancel;
+  };
+  const setApprovalText = (target, key) => {
+    approvalText = { target, key };
+    const el = target === 'error' ? $('authError') : approvalStatus;
+    const other = target === 'error' ? approvalStatus : $('authError');
+    el.dataset.i18n = key;
+    el.textContent = t(key);
+    el.hidden = false;
+    other.hidden = true;
+  };
+  const renderApprovalText = () => {
+    if (authForm.hidden) return;
+    $('connectionTitle').textContent = t('conn.approvalTitle');
+    const el = approvalText.target === 'error' ? $('authError') : approvalStatus;
+    el.textContent = t(approvalText.key);
+  };
+  const showApprovalWaiting = (code = approvalCodeValue) => {
+    setApprovalCode(code);
+    setApprovalControls({ instructions: true, retry: false, cancel: true });
+    setApprovalText('status', 'conn.approvalPending');
+  };
+  const showApprovalError = (key, { code = '', instructions = false, retry = true, cancel = false } = {}) => {
+    setApprovalCode(code);
+    setApprovalControls({ instructions, retry, cancel });
+    setApprovalText('error', key);
+  };
+  const resetApprovalPanel = () => {
+    approvalRequest = '';
+    showApprovalWaiting('');
+  };
+  const wait = (ms, signal) => new Promise(resolve => {
+    if (signal.aborted) return resolve(false);
+    let timer = 0;
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  const connect = signal => {
+    if (signal.aborted) return;
+    clearApprovalTimers();
+    approvalController = null;
+    showConnection(t('conn.connecting'));
+    load();
   };
   onLanguageChange(() => {
+    renderApprovalText();
     if (!$('unlockForm').hidden) $('connectionTitle').textContent = t('unlock.title');
   });
+  const hideAuth = () => {
+    abortApproval();
+    gate?.abort();
+    gate = null;
+    authForm.hidden = true;
+    $('authError').hidden = true;
+    approvalStatus.hidden = false;
+    setApprovalCode('');
+    approvalRetry.hidden = true;
+    approvalCancel.hidden = true;
+    approvalInstructions.hidden = false;
+  };
+  const startApproval = async gateSignal => {
+    abortApproval();
+    const controller = new AbortController();
+    approvalController = controller;
+    const { signal } = controller;
+    const onGateAbort = () => controller.abort();
+    if (gateSignal.aborted) controller.abort();
+    else {
+      gateSignal.addEventListener('abort', onGateAbort, { once: true });
+      signal.addEventListener('abort', () => gateSignal.removeEventListener('abort', onGateAbort), { once: true });
+    }
+    signal.addEventListener('abort', clearApprovalTimers, { once: true });
+    const active = () => !signal.aborted && approvalController === controller;
+    const post = (path, body) => fetch(path, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const schedulePoll = delay => {
+      clearTimeout(approvalTimer);
+      approvalTimer = setTimeout(poll, delay);
+    };
+    const poll = async () => {
+      if (!active() || !approvalRequest) return;
+      let response;
+      try {
+        response = await post('/api/pair-result', { request: approvalRequest });
+      } catch {
+        if (active()) showApprovalError('conn.lost');
+        return;
+      }
+      if (!active()) return;
+      const outcome = approvalResultOutcome(response.status);
+      if (outcome === 'approved') {
+        clearApprovalTimers();
+        approvalRequest = '';
+        approvalController = null;
+        setApprovalControls({ instructions: false, retry: false, cancel: false });
+        setApprovalText('status', 'conn.approvalApproved');
+        connect(gateSignal);
+        return;
+      }
+      if (outcome === 'pending') {
+        showApprovalWaiting();
+        schedulePoll(APPROVAL_POLL_INTERVAL_MS);
+        return;
+      }
+      if (outcome === 'limit') {
+        setApprovalControls({ instructions: true, retry: false, cancel: true });
+        setApprovalText('error', 'conn.approvalLimit');
+        schedulePoll(approvalResultRetryDelayMs(response.headers.get('Retry-After')));
+        return;
+      }
+      clearApprovalTimers();
+      if (outcome === 'denied') showApprovalError('conn.approvalDenied');
+      else if (outcome === 'expired') showApprovalError('conn.approvalExpired');
+      else showApprovalError('conn.lost');
+    };
+    setApprovalControls({ instructions: true, retry: false, cancel: true });
+    setApprovalText('status', 'conn.approvalPending');
+    try {
+      const info = await api('/api/auth-info', 'GET', undefined, { signal });
+      if (!active()) return;
+      if (!Array.isArray(info.methods) || !info.methods.includes('approval')) {
+        showApprovalError('conn.approvalUnsupported');
+        return;
+      }
+    } catch {
+      if (active()) showApprovalError('conn.lost');
+      return;
+    }
+    for (let attempt = 0; attempt < APPROVAL_REQUEST_MAX_ATTEMPTS; attempt += 1) {
+      if (!active()) return;
+      if (attempt > 0) showApprovalWaiting('');
+      let response;
+      try {
+        response = await post('/api/pair-request', { name: viewerName(), platform: 'web' });
+      } catch {
+        if (active()) showApprovalError('conn.lost');
+        return;
+      }
+      if (!active()) return;
+      const outcome = approvalRequestOutcome(response.status);
+      if (outcome === 'pending') {
+        let data = {};
+        try { data = await response.json(); } catch {}
+        if (!active()) return;
+        if (!data || typeof data.request !== 'string' || !data.request) {
+          showApprovalError('conn.lost');
+          return;
+        }
+        approvalRequest = data.request;
+        showApprovalWaiting(typeof data.code === 'string' ? data.code : '');
+        clearTimeout(expiryTimer);
+        expiryTimer = setTimeout(() => {
+          if (!active()) return;
+          clearApprovalTimers();
+          approvalRequest = '';
+          showApprovalError('conn.approvalExpired');
+        }, approvalExpiryMs(data.expiresIn));
+        schedulePoll(APPROVAL_POLL_INTERVAL_MS);
+        return;
+      }
+      if (outcome === 'denied') {
+        showApprovalError('conn.approvalDenied');
+        return;
+      }
+      if (outcome === 'limit') {
+        if (attempt + 1 >= APPROVAL_REQUEST_MAX_ATTEMPTS) {
+          showApprovalError('conn.tooManyAttempts');
+          return;
+        }
+        setApprovalControls({ instructions: true, retry: false, cancel: true });
+        setApprovalText('error', 'conn.approvalLimit');
+        const retry = await wait(approvalRequestRetryDelayMs(response.headers.get('Retry-After')), signal);
+        if (!retry || !active()) return;
+        continue;
+      }
+      showApprovalError('conn.lost');
+      return;
+    }
+  };
+  const showAuth = () => {
+    if (!authForm.hidden && gate && !gate.signal.aborted) return;
+    showConnection(t('conn.approvalTitle'));
+    gate = new AbortController();
+    authForm.hidden = false;
+    resetApprovalPanel();
+    startApproval(gate.signal);
+  };
+  window.addEventListener('pagehide', () => {
+    gate?.abort();
+    abortApproval();
+  });
+  approvalRetry.onclick = () => {
+    if (authForm.hidden) return;
+    if (!gate || gate.signal.aborted) {
+      showAuth();
+      return;
+    }
+    resetApprovalPanel();
+    startApproval(gate.signal);
+  };
+  approvalCancel.onclick = () => {
+    if (authForm.hidden) return;
+    hideAuth();
+    showConnection(t('conn.failed'), true);
+  };
 
   const unlockForm = $('unlockForm');
   const unlockInput = $('unlockInput');
@@ -586,9 +847,8 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       showConnection(t('conn.connecting'));
       await load();
     } catch (error) {
-      if (isApprovalRequired(error) || error.authRequired) {
-        handleAuthError(error);
-      } else {
+      if (error.authRequired || error.status === 401 && !error.code) showAuth(true);
+      else {
         unlockForm.classList.remove('invalid');
         void unlockForm.offsetWidth;
         unlockForm.classList.add('invalid');
@@ -602,5 +862,5 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
       $('unlockSubmit').disabled = false;
     }
   };
-  return { showLocked, handleAuthError };
+  return { showAuth, hideAuth, showLocked };
 }

@@ -49,52 +49,6 @@ void set(int id, const std::wstring &s) {
     }
 }
 
-constexpr int kTlsSectionHeight = 278;
-constexpr int kTlsRotationShift = 34;
-
-static bool directTlsShown() {
-    return model.directEnabled && model.directTls.available;
-}
-
-static int directTlsExtraHeight() {
-    if (!directTlsShown()) return 0;
-    return kTlsSectionHeight + (directTlsRotated ? kTlsRotationShift : 0);
-}
-
-constexpr int kFirewallNoteInset = 8;
-
-static std::wstring firewallNoteText() {
-    return T(shareTab == ShareTab::Tailscale ? tv::i18n::Key::FirewallTailscaleNote
-                                             : tv::i18n::Key::FirewallDirectNote);
-}
-
-int firewallNoteHeightDip() {
-    const float scaleF = float(dpi * textScale) / 9600.0f;
-    if (!fmtSmall || scaleF <= 0.0f) return 34;
-    const int noteWidthPx = std::max(1, px(std::max(156, width - 36)) - px(36));
-    const float measured = measureWrappedTextHeight(firewallNoteText(), fmtSmall.Get(), float(noteWidthPx));
-    if (measured <= 0.0f) return 34;
-    return std::max(18, int(std::ceil(measured / scaleF)) + 2);
-}
-
-static std::wstring formatFingerprintBlock(const std::wstring &display) {
-    if (display.empty()) return L"SHA-256:";
-    std::wstring out = L"SHA-256:\n";
-    size_t start = 0, groups = 0;
-    for (size_t i = 0; i <= display.size(); ++i) {
-        if (i == display.size() || display[i] == L':') {
-            if (groups > 0 && groups % 8 == 0)
-                out += L'\n';
-            else if (groups > 0)
-                out += L':';
-            out.append(display, start, i - start);
-            start = i + 1;
-            ++groups;
-        }
-    }
-    return out;
-}
-
 std::wstring getText(HWND h) {
     int len = GetWindowTextLengthW(h);
     if (len <= 0)
@@ -212,25 +166,36 @@ bool isTailscaleUnexpectedError() {
            model.networkError != L"Tailscale is reconnecting...";
 }
 
-static float tailscaleBaseCardHeight() {
-    if (!model.url.empty()) return 120.0f;
-    if (isTailscaleNotInstalled()) {
-        TsLinkLayout l = computeTsLinkLayout();
-        return l.wrapped ? std::max(90.0f, float(l.linkYOffset + l.linkH + 16)) : 72.0f;
-    }
-    return (isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f;
+constexpr int kFirewallNoteInset = 8;
+
+static std::wstring firewallNoteText() {
+    return T(shareTab == ShareTab::Tailscale ? tv::i18n::Key::FirewallTailscaleNote
+                                             : tv::i18n::Key::FirewallDirectNote);
 }
 
-static float directPreTlsCardHeight() {
-    if (model.directEnabled) return model.directError.empty() ? 182.0f : 224.0f;
-    return model.directError.empty() ? 72.0f : 114.0f;
+int firewallNoteHeightDip() {
+    const float scaleF = float(dpi * textScale) / 9600.0f;
+    if (!fmtSmall || scaleF <= 0.0f) return 34;
+    const int noteWidthPx = std::max(1, px(std::max(156, width - 36)) - px(36));
+    const float measured = measureWrappedTextHeight(firewallNoteText(), fmtSmall.Get(), float(noteWidthPx));
+    if (measured <= 0.0f) return 34;
+    return std::max(18, int(std::ceil(measured / scaleF)) + 2);
 }
 
 float desiredCardHeight() {
     const float noteH = float(firewallNoteHeightDip());
-    if (shareTab == ShareTab::Tailscale)
-        return tailscaleBaseCardHeight() + noteH;
-    return directPreTlsCardHeight() + noteH + float(directTlsExtraHeight());
+    if (shareTab == ShareTab::Tailscale) {
+        if (!model.url.empty())
+            return 120.0f + noteH;
+        if (isTailscaleNotInstalled()) {
+            TsLinkLayout l = computeTsLinkLayout();
+            return (l.wrapped ? std::max(90.0f, float(l.linkYOffset + l.linkH + 16)) : 72.0f) + noteH;
+        }
+        return ((isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f) + noteH;
+    }
+    if (model.directEnabled)
+        return (model.directError.empty() ? 182.0f : 224.0f) + noteH;
+    return (model.directError.empty() ? 72.0f : 114.0f) + noteH;
 }
 
 void fitWindowHeight() {
@@ -307,10 +272,6 @@ int maxContentScroll() {
 void layoutDevices() {
     putScrollable(PeersTitle, 22, deviceTop() - 26, width - 44, 20);
     if (!model.directEnabled) {
-        // Access is host-wide (it approves both Serve and Direct browsers), so
-        // the default Serve-only configuration keeps it reachable in the
-        // My Devices header on either tab. With Direct on, the existing
-        // Direct card placement is preserved.
         putScrollable(AccessBtn, width - 22 - 96, deviceTop() - 30, 96, 26);
     }
     for (size_t i = 0; i < peers.size(); ++i)
@@ -388,29 +349,9 @@ void layout() {
                   std::clamp(width - 292, 68, 96), 30);
     putScrollable(DirQrBtn, width - 36 - 88, cardTop + 78 + dirErrShift, 88, 88);
 
-    // Firewall port note sits at the bottom of the Share card; on the Direct
-    // tab it stays above the Connection security section, which shifts down
-    // with it.
     const int noteH = firewallNoteHeightDip();
-    const int noteBase = shareTab == ShareTab::Tailscale
-        ? int(std::lround(tailscaleBaseCardHeight()))
-        : int(std::lround(directPreTlsCardHeight()));
+    const int noteBase = int(std::lround(desiredCardHeight())) - noteH;
     putScrollable(FirewallNote, 36, cardTop + noteBase - kFirewallNoteInset, width - 72, noteH);
-
-    // Direct Network HTTPS certificate details (visible when Direct is on).
-    const int tlsTop = cardTop + 182 + dirErrShift + noteH;
-    const int tlsShift = (directTlsShown() && directTlsRotated) ? kTlsRotationShift : 0;
-    putScrollable(TlsRotation, 36, tlsTop + 10, width - 72, 34);
-    putScrollable(TlsTitle, 36, tlsTop + 10 + tlsShift, width - 72, 20);
-    putScrollable(TlsNotice, 36, tlsTop + 32 + tlsShift, width - 72, 18);
-    putScrollable(TlsSha, 36, tlsTop + 54 + tlsShift, width - 72, 78);
-    putScrollable(TlsCopyShaBtn, 36, tlsTop + 136 + tlsShift, 132, 28);
-    putScrollable(TlsCopyCodeBtn, 176, tlsTop + 136 + tlsShift, 118, 28);
-    putScrollable(TlsCode, 36, tlsTop + 170 + tlsShift, width - 72, 18);
-    putScrollable(TlsValid, 36, tlsTop + 190 + tlsShift, width - 72, 18);
-    putScrollable(TlsPath, 36, tlsTop + 210 + tlsShift, width - 72, 18);
-    putScrollable(TlsSaveBtn, 36, tlsTop + 234 + tlsShift, 148, 30);
-    putScrollable(TlsTrustBtn, 192, tlsTop + 234 + tlsShift, 132, 30);
 
     layoutDevices();
 
@@ -606,22 +547,6 @@ void render(bool forceLayout) {
     set(DirectSubtitle, sub);
     set(DirCopyAiBtn, T(dirAiCopied ? tv::i18n::Key::AiCopiedBtn : tv::i18n::Key::AiCopyBtn));
     set(DirCopyBtn, T(directCopied ? tv::i18n::Key::BtnCopied : tv::i18n::Key::BtnCopyLink));
-    const bool showTls = showExpanded && model.directTls.available;
-    set(TlsTitle, T(tv::i18n::Key::TlsSectionTitle));
-    set(TlsNotice, T(tv::i18n::Key::TlsSelfSignedNotice));
-    set(TlsRotation, T(tv::i18n::Key::TlsRotationNotice));
-    set(TlsSha, formatFingerprintBlock(model.directTls.certSha256Display));
-    set(TlsCode, tv::i18n::format(T(tv::i18n::Key::TlsCompareCodeFmt), L"{code}", model.directTls.shortCode));
-    set(TlsValid, tv::i18n::format(T(tv::i18n::Key::TlsValidUntilFmt), L"{time}",
-                                   model.directTls.notAfterLocal.empty() ? model.directTls.notAfter
-                                                                          : model.directTls.notAfterLocal));
-    set(TlsPath, model.directTls.certPath.empty()
-                     ? std::wstring{}
-                     : tv::i18n::format(T(tv::i18n::Key::TlsCertPathFmt), L"{path}", model.directTls.certPath));
-    set(TlsCopyShaBtn, T(tlsShaCopied ? tv::i18n::Key::BtnCopied : tv::i18n::Key::TlsCopyShaBtn));
-    set(TlsCopyCodeBtn, T(tlsCodeCopied ? tv::i18n::Key::BtnCopied : tv::i18n::Key::TlsCopyCodeBtn));
-    set(TlsSaveBtn, T(tv::i18n::Key::TlsSaveBtn));
-    set(TlsTrustBtn, T(tv::i18n::Key::TlsTrustBtn));
     if (dirAiCopied != c.dirAiCopied) {
         c.dirAiCopied = dirAiCopied;
         needLayout = true;
@@ -639,8 +564,8 @@ void render(bool forceLayout) {
         set(DirAddrCombo, L"");
     }
 
-    auto share = model.directEnabled ? currentDirectUrl() : L"";
-    auto qrUrl = model.directEnabled ? currentDirectUrl() : L"";
+    auto share = model.directEnabled ? currentDirectShareUrl() : L"";
+    auto qrUrl = model.directEnabled ? currentDirectQrUrl() : L"";
     if (directQrText != qrUrl) {
         directQrText = qrUrl;
         directQr.reset();
@@ -657,20 +582,8 @@ void render(bool forceLayout) {
     showIfChanged(DirAddrCombo, showExpanded && !model.directAddresses.empty());
     showIfChanged(NoInterface, showExpanded && model.directAddresses.empty());
     showIfChanged(DirCopyBtn, showExpanded);
-    // Without Direct, Access lives in the always-visible My Devices header.
     showIfChanged(AccessBtn, showExpanded || !model.directEnabled);
     showIfChanged(DirQrBtn, showExpanded && directQr.has_value());
-    showIfChanged(TlsRotation, showTls && directTlsRotated);
-    showIfChanged(TlsTitle, showTls);
-    showIfChanged(TlsNotice, showTls);
-    showIfChanged(TlsSha, showTls);
-    showIfChanged(TlsCopyShaBtn, showTls);
-    showIfChanged(TlsCopyCodeBtn, showTls);
-    showIfChanged(TlsCode, showTls);
-    showIfChanged(TlsValid, showTls);
-    showIfChanged(TlsPath, showTls && !model.directTls.certPath.empty());
-    showIfChanged(TlsSaveBtn, showTls);
-    showIfChanged(TlsTrustBtn, showTls);
 
     enableIfChanged(DirToggle, model.reachable);
     enableIfChanged(DirCopyAiBtn, showDirect && hasDirectErr);
@@ -678,10 +591,6 @@ void render(bool forceLayout) {
     enableIfChanged(DirCopyBtn, showExpanded && !share.empty());
     enableIfChanged(AccessBtn, showExpanded || !model.directEnabled);
     enableIfChanged(DirQrBtn, showExpanded && directQr.has_value());
-    enableIfChanged(TlsCopyShaBtn, showTls && !model.directTls.certSha256Display.empty());
-    enableIfChanged(TlsCopyCodeBtn, showTls && !model.directTls.shortCode.empty());
-    enableIfChanged(TlsSaveBtn, showTls && !model.directTls.certPem.empty());
-    enableIfChanged(TlsTrustBtn, showTls);
 
     if (model.directEnabled != c.directEnabled) {
         c.directEnabled = model.directEnabled;
@@ -822,18 +731,6 @@ void apply(Snapshot next) {
         next.updateAvailable = dialogs.activeUpdateInfo->version;
         next.updateNotes = dialogs.activeUpdateInfo->notes;
         next.updateCurrent = dialogs.activeUpdateCurrentVer;
-    }
-    if (next.directEnabled) {
-        if (!next.directTls.certSha256.empty()) {
-            if (!lastDirectTlsFingerprint.empty() &&
-                lastDirectTlsFingerprint != next.directTls.certSha256) {
-                directTlsRotated = true;
-            }
-            lastDirectTlsFingerprint = next.directTls.certSha256;
-        }
-    } else {
-        lastDirectTlsFingerprint.clear();
-        directTlsRotated = false;
     }
     hasFetched = true;
     model = std::move(next);

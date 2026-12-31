@@ -18,6 +18,7 @@ extension AppLanguage {
                     table[key] = value
                 }
             }
+            for (key, value) in zip(pairKeys, pairStrings[code] ?? []) { table[key] = value }
             result[code] = table
         }
         return result
@@ -39,35 +40,6 @@ extension AppLanguage {
         "ai.tailscaleFailed": "Tailscale connection hit an unexpected issue.",
         "tailscale.tunRequired": "Tailscale requires TUN mode (userspace unsupported).",
         "ai.updateFailed": "Couldn’t complete the update.",
-        "access.title": "Access",
-        "access.pendingTitle": "Pending requests",
-        "access.devicesTitle": "Approved devices",
-        "access.noPending": "No pending requests",
-        "access.noDevices": "No approved devices",
-        "access.approve": "Approve",
-        "access.deny": "Deny",
-        "access.revoke": "Revoke",
-        "access.pendingMeta": "{ip} · requested {time}",
-        "access.deviceMeta": "{ip} · {sessions} active session(s) · last seen {time}",
-        "access.unattended": "Unattended",
-        "tls.certTitle": "Self-signed certificate (not issued by a public CA)",
-        "tls.certSummary": "Encrypted with HTTPS using a self-signed certificate. Verify the SHA-256 with the host before approving this browser. Clicking through a browser warning does not prevent an active man-in-the-middle.",
-        "tls.shaValue": "SHA-256: {hash}",
-        "tls.codeValue": "Compare code: {code}",
-        "tls.validUntil": "Valid until: {date}",
-        "tls.certPathValue": "Certificate: {path}",
-        "tls.rotated": "Certificate changed (network address or renewal); devices that trusted the old certificate must trust the new one.",
-        "tls.copySHA": "Copy SHA-256",
-        "tls.copyCode": "Copy code",
-        "tls.copied": "Copied",
-        "tls.save": "Save certificate…",
-        "tls.trust": "How to trust…",
-        "tls.rotate": "Rotate certificate",
-        "tls.saveTitle": "Save TailRemote Certificate",
-        "tls.ok": "OK",
-        "tls.certPathUnavailable": "the saved certificate file",
-        "tls.trustTitle": "Trust TailRemote's self-signed certificate",
-        "tls.trustBody": "TailRemote uses a self-signed certificate for Direct LAN/VPN connections. A self-signed certificate only protects against passive eavesdropping unless you install and trust it or compare its fingerprint out-of-band. Clicking through a browser warning does not prevent an active man-in-the-middle.\n\nTo trust it on this Mac:\n1. Save the certificate, then open it in Keychain Access.\n2. Add it to the System (or login) keychain and set \"Always Trust\" for SSL.\nOr run: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{path}\"\n\nSafari and Chrome use the system trust store; Firefox may use its own certificate store. Devices that trusted an older certificate must trust the new one after the certificate changes.",
     ]
 
     private static let rawKeys = """
@@ -145,6 +117,25 @@ extension AppLanguage {
     time.dayAgo
     firewall.tailscale
     firewall.direct
+    access.title
+    access.pendingTitle
+    access.devicesTitle
+    access.noPending
+    access.noDevices
+    access.loading
+    access.once
+    access.trust
+    access.approve
+    access.deny
+    access.revoke
+    access.unattended
+    access.sessions
+    access.pendingMeta
+    access.deviceMeta
+    access.unknownDevice
+    access.unknownIP
+    access.codeA11y
+    access.deviceLimit
     """
 
     private static let rawTables: [(String, String)] = [
@@ -223,6 +214,25 @@ extension AppLanguage {
         {n}d ago
         Firewall: allow inbound TCP 7443 and UDP 1024–65535 from your tailnet, or trust the Tailscale interface (tailscale0 on Linux).
         Firewall: allow inbound TCP 7444 (Direct port, or your custom port if changed) and UDP 1024–65535 (media) in the host firewall.
+        Access
+        Pending requests
+        Approved devices
+        No pending requests
+        No approved devices
+        Loading…
+        Allow Once
+        Always Trust
+        Approve
+        Deny
+        Revoke
+        Unattended
+        {count} active session(s)
+        {ip} · requested {time}
+        {ip} · {sessions} · last seen {time}
+        Unknown device
+        unknown IP
+        Pairing code {code}
+        Device limit reached. Revoke a device first.
         """),
         ("zh-Hans", """
         TailRemote · 仅本地
@@ -299,6 +309,25 @@ extension AppLanguage {
         {n} 天前
         防火墙：允许来自你的 tailnet 的入站 TCP 7443 和 UDP 1024–65535，或信任 Tailscale 接口（Linux 上为 tailscale0）。
         防火墙：在主机防火墙中允许入站 TCP 7444（直连网络端口；若已修改则为自定义端口）和 UDP 1024–65535（媒体）。
+        访问
+        待处理请求
+        已批准设备
+        暂无待处理请求
+        暂无已批准设备
+        正在加载…
+        允许一次
+        始终信任
+        批准
+        拒绝
+        撤销
+        无人值守
+        {count} 个活跃会话
+        {ip} · 请求时间 {time}
+        {ip} · {sessions} · 上次活跃 {time}
+        未知设备
+        未知 IP
+        配对码 {code}
+        已达到设备数量上限。请先撤销一台设备。
         """),
         ("zh-Hant", """
         TailRemote · 僅本機
@@ -375,6 +404,25 @@ extension AppLanguage {
         {n} 天前
         防火牆：允許來自你的 tailnet 的入站 TCP 7443 與 UDP 1024–65535，或信任 Tailscale 介面（Linux 上為 tailscale0）。
         防火牆：在主機防火牆中允許入站 TCP 7444（直連網路連接埠；若已變更則為自訂連接埠）與 UDP 1024–65535（媒體）。
+        存取
+        待處理請求
+        已核准裝置
+        尚無待處理請求
+        尚無已核准裝置
+        正在載入…
+        允許一次
+        永遠信任
+        核准
+        拒絕
+        撤銷
+        無人值守
+        {count} 個作用中工作階段
+        {ip} · 要求時間 {time}
+        {ip} · {sessions} · 上次活動 {time}
+        未知裝置
+        未知 IP
+        配對碼 {code}
+        已達到裝置數量上限。請先撤銷一部裝置。
         """),
         ("ja", """
         TailRemote · ローカル
@@ -451,6 +499,25 @@ extension AppLanguage {
         {n}日前
         ファイアウォール：tailnet からのインバウンド TCP 7443 と UDP 1024–65535 を許可するか、Tailscale インターフェース（Linux では tailscale0）を信頼してください。
         ファイアウォール：ホストのファイアウォールでインバウンド TCP 7444（ダイレクト接続ポート、変更した場合はカスタムポート）と UDP 1024–65535（メディア）を許可してください。
+        アクセス
+        承認待ちのリクエスト
+        承認済みデバイス
+        承認待ちのリクエストはありません
+        承認済みのデバイスはありません
+        読み込み中…
+        1 回のみ許可
+        常に信頼
+        承認
+        拒否
+        取り消す
+        無人
+        {count} 件のアクティブセッション
+        {ip} · リクエスト日時 {time}
+        {ip} · {sessions} · 最終確認 {time}
+        不明なデバイス
+        不明な IP
+        ペアリングコード {code}
+        デバイス数の上限に達しました。先にデバイスを取り消してください。
         """),
         ("ko", """
         TailRemote · 로컬
@@ -527,6 +594,25 @@ extension AppLanguage {
         {n}일 전
         방화벽: tailnet에서 인바운드 TCP 7443 및 UDP 1024–65535를 허용하거나 Tailscale 인터페이스(Linux에서는 tailscale0)를 신뢰하세요.
         방화벽: 호스트 방화벽에서 인바운드 TCP 7444(직접 연결 포트, 변경한 경우 사용자 지정 포트) 및 UDP 1024–65535(미디어)를 허용하세요.
+        액세스
+        대기 중인 요청
+        승인된 기기
+        대기 중인 요청이 없습니다
+        승인된 기기가 없습니다
+        불러오는 중…
+        한 번 허용
+        항상 신뢰
+        승인
+        거부
+        해지
+        무인
+        활성 세션 {count}개
+        {ip} · 요청 시간 {time}
+        {ip} · {sessions} · 마지막 활동 {time}
+        알 수 없는 기기
+        알 수 없는 IP
+        페어링 코드 {code}
+        기기 수 한도에 도달했습니다. 먼저 기기를 해지하세요.
         """),
         ("de", """
         TailRemote · Lokal
@@ -603,6 +689,25 @@ extension AppLanguage {
         vor {n} T.
         Firewall: Eingehendes TCP 7443 und UDP 1024–65535 aus deinem Tailnet zulassen oder der Tailscale-Schnittstelle (tailscale0 unter Linux) vertrauen.
         Firewall: Eingehendes TCP 7444 (Direktnetzwerk-Port, bei Änderung deinen eigenen Port) und UDP 1024–65535 (Medien) in der Host-Firewall zulassen.
+        Zugriff
+        Ausstehende Anfragen
+        Genehmigte Geräte
+        Keine ausstehenden Anfragen
+        Keine genehmigten Geräte
+        Wird geladen…
+        Einmal zulassen
+        Immer vertrauen
+        Genehmigen
+        Ablehnen
+        Widerrufen
+        Unbeaufsichtigt
+        {count} aktive Sitzung(en)
+        {ip} · angefragt {time}
+        {ip} · {sessions} · zuletzt gesehen {time}
+        Unbekanntes Gerät
+        unbekannte IP
+        Kopplungscode {code}
+        Gerätegrenze erreicht. Widerrufe zuerst ein Gerät.
         """),
         ("fr", """
         TailRemote · Local
@@ -679,6 +784,25 @@ extension AppLanguage {
         il y a {n} j
         Pare-feu : autorisez le trafic entrant TCP 7443 et UDP 1024–65535 depuis votre tailnet, ou faites confiance à l’interface Tailscale (tailscale0 sous Linux).
         Pare-feu : autorisez le trafic entrant TCP 7444 (port du réseau direct, ou votre port personnalisé si vous l’avez modifié) et UDP 1024–65535 (média) dans le pare-feu de l’hôte.
+        Accès
+        Demandes en attente
+        Appareils approuvés
+        Aucune demande en attente
+        Aucun appareil approuvé
+        Chargement…
+        Autoriser une fois
+        Toujours faire confiance
+        Approuver
+        Refuser
+        Révoquer
+        Sans surveillance
+        {count} session(s) active(s)
+        {ip} · demandé {time}
+        {ip} · {sessions} · vu pour la dernière fois {time}
+        Appareil inconnu
+        IP inconnue
+        Code d’appairage {code}
+        Limite d’appareils atteinte. Révoquez d’abord un appareil.
         """),
         ("es", """
         TailRemote · Local
@@ -755,6 +879,25 @@ extension AppLanguage {
         hace {n} d
         Firewall: permite el tráfico entrante TCP 7443 y UDP 1024–65535 desde tu tailnet, o confía en la interfaz Tailscale (tailscale0 en Linux).
         Firewall: permite el tráfico entrante TCP 7444 (puerto de red directa, o tu puerto personalizado si lo cambiaste) y UDP 1024–65535 (multimedia) en el firewall del host.
+        Acceso
+        Solicitudes pendientes
+        Dispositivos aprobados
+        No hay solicitudes pendientes
+        No hay dispositivos aprobados
+        Cargando…
+        Permitir una vez
+        Confiar siempre
+        Aprobar
+        Denegar
+        Revocar
+        Sin supervisión
+        {count} sesión(es) activa(s)
+        {ip} · solicitado {time}
+        {ip} · {sessions} · visto por última vez {time}
+        Dispositivo desconocido
+        IP desconocida
+        Código de emparejamiento {code}
+        Se alcanzó el límite de dispositivos. Revoca uno primero.
         """),
         ("pt", """
         TailRemote · Local
@@ -831,6 +974,25 @@ extension AppLanguage {
         há {n} d
         Firewall: permita tráfego de entrada TCP 7443 e UDP 1024–65535 do seu tailnet, ou confie na interface Tailscale (tailscale0 no Linux).
         Firewall: permita tráfego de entrada TCP 7444 (porta da rede direta, ou sua porta personalizada se a alterou) e UDP 1024–65535 (mídia) no firewall do host.
+        Acesso
+        Pedidos pendentes
+        Dispositivos aprovados
+        Nenhum pedido pendente
+        Nenhum dispositivo aprovado
+        Carregando…
+        Permitir uma vez
+        Sempre confiar
+        Aprovar
+        Negar
+        Revogar
+        Sem supervisão
+        {count} sessão(ões) ativa(s)
+        {ip} · solicitado {time}
+        {ip} · {sessions} · visto por último {time}
+        Dispositivo desconhecido
+        IP desconhecido
+        Código de pareamento {code}
+        Limite de dispositivos atingido. Revogue um dispositivo primeiro.
         """),
     ]
 }

@@ -5,27 +5,6 @@
 #include <string.h>
 #include <time.h>
 
-static void format_cert_not_after_local(const char *iso, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    out[0] = '\0';
-    if (!iso || !iso[0]) {
-        snprintf(out, cap, "unknown");
-        return;
-    }
-    struct tm parsed;
-    memset(&parsed, 0, sizeof(parsed));
-    if (!strptime(iso, "%Y-%m-%dT%H:%M:%SZ", &parsed)) {
-        snprintf(out, cap, "%s", iso);
-        return;
-    }
-    time_t t = timegm(&parsed);
-    struct tm local;
-    if (!localtime_r(&t, &local) ||
-        strftime(out, cap, "%Y-%m-%d %H:%M %Z", &local) == 0) {
-        snprintf(out, cap, "%s", iso);
-    }
-}
-
 static const char *friendly_ts_subtitle(const tr_panel_state_t *st) {
     const char *e = st->network_error;
     if (e[0]) {
@@ -184,9 +163,12 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
     for (size_t i = 0; i < n; ++i) {
         const tr_panel_access_pending_t *rec = &st->access_pending[i];
         tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
-        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->host_options.y) continue;
+        if (row.y + row.h - scroll_y < l->body_viewport.y ||
+            row.y - scroll_y > l->host_options.y) continue;
 
-        bool row_hot = ((hovered.kind == TR_HIT_ACCESS_APPROVE || hovered.kind == TR_HIT_ACCESS_DENY) &&
+        bool row_hot = ((hovered.kind == TR_HIT_ACCESS_APPROVE_ONCE ||
+                         hovered.kind == TR_HIT_ACCESS_APPROVE_TRUST ||
+                         hovered.kind == TR_HIT_ACCESS_DENY) &&
                         hovered.peer_index == (int)i);
         if (row_hot) {
             tr_panel_set_color(g, cr, pal->hover);
@@ -199,94 +181,86 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
         }
 
         double tile_x = row.x + ((double)TR_CARD_PAD - 1.0);
-        double tile_y = row.y + (row.h - 34.0) * 0.5;
+        double tile_y = row.y + 8.0;
         tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
                                           pal->warning_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
         tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->warning);
 
-        tr_rect_t ap = tr_panel_access_approve_btn_rect(&row);
-        tr_rect_t dn = tr_panel_access_deny_btn_rect(&row);
         double text_x = row.x + 60.0;
-        double text_w = ap.x - text_x - 12.0;
-        if (text_w < 40.0) text_w = 40.0;
+        double text_w = row.x + row.w - ((double)TR_CARD_PAD - 1.0) - text_x;
+        if (text_w < 80.0) continue;
 
-        const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip);
-        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 7.0, text_w, 19.0, &f_peer, pal->fg);
+        const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->ip);
+        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 6.0, text_w, 19.0, &f_peer, pal->fg);
 
-        /* Pairing code shown prominently before Approve/Deny so the host can
-         * compare it with the browser waiting page.  Older hosts may omit the
-         * code; keep the row readable with a muted placeholder in that case. */
+        /* Display-only pairing code: the host compares this 6-letter value
+         * with the browser waiting page; the panel never treats it as a
+         * credential and never requests/returns raw secrets. */
         const char *pairing_code = rec->code[0] ? rec->code : "\xE2\x80\x94";
         bool code_known = rec->code[0] != '\0';
-        double code_y = row.y + 26.0;
         double code_label_w = 0.0, code_label_h = 0.0;
         double code_w = 0.0, code_h = 0.0;
-        tr_panel_measure_text(g, cr, pairing_code, &f_code, 80.0, &code_w, &code_h);
-        double code_pill_w = code_w + 14.0;
-        if (code_pill_w < 32.0) code_pill_w = 32.0;
-        double code_gap = 6.0;
-        double code_label_max = text_w - code_gap - code_pill_w;
-        if (code_label_max > 140.0) code_label_max = 140.0;
-        if (code_label_max < 20.0) code_label_max = 20.0;
-        tr_panel_measure_text(g, cr, "Pairing code:", &f_code_label, code_label_max,
-                              &code_label_w, &code_label_h);
-        tr_panel_draw_text_box(g, cr, "Pairing code:", text_x, code_y, code_label_max, 18.0,
+        tr_panel_measure_text(g, cr, "Code:", &f_code_label, 60.0, &code_label_w, &code_label_h);
+        tr_panel_measure_text(g, cr, pairing_code, &f_code, 90.0, &code_w, &code_h);
+        double code_pill_w = code_w + 16.0;
+        if (code_pill_w < 48.0) code_pill_w = 48.0;
+        double code_y = row.y + 25.0;
+        tr_panel_draw_text_box(g, cr, "Code:", text_x, code_y, code_label_w + 2.0, 18.0,
                                &f_code_label, pal->fg_secondary);
-        double code_pill_x = text_x + code_label_w + code_gap;
-        if (code_pill_x + code_pill_w > text_x + text_w) {
-            code_pill_x = text_x + text_w - code_pill_w;
-        }
+        double code_pill_x = text_x + code_label_w + 6.0;
         tr_panel_fill_stroke_rounded_rect(g, cr, code_pill_x, code_y, code_pill_w, 18.0, 6.0,
                                           code_known ? pal->warning_bg : pal->surface_alt,
                                           code_known ? pal->warning_border : pal->border, 1.0);
         tr_panel_draw_text_box(g, cr, pairing_code, code_pill_x, code_y, code_pill_w, 18.0,
                                &f_code, code_known ? pal->warning : pal->fg_muted);
 
-        char line2[320];
-        bool peer_shown = false;
-        bool ip_shown = false;
-        if (rec->user_agent[0]) {
-            snprintf(line2, sizeof(line2), "%s", rec->user_agent);
-        } else if (rec->peer[0] && strcmp(label, rec->peer) != 0) {
-            snprintf(line2, sizeof(line2), "%s", rec->peer);
-            peer_shown = true;
-        } else if (rec->ip[0] && strcmp(label, rec->ip) != 0) {
-            snprintf(line2, sizeof(line2), "%s", rec->ip);
-            ip_shown = true;
-        } else {
-            snprintf(line2, sizeof(line2), "Awaiting approval");
-        }
-        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 44.0, text_w, 15.0, &f_sub, pal->fg_secondary);
-
-        char meta[512];
+        char meta[420];
         meta[0] = '\0';
+        access_meta_append(meta, sizeof(meta), rec->platform);
+        access_meta_append(meta, sizeof(meta), rec->transport);
+        access_meta_append(meta, sizeof(meta), rec->ip);
+        access_meta_append(meta, sizeof(meta), rec->login);
+        double meta_x = code_pill_x + code_pill_w + 8.0;
+        double meta_w = text_x + text_w - meta_x;
+        if (meta_w > 0.0) {
+            tr_panel_draw_text_box(g, cr, meta, meta_x, code_y, meta_w, 18.0,
+                                   &f_sub, pal->fg_secondary);
+        }
+
+        char timing[256];
+        timing[0] = '\0';
         char ago[48];
         access_format_ago(now_epoch, rec->created_at, ago, sizeof(ago));
         if (ago[0]) {
             char requested[80];
             snprintf(requested, sizeof(requested), "Requested %s", ago);
-            access_meta_append(meta, sizeof(meta), requested);
+            access_meta_append(timing, sizeof(timing), requested);
         }
         char exp[48];
         access_format_expires(now_epoch, rec->expires_at, exp, sizeof(exp));
-        if (exp[0]) access_meta_append(meta, sizeof(meta), exp);
-        if (!peer_shown && rec->peer[0] && strcmp(label, rec->peer) != 0)
-            access_meta_append(meta, sizeof(meta), rec->peer);
-        if (!ip_shown && rec->ip[0] && strcmp(label, rec->ip) != 0)
-            access_meta_append(meta, sizeof(meta), rec->ip);
-        tr_panel_draw_text_box(g, cr, meta, text_x, row.y + 59.0, text_w, 15.0, &f_sub, pal->fg_muted);
+        if (exp[0]) access_meta_append(timing, sizeof(timing), exp);
+        tr_panel_draw_text_box(g, cr, timing, text_x, row.y + 43.0, text_w, 15.0,
+                               &f_sub, pal->fg_muted);
 
+        tr_rect_t once = tr_panel_access_approve_once_btn_rect(&row);
+        tr_rect_t trust = tr_panel_access_approve_trust_btn_rect(&row);
+        tr_rect_t deny = tr_panel_access_deny_btn_rect(&row);
         bool busy_here = any_busy && strcmp(st->access_busy_id, rec->id) == 0;
-        bool approving = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE;
-        bool denying = busy_here && st->access_busy_kind == TR_ACCESS_ACT_DENY;
-        bool ap_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE && hovered.peer_index == (int)i;
-        bool ap_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE && pressed.peer_index == (int)i;
-        bool dn_hot = ready && hovered.kind == TR_HIT_ACCESS_DENY && hovered.peer_index == (int)i;
-        bool dn_prs = ready && pressed.kind == TR_HIT_ACCESS_DENY && pressed.peer_index == (int)i;
-        access_draw_btn(g, cr, ap, approving ? "Approving" : "Approve", TR_ACCESS_BTN_PRIMARY,
-                        !ready, ap_hot, ap_prs, &f_pbtn, pal);
-        access_draw_btn(g, cr, dn, denying ? "Denying" : "Deny", TR_ACCESS_BTN_SECONDARY,
-                        !ready, dn_hot, dn_prs, &f_pbtn, pal);
+        bool once_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE_ONCE && hovered.peer_index == (int)i;
+        bool once_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE_ONCE && pressed.peer_index == (int)i;
+        bool trust_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE_TRUST && hovered.peer_index == (int)i;
+        bool trust_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE_TRUST && pressed.peer_index == (int)i;
+        bool deny_hot = ready && hovered.kind == TR_HIT_ACCESS_DENY && hovered.peer_index == (int)i;
+        bool deny_prs = ready && pressed.kind == TR_HIT_ACCESS_DENY && pressed.peer_index == (int)i;
+        bool once_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE_ONCE;
+        bool trust_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE_TRUST;
+        bool deny_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_DENY;
+        access_draw_btn(g, cr, once, once_busy ? "Approving" : "Approve once", TR_ACCESS_BTN_PRIMARY,
+                        !ready, once_hot, once_prs, &f_pbtn, pal);
+        access_draw_btn(g, cr, trust, trust_busy ? "Trusting" : "Always trust", TR_ACCESS_BTN_SECONDARY,
+                        !ready, trust_hot, trust_prs, &f_pbtn, pal);
+        access_draw_btn(g, cr, deny, deny_busy ? "Denying" : "Deny", TR_ACCESS_BTN_SECONDARY,
+                        !ready, deny_hot, deny_prs, &f_pbtn, pal);
     }
 }
 
@@ -305,7 +279,8 @@ static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_lay
     for (size_t i = 0; i < n; ++i) {
         const tr_panel_access_device_t *rec = &st->access_devices[i];
         tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
-        if (row.y + row.h - scroll_y < l->body_viewport.y || row.y - scroll_y > l->host_options.y) continue;
+        if (row.y + row.h - scroll_y < l->body_viewport.y ||
+            row.y - scroll_y > l->host_options.y) continue;
 
         bool row_hot = (hovered.kind == TR_HIT_ACCESS_REVOKE && hovered.peer_index == (int)i);
         if (row_hot) {
@@ -319,39 +294,53 @@ static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_lay
         }
 
         double tile_x = row.x + ((double)TR_CARD_PAD - 1.0);
-        double tile_y = row.y + (row.h - 34.0) * 0.5;
+        double tile_y = row.y + 8.0;
         tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
                                           pal->accent_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
         tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->accent_icon);
 
         tr_rect_t rv = tr_panel_access_revoke_btn_rect(&row);
         double text_x = row.x + 60.0;
-        double text_w = rv.x - text_x - 12.0;
-        if (text_w < 40.0) text_w = 40.0;
+        double full_w = row.x + row.w - ((double)TR_CARD_PAD - 1.0) - text_x;
+        double label_w = rv.x - text_x - 12.0;
+        if (label_w < 40.0) label_w = 40.0;
 
-        const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->peer, rec->ip);
-        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 9.0, text_w, 21.0, &f_peer, pal->fg);
+        const char *label = tr_panel_access_display_label(rec->name, rec->login, rec->ip);
+        tr_panel_draw_text_box(g, cr, label, text_x, row.y + 6.0, label_w, 19.0, &f_peer, pal->fg);
 
         char line2[320];
-        bool peer_shown = false;
-        bool ip_shown = false;
-        if (rec->user_agent[0]) {
-            snprintf(line2, sizeof(line2), "%s", rec->user_agent);
-        } else if (rec->peer[0] && strcmp(label, rec->peer) != 0) {
-            snprintf(line2, sizeof(line2), "%s", rec->peer);
-            peer_shown = true;
-        } else if (rec->ip[0] && strcmp(label, rec->ip) != 0) {
-            snprintf(line2, sizeof(line2), "%s", rec->ip);
-            ip_shown = true;
-        } else if (rec->unattended) {
-            snprintf(line2, sizeof(line2), "Unattended device");
-        } else {
-            snprintf(line2, sizeof(line2), "Approved device");
-        }
-        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 27.0, text_w, 16.0, &f_sub, pal->fg_secondary);
+        line2[0] = '\0';
+        access_meta_append(line2, sizeof(line2), rec->platform);
+        access_meta_append(line2, sizeof(line2), rec->transport);
+        access_meta_append(line2, sizeof(line2), rec->ip);
+        if (!line2[0]) snprintf(line2, sizeof(line2), "Unknown platform");
+        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 33.0, full_w, 16.0,
+                               &f_sub, pal->fg_secondary);
 
-        char meta[512];
-        meta[0] = '\0';
+        char line3[320];
+        line3[0] = '\0';
+        if (rec->login[0]) access_meta_append(line3, sizeof(line3), rec->login);
+        else access_meta_append(line3, sizeof(line3), "No login");
+        access_meta_append(line3, sizeof(line3), rec->unattended ? "Unattended" : "Interactive");
+        access_meta_append(line3, sizeof(line3), rec->secure ? "Secure" : "Plaintext");
+        tr_panel_draw_text_box(g, cr, line3, text_x, row.y + 50.0, full_w, 16.0,
+                               &f_sub, rec->secure ? pal->fg_secondary : pal->warning);
+
+        char line4[320];
+        line4[0] = '\0';
+        char ago[48];
+        access_format_ago(now_epoch, rec->created_at, ago, sizeof(ago));
+        if (ago[0]) {
+            char created[80];
+            snprintf(created, sizeof(created), "Created %s", ago);
+            access_meta_append(line4, sizeof(line4), created);
+        }
+        access_format_ago(now_epoch, rec->last_seen, ago, sizeof(ago));
+        if (ago[0]) {
+            char seen[80];
+            snprintf(seen, sizeof(seen), "Last seen %s", ago);
+            access_meta_append(line4, sizeof(line4), seen);
+        }
         char sessions[64];
         if (rec->active_sessions <= 0) {
             snprintf(sessions, sizeof(sessions), "No active sessions");
@@ -360,19 +349,9 @@ static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_lay
         } else {
             snprintf(sessions, sizeof(sessions), "%d active sessions", rec->active_sessions);
         }
-        access_meta_append(meta, sizeof(meta), sessions);
-        if (rec->last_seen > 0) {
-            char ago[48];
-            access_format_ago(now_epoch, rec->last_seen, ago, sizeof(ago));
-            char seen[80];
-            snprintf(seen, sizeof(seen), "Last seen %s", ago);
-            access_meta_append(meta, sizeof(meta), seen);
-        }
-        if (!peer_shown && rec->peer[0] && strcmp(label, rec->peer) != 0)
-            access_meta_append(meta, sizeof(meta), rec->peer);
-        if (!ip_shown && rec->ip[0] && strcmp(label, rec->ip) != 0)
-            access_meta_append(meta, sizeof(meta), rec->ip);
-        tr_panel_draw_text_box(g, cr, meta, text_x, row.y + 43.0, text_w, 16.0, &f_sub, pal->fg_muted);
+        access_meta_append(line4, sizeof(line4), sessions);
+        tr_panel_draw_text_box(g, cr, line4, text_x, row.y + 67.0, full_w, 16.0,
+                               &f_sub, pal->fg_muted);
 
         bool busy_here = any_busy && strcmp(st->access_busy_id, rec->id) == 0;
         bool revoking = busy_here && st->access_busy_kind == TR_ACCESS_ACT_REVOKE;
@@ -468,7 +447,6 @@ static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t
     (void)access_draw_section_title(g, cr, title_x, l->access_devices_title_y,
                                     "Approved Devices", devices_badge, false, pal);
     access_draw_devices_card(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
-
 }
 
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
@@ -557,9 +535,9 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
         bool is_ts = (t == 0);
         bool is_dn = (t == 1);
         bool is_acc = (t == 2);
-        bool selected = is_ts ? (st->share_tab == TR_TAB_TAILSCALE)
-                      : is_dn ? (st->share_tab == TR_TAB_DIRECT)
-                              : (st->share_tab == TR_TAB_ACCESS);
+        bool selected = (is_ts ? (st->share_tab == TR_TAB_TAILSCALE)
+                               : is_dn ? (st->share_tab == TR_TAB_DIRECT)
+                                       : (st->share_tab == TR_TAB_ACCESS));
         bool active = is_ts ? ts_active : is_dn ? dn_active : (st->access_enabled && st->host_running);
         tr_rect_t tr = is_ts ? l->tab_tailscale : is_dn ? l->tab_direct : l->tab_access;
         tr_hit_kind_t hk = is_ts ? TR_HIT_TAB_TAILSCALE : is_dn ? TR_HIT_TAB_DIRECT : TR_HIT_TAB_ACCESS;
@@ -594,15 +572,17 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
             tr_panel_fill_stroke_rounded_rect(g, cr, bx, by, bar_w, bar_h, 1.0,
                                               dot_col, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
         } else {
+            tr_panel_measure_text(g, cr, tlabel, tf, tr.w - 16.0, &ltw, &lth);
             double dot_d = 6.0;
             double gap = 5.0;
-            tr_panel_measure_text(g, cr, tlabel, tf, tr.w - 16.0, &ltw, &lth);
             double content_w = dot_d + gap + ltw;
             double sx = tr.x + (tr.w - content_w) * 0.5;
             if (sx < tr.x + 5.0) sx = tr.x + 5.0;
+
             tr_panel_draw_circle_dot(g, cr, sx + dot_d * 0.5, tr.y + tr.h * 0.5, dot_d * 0.5,
                                      dot_col);
-            tr_panel_draw_text_box(g, cr, tlabel, sx + dot_d + gap, tr.y, ltw + 2.0, tr.h,
+
+            tr_panel_draw_text_box(g, cr, tlabel, sx + dot_d + gap, tr.y, tr.w - (sx - tr.x) - dot_d - gap, tr.h,
                                    tf, selected ? pal->fg : pal->fg_secondary);
         }
     }
@@ -802,115 +782,6 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
         }
     }
 
-    /* Direct Network certificate (self-signed TLS) card */
-    if (l->direct_tls_card.h > 0.0) {
-        const tr_rect_t card = l->direct_tls_card;
-        tr_panel_draw_card(g, cr, card, pal);
-        double tx = l->direct_tls_sha.x + 4.0;
-        double tw = l->direct_tls_sha.w - 8.0;
-        tr_panel_draw_text_box(g, cr, "Connection security",
-                               card.x + (double)TR_CARD_PAD,
-                               card.y + 11.0, card.w - 2.0 * (double)TR_CARD_PAD,
-                               18.0, &f_section, pal->fg_secondary);
-        tr_panel_draw_text_box(g, cr,
-                               "Self-signed certificate (not issued by a public CA)",
-                               card.x + (double)TR_CARD_PAD, card.y + 29.0,
-                               card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
-                               &f_hint, pal->fg_secondary);
-
-        bool sha_hot = (hovered.kind == TR_HIT_DIRECT_TLS_SHA);
-        tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_tls_sha.x,
-                                          l->direct_tls_sha.y,
-                                          l->direct_tls_sha.w,
-                                          l->direct_tls_sha.h, 6.0,
-                                          sha_hot ? pal->hover
-                                                  : tr_panel_rgba_with_alpha(pal->fg, 0.05),
-                                          sha_hot ? pal->border_strong : pal->border, 1.0);
-        tr_panel_draw_text_box(g, cr, "SHA-256", tx, card.y + 47.0, tw, 14.0,
-                               &f_hint, pal->fg_muted);
-        {
-            char line1[80];
-            char line2[80];
-            const char *display = st->direct_tls_sha256_display;
-            const char *second = "";
-            size_t split = strlen(display);
-            if (split > 48) {
-                size_t at = 48;
-                while (at > 0 && display[at] != ':') at--;
-                if (display[at] == ':') {
-                    size_t first_len = at < sizeof(line1) - 1 ? at : sizeof(line1) - 1;
-                    memcpy(line1, display, first_len);
-                    line1[first_len] = '\0';
-                    second = display + at + 1;
-                    split = 0;
-                }
-            }
-            if (split > 0) {
-                snprintf(line1, sizeof(line1), "%s", display);
-                line2[0] = '\0';
-            } else {
-                snprintf(line2, sizeof(line2), "%s", second);
-            }
-            tr_panel_draw_text_box(g, cr, line1, tx, card.y + 61.0, tw, 14.0,
-                                   &f_mono, pal->fg);
-            if (line2[0]) {
-                tr_panel_draw_text_box(g, cr, line2, tx, card.y + 75.0, tw, 14.0,
-                                       &f_mono, pal->fg);
-            }
-        }
-
-        bool code_hot = (hovered.kind == TR_HIT_DIRECT_TLS_CODE);
-        tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_tls_code.x,
-                                          l->direct_tls_code.y,
-                                          l->direct_tls_code.w,
-                                          l->direct_tls_code.h, 6.0,
-                                          code_hot ? pal->hover
-                                                   : tr_panel_rgba_with_alpha(pal->fg, 0.05),
-                                          code_hot ? pal->border_strong : pal->border, 1.0);
-        char code_line[128];
-        snprintf(code_line, sizeof(code_line), "Compare code: %s",
-                 st->direct_tls_short_code[0] ? st->direct_tls_short_code : "unavailable");
-        tr_panel_draw_text_box(g, cr, code_line, tx, l->direct_tls_code.y, tw,
-                               l->direct_tls_code.h, &f_mono, pal->fg);
-
-        char cert_when[64];
-        format_cert_not_after_local(st->direct_tls_not_after, cert_when, sizeof(cert_when));
-        char valid_line[128];
-        snprintf(valid_line, sizeof(valid_line), "Valid until: %s",
-                 cert_when);
-        tr_panel_draw_text_box(g, cr, valid_line,
-                               card.x + (double)TR_CARD_PAD, card.y + 114.0,
-                               card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
-                               &f_hint, pal->fg_secondary);
-
-        bool path_hot = (hovered.kind == TR_HIT_DIRECT_TLS_PATH);
-        tr_panel_fill_stroke_rounded_rect(g, cr, l->direct_tls_path.x,
-                                          l->direct_tls_path.y,
-                                          l->direct_tls_path.w,
-                                          l->direct_tls_path.h, 6.0,
-                                          path_hot ? pal->hover
-                                                   : tr_panel_rgba_with_alpha(pal->fg, 0.05),
-                                          path_hot ? pal->border_strong : pal->border, 1.0);
-        char path_line[PATH_MAX + 64];
-        snprintf(path_line, sizeof(path_line), "Certificate: %s",
-                 st->direct_tls_cert_path[0] ? st->direct_tls_cert_path : "unavailable");
-        tr_panel_draw_text_box(g, cr, path_line, tx, l->direct_tls_path.y,
-                               tw, l->direct_tls_path.h, &f_mono, pal->fg);
-
-        tr_panel_draw_text_box(g, cr,
-                               "Click a value to copy. Trust: install cert.pem in each device's trust store.",
-                               card.x + (double)TR_CARD_PAD, card.y + 152.0,
-                               card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
-                               &f_hint, pal->fg_muted);
-        if (st->direct_tls_rotated) {
-            tr_panel_draw_text_box(g, cr,
-                                   "Certificate changed — devices must trust the new certificate.",
-                                   card.x + (double)TR_CARD_PAD, card.y + 170.0,
-                                   card.w - 2.0 * (double)TR_CARD_PAD, 16.0,
-                                   &f_hint, pal->warning);
-        }
-    }
-
     /* 5. My Devices section header */
     tr_panel_draw_text_box(g, cr, "My Devices", l->content_x + (double)TR_OUTER_MARGIN + 2.0, l->peers_title_y,
                            180.0, 20.0, &f_section, pal->fg_secondary);
@@ -974,16 +845,16 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
             double text_w = has_action
                 ? (btn.x - text_x - 12.0)
                 : ((row.x + row.w - ((double)TR_CARD_PAD - 1.0)) - text_x);
-            tr_panel_draw_text_box(g, cr, peer->hostname, text_x, row.y + 9.0, text_w, 21.0,
-                                   &f_peer, peer->online ? pal->fg : pal->fg_secondary);
+            bool copyable = peer->online && peer->url[0];
+            bool name_hot = copyable && hovered.kind == TR_HIT_PEER_NAME && hovered.peer_index == (int)i;
+            bool name_focused = focused.kind == TR_HIT_PEER_NAME && focused.peer_index == (int)i;
+            bool peer_copied = copyable && (name_hot || name_focused) && now_ms < peer->copied_until_ms;
+            const char *name = peer_copied ? "Copied" : name_hot ? "Copy Link" : peer->hostname;
+            tr_rgba_t name_color = peer_copied ? pal->emerald_fg : peer->online ? pal->fg : pal->fg_secondary;
+            tr_panel_draw_text_box(g, cr, name, text_x, row.y + 9.0, text_w, 21.0, &f_peer, name_color);
 
-            bool peer_copied = (now_ms < peer->copied_until_ms);
             bool has_wake_fb = (!peer->online && peer->wake_feedback[0] && now_ms < peer->wake_feedback_until_ms);
-
-            if (peer_copied) {
-                tr_panel_draw_dot_label(g, cr, text_x, row.y + 29.0, text_w,
-                                        pal->emerald, pal->emerald_fg, "Copied", &f_sub);
-            } else if (has_wake_fb) {
+            if (has_wake_fb) {
                 tr_rgba_t fb_col = peer->wake_feedback_is_err ? pal->warning : pal->emerald_fg;
                 tr_panel_draw_dot_label(g, cr, text_x, row.y + 29.0, text_w,
                                         fb_col, fb_col, peer->wake_feedback, &f_sub);

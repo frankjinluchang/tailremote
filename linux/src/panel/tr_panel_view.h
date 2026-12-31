@@ -109,6 +109,7 @@ typedef struct {
     void (*pango_layout_set_single_paragraph_mode)(PangoLayout *layout, int setting);
     void (*pango_layout_get_pixel_size)(PangoLayout *layout, int *width, int *height);
     void (*g_object_unref)(void *obj);
+
 } tr_gfx_t;
 
 typedef struct {
@@ -181,23 +182,24 @@ enum {
     /* Shared host-options strip above the footer: the embedded-cursor row
      * plus the taller mouse-scroll row (label/selector over a full-width
      * note).  The body viewport follows the strip height automatically. */
-    TR_HOST_OPTIONS_PAD_Y   = 4,
-    TR_HOST_OPTIONS_ROW_H   = 34,
+    TR_HOST_OPTIONS_PAD_Y        = 4,
+    TR_HOST_OPTIONS_ROW_H        = 34,
     TR_HOST_OPTIONS_SCROLL_ROW_H = 44,
-    TR_HOST_OPTIONS_H       = 2 * TR_HOST_OPTIONS_PAD_Y +
-                               TR_HOST_OPTIONS_ROW_H + TR_HOST_OPTIONS_SCROLL_ROW_H,
+    TR_HOST_OPTIONS_H            = 2 * TR_HOST_OPTIONS_PAD_Y +
+                                   TR_HOST_OPTIONS_ROW_H + TR_HOST_OPTIONS_SCROLL_ROW_H,
     TR_PEERS_PAD_Y     = 4,
     TR_PEER_ROW_H      = 56,
     TR_PEER_ACTION_W   = TR_QR_SIZE,
     TR_PEER_ACTION_H   = 28,
-    TR_ACCESS_PENDING_ROW_H = 80, /* extra line for the pairing code */
-    TR_ACCESS_ROW_H    = 68,
-    TR_ACCESS_PAD_Y    = 4,
-    TR_ACCESS_EMPTY_H  = 64,
-    TR_ACCESS_BTN_H    = 28,
-    TR_ACCESS_APPROVE_W = 66,
-    TR_ACCESS_DENY_W   = 50,
-    TR_ACCESS_REVOKE_W = 62,
+    TR_ACCESS_PENDING_ROW_H = 96, /* name, code line, timing, and 3 actions */
+    TR_ACCESS_ROW_H         = 92,
+    TR_ACCESS_PAD_Y         = 4,
+    TR_ACCESS_EMPTY_H       = 64,
+    TR_ACCESS_BTN_H         = 28,
+    TR_ACCESS_APPROVE_ONCE_W = 92,
+    TR_ACCESS_APPROVE_TRUST_W = 92,
+    TR_ACCESS_DENY_W         = 54,
+    TR_ACCESS_REVOKE_W       = 64,
 };
 
 typedef struct {
@@ -223,9 +225,6 @@ typedef enum {
     TR_HIT_DIRECT_ADDR,
     TR_HIT_DIRECT_COPY,
     TR_HIT_DIRECT_QR,
-    TR_HIT_DIRECT_TLS_SHA,
-    TR_HIT_DIRECT_TLS_CODE,
-    TR_HIT_DIRECT_TLS_PATH,
     TR_HIT_FOOTER_VERSION,
     TR_HIT_FOOTER_UPDATE,
     TR_HIT_LAUNCH_LOGIN,
@@ -235,9 +234,10 @@ typedef enum {
     TR_HIT_PEER_ACTION, /* peer_index >= 0 */
     TR_HIT_PEER_NAME,   /* peer_index >= 0 */
     TR_HIT_PEER_ROW,    /* peer_index >= 0 */
-    TR_HIT_ACCESS_APPROVE, /* peer_index = pending index */
-    TR_HIT_ACCESS_DENY,    /* peer_index = pending index */
-    TR_HIT_ACCESS_REVOKE,  /* peer_index = device index */
+    TR_HIT_ACCESS_APPROVE_ONCE,  /* peer_index = pending index */
+    TR_HIT_ACCESS_APPROVE_TRUST, /* peer_index = pending index */
+    TR_HIT_ACCESS_DENY,          /* peer_index = pending index */
+    TR_HIT_ACCESS_REVOKE,        /* peer_index = device index */
     TR_HIT_UPDATE_SHEET_BACKDROP,
     TR_HIT_UPDATE_SHEET_CARD,
     TR_HIT_UPDATE_SHEET_NOW,
@@ -278,10 +278,6 @@ typedef struct {
     tr_rect_t direct_addr;
     tr_rect_t direct_copy;
     tr_rect_t direct_qr;
-    tr_rect_t direct_tls_card;
-    tr_rect_t direct_tls_sha;
-    tr_rect_t direct_tls_code;
-    tr_rect_t direct_tls_path;
 
     double peers_title_y;
     tr_rect_t peers_card;
@@ -329,7 +325,8 @@ tr_rect_t tr_panel_peer_action_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn);
 tr_rect_t tr_panel_access_pending_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
-tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row);
+tr_rect_t tr_panel_access_approve_once_btn_rect(const tr_rect_t *row);
+tr_rect_t tr_panel_access_approve_trust_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row);
 double tr_panel_max_content_scroll(const tr_layout_t *l);
@@ -366,8 +363,6 @@ void tr_panel_draw_icon_question_circle(const tr_gfx_t *g, cairo_t *cr,
                                         double cx, double cy, tr_rgba_t col);
 void tr_panel_draw_checkbox(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r,
                             bool checked, bool hovered, const tr_palette_t *pal);
-void tr_panel_draw_icon_refresh(const tr_gfx_t *g, cairo_t *cr,
-                                double cx, double cy, tr_rgba_t col);
 void tr_panel_draw_icon_device(const tr_gfx_t *g, cairo_t *cr,
                                double cx, double cy, bool is_desktop, tr_rgba_t col);
 void tr_panel_draw_signal_bars(const tr_gfx_t *g, cairo_t *cr,

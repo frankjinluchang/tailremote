@@ -1,6 +1,5 @@
 import AppKit
 import ServiceManagement
-import UniformTypeIdentifiers
 
 struct HubState: Equatable {
     enum AICopyTarget: Equatable {
@@ -32,18 +31,13 @@ struct HubState: Equatable {
     let selectedDirectAddress: String
     let directError: String?
     let directCopied: Bool
-    let directTLSSHA256: String
-    let directTLSShortCode: String
-    let directTLSNotAfter: Date?
-    let directTLSCertPath: String
-    let directTLSRotated: Bool
-    let directTLSCopiedKind: String?
     let accessEnabled: Bool
-    let accessPending: [HostAccessPending]
-    let accessDevices: [HostAccessDevice]
+    let accessLoaded: Bool
+    let accessPending: [AccessPending]
+    let accessDevices: [AccessDevice]
+    let accessMaxDevices: Int
     let accessError: String?
     let accessBusyID: String?
-    let accessBusyAction: HubViewModel.AccessAction?
     let shareTab: HubViewModel.ShareTab
     let aiCopiedTarget: AICopyTarget?
     let updaterState: AppUpdater.State
@@ -60,25 +54,17 @@ struct HubState: Equatable {
     }
 
     var directShareURL: String? {
-        guard !directTLSSHA256.isEmpty else { return nil }
-        let ip = Self.activeDirectIP(
+        Self.activeDirectIP(
             enabled: directEnabled,
-            interfaces: directInterfaces,
-            selectedAddress: selectedDirectAddress
-        )
-        guard let ip else { return nil }
-        return DirectNetwork.baseURL(ip: ip, port: directPort, certSHA256: directTLSSHA256)
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).map { DirectNetwork.shareURL(ip: $0, port: directPort) }
     }
 
     var directQRURL: String? {
-        guard !directTLSSHA256.isEmpty else { return nil }
-        let ip = Self.activeDirectIP(
+        Self.activeDirectIP(
             enabled: directEnabled,
-            interfaces: directInterfaces,
-            selectedAddress: selectedDirectAddress
-        )
-        guard let ip else { return nil }
-        return DirectNetwork.baseURL(ip: ip, port: directPort, certSHA256: directTLSSHA256)
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).flatMap { DirectNetwork.qrURL(ip: $0, port: directPort) }
     }
 }
 
@@ -87,6 +73,7 @@ final class HubViewModel {
     private let host: HostController
     let updater: AppUpdater
     private let onSyncTailnet: (@escaping @MainActor () -> Void) -> Void
+    private let onShareTabChanged: (() -> Void)?
     private let onOpenPeer: (DesktopPeer) -> Void
     private let onPeersUpdated: ([DesktopPeer]) -> Void
     private let readRecent: () -> [String: String]
@@ -142,7 +129,14 @@ final class HubViewModel {
         didSet { if connections != oldValue { notifyChange() } }
     }
     var peers: [DesktopPeer] = [] {
-        didSet { if peers != oldValue { notifyChange() } }
+        didSet {
+            guard peers != oldValue else { return }
+            if let id = copiedPeerID, !peers.contains(where: { $0.id == id && $0.available && $0.url != nil }) {
+                copiedPeerID = nil
+            } else {
+                notifyChange()
+            }
+        }
     }
     var connectingPeerIDs: [String] = [] {
         didSet { if connectingPeerIDs != oldValue { notifyChange() } }
@@ -179,24 +173,6 @@ final class HubViewModel {
     var directPort: UInt16 = DirectNetworkConfig.defaultPort {
         didSet { if directPort != oldValue { notifyChange() } }
     }
-    var accessEnabled = false {
-        didSet { if accessEnabled != oldValue { notifyChange() } }
-    }
-    var accessPending: [HostAccessPending] = [] {
-        didSet { if accessPending != oldValue { notifyChange() } }
-    }
-    var accessDevices: [HostAccessDevice] = [] {
-        didSet { if accessDevices != oldValue { notifyChange() } }
-    }
-    var accessError: String? {
-        didSet { if accessError != oldValue { notifyChange() } }
-    }
-    var accessBusyID: String? {
-        didSet { if accessBusyID != oldValue { notifyChange() } }
-    }
-    var accessBusyAction: AccessAction? {
-        didSet { if accessBusyAction != oldValue { notifyChange() } }
-    }
     var directInterfaces: [DirectNetworkInterface] = [] {
         didSet { if directInterfaces != oldValue { notifyChange() } }
     }
@@ -209,42 +185,44 @@ final class HubViewModel {
     var directCopied = false {
         didSet { if directCopied != oldValue { notifyChange() } }
     }
-    var directTLSSHA256 = "" {
-        didSet { if directTLSSHA256 != oldValue { notifyChange() } }
+    var accessEnabled = true {
+        didSet { if accessEnabled != oldValue { notifyChange() } }
     }
-    var directTLSShortCode = "" {
-        didSet { if directTLSShortCode != oldValue { notifyChange() } }
+    var accessLoaded = false {
+        didSet { if accessLoaded != oldValue { notifyChange() } }
     }
-    var directTLSNotAfter: Date? {
-        didSet { if directTLSNotAfter != oldValue { notifyChange() } }
+    var accessPending: [AccessPending] = [] {
+        didSet { if accessPending != oldValue { notifyChange() } }
     }
-    var directTLSCertPath = "" {
-        didSet { if directTLSCertPath != oldValue { notifyChange() } }
+    var accessDevices: [AccessDevice] = [] {
+        didSet { if accessDevices != oldValue { notifyChange() } }
     }
-    var directTLSRotated = false {
-        didSet { if directTLSRotated != oldValue { notifyChange() } }
+    var accessMaxDevices = 64 {
+        didSet { if accessMaxDevices != oldValue { notifyChange() } }
     }
-    var directTLSCopiedKind: String? {
-        didSet { if directTLSCopiedKind != oldValue { notifyChange() } }
+    var accessError: String? {
+        didSet { if accessError != oldValue { notifyChange() } }
     }
-    var shareTab: ShareTab = (UserDefaults.standard.string(forKey: "ShareTab") == "direct" ? .direct : .tailscale) {
+    var accessBusyID: String? {
+        didSet { if accessBusyID != oldValue { notifyChange() } }
+    }
+    static var savedShareTab: ShareTab { UserDefaults.standard.string(forKey: "ShareTab") == "direct" ? .direct : .tailscale }
+    var shareTab: ShareTab = HubViewModel.savedShareTab {
         didSet {
+            #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
+            let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
+            #else
+            let uiTestMode = false
+            #endif
             if shareTab == .tailscale || shareTab == .direct {
-                #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-                if !UITestHarness.isEnabled(CommandLine.arguments) {
-                    UserDefaults.standard.set(shareTab == .direct ? "direct" : "tailscale", forKey: "ShareTab")
-                }
-                #else
-                UserDefaults.standard.set(shareTab == .direct ? "direct" : "tailscale", forKey: "ShareTab")
-                #endif
+                if !uiTestMode { UserDefaults.standard.set(shareTab == .direct ? "direct" : "tailscale", forKey: "ShareTab") }
             }
-            if shareTab == oldValue { return }
-            if shareTab == .access {
-                startAccessPolling()
-            } else {
-                stopAccessPolling()
-            }
-            if shareTab != oldValue { notifyChange() }
+            guard shareTab != oldValue else { return }
+            notifyChange()
+            guard !uiTestMode else { return }
+            if !wantsTailscalePolling { cancelPendingPeerRefresh() }
+            onShareTabChanged?()
+            if shareTab == .tailscale { refreshPeers() }
         }
     }
 
@@ -252,7 +230,6 @@ final class HubViewModel {
     private var desiredDirectEnabled: Bool?
     private var copyResetWork: DispatchWorkItem?
     private var directCopyResetWork: DispatchWorkItem?
-    private var directTLSCopyResetWork: DispatchWorkItem?
     private var peerCopyResetWork: DispatchWorkItem?
     private var aiCopyResetWork: DispatchWorkItem?
     private var accessRefreshTask: Task<Void, Never>?
@@ -262,30 +239,27 @@ final class HubViewModel {
         case tailscale, direct, access
     }
 
-    enum AccessAction: Equatable {
-        case approve, deny, revoke
-    }
-
     var directShareURL: String? {
-        guard !directTLSSHA256.isEmpty else { return nil }
-        let ip = HubState.activeDirectIP(
+        HubState.activeDirectIP(
             enabled: directEnabled,
-            interfaces: directInterfaces,
-            selectedAddress: selectedDirectAddress
-        )
-        guard let ip else { return nil }
-        return DirectNetwork.baseURL(ip: ip, port: directPort, certSHA256: directTLSSHA256)
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).map { DirectNetwork.shareURL(ip: $0, port: directPort) }
     }
 
     var directQRURL: String? {
-        guard !directTLSSHA256.isEmpty else { return nil }
-        let ip = HubState.activeDirectIP(
+        HubState.activeDirectIP(
             enabled: directEnabled,
-            interfaces: directInterfaces,
-            selectedAddress: selectedDirectAddress
-        )
-        guard let ip else { return nil }
-        return DirectNetwork.baseURL(ip: ip, port: directPort, certSHA256: directTLSSHA256)
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).flatMap { DirectNetwork.qrURL(ip: $0, port: directPort) }
+    }
+
+    var wantsTailscalePolling: Bool {
+        Self.shouldPoll(host: host, tab: shareTab, hasPeers: !peers.isEmpty)
+    }
+
+    static func shouldPoll(host: HostController, tab: ShareTab, hasPeers: Bool) -> Bool {
+        if tab == .access { return false }
+        return !host.directConfig.enabled || tab == .tailscale || host.access != nil || host.retainsRemoteOrigin || hasPeers
     }
 
     init(
@@ -293,6 +267,7 @@ final class HubViewModel {
         updater: AppUpdater? = nil,
         initialStatus: PlatformStatusCache.Snapshot? = nil,
         onSyncTailnet: @escaping (@escaping @MainActor () -> Void) -> Void,
+        onShareTabChanged: (() -> Void)? = nil,
         onOpenPeer: @escaping (DesktopPeer) -> Void,
         onPeersUpdated: @escaping ([DesktopPeer]) -> Void,
         readRecent: @escaping () -> [String: String]
@@ -300,6 +275,7 @@ final class HubViewModel {
         self.host = host
         self.updater = updater ?? .shared
         self.onSyncTailnet = onSyncTailnet
+        self.onShareTabChanged = onShareTabChanged
         self.onOpenPeer = onOpenPeer
         self.onPeersUpdated = onPeersUpdated
         self.readRecent = readRecent
@@ -310,7 +286,6 @@ final class HubViewModel {
         accessRefreshTask?.cancel()
         copyResetWork?.cancel()
         directCopyResetWork?.cancel()
-        directTLSCopyResetWork?.cancel()
         peerCopyResetWork?.cancel()
         aiCopyResetWork?.cancel()
         for work in wakeFeedbackWork.values {
@@ -346,18 +321,13 @@ final class HubViewModel {
             selectedDirectAddress: selectedDirectAddress,
             directError: directError,
             directCopied: directCopied,
-            directTLSSHA256: directTLSSHA256,
-            directTLSShortCode: directTLSShortCode,
-            directTLSNotAfter: directTLSNotAfter,
-            directTLSCertPath: directTLSCertPath,
-            directTLSRotated: directTLSRotated,
-            directTLSCopiedKind: directTLSCopiedKind,
             accessEnabled: accessEnabled,
+            accessLoaded: accessLoaded,
             accessPending: accessPending,
             accessDevices: accessDevices,
+            accessMaxDevices: accessMaxDevices,
             accessError: accessError,
             accessBusyID: accessBusyID,
-            accessBusyAction: accessBusyAction,
             shareTab: shareTab,
             aiCopiedTarget: aiCopiedTarget,
             updaterState: updater.state,
@@ -410,14 +380,7 @@ final class HubViewModel {
                 directEnabled = host.directConfig.enabled
             }
             directPort = host.directConfig.port
-            accessEnabled = host.deviceApprovalEnabled
             directError = host.directError
-            let directTLS = host.directTLS
-            directTLSSHA256 = directTLS?.sha256 ?? ""
-            directTLSShortCode = directTLS?.shortCode ?? ""
-            directTLSNotAfter = directTLS?.notAfter
-            directTLSCertPath = directTLS?.certURL.path ?? ""
-            directTLSRotated = host.directTLSRotationNotice
             let ifaces = DirectNetwork.interfaces()
             directInterfaces = ifaces
             if !ifaces.contains(where: { $0.address == selectedDirectAddress }) {
@@ -426,9 +389,8 @@ final class HubViewModel {
         }
     }
 
-    private func startAccessPolling() {
+    func startAccessPolling() {
         accessRefreshTask?.cancel()
-        guard accessEnabled else { return }
         accessRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.refreshAccess()
@@ -440,7 +402,7 @@ final class HubViewModel {
         }
     }
 
-    private func stopAccessPolling() {
+    func stopAccessPolling() {
         accessRefreshTask?.cancel()
         accessRefreshTask = nil
     }
@@ -452,91 +414,98 @@ final class HubViewModel {
         let snapshot = await host.accessSnapshot()
         performBatch {
             accessEnabled = snapshot.enabled
+            accessLoaded = true
+            accessMaxDevices = max(1, snapshot.limits.maxDevices)
             accessPending = snapshot.pending
             accessDevices = snapshot.devices
         }
+        if !snapshot.enabled && shareTab == .access {
+            shareTab = .tailscale
+        }
     }
 
-    func approveAccess(pendingID: String) {
+    func approveAccess(pendingID: String, scope: AccessScope) {
         guard accessBusyID == nil else { return }
         accessBusyID = pendingID
-        accessBusyAction = .approve
         accessError = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.host.approveAccess(pendingID: pendingID)
-            self.finishAccessAction(result)
+            let result = await self.host.approveAccess(pendingID: pendingID, scope: scope)
+            await self.finishAccessAction(result)
         }
     }
 
     func denyAccess(pendingID: String) {
         guard accessBusyID == nil else { return }
         accessBusyID = pendingID
-        accessBusyAction = .deny
         accessError = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.host.denyAccess(pendingID: pendingID)
-            self.finishAccessAction(result)
+            await self.finishAccessAction(result)
         }
     }
 
     func revokeAccess(deviceID: String) {
         guard accessBusyID == nil else { return }
         accessBusyID = deviceID
-        accessBusyAction = .revoke
         accessError = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.host.revokeAccess(deviceID: deviceID)
-            self.finishAccessAction(result.map { _ in () })
+            await self.finishAccessAction(result)
         }
     }
 
-    private func finishAccessAction(_ result: Result<Void, HostAccessAdminError>) {
+    private func finishAccessAction<Value>(_ result: Result<Value, AccessAdminError>) async {
         accessBusyID = nil
-        accessBusyAction = nil
         if case .failure(let error) = result {
-            accessError = error.message
+            accessError = error.localizedDescription
         } else {
             accessError = nil
         }
-        Task { @MainActor [weak self] in
-            await self?.refreshAccess()
-        }
+        await refreshAccess()
     }
 
     private var viewingEpoch: UInt64 = 0
     private var peerViewingUpdates: [String: (viewing: Bool, epoch: UInt64)] = [:]
     private var refreshInFlight = false
+    private var pendingPeerRefreshSkipSync: Bool?
+    private var pendingPeerRefreshCompletions: [@MainActor () -> Void] = []
 
-    func refreshPeers(
-        skipSync: Bool = false,
-        background: Bool = false,
-        completion: (@MainActor () -> Void)? = nil
-    ) {
-        if background && host.access == nil && directEnabled {
-            completion?()
-            return
-        }
-        updater.checkIfStale()
+    private func cancelPendingPeerRefresh() {
+        pendingPeerRefreshSkipSync = nil
+        let waiters = pendingPeerRefreshCompletions
+        pendingPeerRefreshCompletions = []
+        waiters.forEach { $0() }
+    }
+
+    func refreshPeers(skipSync: Bool = false, background: Bool = false, completion: (@MainActor () -> Void)? = nil) {
+        if background && !wantsTailscalePolling { completion?(); return }
+        if !background { updater.checkIfStale() }
         guard !refreshInFlight else {
-            completion?()
+            if !background {
+                pendingPeerRefreshSkipSync = (pendingPeerRefreshSkipSync ?? true) && skipSync
+                if let completion { pendingPeerRefreshCompletions.append(completion) }
+            } else {
+                completion?()
+            }
             return
         }
         refreshInFlight = true
         let silentRetry = background && discoveryError != nil && peers.isEmpty
         let startEpoch = viewingEpoch
-        if !silentRetry {
-            performBatch {
-                discovering = true
-                discoveryError = nil
-            }
-        }
+        if !silentRetry { performBatch { discovering = true; discoveryError = nil } }
         let finish: @MainActor () -> Void = { [weak self] in
-            self?.refreshInFlight = false
-            self?.discovering = false
+            guard let self else { completion?(); return }
+            self.refreshInFlight = false
+            self.discovering = false
             completion?()
+            guard let nextSkipSync = self.pendingPeerRefreshSkipSync else { return }
+            self.pendingPeerRefreshSkipSync = nil
+            let waiters = self.pendingPeerRefreshCompletions
+            self.pendingPeerRefreshCompletions = []
+            self.refreshPeers(skipSync: nextSkipSync, background: false) { waiters.forEach { $0() } }
         }
         let afterSync: @MainActor () -> Void = { [weak self] in
             guard let self else {
@@ -683,84 +652,8 @@ final class HubViewModel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
     }
 
-    private func markDirectTLSCopied(_ kind: String) {
-        directTLSCopiedKind = kind
-        directTLSCopyResetWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.directTLSCopiedKind == kind else { return }
-            self.directTLSCopiedKind = nil
-        }
-        directTLSCopyResetWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
-    }
-
-    func copyDirectFingerprint() {
-        guard let normalized = HostTLSFingerprint.normalizeSHA256(directTLSSHA256) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(HostTLSFingerprint.display(normalized), forType: .string)
-        markDirectTLSCopied("sha256")
-    }
-
-    func copyDirectShortCode() {
-        guard !directTLSShortCode.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(directTLSShortCode, forType: .string)
-        markDirectTLSCopied("code")
-    }
-
-    func writeDirectCertificate(to url: URL) throws {
-        guard let identity = host.directTLS else {
-            throw PlatformError("Direct HTTPS certificate is not available.", status: 409)
-        }
-        try writeAtomicPrivateFile(Data(identity.certPEM.utf8), to: url)
-    }
-
-    func saveDirectCertificate() {
-        guard host.directTLS != nil else { return }
-        let hostPart = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-        let safeHost = hostPart.map { character -> Character in
-            character.isLetter || character.isNumber || character == "-" ? character : "-"
-        }.reduce(into: "") { $0.append($1) }
-        let panel = NSSavePanel()
-        panel.title = AppLanguage.t("tls.saveTitle")
-        panel.nameFieldStringValue = "TailRemote-\(safeHost.isEmpty ? "host" : safeHost).pem"
-        panel.allowedContentTypes = [UTType(filenameExtension: "pem") ?? .plainText]
-        panel.canCreateDirectories = true
-        panel.begin { [weak self] response in
-            guard response == .OK, let url = panel.url else { return }
-            do {
-                try self?.writeDirectCertificate(to: url)
-            } catch {
-                NSLog("TailRemote TLS certificate save failed: %@", error.localizedDescription)
-            }
-        }
-    }
-
-    func showDirectTrustHelp() {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = AppLanguage.t("tls.trustTitle")
-        alert.informativeText = AppLanguage.t("tls.trustBody", [
-            "path": directTLSCertPath.isEmpty ? AppLanguage.t("tls.certPathUnavailable") : directTLSCertPath
-        ])
-        alert.addButton(withTitle: AppLanguage.t("tls.ok"))
-        NonModalAlert.present(alert, tag: "direct-tls-trust")
-    }
-
-    func rotateDirectCertificate() {
-        guard directEnabled else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let result = await self.host.refreshDirectTLS(forceRotate: true)
-            if case .failure(let error) = result {
-                self.directError = error.localizedDescription
-            }
-            self.refreshLocal()
-        }
-    }
-
     func copyPeerURL(_ peer: DesktopPeer) {
-        guard let url = peer.url else { return }
+        guard peer.available, let url = peer.url else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
         copiedPeerID = peer.id
@@ -926,6 +819,7 @@ final class HubViewModel {
     }
 
     func refreshViewingPeers() {
+        guard wantsTailscalePolling else { return }
         let targets = peers.compactMap { peer -> (String, URL)? in
             guard peer.available, peer.viewing, let url = peer.url else { return nil }
             return (peer.id, url)

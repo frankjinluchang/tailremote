@@ -6,7 +6,6 @@
 #include <windows.h>
 #include "Json.h"
 #include <cstdint>
-#include <cstdio>
 #include <string>
 #include <vector>
 #include <optional>
@@ -27,28 +26,27 @@ struct Peer {
     bool operator==(const Peer &) const = default;
 };
 struct DirectAddress {
-    std::wstring label, url;
-};
-struct DirectTls {
-    bool available = false;
-    std::wstring certSha256, certSha256Display, shortCode, notAfter, notAfterLocal;
-    std::wstring subject, issuer, certPath, certPem;
+    std::wstring label, url, shareUrl, qrUrl;
 };
 struct AccessPending {
-    std::wstring id, code, login, name, peer, ip, userAgent;
+    std::wstring id, code, name, platform, transport, login, ip;
     int64_t createdAt = 0;
     int64_t expiresAt = 0;
 };
 struct AccessDevice {
-    std::wstring id, login, name, peer, ip, userAgent;
+    std::wstring id, name, platform, transport, login, ip;
     int64_t createdAt = 0;
     int64_t lastSeen = 0;
     int activeSessions = 0;
     bool unattended = false;
+    bool secure = true;
+    bool legacyCookie = false;
 };
 struct AccessSnapshot {
-    bool enabled = false;
+    bool loaded = false;
     bool ok = true;
+    bool enabled = false;
+    int maxDevices = 64;
     std::string error;
     std::vector<AccessPending> pending;
     std::vector<AccessDevice> devices;
@@ -61,7 +59,6 @@ struct Snapshot {
     int directPort = 7444;
     std::wstring directError;
     std::vector<DirectAddress> directAddresses;
-    DirectTls directTls;
     std::string language = tv::i18n::detectSystemLanguage();
     std::string deviceType = tv::deviceType();
     std::string skippedUpdateVersion;
@@ -121,27 +118,7 @@ inline bool serviceInstalled() {
 inline std::wstring wide(const std::string &str) {
     return tv::i18n::toWide(str);
 }
-inline std::wstring formatTlsNotAfterLocal(const std::wstring &iso) {
-    unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-    if (swscanf_s(iso.c_str(), L"%u-%u-%uT%u:%u:%uZ", &year, &month, &day, &hour, &minute, &second) != 6)
-        return iso;
-    SYSTEMTIME utc{};
-    utc.wYear = static_cast<WORD>(year);
-    utc.wMonth = static_cast<WORD>(month);
-    utc.wDay = static_cast<WORD>(day);
-    utc.wHour = static_cast<WORD>(hour);
-    utc.wMinute = static_cast<WORD>(minute);
-    utc.wSecond = static_cast<WORD>(second);
-    FILETIME ft{}, local{};
-    if (!SystemTimeToFileTime(&utc, &ft) || !FileTimeToLocalFileTime(&ft, &local)) return iso;
-    SYSTEMTIME lst{};
-    if (!FileTimeToSystemTime(&local, &lst)) return iso;
-    wchar_t buf[64]{};
-    swprintf_s(buf, ARRAYSIZE(buf), L"%04u-%02u-%02u %02u:%02u",
-               lst.wYear, lst.wMonth, lst.wDay, lst.wHour, lst.wMinute);
-    return buf;
-}
-inline tv::JsonDoc request(const tv::http::ClientConnection &connection, const wchar_t *path,
+inline tv::JsonDoc request(const tv::http::Connection &connection, const wchar_t *path,
                            std::string body = {}, std::string *errOut = nullptr) {
     auto fail = [&](const char *msg) -> tv::JsonDoc {
         if (errOut) *errOut = msg;
@@ -202,31 +179,10 @@ inline Snapshot fetch(std::optional<bool> setting) {
             s.directAddresses.push_back({
                 wide(a.str("label")),
                 wide(a.str("url")),
+                wide(a.str("shareUrl")),
+                wide(a.str("qrUrl")),
             });
         });
-    }
-    if (s.directEnabled) {
-        auto tlsDoc = request(conn, L"/api/tls");
-        if (tlsDoc) {
-            auto tlsRoot = tlsDoc.root();
-            auto tls = tlsRoot["tls"];
-            if (tls.isObject()) {
-                std::string certSha = tls.str("certSha256");
-                if (certSha.empty()) certSha = tls.str("sha256");
-                std::string display = tls.str("certSha256Display");
-                if (display.empty()) display = tls.str("sha256Display");
-                s.directTls.certSha256 = wide(certSha);
-                s.directTls.certSha256Display = wide(display);
-                s.directTls.shortCode = wide(tls.str("shortCode"));
-                s.directTls.notAfter = wide(tls.str("notAfter"));
-                s.directTls.notAfterLocal = formatTlsNotAfterLocal(s.directTls.notAfter);
-                s.directTls.subject = wide(tls.str("subject"));
-                s.directTls.issuer = wide(tls.str("issuer"));
-                s.directTls.certPem = wide(tlsRoot.str("certPem"));
-                s.directTls.certPath = wide(tlsRoot.str("certPath"));
-                s.directTls.available = !s.directTls.certSha256.empty();
-            }
-        }
     }
     if (auto u = status["update"]; u.isObject()) {
         s.updateCurrent = u.str("current");
@@ -238,19 +194,14 @@ inline Snapshot fetch(std::optional<bool> setting) {
     s.reachable = true;
     return s;
 }
-
 inline bool isValidAccessId(const std::wstring &id) {
-    if (id.empty() || id.size() > 64)
-        return false;
+    if (id.size() != 64) return false;
     for (wchar_t c : id) {
-        const bool ok = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') ||
-                        (c >= L'A' && c <= L'Z') || c == L'-' || c == L'_';
-        if (!ok)
-            return false;
+        const bool ok = (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
+        if (!ok) return false;
     }
     return true;
 }
-
 inline AccessSnapshot fetchAccess(std::string *errOut = nullptr) {
     AccessSnapshot out;
     auto fail = [&](const char *msg) {
@@ -268,45 +219,52 @@ inline AccessSnapshot fetchAccess(std::string *errOut = nullptr) {
         return fail(err.empty() ? "host request failed" : err.c_str());
     auto root = doc.root();
     out.enabled = root.boolean("enabled", false);
+    if (auto limits = root["limits"]; limits.isObject()) {
+        const int maxDevices = limits.i32("maxDevices", 64);
+        out.maxDevices = maxDevices > 0 ? maxDevices : 64;
+    }
     root["pending"].forEachArray([&](tv::JsonVal p) {
-        if (!p.isObject())
+        if (!p.isObject() || out.pending.size() >= 16)
             return;
         AccessPending item;
         item.id = wide(p.str("id"));
         item.code = wide(p.str("code"));
-        item.login = wide(p.str("login"));
         item.name = wide(p.str("name"));
-        item.peer = wide(p.str("peer"));
+        item.platform = wide(p.str("platform"));
+        item.transport = wide(p.str("transport"));
+        item.login = wide(p.str("login"));
         item.ip = wide(p.str("ip"));
-        item.userAgent = wide(p.str("userAgent"));
         item.createdAt = p.i64("createdAt", 0);
         item.expiresAt = p.i64("expiresAt", 0);
         if (isValidAccessId(item.id))
             out.pending.push_back(std::move(item));
     });
     root["devices"].forEachArray([&](tv::JsonVal d) {
-        if (!d.isObject())
+        if (!d.isObject() || out.devices.size() >= 64)
             return;
         AccessDevice item;
         item.id = wide(d.str("id"));
-        item.login = wide(d.str("login"));
         item.name = wide(d.str("name"));
-        item.peer = wide(d.str("peer"));
+        item.platform = wide(d.str("platform"));
+        item.transport = wide(d.str("transport"));
+        item.login = wide(d.str("login"));
         item.ip = wide(d.str("ip"));
-        item.userAgent = wide(d.str("userAgent"));
         item.createdAt = d.i64("createdAt", 0);
         item.lastSeen = d.i64("lastSeen", 0);
         item.activeSessions = d.i32("activeSessions", 0);
         item.unattended = d.boolean("unattended", false);
+        item.secure = d.boolean("secure", true);
+        item.legacyCookie = d.boolean("legacyCookie", false);
         if (isValidAccessId(item.id))
             out.devices.push_back(std::move(item));
     });
+    out.loaded = true;
     return out;
 }
-
-// POSTs an approval action with a non-empty JSON body (the shared request()
-// helper selects GET when the body is empty).
-inline bool accessAction(const std::wstring &path, std::string *errOut = nullptr) {
+// POSTs an approval action with a JSON body. The shared request() helper selects
+// GET for empty bodies, so always pass at least "{}".
+inline bool accessAction(const std::wstring &path, const std::string &body = "{}",
+                         std::string *errOut = nullptr) {
     auto fail = [&](const std::string &msg) {
         if (errOut) *errOut = msg;
         return false;
@@ -316,7 +274,7 @@ inline bool accessAction(const std::wstring &path, std::string *errOut = nullptr
     opts.method = L"POST";
     opts.path = path.c_str();
     opts.headers = headers.c_str();
-    opts.body = "{}";
+    opts.body = body.empty() ? "{}" : body;
     opts.maxBytes = 32768;
     auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 4000);
     if (!resp.transportOk)
@@ -324,6 +282,10 @@ inline bool accessAction(const std::wstring &path, std::string *errOut = nullptr
     auto doc = tv::JsonDoc::parse(resp.body);
     if (resp.status == 200 && doc && doc.isObject() && doc.root().boolean("ok", false))
         return true;
+    if (resp.status == 409) {
+        const auto err = doc.isObject() ? doc.root().str("error") : std::string{};
+        if (!err.empty()) return fail(err);
+    }
     std::string err = doc && doc.isObject() ? doc.root().str("error") : "";
     return fail(err.empty() ? "host request failed" : err);
 }

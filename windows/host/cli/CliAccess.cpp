@@ -29,12 +29,12 @@ void accessUsage(FILE* stream) {
         "  list                              List pending requests and approved devices\n"
         "  pending                           List pending approval requests\n"
         "  devices                           List approved devices\n"
-        "  approve <id|code>                 Approve a pending request (id or display code)\n"
-        "  deny <id|code>                    Deny a pending request (id or display code)\n"
+        "  approve <id|code> [--once]        Approve a pending request (Trust by default)\n"
+        "  deny <id|code>                    Deny a pending request\n"
         "  revoke <device-id>                Revoke an approved device and close its sessions\n"
         "  device add --label <text> --unattended --cookie-out <path>\n"
         "                                    Create an approved unattended device and\n"
-        "                                    write its cookie to a private file\n"
+        "                                    write its tr_sess cookie to a private file\n"
         "\n"
         "Options:\n"
         "  --json                            Print machine-readable JSON\n"
@@ -110,8 +110,7 @@ bool apiCall(int port, const char* method, const std::string& path, const std::s
 }
 
 void secureWipe(std::string& s) {
-    volatile char* p = s.empty() ? nullptr : &s[0];
-    for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+    if (!s.empty()) SecureZeroMemory(s.data(), s.size());
     s.clear();
 }
 
@@ -203,7 +202,7 @@ bool appendJsonValue(std::string& out, JsonVal v) {
     return false;
 }
 
-bool fetchState(int port, JsonDoc& doc, std::string* rawOut = nullptr) {
+bool fetchState(int port, JsonDoc& doc) {
     CliHttpResponse resp;
     if (!apiCall(port, "GET", "/api/access", {}, resp)) return false;
     auto parsed = JsonDoc::parse(resp.body);
@@ -211,13 +210,12 @@ bool fetchState(int port, JsonDoc& doc, std::string* rawOut = nullptr) {
         fail("Invalid response from the local admin endpoint.");
         return false;
     }
-    if (rawOut) *rawOut = resp.body;
     doc = std::move(parsed);
     return true;
 }
 
 std::string labelFor(JsonVal row) {
-    for (const char* key : {"name", "login", "peer", "ip"}) {
+    for (const char* key : {"name", "login", "ip"}) {
         const std::string v = row.str(key);
         if (!v.empty()) return v;
     }
@@ -230,13 +228,14 @@ void printPending(JsonVal state) {
     std::printf("Pending requests: %zu\n", n);
     pending.forEachArray([](JsonVal p) {
         if (!p.isObject()) return;
-        const std::string id = p.str("id");
+        std::printf("  - id: %s\n", p.str("id").c_str());
         const std::string code = p.str("code");
-        const std::string ip = p["ip"].str().empty() ? p.str("peer") : p.str("ip");
-        const std::string label = labelFor(p);
-        std::printf("  - id: %s\n", id.c_str());
         std::printf("    code: %s\n", code.empty() ? "(none)" : code.c_str());
-        std::printf("    device: %s\n", label.c_str());
+        std::printf("    name: %s\n", p.str("name").c_str());
+        std::printf("    platform: %s\n", p.str("platform").c_str());
+        const std::string transport = p.str("transport");
+        if (!transport.empty()) std::printf("    transport: %s\n", transport.c_str());
+        const std::string ip = p.str("ip");
         if (!ip.empty()) std::printf("    address: %s\n", ip.c_str());
         std::printf("    expiresAt: %lld\n", static_cast<long long>(p.i64("expiresAt", 0)));
     });
@@ -248,12 +247,14 @@ void printDevices(JsonVal state) {
     std::printf("Approved devices: %zu\n", n);
     devices.forEachArray([](JsonVal d) {
         if (!d.isObject()) return;
-        const std::string id = d.str("id");
-        const bool unattended = d.boolean("unattended", false);
+        std::printf("  - id: %s\n", d.str("id").c_str());
+        std::printf("    name: %s\n", labelFor(d).c_str());
+        const std::string platform = d.str("platform");
+        if (!platform.empty()) std::printf("    platform: %s\n", platform.c_str());
+        std::printf("    unattended: %s\n", d.boolean("unattended", false) ? "yes" : "no");
+        std::printf("    activeSessions: %d\n", d.i32("activeSessions", 0));
+        std::printf("    createdAt: %lld\n", static_cast<long long>(d.i64("createdAt", 0)));
         const int64_t lastSeen = d.i64("lastSeen", 0);
-        std::printf("  - id: %s\n", id.c_str());
-        std::printf("    label: %s\n", labelFor(d).c_str());
-        std::printf("    kind: %s\n", unattended ? "unattended" : "attended");
         if (lastSeen > 0) std::printf("    lastSeen: %lld\n", static_cast<long long>(lastSeen));
         else std::printf("    lastSeen: never\n");
     });
@@ -365,7 +366,7 @@ bool findPendingToken(JsonVal state, const std::string& arg, std::string& idOut,
     return false;
 }
 
-int cmdApproveDeny(int port, const std::string& arg, bool approve, bool json) {
+int cmdApproveDeny(int port, const std::string& arg, bool approve, bool once, bool json) {
     if (arg.empty()) return fail("Missing pending request id or code.");
     if (arg.size() >= 128) return fail("Invalid pending request id or code.");
     JsonDoc state;
@@ -377,13 +378,17 @@ int cmdApproveDeny(int port, const std::string& arg, bool approve, bool json) {
     if (!isSafeId(id)) return fail("Invalid pending request id.");
     const std::string path =
         "/api/access/pending/" + id + "/" + (approve ? "approve" : "deny");
+    const std::string body = approve
+        ? (once ? R"({"scope":"once"})" : R"({"scope":"persistent"})")
+        : R"({})";
     CliHttpResponse resp;
-    if (!apiCall(port, "POST", path, {}, resp)) return 1;
+    if (!apiCall(port, "POST", path, body, resp)) return 1;
     if (json) {
         printJsonBody(resp.body);
     } else if (approve) {
-        if (!code.empty()) std::printf("Approved pending request %s (code %s).\n", id.c_str(), code.c_str());
-        else std::printf("Approved pending request %s.\n", id.c_str());
+        const char* scope = once ? "once" : "persistent";
+        if (!code.empty()) std::printf("Approved pending request %s (code %s, scope %s).\n", id.c_str(), code.c_str(), scope);
+        else std::printf("Approved pending request %s (scope %s).\n", id.c_str(), scope);
     } else {
         if (!code.empty()) std::printf("Denied pending request %s (code %s).\n", id.c_str(), code.c_str());
         else std::printf("Denied pending request %s.\n", id.c_str());
@@ -399,7 +404,7 @@ int cmdRevoke(int port, const std::string& id, bool json) {
     }
     const std::string path = "/api/access/devices/" + id + "/revoke";
     CliHttpResponse resp;
-    if (!apiCall(port, "POST", path, {}, resp)) return 1;
+    if (!apiCall(port, "POST", path, "{}", resp)) return 1;
     if (json) {
         printJsonBody(resp.body);
     } else {
@@ -420,8 +425,8 @@ bool validateLabel(const std::string& src, std::string& out, std::string& err) {
         return false;
     }
     size_t start = 0, end = src.size();
-    while (start < end && src[start] == ' ') ++start;
-    while (end > start && src[end - 1] == ' ') --end;
+    while (start < end && (src[start] == ' ' || src[start] == '\t' || src[start] == '\r' || src[start] == '\n')) ++start;
+    while (end > start && (src[end - 1] == ' ' || src[end - 1] == '\t' || src[end - 1] == '\r' || src[end - 1] == '\n')) --end;
     const size_t n = end - start;
     if (n == 0) {
         err = "Label is required.";
@@ -471,8 +476,9 @@ bool validateLabel(const std::string& src, std::string& out, std::string& err) {
         }
         if ((need == 1 && cp < 0x80) || (need == 2 && cp < 0x800) ||
             (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
-            (cp >= 0xD800 && cp <= 0xDFFF)) {
-            err = "Label must be valid UTF-8.";
+            (cp >= 0xD800 && cp <= 0xDFFF) ||
+            (cp >= 0x80 && cp <= 0x9F) || cp == 0x2028 || cp == 0x2029) {
+            err = "Label must not contain control characters.";
             return false;
         }
         i += need + 1;
@@ -492,6 +498,13 @@ bool makeAbsolutePath(const std::wstring& in, std::wstring& out) {
     buf.resize(written);
     out = std::move(buf);
     return true;
+}
+
+bool rollbackDevice(int port, const std::string& deviceId) {
+    if (!isSafeId(deviceId)) return false;
+    CliHttpResponse resp;
+    const std::string path = "/api/access/devices/" + deviceId + "/revoke";
+    return apiCall(port, "POST", path, "{}", resp, 5000);
 }
 
 int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
@@ -520,11 +533,8 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
         }
     }
     if (!unattended) return fail("--unattended is required for `access device add`.");
-    if (!haveCookieOut || cookieOut.empty()) {
-        return fail("--cookie-out <path> is required for `access device add`.");
-    }
-    if (cookieOut == "-") {
-        return fail("--cookie-out - is not supported; automation reads the file.");
+    if (!haveCookieOut || cookieOut.empty() || cookieOut == "-") {
+        return fail("--cookie-out <path> is required (and must not be `-`).");
     }
     if (!haveLabel) return fail("--label <text> is required.");
     std::string label, labelErr;
@@ -543,7 +553,7 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
     }
 
     auto requestDoc = MutJsonDoc::object();
-    requestDoc.root().set("label", label).set("unattended", true);
+    requestDoc.root().set("label", label).set("unattended", true).set("secure", true);
     std::string requestBody = requestDoc.dump();
     CliHttpResponse resp;
     const bool apiOk = apiCall(port, "POST", "/api/access/devices", requestBody, resp);
@@ -560,19 +570,36 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
     const std::string deviceId = device.isObject() ? device.str("id") : std::string{};
     const std::string deviceName = device.isObject() ? device.str("name") : std::string{};
     const bool deviceUnattended = device.isObject() && device.boolean("unattended", false);
+    const bool deviceAutomation = device.isObject() && device.str("platform") == "automation";
+    const std::string cookieName = cookie.isObject() ? cookie.str("name") : std::string{};
+    const std::string cookieAttrs = cookie.isObject() ? cookie.str("attributes") : std::string{};
     std::string rawValue = cookie.isObject() ? cookie["value"].str() : std::string{};
     const bool responseOk = root.isObject() && device.isObject() && cookie.isObject() &&
-                            !deviceId.empty() && isHex64(rawValue) && deviceUnattended;
+                            isHex64(deviceId) && isHex64(rawValue) && deviceUnattended &&
+                            deviceAutomation && cookieName == "tr_sess" &&
+                            cookieAttrs.find("Secure") != std::string::npos &&
+                            cookieAttrs.find("Max-Age=31536000") != std::string::npos;
     if (!responseOk) {
         secureWipe(rawValue);
         secureWipe(resp.body);
         DeleteFileW(absOut.c_str());
-        return fail("The local admin endpoint returned an invalid device response. "
-                    "The device may have been created; run `tailremote access devices` "
-                    "and revoke the newest device.");
+        bool rolledBack = false;
+        const bool haveSafeId = !deviceId.empty() && isSafeId(deviceId);
+        if (haveSafeId) rolledBack = rollbackDevice(port, deviceId);
+        std::string msg = "The local admin endpoint returned an invalid device response.";
+        if (haveSafeId) {
+            msg += " Device ID: " + deviceId + ".";
+            msg += rolledBack ? " The device was revoked."
+                              : " The device may have been created; run `tailremote access devices` "
+                                "and revoke it.";
+        } else {
+            msg += " The device may have been created; run `tailremote access devices` "
+                   "and revoke the newest device.";
+        }
+        return fail(msg);
     }
 
-    std::string cookieLine = "tr_device=" + rawValue + "\n";
+    std::string cookieLine = "tr_sess=" + rawValue + "\n";
     std::string writeErr;
     const bool wrote = settings::writeCreatedPrivateFile(absOut, cookieLine, &writeErr);
     secureWipe(cookieLine);
@@ -580,8 +607,13 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
         secureWipe(rawValue);
         secureWipe(resp.body);
         DeleteFileW(absOut.c_str());
-        return fail("The device was created but its cookie could not be written. "
-                    "Run `tailremote access devices` and revoke the newest device.");
+        const bool rolledBack = rollbackDevice(port, deviceId);
+        std::string msg = "The device was created but its cookie could not be written. "
+                          "Device ID: " + deviceId + ".";
+        msg += rolledBack ? " The new device was revoked; run `tailremote access devices` to verify."
+                          : " The new device could not be revoked; run `tailremote access devices` "
+                            "and revoke it.";
+        return fail(msg);
     }
 
     if (json) {
@@ -602,8 +634,7 @@ int cmdDeviceAdd(int port, const std::vector<std::string>& options) {
         std::printf("  Label: %s\n", displayName.c_str());
         std::printf("  Unattended: yes\n");
         std::printf("  Cookie file: %s (private owner-only ACL)\n", cookieOut.c_str());
-        std::printf("  Set tr_device for the host HTTPS origin(s); it is HttpOnly, Secure, "
-                    "SameSite=Lax, Path=/, Max-Age=31536000.\n");
+        std::printf("  Cookie: tr_sess (HttpOnly, Secure, SameSite=Strict, Path=/, Max-Age=31536000)\n");
         std::fflush(stdout);
     }
     secureWipe(rawValue);
@@ -668,13 +699,15 @@ int runAccess(const std::vector<std::string>& args) {
     if (action == "approve" || action == "deny") {
         std::string token;
         bool json = false;
+        bool once = false;
         for (size_t i = 1; i < rest.size(); ++i) {
             if (rest[i] == "--json") json = true;
+            else if (rest[i] == "--once" && action == "approve") once = true;
             else if (token.empty()) token = rest[i];
             else return fail("Unknown option for access command.");
         }
         if (token.empty()) return fail("Missing pending request id or code.");
-        return cmdApproveDeny(port, token, action == "approve", json);
+        return cmdApproveDeny(port, token, action == "approve", once, json);
     }
     if (action == "revoke") {
         std::string id;

@@ -7,6 +7,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <array>
 #include <cstdio>
 
@@ -284,58 +285,46 @@ std::string resolveDirectHostIP(const std::string& hostHeader, const std::string
     return resolveDirectHostIP(hostHeader, clientIP, lists.active, lists.linkLocal);
 }
 
-static std::string directBaseNoFragment(const std::string& ip, uint16_t port) {
-    return directScheme() + ip + ":" + std::to_string(port);
+std::string directBaseURL(const std::string& ip, uint16_t port) {
+    return "https://" + ip + ":" + std::to_string(port);
 }
 
-bool directUsesHttps() {
-    return true;
+std::string directShareURL(const std::string& ip, uint16_t port) {
+    return directBaseURL(ip, port) + "/";
 }
 
-std::string directScheme() {
-    return directUsesHttps() ? "https://" : "http://";
+std::string directQRURL(const std::string& ip, uint16_t port) {
+    return directBaseURL(ip, port) + "/";
 }
 
-std::string directOriginForHost(const std::string& host) {
-    return directScheme() + host;
-}
-
-static std::string directWithCertFragment(std::string url, const std::string& certSha256) {
-    if (!certSha256.empty()) {
-        url += "#cert=";
-        url += certSha256;
-    }
-    return url;
-}
-
-std::string directBaseURL(const std::string& ip, uint16_t port, const std::string& certSha256) {
-    return directWithCertFragment(directBaseNoFragment(ip, port), certSha256);
-}
-
-void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::string& error,
-                       const std::string& certSha256) {
+void writeDirectStatus(MutJsonVal payload, const DirectConfig& cfg, const std::string& error) {
     auto ifaces = listDirectInterfaces();
-    payload.set("enabled", cfg.enabled).set("port", cfg.port).set("approvalRequired", true);
+    payload.set("enabled", cfg.enabled).set("port", cfg.port);
     auto addresses = payload.addArr("addresses");
-    std::vector<std::string> baseUrls;
+    std::vector<std::string> shareUrls;
     for (const auto& iface : ifaces) {
-        const std::string base = directBaseURL(iface.address, cfg.port, certSha256);
-        baseUrls.push_back(base);
         auto row = addresses.pushObj();
         row.set("interface", iface.name)
            .set("address", iface.address)
            .set("label", iface.label)
-           .set("url", base);
+           .set("url", directBaseURL(iface.address, cfg.port));
+        if (cfg.enabled) {
+            auto share = directShareURL(iface.address, cfg.port);
+            row.set("shareUrl", share);
+            row.set("qrUrl", directQRURL(iface.address, cfg.port));
+            shareUrls.push_back(std::move(share));
+        }
     }
     if (!error.empty()) payload.set("error", error);
-    auto urls = payload.addArr("urls");
-    for (const auto& u : baseUrls) urls.push(u);
+    if (!shareUrls.empty()) {
+        auto urls = payload.addArr("urls");
+        for (const auto& u : shareUrls) urls.push(u);
+    }
 }
 
-MutJsonDoc directStatusDoc(const DirectConfig& cfg, const std::string& error,
-                           const std::string& certSha256) {
+MutJsonDoc directStatusDoc(const DirectConfig& cfg, const std::string& error) {
     auto doc = MutJsonDoc::object();
-    writeDirectStatus(doc.root(), cfg, error, certSha256);
+    writeDirectStatus(doc.root(), cfg, error);
     return doc;
 }
 

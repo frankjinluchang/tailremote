@@ -1,7 +1,7 @@
-// Tests for `tailremote access device add` against an isolated loopback admin
-// endpoint. The fake endpoint ignores the local key; the test drives the real
-// CLI argument parsing, exclusive pre-create, file payload, stdout/stderr
-// handling, and rollback paths.
+// Tests for `tailremote access` against an isolated loopback admin endpoint.
+// The fake endpoint ignores the local key; the test drives the real CLI
+// argument parsing, local code resolution, private cookie pre-create, file
+// payload, stdout/stderr handling, and rollback paths.
 #include <winsock2.h>
 #include <windows.h>
 #include <io.h>
@@ -108,12 +108,16 @@ void captureEnd(const std::wstring& outPath, const std::wstring& errPath, std::s
 }
 
 struct FakeState {
-    int requests = 0;
-    int responseStatus = 201;
-    std::string responseBody;
-    std::string lastBody;
-    std::string lastOrigin;
-    std::string lastContentType;
+    int listRequests = 0;
+    int deviceRequests = 0;
+    int actionRequests = 0;
+    int deviceStatus = 201;
+    int actionStatus = 200;
+    std::string accessBody;
+    std::string deviceBody;
+    std::string actionBody;
+    std::string lastDevicePath, lastDeviceBody, lastDeviceOrigin, lastDeviceContentType;
+    std::string lastActionPath, lastActionBody, lastActionOrigin;
     std::wstring probePath;
     bool probeExistsAtRequest = false;
     uint64_t probeSizeAtRequest = 0;
@@ -123,8 +127,8 @@ struct FakeState {
 std::vector<std::string> deviceArgs(int port, const std::string& label,
                                     const std::string& cookieOut, bool json = false,
                                     bool includeUnattended = true, bool includeCookie = true) {
-    std::vector<std::string> args{"tailremote", "access", "device", "add", "--port",
-                                  std::to_string(port)};
+    std::vector<std::string> args{"tailremote", "access", "--port", std::to_string(port),
+                                  "device", "add"};
     if (!label.empty()) {
         args.push_back("--label");
         args.push_back(label);
@@ -141,11 +145,10 @@ std::vector<std::string> deviceArgs(int port, const std::string& label,
 std::string successResponse(const std::string& token, const std::string& id,
                             const std::string& label) {
     return "{\"ok\":true,\"device\":{\"id\":\"" + id + "\",\"name\":\"" + label +
-           "\",\"unattended\":true},\"cookie\":{\"name\":\"tr_device\",\"value\":\"" + token +
-           "\",\"attributes\":\"HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000\","
-           "\"setCookie\":\"tr_device=" +
-           token +
-           "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=31536000\"}}";
+           "\",\"platform\":\"automation\",\"unattended\":true,\"secure\":true},"
+           "\"cookie\":{\"name\":\"tr_sess\",\"value\":\"" + token +
+           "\",\"attributes\":\"Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure\"},"
+           "\"credential\":{\"id\":\"" + id + "\",\"secret\":\"" + token + "\"}}";
 }
 
 } // namespace
@@ -168,32 +171,47 @@ int main() {
     CHECK(port > 0);
 
     FakeState state;
-    srv.Post("/api/access/devices", [&](const http::Request& r, http::Response& res) {
-        ++state.requests;
-        state.lastBody = r.body;
-        state.lastOrigin = r.get_header_value("Origin");
-        state.lastContentType = r.get_header_value("Content-Type");
-        if (!state.probePath.empty()) {
-            state.probeExistsAtRequest = fileExists(state.probePath);
-            const std::string before = readFileRaw(state.probePath);
-            state.probeSizeAtRequest = before.size();
-            if (state.corruptProbeOnRequest) {
-                HANDLE file = CreateFileW(state.probePath.c_str(), GENERIC_WRITE,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                              FILE_SHARE_DELETE,
-                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
-                                          nullptr);
-                if (file != INVALID_HANDLE_VALUE) {
-                    DWORD wrote = 0;
-                    static const char junk[] = "x";
-                    WriteFile(file, junk, 1, &wrote, nullptr);
-                    CloseHandle(file);
-                }
+    auto probe = [&] {
+        if (state.probePath.empty()) return;
+        state.probeExistsAtRequest = fileExists(state.probePath);
+        state.probeSizeAtRequest = readFileRaw(state.probePath).size();
+        if (state.corruptProbeOnRequest) {
+            HANDLE file = CreateFileW(state.probePath.c_str(), GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+                DWORD wrote = 0;
+                static const char junk[] = "x";
+                WriteFile(file, junk, 1, &wrote, nullptr);
+                CloseHandle(file);
             }
         }
-        res.status = state.responseStatus;
-        res.set_content(state.responseBody, "application/json");
+    };
+    srv.Get("/api/access", [&](const http::Request&, http::Response& res) {
+        ++state.listRequests;
+        res.set_content(state.accessBody, "application/json");
     });
+    srv.Post("/api/access/devices", [&](const http::Request& r, http::Response& res) {
+        ++state.deviceRequests;
+        state.lastDevicePath = r.path;
+        state.lastDeviceBody = r.body;
+        state.lastDeviceOrigin = r.get_header_value("Origin");
+        state.lastDeviceContentType = r.get_header_value("Content-Type");
+        probe();
+        res.status = state.deviceStatus;
+        res.set_content(state.deviceBody, "application/json");
+    });
+    auto action = [&](const http::Request& r, http::Response& res) {
+        ++state.actionRequests;
+        state.lastActionPath = r.path;
+        state.lastActionBody = r.body;
+        state.lastActionOrigin = r.get_header_value("Origin");
+        res.status = state.actionStatus;
+        res.set_content(state.actionBody, "application/json");
+    };
+    srv.Post("/api/access/pending/{id}/approve", action);
+    srv.Post("/api/access/pending/{id}/deny", action);
+    srv.Post("/api/access/devices/{id}/revoke", action);
 
     std::thread serverThread([&] { srv.listen_after_bind(); });
     struct ServerStop {
@@ -212,8 +230,10 @@ int main() {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const std::string kSecondToken =
         "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-    const std::string kDeviceId = "0123456789abcdef0123456789abcdef";
-    const std::string kSecondDeviceId = "fedcba9876543210fedcba9876543210";
+    const std::string kDeviceId =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string kSecondDeviceId =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     auto run = [&](const std::vector<std::string>& args, std::string& out, std::string& err) {
         if (!captureBegin(outPath, errPath)) return -999;
@@ -222,14 +242,14 @@ int main() {
         return code;
     };
 
-    // Successful creation: pre-created empty file is visible to the admin
-    // endpoint before it responds, then receives the exact cookie line.
+    // 1. Successful creation: the private empty file exists before the admin
+    // endpoint responds, then receives exactly `tr_sess=<T>\n`.
     {
         const std::wstring cookiePath = fs::join(testDir, L"Automation.cookie");
         const std::string cookieArg = i18n::toUtf8(cookiePath);
-        state.responseStatus = 201;
-        state.responseBody = successResponse(kToken, kDeviceId, "Automation");
-        state.requests = 0;
+        state.deviceStatus = 201;
+        state.deviceBody = successResponse(kToken, kDeviceId, "Automation");
+        state.deviceRequests = 0;
         state.probePath = cookiePath;
         state.corruptProbeOnRequest = false;
         state.probeExistsAtRequest = false;
@@ -237,76 +257,77 @@ int main() {
         std::string out, err;
         const int code = run(deviceArgs(port, "Automation", cookieArg), out, err);
         CHECK(code == 0);
-        CHECK(state.requests == 1);
-        CHECK(state.lastBody == "{\"label\":\"Automation\",\"unattended\":true}");
-        CHECK(state.lastOrigin == "http://127.0.0.1:" + std::to_string(port));
-        CHECK(state.lastContentType == "application/json");
+        CHECK(state.deviceRequests == 1);
+        CHECK(state.lastDeviceBody == "{\"label\":\"Automation\",\"unattended\":true,\"secure\":true}");
+        CHECK(state.lastDeviceOrigin == "http://127.0.0.1:" + std::to_string(port));
+        CHECK(state.lastDeviceContentType == "application/json");
         CHECK(state.probeExistsAtRequest);
         CHECK(state.probeSizeAtRequest == 0);
         CHECK(fileExists(cookiePath));
-        CHECK(readFileRaw(cookiePath) == "tr_device=" + kToken + "\n");
+        CHECK(readFileRaw(cookiePath) == "tr_sess=" + kToken + "\n");
         CHECK(settings::verifyLocalKeyAcl(cookiePath, true));
         CHECK(out.find(kToken) == std::string::npos);
         CHECK(err.find(kToken) == std::string::npos);
         CHECK(out.find("Device created.") != std::string::npos);
         CHECK(out.find("Device ID: " + kDeviceId) != std::string::npos);
         CHECK(out.find("Label: Automation") != std::string::npos);
-        CHECK(out.find("tr_device=") == std::string::npos);
+        CHECK(out.find("tr_sess=") == std::string::npos);
+        CHECK(out.find("tr_device") == std::string::npos);
         CHECK(err.empty());
     }
 
-    // JSON mode prints the device and cookie path, never the raw cookie.
+    // 2. JSON mode prints the device and cookie path, never the raw cookie.
     {
         const std::wstring cookiePath = fs::join(testDir, L"LivingRoom.cookie");
         const std::string cookieArg = i18n::toUtf8(cookiePath);
-        state.responseStatus = 201;
-        state.responseBody = successResponse(kSecondToken, kSecondDeviceId, "Living room TV");
-        state.requests = 0;
+        state.deviceStatus = 201;
+        state.deviceBody = successResponse(kSecondToken, kSecondDeviceId, "Living room TV");
+        state.deviceRequests = 0;
         state.probePath = cookiePath;
         state.corruptProbeOnRequest = false;
         state.probeExistsAtRequest = false;
         std::string out, err;
-        const int code =
-            run(deviceArgs(port, "Living room TV", cookieArg, /*json=*/true), out, err);
+        const int code = run(deviceArgs(port, "Living room TV", cookieArg, /*json=*/true), out, err);
         CHECK(code == 0);
-        CHECK(state.requests == 1);
-        CHECK(readFileRaw(cookiePath) == "tr_device=" + kSecondToken + "\n");
+        CHECK(state.deviceRequests == 1);
+        CHECK(readFileRaw(cookiePath) == "tr_sess=" + kSecondToken + "\n");
         CHECK(out.find(kSecondToken) == std::string::npos);
         CHECK(err.find(kSecondToken) == std::string::npos);
-        CHECK(out.find("tr_device=") == std::string::npos);
+        CHECK(out.find("tr_sess=") == std::string::npos);
         JsonDoc doc = JsonDoc::parse(out);
         CHECK(doc.isObject());
         CHECK(doc.root().boolean("ok", false));
         CHECK(doc.root().str("cookieOut") == cookieArg);
         CHECK(doc.root()["device"].str("id") == kSecondDeviceId);
+        CHECK(doc.root()["device"].str("platform") == "automation");
         CHECK(doc.root()["device"].boolean("unattended", false));
         CHECK(err.empty());
     }
 
-    // Exclusive pre-create refuses an existing file before contacting the host.
+    // 3. Exclusive pre-create refuses an existing file before contacting the host.
     {
         const std::wstring cookiePath = fs::join(testDir, L"Exists.cookie");
         CHECK(writeFileRaw(cookiePath, "keep\n"));
-        state.responseStatus = 201;
-        state.responseBody = successResponse(kToken, kDeviceId, "Exists");
-        state.requests = 0;
+        state.deviceStatus = 201;
+        state.deviceBody = successResponse(kToken, kDeviceId, "Exists");
+        state.deviceRequests = 0;
         state.probePath.clear();
         std::string out, err;
-        const int code =
-            run(deviceArgs(port, "Exists", i18n::toUtf8(cookiePath)), out, err);
+        const int code = run(deviceArgs(port, "Exists", i18n::toUtf8(cookiePath)), out, err);
         CHECK(code != 0);
-        CHECK(state.requests == 0);
+        CHECK(state.deviceRequests == 0);
         CHECK(readFileRaw(cookiePath) == "keep\n");
         CHECK(err.find("already exists") != std::string::npos);
         CHECK(out.find(kToken) == std::string::npos);
         CHECK(err.find(kToken) == std::string::npos);
     }
 
-    // Required options fail before creating the output file or calling the API.
+    // 4. Required options fail before creating the output file or calling the API.
     {
         const std::wstring missingFile = fs::join(testDir, L"Missing.cookie");
         const std::string cookieArg = i18n::toUtf8(missingFile);
-        state.requests = 0;
+        state.deviceRequests = 0;
+        state.probePath.clear();
         std::string out, err;
         CHECK(run(deviceArgs(port, "NoUnattended", cookieArg, false, false, true), out, err) != 0);
         CHECK(err.find("--unattended is required") != std::string::npos);
@@ -317,25 +338,24 @@ int main() {
         CHECK(err.find("--label") != std::string::npos);
         CHECK(!fileExists(missingFile));
         CHECK(run(deviceArgs(port, "Dash", "-"), out, err) != 0);
-        CHECK(err.find("not supported") != std::string::npos);
+        CHECK(err.find("`-`") != std::string::npos);
         CHECK(!fileExists(missingFile));
-        CHECK(state.requests == 0);
+        CHECK(state.deviceRequests == 0);
     }
 
-    // Persist/API failure removes the pre-created file and never prints a token.
+    // 5. API failure removes the pre-created file and never prints a token.
     {
         const std::wstring cookiePath = fs::join(testDir, L"ApiFail.cookie");
-        state.responseStatus = 500;
-        state.responseBody = "{\"error\":\"Failed to persist device.\"}";
-        state.requests = 0;
+        state.deviceStatus = 500;
+        state.deviceBody = "{\"error\":\"Failed to persist device.\"}";
+        state.deviceRequests = 0;
         state.probePath = cookiePath;
         state.corruptProbeOnRequest = false;
         state.probeExistsAtRequest = false;
         std::string out, err;
-        const int code =
-            run(deviceArgs(port, "ApiFail", i18n::toUtf8(cookiePath)), out, err);
+        const int code = run(deviceArgs(port, "ApiFail", i18n::toUtf8(cookiePath)), out, err);
         CHECK(code != 0);
-        CHECK(state.requests == 1);
+        CHECK(state.deviceRequests == 1);
         CHECK(state.probeExistsAtRequest);
         CHECK(!fileExists(cookiePath));
         CHECK(err.find("Failed to persist device.") != std::string::npos);
@@ -343,50 +363,141 @@ int main() {
         CHECK(err.find(kToken) == std::string::npos);
     }
 
-    // Invalid response removes the pre-created file.
+    // 6. Invalid response removes the file and revokes the ambiguous device.
     {
         const std::wstring cookiePath = fs::join(testDir, L"BadResponse.cookie");
-        state.responseStatus = 201;
-        state.responseBody = successResponse("abc", kDeviceId, "BadResponse");
-        state.requests = 0;
+        state.deviceStatus = 201;
+        state.deviceBody = successResponse("abc", kDeviceId, "BadResponse");
+        state.deviceRequests = 0;
+        state.actionRequests = 0;
+        state.actionStatus = 200;
+        state.actionBody = "{\"ok\":true}";
         state.probePath = cookiePath;
         state.corruptProbeOnRequest = false;
         state.probeExistsAtRequest = false;
         std::string out, err;
-        const int code =
-            run(deviceArgs(port, "BadResponse", i18n::toUtf8(cookiePath)), out, err);
+        const int code = run(deviceArgs(port, "BadResponse", i18n::toUtf8(cookiePath)), out, err);
         CHECK(code != 0);
-        CHECK(state.requests == 1);
+        CHECK(state.deviceRequests == 1);
         CHECK(state.probeExistsAtRequest);
         CHECK(!fileExists(cookiePath));
         CHECK(err.find("invalid device response") != std::string::npos);
+        CHECK(err.find(kDeviceId) != std::string::npos);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/devices/" + kDeviceId + "/revoke");
+        CHECK(state.lastActionBody == "{}");
         CHECK(out.find("abc") == std::string::npos);
-        CHECK(err.find("tr_device=abc") == std::string::npos);
+        CHECK(err.find("tr_sess=abc") == std::string::npos);
     }
 
-    // A write failure after the device was created removes the file and tells
-    // the caller to inspect/revoke the newest device.
+    // 7. A write failure after the device was created removes the file, rolls
+    // the device back, and reports the device id without exposing the token.
     {
         const std::wstring cookiePath = fs::join(testDir, L"WriteFail.cookie");
-        state.responseStatus = 201;
-        state.responseBody = successResponse(kToken, kDeviceId, "WriteFail");
-        state.requests = 0;
+        state.deviceStatus = 201;
+        state.deviceBody = successResponse(kToken, kDeviceId, "WriteFail");
+        state.deviceRequests = 0;
+        state.actionRequests = 0;
+        state.actionStatus = 200;
+        state.actionBody = "{\"ok\":true}";
         state.probePath = cookiePath;
         state.corruptProbeOnRequest = true;
         state.probeExistsAtRequest = false;
         state.probeSizeAtRequest = 999;
         std::string out, err;
-        const int code =
-            run(deviceArgs(port, "WriteFail", i18n::toUtf8(cookiePath)), out, err);
+        const int code = run(deviceArgs(port, "WriteFail", i18n::toUtf8(cookiePath)), out, err);
         CHECK(code != 0);
-        CHECK(state.requests == 1);
+        CHECK(state.deviceRequests == 1);
         CHECK(state.probeExistsAtRequest);
         CHECK(state.probeSizeAtRequest == 0);
         CHECK(!fileExists(cookiePath));
         CHECK(err.find("cookie could not be written") != std::string::npos);
-        CHECK(err.find("revoke the newest device") != std::string::npos);
+        CHECK(err.find(kDeviceId) != std::string::npos);
+        CHECK(err.find("revoked") != std::string::npos);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/devices/" + kDeviceId + "/revoke");
         CHECK(out.find(kToken) == std::string::npos);
         CHECK(err.find(kToken) == std::string::npos);
+    }
+
+    // 8. approve resolves a display code locally and sends only the pending id.
+    {
+        state.accessBody =
+            "{\"enabled\":true,\"pending\":[{\"id\":\"" + kDeviceId +
+            "\",\"code\":\"ABCXYZ\",\"name\":\"Phone\",\"platform\":\"iOS\","
+            "\"transport\":\"direct\",\"ip\":\"127.0.0.1\",\"expiresAt\":1700000000}],"
+            "\"devices\":[]}";
+        state.listRequests = 0;
+        state.actionRequests = 0;
+        state.actionStatus = 200;
+        state.actionBody = "{\"ok\":true,\"scope\":\"once\"}";
+        std::string out, err;
+        const int code = run({"tailremote", "access", "--port", std::to_string(port),
+                              "approve", "abcxyz", "--once", "--json"}, out, err);
+        CHECK(code == 0);
+        CHECK(state.listRequests == 1);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/pending/" + kDeviceId + "/approve");
+        CHECK(state.lastActionBody == "{\"scope\":\"once\"}");
+        CHECK(state.lastActionOrigin == "http://127.0.0.1:" + std::to_string(port));
+        JsonDoc doc = JsonDoc::parse(out);
+        CHECK(doc.isObject() && doc.root().str("scope") == "once");
+        CHECK(out.find("ABCXYZ") == std::string::npos);
+        CHECK(err.empty());
+    }
+
+    // 9. Approve by full id (persistent default), deny, revoke, and list JSON.
+    {
+        state.listRequests = 0;
+        state.actionRequests = 0;
+        state.actionStatus = 200;
+        state.actionBody = "{\"ok\":true,\"scope\":\"persistent\"}";
+        std::string out, err;
+        int code = run({"tailremote", "access", "--port", std::to_string(port),
+                        "approve", kDeviceId}, out, err);
+        CHECK(code == 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/pending/" + kDeviceId + "/approve");
+        CHECK(state.lastActionBody == "{\"scope\":\"persistent\"}");
+        CHECK(out.find("scope persistent") != std::string::npos);
+        CHECK(err.empty());
+
+        state.actionRequests = 0;
+        state.actionBody = "{\"ok\":true}";
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port), "deny", kDeviceId},
+                  out, err) == 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/pending/" + kDeviceId + "/deny");
+        CHECK(state.lastActionBody == "{}");
+
+        state.actionRequests = 0;
+        state.actionBody = "{\"ok\":true,\"sessionsClosed\":2}";
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port), "revoke", kDeviceId},
+                  out, err) == 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/devices/" + kDeviceId + "/revoke");
+        CHECK(state.lastActionBody == "{}");
+        CHECK(out.find("Revoked device " + kDeviceId) != std::string::npos);
+        CHECK(out.find("sessions closed: 2") != std::string::npos);
+
+        state.listRequests = 0;
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port), "list", "--json"},
+                  out, err) == 0);
+        CHECK(state.listRequests == 1);
+        JsonDoc doc = JsonDoc::parse(out);
+        CHECK(doc.isObject() && doc.root()["pending"].size() == 1);
+        CHECK(doc.root()["pending"].size() == 1 && doc.root()["pending"].isArray());
+    }
+
+    // 10. Unknown/missing pending code fails without contacting an action route.
+    {
+        state.actionRequests = 0;
+        std::string out, err;
+        const int code = run({"tailremote", "access", "--port", std::to_string(port),
+                              "approve", "ZZZZZZ"}, out, err);
+        CHECK(code != 0);
+        CHECK(state.actionRequests == 0);
+        CHECK(err.find("Pending request not found") != std::string::npos);
     }
 
     std::puts("test_cli_access: ALL PASSED");

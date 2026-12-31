@@ -1,6 +1,6 @@
 #pragma once
 #include "DirectNetwork.h"
-#include "HostAccess.h"
+#include "direct/DirectAuth.h"
 #include "rtc/Session.h"
 #include "Tailnet.h"
 #include "transfer/Transfer.h"
@@ -21,18 +21,19 @@
 namespace tv::host_detail {
 using Req = http::Request;
 using Res = http::Response;
-struct Active { std::string owner, clientId, deviceId; std::vector<std::string> hostIPs; bool direct = false; std::shared_ptr<Session> session; };
+struct Active {
+    std::string owner, clientId;
+    std::vector<std::string> hostIPs;
+    bool direct = false;
+    std::shared_ptr<Session> session;
+    std::string peerIp, clientIp;
+};
 using SessionMap = tv::FlatMap<std::string, Active>;
-struct DirectTlsInfo {
-    bool available = false;
-    std::string certSha256;
-    std::string certSha256Display;
-    std::string shortCode;
-    std::string notAfter;
-    std::string subject;
-    std::string issuer;
-    std::string certPem;
-    std::string certPath;
+struct AuthFailures {
+    tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>> byPeer;
+    void clear() {
+        byPeer.clear();
+    }
 };
 struct HostState {
     bool test = false;
@@ -46,18 +47,21 @@ struct HostState {
     Tailnet net;
     PeerCache peerCache;
     DirectConfig directCfg;
-    std::wstring accessFile;
-    AccessState access;
-    DirectTlsInfo directTls;
     std::string directError;
     std::string lastSessionError;
     std::string lastSessionErrorCode;
     uint64_t lastSessionErrorAtMs = 0;
     std::string lastVddInstallError;
+    AuthFailures authFailures, pairRequests;
+    DirectAuth auth;
     Rtc rtc;
     Transfer transfer;
     updater::RemoteManager updaterMgr;
     SessionMap sessions;
+    SessionMap::iterator endSession(SessionMap::iterator i) {
+        auth.end(i->second.owner, i->first);
+        return sessions.erase(i);
+    }
     bool restorePending = false;
     std::optional<std::chrono::steady_clock::time_point> idleSince;
     std::function<bool(const Req&)> local;
@@ -100,11 +104,13 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s);
 JsonDoc parseBody(const std::string& text);
 std::string peerIP(const Req& req);
 std::string directPeerIP(const Req& req);
-int loopbackPeerPid(int clientPort, int serverPort);
-bool originMatches(const std::string& actual, const std::string& expected);
-bool accessRequestIsTrustedServe(HostState& state, const Req& req);
+bool authorizedLocked(const HostState& state, const Req& req);
+void registerApprovalRoutes(http::Server& server, HostState& state);
+bool checkBodyLimit(const Req& r, Res& res);
 void registerTailnetAuth(http::Server& server, HostState& state);
-void registerDirectAuth(http::Server& srv, HostState& state);
+bool authGateRequest(HostState& state, Req& r, Res& res, AuthTransport transport);
+void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport transport);
+void expireAuthFailures(HostState& state);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
 void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state);
 void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest = {});

@@ -45,9 +45,11 @@ static bool status_is_ready(const tr_jv_t *status) {
 }
 
 static int fail_unverified_local_host(uint16_t port) {
-    char msg[192];
+    char msg[384];
     snprintf(msg, sizeof(msg),
-             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send the local key.",
+             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send "
+             "the local key. Run this command as the host user (for example: sudo -u "
+             "<host-user> tailremote start).",
              (unsigned)port);
     return tr_cli_fail(msg);
 }
@@ -403,7 +405,7 @@ int tr_cli_cmd_update(int argc, char **argv) {
         if (has_cmd) {
             printf("Command:  %s\n", cmd);
         } else {
-            printf("Note:     Automatic updates are not available on this distribution. Download the latest release from GitHub.\n");
+            printf("Automatic update unavailable. Use the release link to download the update.\n");
         }
         return 0;
     }
@@ -411,7 +413,7 @@ int tr_cli_cmd_update(int argc, char **argv) {
     if (!has_cmd) {
         char msg[512];
         snprintf(msg, sizeof(msg),
-                 "Automatic updates are not available on this distribution. Download v%s from %s",
+                 "Automatic update unavailable. Download v%s from %s",
                  info.latest,
                  info.release_url[0] ? info.release_url
                                      : "https://github.com/LewisOrton/tailremote/releases");

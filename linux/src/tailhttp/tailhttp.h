@@ -2,6 +2,7 @@
 #define TAILHTTP_H
 
 #include <stdbool.h>
+#include <openssl/types.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -27,16 +28,17 @@ typedef struct {
     size_t header_count;
     int64_t content_length;
     bool chunked;
+    bool is_tls;
+    char auth_id[33];
     char *body;
     size_t body_len;
 } tailhttp_req_t;
 
 typedef struct tailhttp_conn tailhttp_conn_t;
 typedef struct tailhttp_server tailhttp_server_t;
-typedef struct tailhttp_tls tailhttp_tls_t;
 
 typedef bool (*tailhttp_body_chunk_cb)(const uint8_t *data, size_t len, void *userdata);
-typedef void (*tailhttp_handler_cb)(tailhttp_conn_t *conn, const tailhttp_req_t *req, void *userdata);
+typedef void (*tailhttp_handler_cb)(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata);
 typedef bool (*tailhttp_is_streaming_cb)(const tailhttp_req_t *req, void *userdata);
 
 typedef struct {
@@ -45,18 +47,8 @@ typedef struct {
     tailhttp_handler_cb on_request;
     tailhttp_is_streaming_cb is_streaming;
     void *userdata;
-    /* TLS identity for this listener. Non-loopback binds require it and fail
-     * closed without one; loopback listeners may leave it NULL. The server
-     * takes its own reference; callers release theirs with tailhttp_tls_free. */
-    tailhttp_tls_t *tls;
+    SSL_CTX *tls;
 } tailhttp_config_t;
-
-/* Create a TLS identity from certificate/key PEM files or in-memory PEM.
- * Returns NULL on any load/key-mismatch/OpenSSL error. */
-tailhttp_tls_t *tailhttp_tls_create(const char *cert_path, const char *key_path);
-tailhttp_tls_t *tailhttp_tls_create_from_pem(const char *cert_pem, const char *key_pem);
-void tailhttp_tls_up_ref(tailhttp_tls_t *tls);
-void tailhttp_tls_free(tailhttp_tls_t *tls);
 
 tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg);
 int tailhttp_start(tailhttp_server_t *srv);
@@ -82,9 +74,6 @@ int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *
 int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path);
 
 bool tailhttp_const_time_eq(const char *a, const char *b);
-/* Strict same-origin compare for a browser Origin header. An absent or empty
- * Origin never matches; callers separately decide client exemptions and the
- * Sec-Fetch-Site: same-origin fallback. */
 bool tailhttp_origin_matches(const char *origin_hdr, const char *expected_origin);
 const char *tailhttp_mime_for_path(const char *path);
 

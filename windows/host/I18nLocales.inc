@@ -3,6 +3,12 @@ constexpr char kZhHansBlob[] =
     "显示窗口\0"
     "发现新版本 (v{version})…\0"
     "退出\0"
+    "允许“{name}”控制这台电脑吗？\0"
+    "IP：{ip}\n拒绝将屏蔽此 IP，直到 TailRemote 重启。\0"
+    "配对码：{code}\0"
+    "仅允许一次\0"
+    "始终信任\0"
+    "拒绝\0"
     "正在启动…\0"
     "离线\0"
     "无显示器\0"
@@ -24,6 +30,7 @@ constexpr char kZhHansBlob[] =
     "直连网络端口\0"
     "1024–65535（不含 7443 和 17581）\0"
     "应用\0"
+    "重置分享链接和口令\0"
     "端口必须在 1024 到 65535 之间（不能为 7443 或 17581）。\0"
     "我的设备\0"
     "正在查找设备…\0"
@@ -85,13 +92,22 @@ constexpr char kZhHansBlob[] =
     "刚刚\0"
     "{n} 分钟前\0"
     "{n} 小时前\0"
-    "{n} 天前\0";
+    "{n} 天前\0"
+    "要使用远程解锁，请用官方安装程序将 TailRemote 安装到受保护的系统文件夹中。\0"
+    "已为此文件夹关闭远程解锁。如需使用远程解锁，请选择受保护的系统文件夹（如 Program Files）。\0";
+
 
 constexpr char kZhHantBlob[] =
     "TailRemote\0"
     "顯示視窗\0"
     "有新版本可用 (v{version})…\0"
     "結束\0"
+    "允許「{name}」控制這台電腦嗎？\0"
+    "IP：{ip}\n拒絕後將封鎖此 IP，直到 TailRemote 重新啟動。\0"
+    "配對碼：{code}\0"
+    "僅允許一次\0"
+    "永遠信任\0"
+    "拒絕\0"
     "正在啟動…\0"
     "離線\0"
     "無顯示器\0"
@@ -113,6 +129,7 @@ constexpr char kZhHantBlob[] =
     "直連網路連接埠\0"
     "1024–65535（不含 7443 與 17581）\0"
     "套用\0"
+    "重設分享連結與密碼\0"
     "連接埠必須介於 1024 與 65535 之間（不含 7443 與 17581）。\0"
     "我的裝置\0"
     "正在尋找裝置…\0"
@@ -174,13 +191,22 @@ constexpr char kZhHantBlob[] =
     "剛剛\0"
     "{n} 分鐘前\0"
     "{n} 小時前\0"
-    "{n} 天前\0";
+    "{n} 天前\0"
+    "若要使用遠端解鎖，請用官方安裝程式將 TailRemote 安裝到受保護的系統資料夾。\0"
+    "已為此資料夾關閉遠端解鎖。如需使用遠端解鎖，請選擇受保護的系統資料夾（如 Program Files）。\0";
+
 
 constexpr char kJaBlob[] =
     "TailRemote\0"
     "ウィンドウを表示\0"
     "アップデートあり (v{version})…\0"
     "終了\0"
+    "「{name}」にこの PC の操作を許可しますか？\0"
+    "IP：{ip}\n拒否すると、TailRemote を再起動するまでこの IP をブロックします。\0"
+    "ペアリングコード：{code}\0"
+    "今回のみ許可\0"
+    "常に信頼\0"
+    "拒否\0"
     "起動中…\0"
     "オフライン\0"
     "ディスプレイなし\0"
@@ -202,6 +228,7 @@ constexpr char kJaBlob[] =
     "ダイレクト接続ポート\0"
     "1024〜65535（7443 と 17581 を除く）\0"
     "適用\0"
+    "共有リンクとパスコードを再生成\0"
     "ポートは 1024〜65535 の範囲で指定してください（7443 と 17581 を除く）。\0"
     "マイデバイス\0"
     "デバイスを検索中…\0"
@@ -263,13 +290,22 @@ constexpr char kJaBlob[] =
     "たった今\0"
     "{n}分前\0"
     "{n}時間前\0"
-    "{n}日前\0";
+    "{n}日前\0"
+    "リモートロック解除を使うには、公式インストーラーで TailRemote を保護されたシステムフォルダーにインストールしてください。\0"
+    "このフォルダーではリモートロック解除はオフになっています。使用するには、Program Files などの保護されたシステムフォルダーを選んでください。\0";
+
 
 constexpr char kKoBlob[] =
     "TailRemote\0"
     "창 표시\0"
     "업데이트 가능 (v{version})…\0"
     "종료\0"
+    "“{name}”에 이 PC 제어를 허용할까요?\0"
+    "IP: {ip}\n거부하면 TailRemote를 다시 시작할 때까지 이 IP가 차단됩니다.\0"
+    "페어링 코드: {code}\0"
+    "한 번만 허용\0"
+    "항상 신뢰\0"
+    "거부\0"
     "시작 중…\0"
     "오프라인\0"
     "디스플레이 없음\0"
@@ -291,6 +327,7 @@ constexpr char kKoBlob[] =
     "직접 연결 포트\0"
     "1024–65535 (7443, 17581 제외)\0"
     "적용\0"
+    "공유 링크 및 암호 재설정\0"
     "포트는 1024~65535 사이여야 합니다(7443 및 17581 제외).\0"
     "내 기기\0"
     "기기 검색 중…\0"
@@ -352,13 +389,22 @@ constexpr char kKoBlob[] =
     "방금 전\0"
     "{n}분 전\0"
     "{n}시간 전\0"
-    "{n}일 전\0";
+    "{n}일 전\0"
+    "원격 잠금 해제를 사용하려면 공식 설치 프로그램으로 TailRemote를 보호된 시스템 폴더에 설치하세요.\0"
+    "이 폴더에서는 원격 잠금 해제가 꺼져 있습니다. 사용하려면 Program Files 같은 보호된 시스템 폴더를 선택하세요.\0";
+
 
 constexpr char kDeBlob[] =
     "TailRemote\0"
     "Fenster anzeigen\0"
     "Update verfügbar (v{version})…\0"
     "Beenden\0"
+    "Darf „{name}“ diesen PC steuern?\0"
+    "IP: {ip}\nAblehnen sperrt diese IP bis zum Neustart von TailRemote.\0"
+    "Kopplungscode: {code}\0"
+    "Einmal erlauben\0"
+    "Immer vertrauen\0"
+    "Ablehnen\0"
     "Startet…\0"
     "Offline\0"
     "Kein Bildschirm\0"
@@ -380,6 +426,7 @@ constexpr char kDeBlob[] =
     "Port für direktes Netzwerk\0"
     "1024–65535 (außer 7443 und 17581)\0"
     "Übernehmen\0"
+    "Link und Zugriffstoken zurücksetzen\0"
     "Port muss zwischen 1024 und 65535 liegen (außer 7443 und 17581).\0"
     "Meine Geräte\0"
     "Suche nach Geräten…\0"
@@ -441,13 +488,22 @@ constexpr char kDeBlob[] =
     "gerade eben\0"
     "vor {n} Min.\0"
     "vor {n} Std.\0"
-    "vor {n} T.\0";
+    "vor {n} T.\0"
+    "Installieren Sie TailRemote für die Fernentsperrung mit dem offiziellen Installationsprogramm in einem geschützten Systemordner.\0"
+    "Die Fernentsperrung ist für diesen Ordner deaktiviert. Wählen Sie einen geschützten Systemordner wie „Program Files“, um sie zu nutzen.\0";
+
 
 constexpr char kFrBlob[] =
     "TailRemote\0"
     "Afficher la fenêtre\0"
     "Mise à jour disponible (v{version})…\0"
     "Quitter\0"
+    "Autoriser « {name} » à contrôler ce PC ?\0"
+    "IP : {ip}\nUn refus bloque cette IP jusqu’au redémarrage de TailRemote.\0"
+    "Code d’appairage : {code}\0"
+    "Autoriser une fois\0"
+    "Toujours faire confiance\0"
+    "Refuser\0"
     "Démarrage…\0"
     "Hors ligne\0"
     "Aucun écran\0"
@@ -469,6 +525,7 @@ constexpr char kFrBlob[] =
     "Port du réseau direct\0"
     "1024–65535 (hors 7443 et 17581)\0"
     "Appliquer\0"
+    "Réinitialiser le lien et le code\0"
     "Le port doit être compris entre 1024 et 65535 (hors 7443 et 17581).\0"
     "Mes appareils\0"
     "Recherche d’appareils…\0"
@@ -530,13 +587,22 @@ constexpr char kFrBlob[] =
     "à l’instant\0"
     "il y a {n} min\0"
     "il y a {n} h\0"
-    "il y a {n} j\0";
+    "il y a {n} j\0"
+    "Pour utiliser le déverrouillage à distance, installez TailRemote dans un dossier système protégé avec le programme d’installation officiel.\0"
+    "Le déverrouillage à distance est désactivé pour ce dossier. Pour l’utiliser, choisissez un dossier système protégé comme Program Files.\0";
+
 
 constexpr char kEsBlob[] =
     "TailRemote\0"
     "Mostrar ventana\0"
     "Actualización disponible (v{version})…\0"
     "Salir\0"
+    "¿Permitir que «{name}» controle este PC?\0"
+    "IP: {ip}\nRechazar bloquea esta IP hasta que se reinicie TailRemote.\0"
+    "Código de emparejamiento: {code}\0"
+    "Permitir una vez\0"
+    "Confiar siempre\0"
+    "Rechazar\0"
     "Iniciando…\0"
     "Sin conexión\0"
     "Sin pantalla\0"
@@ -558,6 +624,7 @@ constexpr char kEsBlob[] =
     "Puerto de red directa\0"
     "1024–65535 (excepto 7443 y 17581)\0"
     "Aplicar\0"
+    "Restablecer enlace y código\0"
     "El puerto debe estar entre 1024 y 65535 (excepto 7443 y 17581).\0"
     "Mis dispositivos\0"
     "Buscando dispositivos…\0"
@@ -619,13 +686,22 @@ constexpr char kEsBlob[] =
     "ahora mismo\0"
     "hace {n} min\0"
     "hace {n} h\0"
-    "hace {n} d\0";
+    "hace {n} d\0"
+    "Para usar el desbloqueo remoto, instala TailRemote en una carpeta protegida del sistema con el instalador oficial.\0"
+    "El desbloqueo remoto está desactivado para esta carpeta. Para usarlo, elige una carpeta protegida del sistema, como Program Files.\0";
+
 
 constexpr char kPtBlob[] =
     "TailRemote\0"
     "Mostrar janela\0"
     "Atualização disponível (v{version})…\0"
     "Sair\0"
+    "Permitir que “{name}” controle este PC?\0"
+    "IP: {ip}\nRecusar bloqueia este IP até o TailRemote reiniciar.\0"
+    "Código de emparelhamento: {code}\0"
+    "Permitir uma vez\0"
+    "Confiar sempre\0"
+    "Recusar\0"
     "Iniciando…\0"
     "Offline\0"
     "Sem tela\0"
@@ -647,6 +723,7 @@ constexpr char kPtBlob[] =
     "Porta da rede direta\0"
     "1024–65535 (exceto 7443 e 17581)\0"
     "Aplicar\0"
+    "Redefinir link e código\0"
     "A porta deve estar entre 1024 e 65535 (exceto 7443 e 17581).\0"
     "Meus dispositivos\0"
     "Procurando dispositivos…\0"
@@ -708,4 +785,6 @@ constexpr char kPtBlob[] =
     "agora\0"
     "há {n} min\0"
     "há {n} h\0"
-    "há {n} d\0";
+    "há {n} d\0"
+    "Para usar o desbloqueio remoto, instale o TailRemote em uma pasta protegida do sistema com o instalador oficial.\0"
+    "O desbloqueio remoto está desativado para esta pasta. Para usá-lo, escolha uma pasta protegida do sistema, como Program Files.\0";

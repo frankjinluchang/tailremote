@@ -25,7 +25,9 @@ final class DirectBonjourTests: XCTestCase {
         let advertiser = DirectNetworkAdvertiser()
         XCTAssertFalse(advertiser.isAdvertising)
 
-        advertiser.start(name: serviceName, host: "192.168.1.42", port: 17444, scheme: "https")
+        let identity = try DirectIdentity.shared.get()
+        advertiser.start(name: serviceName, host: "192.168.1.42", port: 17444, scheme: "https",
+                         deviceId: identity.deviceID, hostKey: identity.hostKey)
         defer { advertiser.stop() }
         XCTAssertTrue(advertiser.isAdvertising)
 
@@ -61,6 +63,8 @@ final class DirectBonjourTests: XCTestCase {
         XCTAssertEqual(resolver.txt["os"], "macOS")
         XCTAssertEqual(resolver.txt["host"], "192.168.1.42")
         XCTAssertEqual(resolver.txt["port"], "17444")
+        XCTAssertEqual(resolver.txt["id"], identity.deviceID)
+        XCTAssertEqual(resolver.txt["k"], identity.hostKey)
         XCTAssertEqual(resolver.txt["scheme"], "https")
         XCTAssertNil(resolver.txt["token"])
 
@@ -123,6 +127,7 @@ final class DirectBonjourTests: XCTestCase {
 
         let reloadedDirect = SettingsStore.loadDirectNetwork(from: settingsURL, tailscaleInstalled: { true })
         XCTAssertTrue(reloadedDirect.enabled)
+        XCTAssertEqual(reloadedDirect.port, 7446)
         XCTAssertEqual(reloadedDirect.port, 7446)
 
         let blockerFile = dir.appendingPathComponent("not-a-dir")

@@ -35,7 +35,7 @@ final class HubViewController: NSViewController {
     let directCard = DirectShareCard()
     private var shareSection: NSView!
     private var devicesSection: NSView!
-    private let accessView = HubAccessView()
+    let accessView = HubAccessView()
     var isAccessSectionVisible: Bool {
         shareSection != nil && shareSection.isHidden && !accessView.content.isHidden
     }
@@ -199,11 +199,6 @@ final class HubViewController: NSViewController {
 
         devicesSection = HubTheme.makeStack([devicesHeader, emptyCard, peersCard], orientation: .vertical, alignment: .width, spacing: 9)
         bodyStack.addArrangedSubview(devicesSection)
-
-        // Access section (LAN / VPN device approval)
-        accessView.onApprove = { [weak self] id in self?.model.approveAccess(pendingID: id) }
-        accessView.onDeny = { [weak self] id in self?.model.denyAccess(pendingID: id) }
-        accessView.onRevoke = { [weak self] id in self?.model.revokeAccess(deviceID: id) }
         bodyStack.addArrangedSubview(accessView.content)
 
         // 3. Footer Divider & Footer Bar
@@ -260,15 +255,23 @@ final class HubViewController: NSViewController {
         directCard.onToggleEnabled = { [weak self] in self?.model.setDirectEnabled($0) }
         directCard.onSelectAddress = { [weak self] in self?.model.selectedDirectAddress = $0 }
         directCard.onCopyLink = { [weak self] in self?.model.copyDirectURL() }
-        directCard.onCopyTLSFingerprint = { [weak self] in self?.model.copyDirectFingerprint() }
-        directCard.onCopyTLSShortCode = { [weak self] in self?.model.copyDirectShortCode() }
-        directCard.onSaveCertificate = { [weak self] in self?.model.saveDirectCertificate() }
-        directCard.onShowTrustHelp = { [weak self] in self?.model.showDirectTrustHelp() }
-        directCard.onRotateCertificate = { [weak self] in self?.model.rotateDirectCertificate() }
         directCard.onCopyErrorForAI = { [weak self] in self?.model.copyTroubleshootingForAI(.direct) }
         directCard.onSetPort = { [weak self] port, done in
             guard let self else { done(nil); return }
             self.model.setDirectPort(port, completion: done)
+        }
+
+        accessView.onApproveOnce = { [weak self] id in
+            self?.model.approveAccess(pendingID: id, scope: .once)
+        }
+        accessView.onApproveTrust = { [weak self] id in
+            self?.model.approveAccess(pendingID: id, scope: .persistent)
+        }
+        accessView.onDeny = { [weak self] id in
+            self?.model.denyAccess(pendingID: id)
+        }
+        accessView.onRevoke = { [weak self] id in
+            self?.model.revokeAccess(deviceID: id)
         }
 
         model.onChange = { [weak self] state in self?.render(state) }
@@ -298,6 +301,8 @@ final class HubViewController: NSViewController {
         // Titlebar tabs & right controls
         let tsActive = state.remoteURL != nil && state.networkError == nil
         let dnActive = state.directEnabled && state.directError == nil
+        accessTabBtn.setTitle(lang.t("access.title"))
+        accessTabBtn.setBadge(state.accessPending.count)
         tailscaleTabBtn.update(selected: state.shareTab == .tailscale, active: tsActive)
         directTabBtn.update(selected: state.shareTab == .direct, active: dnActive)
         accessTabBtn.update(
@@ -339,7 +344,7 @@ final class HubViewController: NSViewController {
                 directCard.closePortPopover()
                 permissionsBanner.update(state: state, lang: lang)
             } else {
-                let showTailscale = state.shareTab == .tailscale
+                let showTailscale = state.shareTab != .direct
                 tailscaleCard.view.isHidden = !showTailscale
                 directCard.view.isHidden = showTailscale
                 if showTailscale {

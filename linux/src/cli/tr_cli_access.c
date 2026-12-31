@@ -28,6 +28,7 @@ static void access_usage(FILE *stream) {
             "  pending                           List pending approval requests\n"
             "  devices                           List approved devices\n"
             "  approve <id|code>                 Approve a pending request (id or display code)\n"
+            "      [--once]                      Allow once; default is persistent (Always Trust)\n"
             "  deny <id|code>                    Deny a pending request (id or display code)\n"
             "  revoke <device-id>                Revoke an approved device and close its sessions\n"
             "  device add --label <text> --unattended --cookie-out <path>\n"
@@ -226,6 +227,8 @@ static void print_pending(const tr_jv_t *state) {
         printf("  - id: %s\n", id);
         printf("    code: %s\n", code[0] ? code : "(none)");
         printf("    device: %s\n", pending_label(p));
+        printf("    platform: %s\n", tr_jv_str(tr_jv_get(p, "platform"), ""));
+        printf("    transport: %s\n", tr_jv_str(tr_jv_get(p, "transport"), ""));
         if (ip[0]) printf("    address: %s\n", ip);
         printf("    expiresAt: %lld\n", (long long)expires);
     }
@@ -244,6 +247,11 @@ static void print_devices(const tr_jv_t *state) {
         printf("  - id: %s\n", id);
         printf("    label: %s\n", device_label(d));
         printf("    kind: %s\n", unattended ? "unattended" : "attended");
+        printf("    platform: %s\n", tr_jv_str(tr_jv_get(d, "platform"), ""));
+        printf("    activeSessions: %lld\n",
+               (long long)tr_jv_i64(tr_jv_get(d, "activeSessions"), 0));
+        int64_t created = tr_jv_i64(tr_jv_get(d, "createdAt"), 0);
+        if (created > 0) printf("    createdAt: %lld\n", (long long)created);
         if (last_seen > 0) printf("    lastSeen: %lld\n", (long long)last_seen);
         else printf("    lastSeen: never\n");
     }
@@ -369,7 +377,7 @@ static bool find_pending_token(const tr_jv_t *state, const char *arg, char *id_o
     return false;
 }
 
-static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool json) {
+static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool once, bool json) {
     if (!arg || !arg[0]) return tr_cli_fail("Missing pending request id or code.");
     if (strlen(arg) >= 128) return tr_cli_fail("Invalid pending request id or code.");
     tr_jv_t *state = NULL;
@@ -388,12 +396,27 @@ static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool j
     int status = 0;
     char *body = NULL;
     size_t body_len = 0;
-    if (!access_api_call(port, "POST", path, NULL, &status, &body, &body_len)) return 1;
+    char *req_body = NULL;
+    if (approve) {
+        req_body = once ? strdup("{\"scope\":\"once\"}") : strdup("{\"scope\":\"persistent\"}");
+        if (!req_body) return tr_cli_fail("Out of memory.");
+    }
+    bool ok = access_api_call(port, "POST", path, req_body, &status, &body, &body_len);
+    if (req_body) {
+        secure_wipe_cli(req_body, strlen(req_body));
+        free(req_body);
+    }
+    if (!ok) return 1;
     if (json) {
         print_json_body(body, body_len);
     } else if (approve) {
-        if (code[0]) printf("Approved pending request %s (code %s).\n", id, code);
-        else printf("Approved pending request %s.\n", id);
+        if (code[0]) {
+            printf("Approved pending request %s (code %s; %s).\n", id, code,
+                   once ? "allow once" : "always trust");
+        } else {
+            printf("Approved pending request %s (%s).\n", id,
+                   once ? "allow once" : "always trust");
+        }
     } else {
         if (code[0]) printf("Denied pending request %s (code %s).\n", id, code);
         else printf("Denied pending request %s.\n", id);
@@ -531,6 +554,11 @@ static void wipe_cookie_response(tr_jv_t *root, char *body, size_t body_len) {
         if (tr_jv_is_str(set_cookie) && set_cookie->u.str.s) {
             secure_wipe_cli(set_cookie->u.str.s, set_cookie->u.str.len);
         }
+        const tr_jv_t *credential = tr_jv_get(root, "credential");
+        const tr_jv_t *secret = tr_jv_get(credential, "secret");
+        if (tr_jv_is_str(secret) && secret->u.str.s) {
+            secure_wipe_cli(secret->u.str.s, secret->u.str.len);
+        }
     }
     if (body && body_len > 0) secure_wipe_cli(body, body_len);
 }
@@ -655,16 +683,36 @@ static int cmd_device_add(uint16_t port, int argc, char **argv) {
     }
 
     char cookie_line[128];
-    int cln = snprintf(cookie_line, sizeof(cookie_line), "tr_device=%s\n", raw_value);
+    int cln = snprintf(cookie_line, sizeof(cookie_line), "tr_sess=%s\n", raw_value);
     bool wrote = cln > 0 && (size_t)cln < sizeof(cookie_line) &&
                  write_all(cfd, cookie_line, (size_t)cln) && fsync(cfd) == 0;
     secure_wipe_cli(cookie_line, sizeof(cookie_line));
     if (close(cfd) != 0) wrote = false;
     if (!wrote) {
         unlink(cookie_out);
+        /* Best-effort rollback so a failed cookie write does not leave an
+         * unusable unattended device behind. */
+        char revoke_path[256];
+        int rpn = snprintf(revoke_path, sizeof(revoke_path), "/api/access/devices/%s/revoke",
+                           device_id);
+        bool rolled_back = false;
+        if (rpn > 0 && (size_t)rpn < sizeof(revoke_path)) {
+            int rst = 0;
+            char *rbody = NULL;
+            size_t rlen = 0;
+            if (access_api_call(port, "POST", revoke_path, NULL, &rst, &rbody, &rlen)) {
+                rolled_back = true;
+            }
+            if (rbody && rlen > 0) secure_wipe_cli(rbody, rlen);
+            free(rbody);
+        }
         wipe_cookie_response(root, body, body_len);
         tr_json_free(root);
         free(body);
+        if (rolled_back) {
+            return tr_cli_fail("The cookie could not be written; the newly created device was "
+                               "revoked. Check the --cookie-out path and try again.");
+        }
         return tr_cli_fail("The device was created but its cookie could not be written. "
                            "Run `tailremote access devices` and revoke the newest device.");
     }
@@ -699,8 +747,8 @@ static int cmd_device_add(uint16_t port, int argc, char **argv) {
         printf("  Label: %s\n", saved_name);
         printf("  Unattended: yes\n");
         printf("  Cookie file: %s (mode 0600)\n", cookie_out);
-        printf("  Set tr_device for the host HTTPS origin(s); it is HttpOnly, Secure, "
-               "SameSite=Lax, Path=/, Max-Age=31536000.\n");
+        printf("  Cookie: tr_sess (HttpOnly, Secure, SameSite=Strict, Path=/, "
+               "Max-Age=31536000)\n");
     }
     wipe_cookie_response(root, body, body_len);
     tr_json_free(root);
@@ -765,11 +813,13 @@ int tr_cli_cmd_access(int argc, char **argv) {
     if (strcmp(action, "approve") == 0 || strcmp(action, "deny") == 0) {
         if (restc < 1) return tr_cli_fail("Missing pending request id or code.");
         bool json = false;
+        bool once = false;
         for (int i = 1; i < restc; ++i) {
             if (strcmp(rest[i], "--json") == 0) json = true;
+            else if (strcmp(rest[i], "--once") == 0 && strcmp(action, "approve") == 0) once = true;
             else return tr_cli_fail("Unknown option for access command.");
         }
-        return cmd_approve_deny(port, rest[0], strcmp(action, "approve") == 0, json);
+        return cmd_approve_deny(port, rest[0], strcmp(action, "approve") == 0, once, json);
     }
 
     if (strcmp(action, "revoke") == 0) {

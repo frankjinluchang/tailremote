@@ -6,16 +6,7 @@ import Security
 /// TailRemote receives HTTPS signaling through a private Tailscale Serve route.
 /// The media socket is negotiated separately using the host's tailnet address.
 struct TSAccess: Sendable {
-    static var localPort: UInt16 {
-        #if !TAILREMOTE_RELEASE_APP
-        if let raw = ProcessInfo.processInfo.environment["TAILREMOTE_LOCAL_PORT"],
-           let value = UInt16(raw),
-           (1024...65535).contains(value) {
-            return value
-        }
-        #endif
-        return 17581
-    }
+    static let localPort: UInt16 = 17581
     static let localAuthority = "127.0.0.1:\(localPort)"
     static let localURL = URL(string: "http://\(localAuthority)")!
     static let remotePort = 7443

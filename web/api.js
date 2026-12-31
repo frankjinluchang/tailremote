@@ -3,18 +3,6 @@ import { localizeError, localizeUnexpectedResponse, t } from './i18n.js';
 const CLIENT_ID_KEY = 'tailremote.clientId';
 const CLIENT_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 let cachedClientId = '';
-let statusListener = null;
-
-export function setStatusListener(listener) {
-  statusListener = typeof listener === 'function' ? listener : null;
-}
-
-function notifyStatus(path, method, body, data) {
-  if (method !== 'GET' || path !== '/api/status' || body !== undefined) return;
-  try {
-    statusListener?.(data);
-  } catch {}
-}
 
 function resolveStorage(kind) {
   if (kind === 'localStorage') return localStorage;
@@ -82,7 +70,6 @@ export async function api(path, method = 'GET', body, { signal } = {}) {
   if (method === 'GET' && path === '/api/status' && body === undefined && window.__trInitialStatus) {
     const initial = window.__trInitialStatus;
     window.__trInitialStatus = null;
-    notifyStatus(path, method, body, initial);
     return initial;
   }
   let response;
@@ -128,10 +115,7 @@ export async function api(path, method = 'GET', body, { signal } = {}) {
     error.authRequired = Boolean(data.authRequired);
     error.approvalRequired = Boolean(data.approvalRequired);
     error.detail = rawError || `HTTP ${response.status}`;
-    const retryAfter = Number.parseInt(response.headers.get('retry-after') || '', 10);
-    if (Number.isFinite(retryAfter) && retryAfter > 0) error.retryAfter = retryAfter;
     throw error;
   }
-  notifyStatus(path, method, body, data);
   return data;
 }

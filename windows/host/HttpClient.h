@@ -27,14 +27,14 @@ struct ClientResponse {
     std::wstring responseHeader;
 };
 
-class ClientConnection {
+class Connection {
 public:
-    ClientConnection() = default;
-    ClientConnection(ClientConnection&& other) noexcept;
-    ClientConnection& operator=(ClientConnection&& other) noexcept;
-    ClientConnection(const ClientConnection&) = delete;
-    ClientConnection& operator=(const ClientConnection&) = delete;
-    ~ClientConnection();
+    Connection() = default;
+    Connection(Connection&& other) noexcept;
+    Connection& operator=(Connection&& other) noexcept;
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
+    ~Connection();
 
     explicit operator bool() const { return conn_ != nullptr; }
     uint32_t lastError() const { return lastError_; }
@@ -43,10 +43,10 @@ public:
 
 private:
     friend class Session;
-    friend ClientConnection connectDirect(const wchar_t* host, uint16_t port,
-                                          int resolveTimeoutMs, int connectTimeoutMs,
-                                          int sendTimeoutMs, int recvTimeoutMs,
-                                          const wchar_t* userAgent);
+    friend Connection connectDirect(const wchar_t* host, uint16_t port,
+                                    int resolveTimeoutMs, int connectTimeoutMs,
+                                    int sendTimeoutMs, int recvTimeoutMs,
+                                    const wchar_t* userAgent);
     void* ownedSession_ = nullptr;
     void* conn_ = nullptr;
     uint32_t lastError_ = 0;
@@ -68,19 +68,19 @@ public:
     ~Session();
 
     explicit operator bool() const { return session_ != nullptr; }
-    ClientConnection connect(const wchar_t* host, uint16_t port) const;
+    Connection connect(const wchar_t* host, uint16_t port) const;
 
 private:
     void* session_ = nullptr;
 };
 
-ClientConnection connectDirect(const wchar_t* host,
-                               uint16_t port,
-                               int resolveTimeoutMs = 2000,
-                               int connectTimeoutMs = 2000,
-                               int sendTimeoutMs = 2000,
-                               int recvTimeoutMs = 4000,
-                               const wchar_t* userAgent = L"TailRemote");
+Connection connectDirect(const wchar_t* host,
+                         uint16_t port,
+                         int resolveTimeoutMs = 2000,
+                         int connectTimeoutMs = 2000,
+                         int sendTimeoutMs = 2000,
+                         int recvTimeoutMs = 4000,
+                         const wchar_t* userAgent = L"TailRemote");
 
 ClientResponse requestDirect(const wchar_t* host,
                        uint16_t port,

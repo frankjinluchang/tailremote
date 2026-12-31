@@ -1,0 +1,740 @@
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+HOST, CLI = sys.argv[1:3]
+HOST = str(Path(HOST).resolve())
+CLI = str(Path(CLI).resolve())
+REPO_ROOT = Path(__file__).resolve().parents[3]
+del sys.argv[1:3]
+DEVICE = {"name": "iPad", "platform": "iPadOS"}
+TAILNET = {"Host": "desk.ts.net:7443", "X-Forwarded-For": "100.64.0.2"}
+CLEAR_COOKIE = "tr_sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+PERSISTENT_COOKIE = re.compile(
+    r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure$")
+ONCE_COOKIE = re.compile(
+    r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Secure$")
+
+
+class DirectProtocol(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "web").mkdir()
+        (self.root / "web" / "asset.txt").write_text("asset-body")
+        self.key_path = self.root / "local.key"
+        self.env = dict(
+            os.environ,
+            HOME=str(self.root),
+            TAILREMOTE_SETTINGS_PATH=str(self.root / "settings.json"),
+            XDG_CONFIG_HOME=str(self.root / "xdg"),
+            XDG_RUNTIME_DIR=str(self.root),
+            TAILREMOTE_WOL_CACHE_PATH=str(self.root / "wol-cache.json"),
+        )
+        for name in ("DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE",
+                     "TAILREMOTE_HOST_PORT"):
+            self.env.pop(name, None)
+
+    @contextlib.contextmanager
+    def host(self, mode="on"):
+        with subprocess.Popen([HOST, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=self.env, cwd=str(REPO_ROOT)) as proc:
+            self.proc = proc
+            line = proc.stdout.readline()
+            self.assertTrue(line, "host produced no port line")
+            self.main, self.direct = map(int, line.split())
+            if self.direct == 0:
+                self.direct = self.main
+            self.env["TAILREMOTE_HOST_PORT"] = str(self.main)
+            self.local_key = self.key_path.read_text().strip() if self.key_path.exists() else ""
+            try:
+                yield
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+                self.remaining = set(proc.stdout.read().decode().splitlines())
+
+    def call(self, path, body=None, *, tls=False, tailnet=False, direct_plain=False,
+             cookie=None, method=None, status=200, source="127.0.0.1", raw_body=None,
+             headers=None):
+        opts = dict(timeout=5, source_address=(source, 0))
+        if tailnet:
+            port = self.main
+            cls = http.client.HTTPConnection
+            hdr = dict(TAILNET)
+        elif tls or direct_plain:
+            port = self.direct
+            if tls:
+                cls = http.client.HTTPSConnection
+                opts["context"] = ssl._create_unverified_context()
+            else:
+                cls = http.client.HTTPConnection
+            hdr = {}
+        else:
+            port = self.main
+            cls = http.client.HTTPConnection
+            hdr = {}
+        hdr.update(headers or {})
+        if body is not None or raw_body is not None:
+            hdr.setdefault("Content-Type", "application/json")
+        if cookie:
+            hdr["Cookie"] = cookie
+        payload = raw_body if raw_body is not None else (
+            None if body is None else json.dumps(body).encode())
+        conn = cls("127.0.0.1", port, **opts)
+        try:
+            conn.request(method or ("POST" if payload is not None else "GET"),
+                         path, payload, hdr)
+            response = conn.getresponse()
+            raw = response.read()
+            out_headers = {}
+            for key, value in response.getheaders():
+                lkey = key.lower()
+                out_headers[lkey] = (out_headers[lkey] + ", " + value
+                                     if lkey in out_headers else value)
+            if status is not None:
+                self.assertEqual(response.status, status, (path, raw))
+            try:
+                parsed = json.loads(raw) if raw else None
+            except (ValueError, UnicodeDecodeError):
+                parsed = raw
+            return response.status, parsed, out_headers
+        finally:
+            conn.close()
+
+    def local_call(self, method, path, body=None, *, origin=True, key=True, status=200,
+                   port=None, headers=None):
+        port = port or self.main
+        hdr = {"Host": f"127.0.0.1:{port}", "Connection": "close"}
+        if key:
+            hdr["X-TailRemote-Local"] = self.local_key
+        if origin and method != "GET":
+            hdr["Origin"] = f"http://127.0.0.1:{port}"
+        if body is not None:
+            hdr["Content-Type"] = "application/json"
+        hdr.update(headers or {})
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, None if body is None else json.dumps(body), hdr)
+            response = conn.getresponse()
+            raw = response.read()
+            out_headers = {k.lower(): v for k, v in response.getheaders()}
+            if status is not None:
+                self.assertEqual(response.status, status, (path, raw))
+            try:
+                parsed = json.loads(raw) if raw else None
+            except (ValueError, UnicodeDecodeError):
+                parsed = raw
+            return response.status, parsed, out_headers
+        finally:
+            conn.close()
+
+    def cli(self, args, *, check=True, timeout=15):
+        result = subprocess.run([CLI, *args], env=self.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, timeout=timeout)
+        if check:
+            self.assertEqual(result.returncode, 0,
+                             (args, result.stdout, result.stderr))
+        return result
+
+    def pair_request(self, *, tls=False, tailnet=False, source="127.0.0.1",
+                     device=DEVICE, status=202):
+        _, data, _ = self.call("/api/pair-request", device, tls=tls, tailnet=tailnet,
+                               source=source, status=status)
+        if status == 202:
+            self.assertRegex(data["request"], r"^[0-9a-f]{64}$")
+            self.assertRegex(data["code"], r"^[A-Z]{6}$")
+            self.assertEqual(data["expiresIn"], 600)
+        return data
+
+    def wait_result(self, handle, *, tls=False, tailnet=False, source="127.0.0.1",
+                    expected=200, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            status, data, headers = self.call(
+                "/api/pair-result", {"request": handle["request"]}, tls=tls,
+                tailnet=tailnet, source=source, status=None)
+            last = (status, data)
+            if status != 202:
+                self.assertEqual(status, expected, (handle, data))
+                return data, headers
+            time.sleep(0.02)
+        self.fail(f"pair-result never left pending: {last}")
+
+    def prompt_decide(self, handle, char, *, tls=False, tailnet=False,
+                      source="127.0.0.1", expected=200):
+        self.proc.stdin.write(char.encode())
+        self.proc.stdin.flush()
+        return self.wait_result(handle, tls=tls, tailnet=tailnet, source=source,
+                                expected=expected)
+
+    def session(self, set_cookie):
+        self.assertIsNotNone(set_cookie)
+        return set_cookie.split(";", 1)[0]
+
+    def pending_json(self):
+        return json.loads(self.cli(["access", "pending", "--json"]).stdout)
+
+    # ------------------------------------------------------------------
+    def test_auth_info_legacy_routes_and_unauthenticated(self):
+        with self.host():
+            status, info, _ = self.call("/api/auth-info", tls=True)
+            self.assertEqual(status, 200)
+            self.assertEqual(info["methods"], ["approval", "credential"])
+            self.assertNotIn("code", info)
+            self.assertRegex(info["deviceId"], r"^[0-9a-f]{32}$")
+            self.assertRegex(info["hostKey"], r"^[A-Za-z0-9_-]{43}$")
+
+            _, sinfo, _ = self.call("/api/auth-info", tailnet=True)
+            self.assertEqual(sinfo["methods"], ["approval", "credential"])
+            self.assertEqual(sinfo["deviceId"], info["deviceId"])
+            self.assertNotIn("hostKey", sinfo)
+            self.assertNotIn("code", sinfo)
+
+            _, data, _ = self.call("/api/auth-info", direct_plain=True, status=403)
+            self.assertIn("HTTPS required", data["error"])
+
+            for payload in ({"method": "code", "code": "A3K9M7"},
+                            {"token": "A3K9M7"}, {}):
+                _, data, _ = self.call("/api/auth", payload, tls=True, status=400)
+                self.assertIsInstance(data, dict)
+            self.call("/api/auth", raw_body=b"{", tls=True, status=400)
+
+            for path in ("/T/ABCDEF", "/t/ABCDEF", "/T/pair", "/t/", "/T/"):
+                self.call(path, tls=True, status=404)
+
+            _, data, headers = self.call("/api/device", tls=True, status=401)
+            self.assertTrue(data["authRequired"])
+            self.assertTrue(data["approvalRequired"])
+            self.assertNotIn("set-cookie", headers)
+
+            _, data, headers = self.call("/api/device", tls=True,
+                                         cookie="tr_sess=" + "0" * 64, status=401)
+            self.assertTrue(data["authRequired"])
+            self.assertEqual(headers.get("set-cookie"), CLEAR_COOKIE)
+
+            _, body, _ = self.call("/approval.js", tls=True)
+            self.assertIn(b"Helpers for the browser approval flow", body)
+
+    def test_persistent_direct_approval_and_revoke(self):
+        with self.host():
+            handle = self.pair_request(tls=True)
+            pending = self.pending_json()["pending"]
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["id"], handle["request"])
+            self.assertEqual(pending[0]["code"], handle["code"])
+            self.assertEqual(pending[0]["transport"], "direct")
+            self.assertEqual(pending[0]["platform"], "iPadOS")
+
+            _, pending_res, _ = self.call("/api/pair-result",
+                                          {"request": handle["request"]}, tls=True,
+                                          status=202)
+            self.assertEqual(pending_res, {"status": "pending"})
+
+            data, headers = self.prompt_decide(handle, "y", tls=True)
+            self.assertEqual(data["scope"], "persistent")
+            self.assertRegex(data["credentialId"], r"^[0-9a-f]{32}$")
+            self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
+            cred_id = data["credentialId"]
+            secret = data["credential"]
+            set_cookie = headers.get("set-cookie")
+            match = PERSISTENT_COOKIE.match(set_cookie or "")
+            self.assertIsNotNone(match, set_cookie)
+            cookie = self.session(set_cookie)
+
+            _, device, _ = self.call("/api/device", tls=True, cookie=cookie)
+            self.assertEqual(device["service"], "tailremote")
+            self.assertIn("hostKey", device)
+            _, data, _ = self.call("/api/access", tls=True, cookie=cookie, status=403)
+            self.assertIn("Local access required", data["error"])
+
+            listing = json.loads(self.cli(["access", "list", "--json"]).stdout)
+            self.assertEqual(listing["pending"], [])
+            self.assertEqual(len(listing["devices"]), 1)
+            row = listing["devices"][0]
+            self.assertEqual(row["id"], cred_id)
+            self.assertEqual(row["name"], DEVICE["name"])
+            self.assertEqual(row["platform"], DEVICE["platform"])
+            self.assertEqual(row["transport"], "direct")
+            self.assertTrue(row["secure"])
+            self.assertEqual(row["activeSessions"], 0)
+
+            stored = self.root / f"trusted-{cred_id}"
+            self.assertTrue(stored.is_file())
+            self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+            text = stored.read_text()
+            self.assertIn('"v":2', text)
+            raw_cookie = cookie.split("=", 1)[1]
+            self.assertNotIn(raw_cookie, text)
+            self.assertNotIn(secret, text)
+            self.assertIn(hashlib.sha256(raw_cookie.encode()).hexdigest(), text)
+            self.assertIn(hashlib.sha256(secret.encode()).hexdigest(), text)
+
+            # Native credential login: wrong secret fails, correct secret works.
+            bad_auth = {"method": "credential", "id": cred_id, "credential": "0" * 64}
+            _, data, _ = self.call("/api/auth", bad_auth, tls=True, status=401)
+            self.assertTrue(data["authRequired"])
+            _, data, h = self.call("/api/auth",
+                                   {"method": "credential", "id": cred_id,
+                                    "credential": secret}, tls=True)
+            self.assertEqual(data, {"ok": True})
+            self.assertIsNotNone(PERSISTENT_COOKIE.match(h.get("set-cookie") or ""))
+            login_cookie = self.session(h.get("set-cookie"))
+            self.call("/api/device", tls=True, cookie=login_cookie)
+
+            rev = self.cli(["access", "revoke", cred_id])
+            self.assertIn("Revoked device", rev.stdout)
+            self.call("/api/device", tls=True, cookie=cookie, status=401)
+            self.call("/api/device", tls=True, cookie=login_cookie, status=401)
+            self.call("/api/auth", {"method": "credential", "id": cred_id,
+                                    "credential": secret}, tls=True, status=401)
+            self.assertFalse(stored.exists())
+            self.assertEqual(json.loads(self.cli(["access", "devices", "--json"]).stdout),
+                             {"devices": []})
+
+    def test_direct_persistent_restart_and_restore(self):
+        with self.host():
+            handle = self.pair_request(tls=True)
+            data, headers = self.prompt_decide(handle, "y", tls=True)
+            cred_id = data["credentialId"]
+            secret = data["credential"]
+            cookie = self.session(headers.get("set-cookie"))
+            stored = self.root / f"trusted-{cred_id}"
+            self.assertTrue(stored.is_file())
+        with self.host():
+            self.call("/api/device", tls=True, cookie=cookie)
+            _, data, h = self.call("/api/auth", {"method": "credential", "id": cred_id,
+                                                 "credential": secret}, tls=True)
+            new_cookie = self.session(h.get("set-cookie"))
+            self.assertNotEqual(cookie, new_cookie)
+            self.call("/api/device", tls=True, cookie=new_cookie)
+            rev = self.cli(["access", "revoke", cred_id])
+            self.assertIn("Revoked device", rev.stdout)
+            self.call("/api/device", tls=True, cookie=cookie, status=401)
+            self.call("/api/device", tls=True, cookie=new_cookie, status=401)
+            self.call("/api/auth", {"method": "credential", "id": cred_id,
+                                    "credential": secret}, tls=True, status=401)
+            self.assertFalse(stored.exists())
+
+    def test_once_flow_and_restart(self):
+        with self.host():
+            handle = self.pair_request(tls=True)
+            data, headers = self.prompt_decide(handle, "o", tls=True)
+            self.assertEqual(data, {"ok": True, "scope": "once"})
+            self.assertNotIn("credential", data)
+            set_cookie = headers.get("set-cookie")
+            self.assertIsNotNone(ONCE_COOKIE.match(set_cookie or ""), set_cookie)
+            cookie = self.session(set_cookie)
+            self.assertFalse(list(self.root.glob("trusted-*")))
+            self.call("/api/device", tls=True, cookie=cookie)
+            _, data, _ = self.call("/api/access", tls=True, cookie=cookie, status=403)
+            self.assertIn("Local access required", data["error"])
+            # A token-shaped cookie never authenticates.
+            self.call("/api/device", tls=True, cookie="tr_sess=A3K9M7", status=401)
+        with self.host():
+            self.call("/api/device", tls=True, cookie=cookie, status=401)
+
+    def test_deny_flow(self):
+        with self.host():
+            handle = self.pair_request(tls=True, source="127.0.0.3")
+            data, headers = self.prompt_decide(handle, "n", tls=True,
+                                               source="127.0.0.3", expected=403)
+            self.assertIn("denied", data)
+            self.assertTrue(data["denied"])
+            self.assertEqual(headers.get("set-cookie"), CLEAR_COOKIE)
+
+            _, data, _ = self.call("/api/auth-info", tls=True, source="127.0.0.3",
+                                   status=403)
+            self.assertTrue(data.get("denied"))
+            _, data, _ = self.call("/api/pair-request", DEVICE, tls=True,
+                                   source="127.0.0.3", status=403)
+            self.assertTrue(data.get("denied"))
+            _, data, _ = self.call("/api/device", tls=True, source="127.0.0.3",
+                                   cookie="tr_sess=" + "0" * 64, status=403)
+            self.assertTrue(data.get("denied"))
+
+            # Other source IPs and the Serve transport are unaffected.
+            self.call("/api/auth-info", tls=True, source="127.0.0.4")
+            self.pair_request(tls=True, source="127.0.0.4")
+            self.call("/api/auth-info", tailnet=True)
+
+    def test_serve_approval_persistent_restart(self):
+        with self.host():
+            _, sinfo, _ = self.call("/api/auth-info", tailnet=True)
+            self.assertEqual(sinfo["methods"], ["approval", "credential"])
+            self.assertNotIn("hostKey", sinfo)
+            handle = self.pair_request(tailnet=True,
+                                       device={"name": "Chrome", "platform": "web"})
+            data, headers = self.prompt_decide(handle, "y", tailnet=True)
+            self.assertEqual(data, {"ok": True, "scope": "persistent"})
+            self.assertNotIn("credential", data)
+            set_cookie = headers.get("set-cookie")
+            match = PERSISTENT_COOKIE.match(set_cookie or "")
+            self.assertIsNotNone(match, set_cookie)
+            cookie = self.session(set_cookie)
+
+            _, device, _ = self.call("/api/device", tailnet=True, cookie=cookie)
+            self.assertEqual(device["deviceId"], sinfo["deviceId"])
+            self.assertIn("hostKey", device)
+            _, data, _ = self.call("/api/access", tailnet=True, cookie=cookie,
+                                   status=403)
+            self.assertIn("Local access required", data["error"])
+            self.call("/api/peers", tailnet=True, status=401)
+
+            listing = json.loads(self.cli(["access", "list", "--json"]).stdout)
+            self.assertEqual(listing["pending"], [])
+            self.assertEqual(len(listing["devices"]), 1)
+            self.assertEqual(listing["devices"][0]["transport"], "serve")
+            self.assertEqual(listing["devices"][0]["platform"], "web")
+            self.assertTrue(listing["devices"][0]["secure"])
+            self.assertNotIn(cookie.split("=", 1)[1], json.dumps(listing))
+        with self.host():
+            self.call("/api/device", tailnet=True, cookie=cookie)
+            self.call("/api/device", tailnet=True, cookie="tr_sess=" + "0" * 64,
+                      status=401)
+
+    def test_pending_limits_and_cli_decisions(self):
+        with self.host():
+            requests = []
+            for i in range(4):
+                requests.append(self.pair_request(
+                    tls=True, source="127.0.0.9",
+                    device={"name": f"Device {i}", "platform": "linux"}))
+            _, data, headers = self.call("/api/pair-request", DEVICE, tls=True,
+                                         source="127.0.0.9", status=429)
+            self.assertIn("Too many requests", data["error"])
+            self.assertEqual(headers.get("retry-after"), "60")
+            fifth = self.pair_request(tls=True, source="127.0.0.10")
+
+            pending = self.pending_json()["pending"]
+            self.assertEqual(len(pending), 5)
+            self.assertEqual(len({row["code"] for row in pending}), 5)
+            self.assertEqual(len({row["id"] for row in pending}), 5)
+            for row in pending:
+                self.assertRegex(row["id"], r"^[0-9a-f]{64}$")
+                self.assertRegex(row["code"], r"^[A-Z]{6}$")
+                self.assertIn("createdAt", row)
+                self.assertIn("expiresAt", row)
+
+            # Approve by lowercase code, once.
+            first = pending[0]
+            res = self.cli(["access", "approve", first["code"].lower(), "--once",
+                            "--json"])
+            self.assertEqual(json.loads(res.stdout), {"ok": True, "scope": "once"})
+            data, _ = self.wait_result(requests[0], tls=True, source="127.0.0.9")
+            self.assertEqual(data, {"ok": True, "scope": "once"})
+            self.assertEqual(len(self.pending_json()["pending"]), 4)
+
+            # A second pending stays pending until decided.
+            _, data, _ = self.call("/api/pair-result",
+                                   {"request": requests[1]["request"]}, tls=True,
+                                   source="127.0.0.9", status=202)
+            self.assertEqual(data, {"status": "pending"})
+
+            # Deny by code.
+            res = self.cli(["access", "deny", pending[1]["code"]])
+            self.assertIn("Denied pending request", res.stdout)
+            _, data, headers = self.call("/api/pair-result",
+                                         {"request": requests[1]["request"]}, tls=True,
+                                         source="127.0.0.9", status=403)
+            self.assertTrue(data["denied"])
+            self.assertEqual(headers.get("set-cookie"), CLEAR_COOKIE)
+            self.assertEqual(len(self.pending_json()["pending"]), 3)
+
+            # Approve by id, default persistent.
+            res = self.cli(["access", "approve", fifth["request"], "--json"])
+            approved = json.loads(res.stdout)
+            self.assertEqual(approved["scope"], "persistent")
+            self.assertRegex(approved["deviceId"], r"^[0-9a-f]{32}$")
+            data, headers = self.wait_result(fifth, tls=True,
+                                             source="127.0.0.10")
+            self.assertEqual(data["scope"], "persistent")
+            self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
+            self.assertIsNotNone(PERSISTENT_COOKIE.match(headers.get("set-cookie") or ""))
+            self.assertEqual(len(self.pending_json()["pending"]), 2)
+
+            # Existing pending rows from the denied source stay queued, but the
+            # denied source can neither create new requests nor claim results.
+            pending_now = self.pending_json()["pending"]
+            codes = {row["code"] for row in pending_now}
+            self.assertEqual(codes, {pending[2]["code"], pending[3]["code"]})
+            _, data, _ = self.call("/api/pair-result",
+                                   {"request": requests[2]["request"]}, tls=True,
+                                   source="127.0.0.9", status=403)
+            self.assertTrue(data["denied"])
+            _, data, _ = self.call("/api/pair-request", DEVICE, tls=True,
+                                   source="127.0.0.9", status=403)
+            self.assertTrue(data["denied"])
+            self.assertEqual(len(self.pending_json()["pending"]), 2)
+
+            # Unknown code/id and malformed options fail without touching state.
+            for bad in ("ZZZZZZ", "0" * 64):
+                res = self.cli(["access", "approve", bad], check=False)
+                self.assertNotEqual(res.returncode, 0)
+                res = self.cli(["access", "deny", bad], check=False)
+                self.assertNotEqual(res.returncode, 0)
+            res = self.cli(["access", "approve", pending[0]["id"], "--bogus"], check=False)
+            self.assertNotEqual(res.returncode, 0)
+
+    def test_validation_and_rate_limits(self):
+        with self.host():
+            bad_bodies = [
+                {"name": "", "platform": "linux"},
+                {"name": "a", "platform": ""},
+                {"name": "a\nb", "platform": "linux"},
+                {"name": "a" * 200, "platform": "linux"},
+                {"name": "a", "platform": "b" * 40},
+                {"platform": "linux"},
+                {"name": "iPad"},
+            ]
+            for body in bad_bodies:
+                self.call("/api/pair-request", body, tls=True,
+                          source="127.0.0.20", status=400)
+            self.call("/api/pair-request", raw_body=b"{", tls=True,
+                      source="127.0.0.20", status=400)
+            self.call("/api/auth-info", tls=True, source="127.0.0.20")
+
+            handle = self.pair_request(tls=True, source="127.0.0.21")
+            # Five mismatched pair-result attempts lock the source out.
+            for _ in range(5):
+                self.call("/api/pair-result", {"request": handle["request"]},
+                          tls=True, source="127.0.0.20", status=410)
+            self.call("/api/pair-result", {"request": handle["request"]}, tls=True,
+                      source="127.0.0.20", status=429)
+            self.call("/api/auth-info", tls=True, source="127.0.0.20", status=429)
+            _, data, headers = self.call("/api/pair-request", DEVICE, tls=True,
+                                         source="127.0.0.20", status=429)
+            self.assertEqual(headers.get("retry-after"), "60")
+
+            # Credential login: unsupported method is 400, failures lock out.
+            self.call("/api/auth", {"method": "code", "code": "ABCDEF"}, tls=True,
+                      source="127.0.0.22", status=400)
+            bad_auth = {"method": "credential", "id": "0" * 32, "credential": "0" * 64}
+            for _ in range(5):
+                _, data, _ = self.call("/api/auth", bad_auth, tls=True,
+                                       source="127.0.0.22", status=401)
+                self.assertTrue(data["authRequired"])
+            _, data, headers = self.call("/api/auth", bad_auth, tls=True,
+                                         source="127.0.0.22", status=429)
+            self.assertEqual(headers.get("retry-after"), "60")
+            self.call("/api/auth-info", tls=True, source="127.0.0.22", status=429)
+
+            # The locked-out client's pending request from .21 is still pending.
+            _, data, _ = self.call("/api/pair-result", {"request": handle["request"]},
+                                   tls=True, source="127.0.0.21", status=202)
+            self.assertEqual(data, {"status": "pending"})
+
+    def test_locked_and_inactive_pending_cli_approval(self):
+        for mode in ("locked", "inactive"):
+            with self.host(mode):
+                _, info, _ = self.call("/api/auth-info", tls=True)
+                self.assertEqual(info["methods"], ["approval", "credential"])
+                handle = self.pair_request(tls=True)
+                time.sleep(0.1)
+                _, data, _ = self.call("/api/pair-result",
+                                       {"request": handle["request"]}, tls=True,
+                                       status=202)
+                self.assertEqual(data, {"status": "pending"})
+                pending = self.pending_json()["pending"]
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0]["code"], handle["code"])
+                res = self.cli(["access", "approve", handle["code"]])
+                self.assertIn("Approved pending request", res.stdout)
+                data, headers = self.wait_result(handle, tls=True)
+                self.assertEqual(data["scope"], "persistent")
+                self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
+                cookie = self.session(headers.get("set-cookie"))
+                self.call("/api/device", tls=True, cookie=cookie)
+
+    def test_direct_mode_tls_local_admin_and_pairing(self):
+        with self.host("direct"):
+            self.assertEqual(self.main, self.direct)
+            _, info, _ = self.call("/api/auth-info", tls=True)
+            self.assertEqual(info["methods"], ["approval", "credential"])
+            self.assertRegex(info["hostKey"], r"^[A-Za-z0-9_-]{43}$")
+
+            _, data, _ = self.call("/api/status", direct_plain=True, status=403)
+            self.assertIn("HTTPS required", data["error"])
+
+            _, status, _ = self.local_call("GET", "/api/status")
+            self.assertTrue(status["direct"]["enabled"])
+            self.assertEqual(status["direct"]["port"], self.direct)
+            self.assertNotIn("token", status["direct"])
+            self.assertIsInstance(status["embeddedCursor"], bool)
+            self.assertIn(status["scrollDirection"], ("natural", "traditional"))
+            self.assertIsInstance(status["access"]["pendingCount"], int)
+            self.assertIsInstance(status["access"]["deviceCount"], int)
+            self.assertNotIn('"token"', json.dumps(status))
+
+            _, access, _ = self.local_call("GET", "/api/access")
+            self.assertTrue(access["enabled"])
+            self.assertEqual(access["pending"], [])
+            self.assertEqual(access["devices"], [])
+            self.assertEqual(access["limits"]["maxPending"], 16)
+            self.assertEqual(access["limits"]["maxPendingPerIp"], 4)
+            self.assertEqual(access["limits"]["maxDevices"], 64)
+            self.assertEqual(access["limits"]["pendingTtlSec"], 600)
+
+            # Local admin mutations require the local key AND same-origin.
+            self.local_call("POST", "/api/access/devices",
+                            {"label": "NoOrigin", "unattended": True},
+                            origin=False, status=403)
+            self.local_call("POST", "/api/access/devices",
+                            {"label": "NoKey", "unattended": True},
+                            key=False, status=403)
+            self.local_call("POST", "/api/access/devices",
+                            {"label": "x", "unattended": True, "secure": False},
+                            status=400)
+            _, added, _ = self.local_call(
+                "POST", "/api/access/devices",
+                {"label": "Direct Automation", "unattended": True}, status=201)
+            self.assertEqual(added["device"]["transport"] if "transport" in added["device"]
+                             else "unattended", "unattended")
+            token2 = added["cookie"]["value"]
+            self.assertRegex(token2, r"^[0-9a-f]{64}$")
+            self.assertEqual(added["cookie"]["name"], "tr_sess")
+            cookie2 = f"tr_sess={token2}"
+            self.call("/api/device", tls=True, cookie=cookie2)
+
+            _, tog, _ = self.local_call("POST", "/api/embedded-cursor",
+                                        {"enabled": False})
+            self.assertEqual(tog, {"ok": True, "enabled": False})
+            _, scroll, _ = self.local_call("POST", "/api/scroll-direction",
+                                           {"direction": "traditional"})
+            self.assertEqual(scroll, {"ok": True, "direction": "traditional"})
+            self.local_call("POST", "/api/scroll-direction",
+                            {"direction": "sideways"}, status=400)
+            _, status, _ = self.local_call("GET", "/api/status")
+            self.assertFalse(status["embeddedCursor"])
+            self.assertEqual(status["scrollDirection"], "traditional")
+
+            handle = self.pair_request(tls=True)
+            res = self.cli(["access", "approve", handle["code"], "--once"])
+            self.assertIn("Approved pending request", res.stdout)
+            data, headers = self.wait_result(handle, tls=True)
+            self.assertEqual(data, {"ok": True, "scope": "once"})
+            self.assertIsNotNone(ONCE_COOKIE.match(headers.get("set-cookie") or ""))
+            once_cookie = self.session(headers.get("set-cookie"))
+            self.call("/api/device", tls=True, cookie=once_cookie)
+
+            self.call("/T/ABCDEF", tls=True, status=404)
+            self.local_call("GET", "/T/ABCDEF", status=404)
+            self.assertEqual((self.root / "direct.pem").stat().st_mode & 0o777, 0o600)
+
+        # Restart in Direct mode: identity persists, unattended cookie restores,
+        # once cookie does not.
+        with self.host("direct"):
+            _, info2, _ = self.call("/api/auth-info", tls=True)
+            self.assertEqual(info2["deviceId"], info["deviceId"])
+            self.assertEqual(info2["hostKey"], info["hostKey"])
+            self.call("/api/device", tls=True, cookie=cookie2)
+            self.call("/api/device", tls=True, cookie=once_cookie, status=401)
+
+    def test_unattended_device_add_and_admin_aliases(self):
+        with self.host():
+            cookie_path = self.root / "device-cookie"
+            res = self.cli(["access", "device", "add", "--label", "TV",
+                            "--unattended", "--cookie-out", str(cookie_path), "--json"])
+            added = json.loads(res.stdout)
+            self.assertTrue(added["ok"])
+            device = added["device"]
+            self.assertEqual(device["name"], "TV")
+            self.assertEqual(device["platform"], "automation")
+            self.assertTrue(device["unattended"])
+            self.assertTrue(device["secure"])
+            self.assertRegex(device["id"], r"^[0-9a-f]{32}$")
+            self.assertEqual(cookie_path.stat().st_mode & 0o777, 0o600)
+            content = cookie_path.read_text()
+            match = re.fullmatch(r"tr_sess=([0-9a-f]{64})\n", content)
+            self.assertIsNotNone(match, content)
+            token = match.group(1)
+            self.assertNotIn(token, res.stdout)
+            self.assertNotIn(token, res.stderr)
+            self.assertNotIn("secret", res.stdout)
+            cookie = f"tr_sess={token}"
+
+            self.call("/api/device", tls=True, cookie=cookie)
+            _, data, _ = self.call("/api/access", tls=True, cookie=cookie, status=403)
+            self.assertIn("Local access required", data["error"])
+            _, data, h = self.call("/api/auth",
+                                   {"method": "credential", "id": device["id"],
+                                    "credential": token}, tls=True)
+            self.assertEqual(data, {"ok": True})
+            self.call("/api/device", tls=True, cookie=self.session(h.get("set-cookie")))
+
+            # Existing output file: refuse before creating a device; never clobber.
+            res = self.cli(["access", "device", "add", "--label", "TV2",
+                            "--unattended", "--cookie-out", str(cookie_path)],
+                           check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn(token, res.stdout + res.stderr)
+            self.assertEqual(cookie_path.read_text(), content)
+            self.assertEqual(len(self.pending_json()["pending"]), 0)
+
+            existing = self.root / "keep-cookie"
+            existing.write_text("keep")
+            res = self.cli(["access", "device", "add", "--label", "TV2",
+                            "--unattended", "--cookie-out", str(existing)],
+                           check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(existing.read_text(), "keep")
+
+            res = self.cli(["access", "device", "add", "--label", "TV2",
+                            "--unattended", "--cookie-out", str(self.root / "x"),
+                            "--allow-http"], check=False)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Unknown option", res.stderr)
+            self.assertFalse((self.root / "x").exists())
+
+            # Admin JSON is strict; secure=false is always refused.
+            self.local_call("POST", "/api/access/devices",
+                            {"label": "NoOrigin", "unattended": True},
+                            origin=False, status=403)
+            for body in ({"label": "x", "unattended": True, "secure": False},
+                         {"label": "x", "unattended": True, "extra": 1},
+                         {"label": "x", "unattended": False},
+                         {"label": "", "unattended": True}):
+                self.local_call("POST", "/api/access/devices", body, status=400)
+
+            # Legacy credential aliases expose metadata only.
+            _, creds, _ = self.local_call("GET", "/api/direct/credentials")
+            self.assertEqual(len(creds), 1)
+            self.assertEqual(set(creds[0].keys()), {"id", "name", "platform", "createdAt"})
+            self.assertEqual(creds[0]["id"], device["id"])
+            self.assertNotIn(token, json.dumps(creds))
+            _, rev, _ = self.local_call("DELETE", f"/api/direct/credentials/{device['id']}")
+            self.assertEqual(rev, {"ok": True, "sessionsClosed": 0})
+            self.call("/api/device", tls=True, cookie=cookie, status=401)
+
+            # CLI aliases: direct trusted/revoke mirror access devices/revoke.
+            cookie_path2 = self.root / "device-cookie-2"
+            res = self.cli(["access", "device", "add", "--label", "TV3",
+                            "--unattended", "--cookie-out", str(cookie_path2), "--json"])
+            device2 = json.loads(res.stdout)["device"]
+            res = self.cli(["direct", "trusted"])
+            self.assertIn(device2["id"], res.stdout)
+            res = self.cli(["direct", "revoke", device2["id"]])
+            self.assertIn("Revoked device", res.stdout)
+            _, creds, _ = self.local_call("GET", "/api/direct/credentials")
+            self.assertEqual(creds, [])
+            _, access, _ = self.local_call("GET", "/api/access")
+            self.assertEqual(access["devices"], [])
+            self.assertEqual(access["pending"], [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

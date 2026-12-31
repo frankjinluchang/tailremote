@@ -2,7 +2,6 @@ import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
-import Security
 
 struct HostRequest: Sendable {
     let method: String
@@ -10,11 +9,11 @@ struct HostRequest: Sendable {
     let body: Data
     let local: Bool
     let direct: Bool
-    let deviceID: String?
+    let authorization: DirectAuthorization?
+    let isTLS: Bool
     let clientIP: String?
     let hostHeader: String?
     let query: [String: String]
-    let contentType: String?
 
     init(
         method: String,
@@ -22,22 +21,22 @@ struct HostRequest: Sendable {
         body: Data,
         local: Bool,
         direct: Bool,
+        authorization: DirectAuthorization? = nil,
+        isTLS: Bool = false,
         clientIP: String?,
         hostHeader: String?,
-        query: [String: String] = [:],
-        deviceID: String? = nil,
-        contentType: String? = nil
+        query: [String: String] = [:]
     ) {
         self.method = method
         self.path = path
         self.body = body
         self.local = local
         self.direct = direct
-        self.deviceID = deviceID
+        self.authorization = authorization
+        self.isTLS = isTLS
         self.clientIP = clientIP
         self.hostHeader = hostHeader
         self.query = query
-        self.contentType = contentType
     }
 }
 
@@ -76,11 +75,20 @@ struct HostResponse: Sendable {
     }
 
     @inline(never)
-    static func error(_ message: String, status: Int, code: String? = nil, authRequired: Bool = false, approvalRequired: Bool = false, extraHeaders: [String: String] = [:]) -> Self {
+    static func error(
+        _ message: String,
+        status: Int,
+        code: String? = nil,
+        authRequired: Bool = false,
+        approvalRequired: Bool = false,
+        extraFields: [String: Any] = [:],
+        extraHeaders: [String: String] = [:]
+    ) -> Self {
         var fields: [String: Any] = ["error": message]
         if let code { fields["code"] = code }
         if authRequired { fields["authRequired"] = true }
         if approvalRequired { fields["approvalRequired"] = true }
+        for (key, value) in extraFields { fields[key] = value }
         return Self(status: status, type: "application/json", body: (try? JSONSerialization.data(withJSONObject: fields)) ?? Data(), extraHeaders: extraHeaders)
     }
 }
@@ -96,10 +104,17 @@ actor HostHTTPServer {
     private var directListener: TailHTTPServer?
     private var directTask: Task<Void, Never>?
     private let directAdvertiser = DirectNetworkAdvertiser()
+    var auth: DirectAuth
+    let credentials: DirectCredentials
+    let prompt: PairPrompt
+    let onDeny: @MainActor @Sendable (String) -> Void
+    let onRevoke: @MainActor @Sendable (String) -> Int
+    let onActiveSessions: @MainActor @Sendable (String) -> Int
+    private(set) var identity: DirectIdentity?
     var directConfig = DirectNetworkConfig()
-    private var directBoundPort: UInt16 = 0
-    private var directIdentity: HostTLSIdentity?
+    private(set) var directBoundPort: UInt16 = 0
     private var directGeneration: UInt64 = 0
+    var authFailures: [String: [Date]] = [:]
 
     private let webRoot: URL
     private let handler: Handler
@@ -107,9 +122,6 @@ actor HostHTTPServer {
     private let downloadLookup: DownloadLookup
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
-    let accessStore: HostAccessStore
-    private let tlsDirectory: URL
-    private let tlsDeviceID: String?
     nonisolated let localKey: String
     private let localKeyURL: URL?
     private var persistedLocalKey = false
@@ -165,25 +177,40 @@ actor HostHTTPServer {
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
-        accessStore: HostAccessStore,
         localKey: String = LocalKeyStore.generateKey(),
         localKeyURL: URL? = nil,
-        tlsDirectory: URL? = nil,
-        tlsDeviceID: String? = nil
+        settings: URL = SettingsStore.defaultURL,
+        prompt: PairPrompt = .system,
+        denied: DirectDenyList = .process,
+        onDeny: @escaping @MainActor @Sendable (String) -> Void = { _ in },
+        onRevoke: @escaping @MainActor @Sendable (String) -> Int = { _ in 0 },
+        onActiveSessions: @escaping @MainActor @Sendable (String) -> Int = { _ in 0 }
     ) {
+        self.credentials = DirectCredentials(settings: settings)
+        self.prompt = prompt
+        self.auth = DirectAuth(denied: denied)
+        self.onDeny = onDeny
+        self.onRevoke = onRevoke
+        self.onActiveSessions = onActiveSessions
         self.pacer = pacer
-        self.listener = try! TailHTTPServer(host: "127.0.0.1", port: port, pacer: pacer)
+        self.listener = TailHTTPServer(host: "127.0.0.1", port: port, pacer: pacer)
         self.webRoot = webRoot
         self.handler = handler
         self.createUpload = createUpload
         self.downloadLookup = downloadLookup
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
-        self.accessStore = accessStore
         self.localKey = localKey
         self.localKeyURL = localKeyURL
-        self.tlsDirectory = tlsDirectory ?? SettingsStore.defaultTLSDirectory
-        self.tlsDeviceID = tlsDeviceID
+    }
+
+    func revoke(_ id: String) async throws {
+        switch await revokeAccess(deviceID: id) {
+        case .success:
+            return
+        case .failure(let error):
+            throw PlatformError(error.message, status: error.status)
+        }
     }
 
     func setRemoteURL(_ url: URL?) {
@@ -197,10 +224,23 @@ actor HostHTTPServer {
         syncAdvertiser()
     }
 
+    private func loadIdentity(refresh: Bool = false) throws -> DirectIdentity {
+        if !refresh, let identity { return identity }
+        let tailscaleHostname = remoteOrigin.flatMap { URL(string: $0)?.host }
+        let refreshed = try DirectIdentity(
+            settings: credentials.settings,
+            tailscaleHostname: tailscaleHostname
+        )
+        identity = refreshed
+        return refreshed
+    }
+
     private func syncAdvertiser() {
+        if identity == nil, remoteAvailable { identity = try? loadIdentity() }
         directAdvertiser.sync(
             remoteURL: remoteAvailable ? remoteOrigin : nil,
-            directPort: directConfig.enabled ? directBoundPort : nil
+            directPort: directConfig.enabled ? directBoundPort : nil,
+            deviceId: identity?.deviceID ?? SettingsStore.localDeviceID, hostKey: identity?.hostKey
         )
     }
     func waitUntilListening() async throws { try await listener.waitUntilListening() }
@@ -213,6 +253,9 @@ actor HostHTTPServer {
 
     func stop() async {
         stopped = true
+        auth.reset()
+        auth.denied.clear()
+        clearAllAuthFailures()
         directGeneration &+= 1
         directConfig.enabled = false
         remoteOrigin = nil
@@ -245,28 +288,21 @@ actor HostHTTPServer {
         }
     }
 
-    func configureDirect(_ config: DirectNetworkConfig, tlsIdentity: HostTLSIdentity? = nil) async throws {
+    func configureDirect(_ config: DirectNetworkConfig, forceRestart: Bool = false) async throws {
         directGeneration &+= 1
         let gen = directGeneration
 
         if !config.enabled {
+            auth.resetTransport(.direct)
             directConfig = config
+            clearAuthFailures(transport: .direct)
             await stopDirect()
             return
         }
 
-        let resolvedIdentity: HostTLSIdentity
-        if let tlsIdentity {
-            resolvedIdentity = tlsIdentity
-        } else {
-            guard let deviceID = tlsDeviceID ?? SettingsStore.localDeviceID else {
-                throw HostTLSError.missingHostID
-            }
-            resolvedIdentity = try HostTLSIdentity.ensure(
-                directory: tlsDirectory,
-                deviceID: deviceID
-            )
-        }
+        let previousCertificate = identity?.certificate
+        let key = try loadIdentity(refresh: true)
+        let certificateChanged = previousCertificate != key.certificate
 
         let listenerAlive: Bool
         if let directListener {
@@ -276,132 +312,55 @@ actor HostHTTPServer {
         }
         guard gen == directGeneration else { return }
 
-        let needsRestart = !listenerAlive
-            || directConfig.port != config.port
-            || directIdentity?.sha256 != resolvedIdentity.sha256
-            || directIdentity?.sanHash != resolvedIdentity.sanHash
-        if !needsRestart {
-            directIdentity = resolvedIdentity
+        let needsRestart = forceRestart || certificateChanged || !listenerAlive || directConfig.port != config.port
+        guard needsRestart else {
             directConfig = config
+            clearAuthFailures(transport: .direct)
             directBoundPort = await directListener?.listeningPort ?? config.port
             guard gen == directGeneration else { return }
             syncAdvertiser()
             return
         }
 
-        // A replacement listener cannot bind while the previous listener still
-        // owns the socket; macOS reports EADDRINUSE even with local endpoint
-        // reuse. Snapshot the old listener for rollback, stop it to release the
-        // port, and only then start the replacement identity/listener.
-        let previousListener = directListener
-        let previousTask = directTask
-        let previousIdentity = directIdentity
-        let previousConfig = directConfig
-
-        if let previousListener {
-            await previousListener.stop()
-        }
-        previousTask?.cancel()
-        guard gen == directGeneration else { return }
-        directListener = nil
-        directTask = nil
-
-        let newListener: TailHTTPServer
-        let newTask: Task<Void, Never>
-        do {
-            let started = try await startDirectListener(
-                port: config.port,
-                identity: resolvedIdentity
-            )
-            newListener = started.listener
-            newTask = started.task
-        } catch let startError {
-            guard gen == directGeneration else { throw startError }
-            if previousListener != nil, let previousIdentity {
-                // Restore the old listener so a failed rotation or port change
-                // does not take Direct HTTPS down.
-                do {
-                    let restored = try await startDirectListener(
-                        port: previousConfig.port,
-                        identity: previousIdentity
-                    )
-                    let restoredPort = await restored.listener.listeningPort ?? previousConfig.port
-                    if gen == directGeneration {
-                        directListener = restored.listener
-                        directTask = restored.task
-                        directIdentity = previousIdentity
-                        directConfig = previousConfig
-                        directBoundPort = restoredPort
-                        syncAdvertiser()
-                    } else {
-                        await restored.listener.stop()
-                        restored.task.cancel()
-                    }
-                } catch let restoreError {
-                    if gen == directGeneration {
-                        directListener = nil
-                        directTask = nil
-                        directIdentity = nil
-                        directBoundPort = 0
-                        syncAdvertiser()
-                    }
-                    NSLog(
-                        "TailRemote Direct HTTPS: failed to restore listener: %@",
-                        restoreError.localizedDescription
-                    )
-                }
-            } else if gen == directGeneration {
-                directListener = nil
-                directTask = nil
-                directIdentity = nil
-                directBoundPort = 0
-                syncAdvertiser()
+        // Start the new listener before stopping the existing one.
+        let newServer = TailHTTPServer(host: "0.0.0.0", port: config.port, reuse: true, pacer: pacer, identity: key)
+        let newTask = Task {
+            do { try await newServer.run { request in await self.httpResponseDirect(to: request) } }
+            catch is CancellationError { }
+            catch {
+                NSLog("TailRemote Direct HTTP: %@", error.localizedDescription)
             }
-            throw startError
+        }
+        do {
+            try await newServer.waitUntilListening()
+        } catch {
+            await newServer.stop()
+            newTask.cancel()
+            throw error
         }
 
-        let boundPort = await newListener.listeningPort ?? config.port
+        let boundPort = await newServer.listeningPort ?? config.port
         guard gen == directGeneration else {
-            await newListener.stop()
+            await newServer.stop()
             newTask.cancel()
             return
         }
-        directListener = newListener
+
+        let oldServer = directListener
+        let oldTask = directTask
+        identity = key
+        auth.resetTransport(.direct)
+        directListener = newServer
         directTask = newTask
-        directIdentity = resolvedIdentity
         directConfig = config
         directBoundPort = boundPort
+        clearAuthFailures(transport: .direct)
         syncAdvertiser()
-    }
 
-    /// Starts a Direct HTTPS listener and waits until its socket is bound.
-    /// The caller owns the returned task and must stop/cancel it.
-    private func startDirectListener(
-        port: UInt16,
-        identity: HostTLSIdentity
-    ) async throws -> (listener: TailHTTPServer, task: Task<Void, Never>) {
-        let listener = try TailHTTPServer(
-            host: "0.0.0.0",
-            port: port,
-            reuse: true,
-            pacer: pacer,
-            tlsIdentity: identity.secIdentity
-        )
-        let task = Task {
-            do { try await listener.run { request in await self.httpResponseDirect(to: request) } }
-            catch is CancellationError { }
-            catch {
-                NSLog("TailRemote Direct HTTPS: %@", error.localizedDescription)
-            }
+        if let oldServer {
+            await oldServer.stop()
         }
-        do {
-            try await listener.waitUntilListening()
-        } catch {
-            await listener.stop()
-            task.cancel()
-            throw error
-        }
-        return (listener, task)
+        oldTask?.cancel()
     }
 
     private func stopDirect() async {
@@ -411,7 +370,6 @@ actor HostHTTPServer {
         let task = directTask
         directListener = nil
         directTask = nil
-        directIdentity = nil
         if let server {
             await server.stop()
         }
@@ -429,17 +387,17 @@ actor HostHTTPServer {
         }
         let boundPort = await listeningPort
         let localAuthority = boundPort.map { "127.0.0.1:\($0)" }
-
         let localSecretOk = !localKey.isEmpty
             && headers["x-tailremote-local"].map { DirectNetworkConfig.constantTimeEqual($0, localKey) } == true
-        let local = host == localAuthority && headers["x-forwarded-for"] == nil && localSecretOk
+        let noProxyHeaders = headers["x-forwarded-for"] == nil
+            && headers["forwarded"] == nil
+            && headers["x-real-ip"] == nil
+        let local = host == localAuthority && noProxyHeaders && localSecretOk
+            && TailHTTPServer.isLoopbackHost(request.clientIP)
         let origin = (local ? "http://" : "https://") + host
-        let clientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
-            .trimmingCharacters(in: .whitespaces)
         let isVerifiedRemote = !local
             && origin == remoteOrigin
             && headers["x-forwarded-for"] != nil
-            && clientIP.map { HostAccessSelfSource.isTailnetIP($0) } == true
             && boundPort.map { tailscaleProxyVerifier(request.clientIP, request.clientPort, $0) } == true
         guard local || isVerifiedRemote else {
             return .error("Unknown host.", status: 403)
@@ -456,27 +414,27 @@ actor HostHTTPServer {
             )
         }
 
-        if !local {
-            let gate = await serveAccessResponse(
-                to: request,
-                origin: origin,
-                peerIP: clientIP,
-                store: accessStore
-            )
-            if let gateResponse = gate.response {
-                return gateResponse
-            }
+        let clientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
+            .trimmingCharacters(in: .whitespaces)
+        if local {
+            return await response(to: request, local: true, direct: false, origin: origin, clientIP: clientIP, hostHeader: host)
+        }
+        let remoteIP = DirectNetwork.normalizeMappedIPv4(clientIP ?? "").lowercased()
+        switch await authGate(to: request, transport: .serve, ip: remoteIP, secure: true, origin: origin) {
+        case .respond(let response):
+            return response
+        case .allowed(let grant):
             return await response(
                 to: request,
                 local: false,
                 direct: false,
                 origin: origin,
-                clientIP: clientIP,
+                clientIP: remoteIP,
                 hostHeader: host,
-                deviceID: gate.deviceID
+                inlineStatus: grant != nil,
+                authorization: grant
             )
         }
-        return await response(to: request, local: local, direct: false, origin: origin, clientIP: clientIP, hostHeader: host)
     }
 
     func originMatches(_ actual: String?, expected: String) -> Bool {
@@ -616,7 +574,7 @@ actor HostHTTPServer {
         return inlined.data(using: .utf8)!
     }
 
-    func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true, deviceID: String? = nil) async -> HostResponse {
+    func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true, authorization: DirectAuthorization? = nil) async -> HostResponse {
         if request.path == "/api/files/upload" && request.method == "POST" {
             guard originMatches(request.headers["origin"], expected: origin) else {
                 return .error("Open this action from TailRemote.", status: 403)
@@ -633,21 +591,42 @@ actor HostHTTPServer {
             // JSON can encode each clipboard byte as a six-byte Unicode escape.
             let maxBytes = request.path == "/api/clipboard" ? (12 * 1024 * 1024 + 4096) : (512 * 1024)
             do {
+                let body = try await request.readBodyData(maxBytes: maxBytes)
+                if !local {
+                    guard let authorization, authorization.active else {
+                        return .error(
+                            "Authentication required.",
+                            status: 401,
+                            authRequired: true,
+                            approvalRequired: true
+                        )
+                    }
+                }
+                if local, let admin = await handleLocalAdmin(
+                    method: request.method,
+                    path: request.path,
+                    body: body,
+                    origin: origin,
+                    contentType: request.headers["content-type"]
+                ) {
+                    return admin
+                }
                 let input = HostRequest(
                     method: request.method,
                     path: request.path,
-                    body: try await request.readBodyData(maxBytes: maxBytes),
+                    body: body,
                     local: local,
                     direct: direct,
+                    authorization: authorization, isTLS: request.isTLS,
                     clientIP: clientIP,
                     hostHeader: hostHeader,
-                    query: request.query,
-                    deviceID: deviceID,
-                    contentType: request.headers["content-type"]
+                    query: request.query
                 )
                 return try await handler(input)
             } catch HTTPBodyError.payloadTooLarge {
                 return .error("Request body too large.", status: 413)
+            } catch let error as PlatformError {
+                return .error(error.localizedDescription, status: error.status)
             } catch {
                 return .error(error.localizedDescription, status: 400)
             }
@@ -668,9 +647,9 @@ actor HostHTTPServer {
                    body: Data(),
                    local: local,
                    direct: direct,
+                   authorization: authorization, isTLS: request.isTLS,
                    clientIP: clientIP,
-                   hostHeader: hostHeader,
-                   deviceID: deviceID
+                   hostHeader: hostHeader
                )),
                statusResp.status == 200,
                let inlined = Self.inlineStatusHTML(body, statusJSON: statusResp.body) {

@@ -207,14 +207,6 @@ int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, 
     return TR_SHADOW_PAD;
 }
 
-static double direct_tls_card_height(const tr_panel_state_t *st) {
-    if (!st || st->share_tab != TR_TAB_DIRECT || !st->direct_enabled ||
-        !st->direct_tls_ready) {
-        return 0.0;
-    }
-    return st->direct_tls_rotated ? 204.0 : 182.0;
-}
-
 void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h) {
     int w = TR_PANEL_DEFAULT_W;
     if (st && st->share_tab == TR_TAB_ACCESS && st->access_enabled) {
@@ -239,9 +231,8 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
     } else if (st && tr_panel_tailscale_action(st) == TR_HIT_GET_TAILSCALE) {
         share_h = 72;
     }
-    int tls_h = (int)direct_tls_card_height(st);
     int note_h = TR_SHARE_NOTE_GAP_TOP + TR_SHARE_NOTE_H;
-    int peers_y = 80 + share_h + note_h + (tls_h > 0 ? 14 + tls_h + 18 : 18) + 24;
+    int peers_y = 80 + share_h + note_h + 18 + 24;
     int peers_h = 72;
     if (st && st->peer_count > 0) {
         size_t rows = st->peer_count;
@@ -432,25 +423,6 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         l->direct_addr.y + l->direct_addr.h + 10.0,
         dn_ready ? 122.0 : ai_btn_w, 32.0
     };
-    double tls_h = direct_tls_card_height(st);
-    if (tls_h > 0.0) {
-        l->direct_tls_card = (tr_rect_t){
-            ox + m,
-            l->share_note.y + l->share_note.h + 14.0,
-            cw, tls_h
-        };
-        double tx = l->direct_tls_card.x + pad;
-        double tw = l->direct_tls_card.w - 2.0 * pad;
-        l->direct_tls_sha = (tr_rect_t){
-            tx, l->direct_tls_card.y + 44.0, tw, 46.0
-        };
-        l->direct_tls_code = (tr_rect_t){
-            tx, l->direct_tls_card.y + 94.0, tw, 18.0
-        };
-        l->direct_tls_path = (tr_rect_t){
-            tx, l->direct_tls_card.y + 132.0, tw, 18.0
-        };
-    }
 
     /* 3. Footer Bar and shared Host Options strip */
     l->footer = (tr_rect_t){ ox, oy + content_h - (double)TR_FOOTER_H, content_w, (double)TR_FOOTER_H };
@@ -509,9 +481,7 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
     };
 
     /* 4. My Devices Section */
-    l->peers_title_y = tls_h > 0.0
-        ? l->direct_tls_card.y + l->direct_tls_card.h + 18.0
-        : l->share_note.y + l->share_note.h + 18.0;
+    l->peers_title_y = l->share_note.y + l->share_note.h + 18.0;
     double peers_y = l->peers_title_y + 24.0;
     l->body_viewport = (tr_rect_t){ ox, oy + TR_HEADER_H, content_w,
                                        l->host_options.y - oy - TR_HEADER_H };
@@ -628,35 +598,47 @@ tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, doub
     return access_row_rect(&l->access_devices_card, idx, (double)TR_ACCESS_ROW_H, scroll_y);
 }
 
+/* Pending-row actions sit on a dedicated bottom line: Approve once,
+ * Always trust, Deny (right-aligned), keeping the request details readable
+ * above them. */
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row) {
-    double bw = (double)TR_ACCESS_DENY_W;
-    double bh = (double)TR_ACCESS_BTN_H;
     tr_rect_t r = {
-        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - bw,
-        row->y + (row->h - bh) * 0.5,
-        bw, bh
+        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - (double)TR_ACCESS_DENY_W,
+        row->y + row->h - 8.0 - (double)TR_ACCESS_BTN_H,
+        (double)TR_ACCESS_DENY_W,
+        (double)TR_ACCESS_BTN_H
     };
     return r;
 }
 
-tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row) {
+tr_rect_t tr_panel_access_approve_trust_btn_rect(const tr_rect_t *row) {
     tr_rect_t deny = tr_panel_access_deny_btn_rect(row);
     tr_rect_t r = {
-        deny.x - 6.0 - (double)TR_ACCESS_APPROVE_W,
+        deny.x - 6.0 - (double)TR_ACCESS_APPROVE_TRUST_W,
         deny.y,
-        (double)TR_ACCESS_APPROVE_W,
+        (double)TR_ACCESS_APPROVE_TRUST_W,
+        (double)TR_ACCESS_BTN_H
+    };
+    return r;
+}
+
+tr_rect_t tr_panel_access_approve_once_btn_rect(const tr_rect_t *row) {
+    tr_rect_t trust = tr_panel_access_approve_trust_btn_rect(row);
+    tr_rect_t r = {
+        trust.x - 6.0 - (double)TR_ACCESS_APPROVE_ONCE_W,
+        trust.y,
+        (double)TR_ACCESS_APPROVE_ONCE_W,
         (double)TR_ACCESS_BTN_H
     };
     return r;
 }
 
 tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row) {
-    double bw = (double)TR_ACCESS_REVOKE_W;
-    double bh = (double)TR_ACCESS_BTN_H;
     tr_rect_t r = {
-        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - bw,
-        row->y + (row->h - bh) * 0.5,
-        bw, bh
+        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - (double)TR_ACCESS_REVOKE_W,
+        row->y + 4.0,
+        (double)TR_ACCESS_REVOKE_W,
+        (double)TR_ACCESS_BTN_H
     };
     return r;
 }
@@ -781,18 +763,6 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 h.kind = TR_HIT_DIRECT_QR;
                 return h;
             }
-            if (st->direct_tls_ready && rect_contains(l->direct_tls_sha, x, y)) {
-                h.kind = TR_HIT_DIRECT_TLS_SHA;
-                return h;
-            }
-            if (st->direct_tls_ready && rect_contains(l->direct_tls_code, x, y)) {
-                h.kind = TR_HIT_DIRECT_TLS_CODE;
-                return h;
-            }
-            if (st->direct_tls_ready && rect_contains(l->direct_tls_path, x, y)) {
-                h.kind = TR_HIT_DIRECT_TLS_PATH;
-                return h;
-            }
         }
     } else if (st->share_tab == TR_TAB_ACCESS) {
         bool ready = st->access_enabled && st->host_running && !st->access_busy_id[0];
@@ -805,8 +775,10 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
                 if (!rect_contains(row, x, y)) continue;
                 h.peer_index = (int)i;
-                if (ready && rect_contains(tr_panel_access_approve_btn_rect(&row), x, y)) {
-                    h.kind = TR_HIT_ACCESS_APPROVE;
+                if (ready && rect_contains(tr_panel_access_approve_once_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_APPROVE_ONCE;
+                } else if (ready && rect_contains(tr_panel_access_approve_trust_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_APPROVE_TRUST;
                 } else if (ready && rect_contains(tr_panel_access_deny_btn_rect(&row), x, y)) {
                     h.kind = TR_HIT_ACCESS_DENY;
                 }
@@ -839,20 +811,15 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
             if (rect_contains(row, x, y)) {
                 bool has_action = st->peers[i].online || st->peers[i].can_wake;
                 tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
-                tr_rect_t name_r = tr_panel_peer_name_hit_rect(&row, &btn);
-                if (!has_action) {
-                    size_t nlen = strlen(st->peers[i].hostname);
-                    double est_w = (double)nlen * 8.5 + 8.0;
-                    if (est_w < 24.0) est_w = 24.0;
-                    if (est_w < name_r.w) name_r.w = est_w;
-                }
-                h.peer_index = (int)i;
                 if (has_action && rect_contains(btn, x, y)) {
+                    h.peer_index = (int)i;
                     h.kind = TR_HIT_PEER_ACTION;
-                } else if (st->peers[i].url[0] && rect_contains(name_r, x, y)) {
-                    h.kind = TR_HIT_PEER_NAME;
-                } else {
-                    h.kind = TR_HIT_PEER_ROW;
+                } else if (st->peers[i].online) {
+                    tr_rect_t name_r = tr_panel_peer_name_hit_rect(&row, &btn);
+                    h.peer_index = (int)i;
+                    h.kind = (st->peers[i].url[0] && rect_contains(name_r, x, y))
+                                 ? TR_HIT_PEER_NAME
+                                 : TR_HIT_PEER_ROW;
                 }
                 return h;
             }
@@ -892,11 +859,6 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
             bool ready = st->direct_url[0] && !st->direct_error[0];
             TARGET(ready ? TR_HIT_DIRECT_COPY : TR_HIT_AI_FIX, l->direct_copy, true, -1);
             if (st->direct_qr_valid) TARGET(TR_HIT_DIRECT_QR, l->direct_qr, true, -1);
-            if (st->direct_tls_ready) {
-                TARGET(TR_HIT_DIRECT_TLS_SHA, l->direct_tls_sha, true, -1);
-                TARGET(TR_HIT_DIRECT_TLS_CODE, l->direct_tls_code, true, -1);
-                TARGET(TR_HIT_DIRECT_TLS_PATH, l->direct_tls_path, true, -1);
-            }
         }
     } else if (st->share_tab == TR_TAB_ACCESS) {
         bool ready = st->access_enabled && st->host_running && !st->access_busy_id[0];
@@ -905,7 +867,8 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
                             ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
             for (size_t i = 0; i < pn; ++i) {
                 tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
-                TARGET(TR_HIT_ACCESS_APPROVE, tr_panel_access_approve_btn_rect(&row), true, (int)i);
+                TARGET(TR_HIT_ACCESS_APPROVE_ONCE, tr_panel_access_approve_once_btn_rect(&row), true, (int)i);
+                TARGET(TR_HIT_ACCESS_APPROVE_TRUST, tr_panel_access_approve_trust_btn_rect(&row), true, (int)i);
                 TARGET(TR_HIT_ACCESS_DENY, tr_panel_access_deny_btn_rect(&row), true, (int)i);
             }
             size_t dn = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
@@ -919,7 +882,7 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
     for (size_t i = 0; st->share_tab != TR_TAB_ACCESS && i < st->peer_count; ++i) {
         tr_rect_t row = tr_panel_peer_row_rect(l, i, 0.0);
         tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
-        if (st->peers[i].url[0])
+        if (st->peers[i].online && st->peers[i].url[0])
             TARGET(TR_HIT_PEER_NAME, tr_panel_peer_name_hit_rect(&row, &btn), true, (int)i);
         if (st->peers[i].online || st->peers[i].can_wake)
             TARGET(TR_HIT_PEER_ACTION, btn, true, (int)i);

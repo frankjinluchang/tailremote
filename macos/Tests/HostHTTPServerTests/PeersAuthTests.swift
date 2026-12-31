@@ -50,10 +50,10 @@ final class PeersAuthTests: XCTestCase {
         headers: [String: String] = [:],
         body: Data = Data(),
         on port: UInt16,
-        secure: Bool = false
+        tls: Bool = false
     ) throws -> WireResponse {
-        let client: any HTTPWireClient
-        if secure {
+        let client: HTTPWireClient
+        if tls {
             client = try TLSClient(host: "127.0.0.1", port: port)
         } else {
             client = try TCPClient(host: "127.0.0.1", port: port)
@@ -133,15 +133,8 @@ final class PeersAuthTests: XCTestCase {
         )
 
         let directPort = try unusedPort()
-        let store = makeTestAccessStore(in: root)
-        let approved = try await addTestApprovedDevice(to: store, label: "Peers Browser")
-        let approvedCookie = testDeviceCookie(approved.token)
         let host = await MainActor.run { () -> HostController in
-            let controller = HostController(
-                accessStore: store,
-                tlsDirectory: root.appendingPathComponent("host-tls", isDirectory: true),
-                settingsURL: root.appendingPathComponent("host-settings.json")
-            )
+            let controller = HostController()
             controller.access = TSAccess(
                 url: URL(string: "https://mac.ts.net:7443")!,
                 addresses: ["100.64.0.10"],
@@ -169,9 +162,7 @@ final class PeersAuthTests: XCTestCase {
             tailscaleProxyVerifier: { _, _, _ in
                 proxyGate.lock.withLock { proxyGate.trusted }
             },
-            accessStore: store,
-            tlsDirectory: root.appendingPathComponent("tls"),
-            tlsDeviceID: "test-device-peers"
+            settings: root.appendingPathComponent("settings.json")
         )
         server = srv
         await srv.setRemoteURL(URL(string: "https://mac.ts.net:7443")!)
@@ -180,6 +171,8 @@ final class PeersAuthTests: XCTestCase {
         let listeningPort = await srv.listeningPort
         let mainPort = try XCTUnwrap(listeningPort)
         try await srv.configureDirect(DirectNetworkConfig(enabled: true, port: directPort))
+        let directResult = await srv.addUnattendedDevice(label: "Direct Test", secure: true)
+        let directCookie = "tr_sess=" + (try directResult.get().cookieValue)
 
         // 1. Local panel request -> 200
         let localResp = try request(
@@ -212,32 +205,41 @@ final class PeersAuthTests: XCTestCase {
         let statusDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: statusResp.body) as? [String: Any])
         XCTAssertEqual(statusDict["deviceId"] as? String, deviceId)
 
-        // 2. Tailscale-authenticated remote request -> 200
+        // 2. Tailscale-authenticated remote request without approval -> 401
+        let tsUnauth = try request(
+            "/api/peers",
+            hostHeader: "mac.ts.net:7443",
+            headers: ["X-Forwarded-For": "100.64.0.99"],
+            on: mainPort
+        )
+        XCTAssertEqual(tsUnauth.status, 401)
+
+        // 3. Approved Tailscale remote request -> 200
         let tsResp = try request(
             "/api/peers",
             hostHeader: "mac.ts.net:7443",
-            headers: ["X-Forwarded-For": "100.64.0.99", "Cookie": approvedCookie],
+            headers: ["X-Forwarded-For": "100.64.0.99", "Cookie": directCookie],
             on: mainPort
         )
         XCTAssertEqual(tsResp.status, 200)
         try assertPeerPayload(tsResp.body)
 
-        // 3. Direct Network authenticated remote request -> 403
+        // 4. Direct Network authenticated remote request -> 403
         let directAuthResp = try request(
             "/api/peers",
             hostHeader: "127.0.0.1:\(directPort)",
-            headers: ["Cookie": approvedCookie],
+            headers: ["Cookie": directCookie],
             on: directPort,
-            secure: true
+            tls: true
         )
         XCTAssertEqual(directAuthResp.status, 403)
 
-        // 4. Direct Network unauthenticated remote request -> 401
+        // 5. Direct Network unauthenticated remote request -> 401
         let directUnauthResp = try request(
             "/api/peers",
             hostHeader: "127.0.0.1:\(directPort)",
             on: directPort,
-            secure: true
+            tls: true
         )
         XCTAssertEqual(directUnauthResp.status, 401)
 
@@ -280,7 +282,7 @@ final class PeersAuthTests: XCTestCase {
                 "X-Forwarded-For": "100.64.0.99",
                 "Origin": "https://mac.ts.net:7443",
                 "Content-Type": "application/json",
-                "Cookie": approvedCookie,
+                "Cookie": directCookie,
             ],
             body: Data("{\"enabled\":false}".utf8),
             on: mainPort
@@ -377,8 +379,7 @@ final class PeersAuthTests: XCTestCase {
             port: 0,
             handler: { req in await host.handle(req) },
             createUpload: { _, _, _, _, _, _ in throw PlatformError("unused", status: 500) },
-            downloadLookup: { _ in nil },
-            accessStore: makeTestAccessStore(in: root)
+            downloadLookup: { _ in nil }
         )
         server = srv
         runTask = Task { try await srv.run() }

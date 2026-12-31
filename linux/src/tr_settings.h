@@ -23,22 +23,13 @@ typedef struct {
 
 bool tr_settings_config_dir(char *out, size_t cap);
 bool tr_settings_path(char *out, size_t cap);
-bool tr_settings_access_path(char *out, size_t cap);
-/* TLS identity directory: TAILREMOTE_TLS_DIR override, otherwise the sibling
- * `tls/` directory of TAILREMOTE_SETTINGS_PATH, otherwise <config>/tls. */
-bool tr_settings_tls_dir(char *out, size_t cap);
+bool tr_settings_file_path(char *out, size_t cap, const char *name);
+bool tr_settings_verify_parent_dir(const char *path);
 bool tr_settings_local_key_path(char *out, size_t cap);
-/* Headless/--direct local admin port discovery file (0600, atomic, removed on
- * shutdown). Sibling of TAILREMOTE_SETTINGS_PATH when overridden, otherwise
- * <config>/local-admin.port. */
 bool tr_settings_local_admin_port_path(char *out, size_t cap);
 bool tr_settings_write_local_admin_port(uint16_t port);
 bool tr_settings_read_local_admin_port(uint16_t *port_out);
 void tr_settings_remove_local_admin_port(uint16_t expected_port);
-/* Verify that the parent directory of a config/registry path is controlled
- * by this user (0700) or is a root-owned sticky directory. Does not create
- * missing directories. */
-bool tr_settings_verify_parent_dir(const char *path);
 bool tr_settings_is_valid_local_key(const char *key);
 bool tr_settings_write_local_key(const char *key);
 bool tr_settings_read_local_key(char *out, size_t cap);
@@ -57,16 +48,12 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg);
 bool tr_settings_load_share_tab_is_direct(void);
 bool tr_settings_save_share_tab_is_direct(bool is_direct);
 
-/* Host-global cursor preference. The portal advertises cursor modes per
- * compositor; when this is enabled TailRemote tries the embedded cursor mode
- * before the metadata mode so the compositor paints the host pointer into
- * captured frames. Missing or malformed values default to enabled. */
+/* Host-global cursor preference. Missing or malformed values default to on. */
 bool tr_settings_load_embedded_cursor(void);
 bool tr_settings_save_embedded_cursor(bool enabled);
 
 /* Host mouse/trackpad wheel direction. "natural" inverts the wheel axes
- * before injection; "traditional" passes them through unchanged. Missing or
- * malformed values default to natural. */
+ * before injection; "traditional" passes them through unchanged. */
 typedef enum {
     TR_SCROLL_DIRECTION_NATURAL = 0,
     TR_SCROLL_DIRECTION_TRADITIONAL = 1,

@@ -156,11 +156,6 @@ enum UITestHarness {
             model.remoteURL = "https://smoke-mac.ts.net:7443"
             model.networkError = nil
             model.directEnabled = true
-            model.directTLSSHA256 = String(repeating: "ab", count: 32)
-            model.directTLSShortCode = "WERC-8GMR"
-            model.directTLSNotAfter = Date().addingTimeInterval(397 * 86_400)
-            model.directTLSCertPath = "/tmp/tailremote-tls/cert.der"
-            model.directTLSRotated = true
             model.directInterfaces = ifaces
             model.selectedDirectAddress = ifaces[0].address
             model.peers = peers
@@ -172,7 +167,6 @@ enum UITestHarness {
         check(vc.directTabBtn.control.accessibilityPerformPress(), "smoke-tab-direct")
         win.layoutIfNeeded()
         check(model.shareTab == .direct && !vc.directCard.view.isHidden, "smoke-tab-direct-state")
-        check(vc.directCard.isTLSSectionVisible, "smoke-tls-section")
 
         check(vc.directCard.portPill.accessibilityPerformPress(), "smoke-popover-open")
         pump(0.02)
@@ -205,6 +199,19 @@ enum UITestHarness {
         check(vc.tailscaleTabBtn.control.accessibilityPerformPress(), "smoke-tab-ts")
         win.layoutIfNeeded()
         check(model.shareTab == .tailscale && !vc.tailscaleCard.view.isHidden, "smoke-tab-ts-state")
+
+        model.performBatch {
+            model.accessLoaded = true
+            model.accessPending = []
+            model.accessDevices = []
+        }
+        check(!vc.accessTabBtn.control.isHidden, "smoke-tab-access-visible")
+        check(vc.accessTabBtn.control.accessibilityPerformPress(), "smoke-tab-access")
+        win.layoutIfNeeded()
+        check(model.shareTab == .access && vc.isAccessSectionVisible, "smoke-tab-access-state")
+        check(vc.tailscaleTabBtn.control.accessibilityPerformPress(), "smoke-tab-ts-from-access")
+        win.layoutIfNeeded()
+        check(model.shareTab == .tailscale && !vc.isAccessSectionVisible, "smoke-tab-ts-from-access-state")
 
         let prevConnections = model.connections
         model.connections = 1
@@ -243,48 +250,6 @@ enum UITestHarness {
         win.layoutIfNeeded()
         check(win.isVisible, "smoke-reopen")
         checkInvariants(win, "smoke-reopen-bounds")
-
-        model.performBatch {
-            model.accessEnabled = true
-            model.accessPending = [
-                HostAccessPending(
-                    id: "pending-ui",
-                    code: "ABCDEF",
-                    login: "",
-                    name: "",
-                    peer: "192.168.1.42",
-                    ip: "192.168.1.42",
-                    userAgent: "Safari",
-                    createdAt: Date(),
-                    expiresAt: Date().addingTimeInterval(600)
-                )
-            ]
-            model.accessDevices = [
-                HostAccessDevice(
-                    id: "device-ui",
-                    login: "",
-                    name: "Approved Mac",
-                    peer: "192.168.1.43",
-                    ip: "192.168.1.43",
-                    userAgent: "Safari",
-                    createdAt: Date(),
-                    lastSeen: Date(),
-                    activeSessions: 1,
-                    unattended: true
-                )
-            ]
-        }
-        vc.render(model.makeState(), force: true)
-        win.layoutIfNeeded()
-        check(!vc.accessTabBtn.control.isHidden, "smoke-access-tab-visible")
-        check(vc.accessTabBtn.control.accessibilityPerformPress(), "smoke-tab-access")
-        win.layoutIfNeeded()
-        check(model.shareTab == .access, "smoke-tab-access-state")
-        check(vc.accessTabBtn.control.customAccessibilityValue as? Int == 1, "smoke-tab-access-selected")
-        check(vc.isAccessSectionVisible, "smoke-access-section")
-        model.shareTab = .tailscale
-        win.layoutIfNeeded()
-        check(!vc.isAccessSectionVisible, "smoke-access-section-hidden")
 
         log("[ui-smoke] PASS")
     }
