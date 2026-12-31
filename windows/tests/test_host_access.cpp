@@ -1,6 +1,5 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <sddl.h>
 #include "HostInternal.h"
 #include "HostAccess.h"
 #include "SettingsStore.h"
@@ -11,7 +10,6 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <string>
 #include <thread>
@@ -122,15 +120,6 @@ std::string extractPairingCode(const std::string& html) {
     const auto start = pos + marker.size();
     if (start + kAccessPairingCodeLen > html.size()) return {};
     return html.substr(start, kAccessPairingCodeLen);
-}
-
-std::vector<BYTE> sidBytesFromString(const wchar_t* text) {
-    PSID sid = nullptr;
-    if (!ConvertStringSidToSidW(text, &sid) || !sid) return {};
-    std::vector<BYTE> out(GetLengthSid(sid));
-    std::memcpy(out.data(), sid, out.size());
-    LocalFree(sid);
-    return out;
 }
 
 HttpReply adminGet(int port, const HostState& state) {
@@ -582,39 +571,7 @@ int main() {
     CHECK(r.status == 401);
     CHECK(JsonDoc::parse(adminGet(mainPort, state).body).root()["devices"].size() == 0);
 
-    // 8. Pure owner-decision matrix and unattended device administration.
-    {
-        // SYSTEM is always rejected; the
-        // authorized interactive user is accepted without elevation; another
-        // user only when elevated and a member of Administrators.
-        const auto systemSid = sidBytesFromString(L"S-1-5-18");
-        const auto userSid = sidBytesFromString(L"S-1-5-21-1111111111-2222222222-3333333333-1001");
-        const auto otherSid = sidBytesFromString(L"S-1-5-21-1111111111-2222222222-3333333333-1002");
-        CHECK(!systemSid.empty() && !userSid.empty() && !otherSid.empty());
-        CHECK(!settings::localOwnerSidAllowed(systemSid, userSid, true, true));
-        CHECK(!settings::localOwnerSidAllowed(systemSid, {}, true, true));
-        CHECK(settings::localOwnerSidAllowed(userSid, userSid, false, false));
-        CHECK(settings::localOwnerSidAllowed(userSid, userSid, true, false));
-        CHECK(settings::localOwnerSidAllowed(otherSid, otherSid, false, false));
-        CHECK(!settings::localOwnerSidAllowed(otherSid, userSid, false, true));
-        CHECK(!settings::localOwnerSidAllowed(otherSid, userSid, true, false));
-        CHECK(settings::localOwnerSidAllowed(otherSid, userSid, true, true));
-        CHECK(!settings::localOwnerSidAllowed(std::vector<BYTE>{}, userSid, true, true));
-        CHECK(!settings::localOwnerSidAllowed(std::vector<BYTE>{1, 2, 3}, userSid, true, true));
-        // A SID header that claims a sub-authority the buffer does not hold
-        // must fail closed even when the caller is an elevated administrator.
-        const std::vector<BYTE> truncatedSid{1, 1, 0, 0, 0, 0, 0, 5, 0, 0};
-        CHECK(!settings::localOwnerSidAllowed(truncatedSid, userSid, true, true));
-        CHECK(!settings::localOwnerSidAllowed(truncatedSid, truncatedSid, true, true));
-        // A complete SID with trailing slack is still a valid owner SID.
-        std::vector<BYTE> paddedUserSid = userSid;
-        paddedUserSid.push_back(0);
-        CHECK(settings::localOwnerSidAllowed(paddedUserSid, userSid, false, false));
-        // A malformed authorized SID must not reach EqualSid; the elevated
-        // administrator fallback still applies to the valid user SID.
-        CHECK(settings::localOwnerSidAllowed(userSid, truncatedSid, true, true));
-        CHECK(!settings::localOwnerSidAllowed(userSid, truncatedSid, false, false));
-    }
+    // 8. Unattended device administration.
     CHECK(settings::writePrivateFileAtomic(
         state.accessFile, "{\"version\":1,\"devices\":[]}", nullptr));
     CHECK(accessInit(state));

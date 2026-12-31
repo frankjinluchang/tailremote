@@ -182,6 +182,10 @@ enum class Key {
     // Unattended devices.
     AccessUnattended,
 
+    // Firewall port guidance shown in the Share panel (English-only).
+    FirewallTailscaleNote,
+    FirewallDirectNote,
+
     Count
 };
 

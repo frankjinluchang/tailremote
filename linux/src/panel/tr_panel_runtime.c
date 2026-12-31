@@ -89,22 +89,14 @@ bool tr_panel_gfx_load(tr_gfx_t *g) {
         g->has_pango = pok;
     }
 
-    /* Optional libwayland-cursor for hand/default pointer feedback */
-    g->h_wlcursor = dlopen("libwayland-cursor.so.0", RTLD_LAZY | RTLD_LOCAL);
-    if (g->h_wlcursor) {
-        bool cok = true;
-        cok &= load_sym(g->h_wlcursor, &g->wl_cursor_theme_load, "wl_cursor_theme_load");
-        cok &= load_sym(g->h_wlcursor, &g->wl_cursor_theme_destroy, "wl_cursor_theme_destroy");
-        cok &= load_sym(g->h_wlcursor, &g->wl_cursor_theme_get_cursor, "wl_cursor_theme_get_cursor");
-        cok &= load_sym(g->h_wlcursor, &g->wl_cursor_image_get_buffer, "wl_cursor_image_get_buffer");
-        g->has_wlcursor = cok;
-    }
+    /* No libwayland-cursor: the panel no longer supplies its own pointer
+     * cursor, so the compositor draws the default system cursor (see the
+     * cursor policy comment in tr_panel_events.c). */
 
     return true;
 }
 
 void tr_panel_gfx_unload(tr_gfx_t *g) {
-    if (g->h_wlcursor) dlclose(g->h_wlcursor);
     if (g->h_pangocairo) dlclose(g->h_pangocairo);
     if (g->h_pango) dlclose(g->h_pango);
     if (g->h_gobject) dlclose(g->h_gobject);

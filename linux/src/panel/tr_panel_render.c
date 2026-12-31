@@ -38,6 +38,25 @@ static const char *friendly_ts_subtitle(const tr_panel_state_t *st) {
     return st->url[0] ? "Scan QR or copy link to connect" : "Tailscale isn't connected";
 }
 
+/* Firewall port guidance note below the share card. The text draw is
+ * single-line + ellipsize, so each sentence is split explicitly into three
+ * lines that fit the minimum panel content width.
+ * Tailscale: "Firewall: allow inbound TCP 7443 and UDP 1024–65535 from your
+ * tailnet, or trust the Tailscale interface (tailscale0 on Linux)."
+ * LAN / VPN: "Firewall: allow inbound TCP 7444 (Direct port, or your custom
+ * port if changed) and UDP 1024–65535 (media) in the host firewall." */
+static const char *const firewall_note_tailscale[TR_SHARE_NOTE_LINES] = {
+    "Firewall: allow inbound TCP 7443",
+    "and UDP 1024–65535 from your tailnet,",
+    "or trust the Tailscale interface (tailscale0 on Linux).",
+};
+
+static const char *const firewall_note_direct[TR_SHARE_NOTE_LINES] = {
+    "Firewall: allow inbound TCP 7444",
+    "(Direct port, or your custom port if changed)",
+    "and UDP 1024–65535 (media) in the host firewall.",
+};
+
 enum {
     TR_ACCESS_BTN_PRIMARY = 0,
     TR_ACCESS_BTN_SECONDARY = 1,
@@ -766,6 +785,20 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
                 tr_panel_draw_qr_badge(g, cr, l->direct_qr, st->direct_qr_buf, st->direct_qr_valid,
                                        hovered.kind == TR_HIT_DIRECT_QR, pal);
             }
+        }
+    }
+
+    /* Firewall guidance note (non-interactive, directly below the share card;
+     * never a hit target or focus/fuzz target). */
+    {
+        const char *const *note_lines = st->share_tab == TR_TAB_DIRECT
+            ? firewall_note_direct : firewall_note_tailscale;
+        for (int i = 0; i < TR_SHARE_NOTE_LINES; ++i) {
+            tr_panel_draw_text_box(g, cr, note_lines[i],
+                                   l->share_note.x,
+                                   l->share_note.y + (double)i * (double)TR_SHARE_NOTE_LINE_H,
+                                   l->share_note.w, (double)TR_SHARE_NOTE_LINE_H,
+                                   &f_hint, pal->fg_secondary);
         }
     }
 

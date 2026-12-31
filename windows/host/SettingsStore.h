@@ -35,16 +35,8 @@ void removeLocalKey(std::string_view expectedKey = {}, const std::wstring& pathO
 bool refreshLocalKeyAcl(const std::wstring& pathOverride = {}, bool onlyIfUserChanged = false);
 bool verifyLocalKeyAcl(const std::wstring& path, bool checkRead = true);
 
-// Process identity checks exposed for tests/diagnostics. The SYSTEM service
-// UID is never an owner.
+// Process identity checks exposed for tests/diagnostics.
 bool isRunningAsSystem();
-// Pure owner decision (exposed for tests). The SYSTEM SID is never accepted;
-// the authorized interactive user's SID is accepted regardless of elevation;
-// any other user is accepted only when elevated and a member of
-// Administrators.
-bool localOwnerSidAllowed(const std::vector<unsigned char>& userSid,
-                          const std::vector<unsigned char>& authorizedUserSid,
-                          bool elevated, bool administrator);
 
 // Creates a new cookie/secret file exclusively with a protected owner-only ACL
 // (SYSTEM, Administrators, and the authorized user). Fails when the path

@@ -103,6 +103,7 @@ void saveShareTab(ShareTab tab);
 bool isTailscaleHttpsRequired();
 bool isTailscaleUnexpectedError();
 float desiredCardHeight();
+int firewallNoteHeightDip();
 void fitWindowHeight();
 void layoutDevices();
 void startCardAnimation();

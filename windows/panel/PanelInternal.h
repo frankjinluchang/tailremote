@@ -79,7 +79,7 @@ enum ID {
     TlsTrustBtn = 39,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
     TlsTitle, TlsNotice, TlsRotation, TlsSha, TlsCode, TlsValid, TlsPath,
-    PeersTitle, EmptyLabel, FirstPeer
+    PeersTitle, EmptyLabel, FirewallNote, FirstPeer
 };
 enum PortPopID { PortEdit = 151, PortApply = 152 };
 enum VddID { VddInstall = 301, VddCancel = 302 };
@@ -98,7 +98,7 @@ constexpr int kHeaderH = 48;
 constexpr int kFooterH = 46;
 constexpr int kDefaultW = 520;
 constexpr int kMinH = 400;
-constexpr int kMaxAutoH = 620;
+constexpr int kMaxAutoH = 660;
 constexpr int kMaxH = 680;
 
 struct ThemeState {

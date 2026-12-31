@@ -410,14 +410,8 @@ void tr_panel_wayland_destroy_window(tr_wl_panel_t *p) {
 void tr_panel_wayland_disconnect(tr_wl_panel_t *p) {
     if (!p) return;
     tr_panel_wayland_destroy_window(p);
-    if (p->cursor_surface) {
-        wl_surface_destroy(p->cursor_surface);
-        p->cursor_surface = NULL;
-    }
-    if (p->cursor_theme && p->gfx.has_wlcursor) {
-        p->gfx.wl_cursor_theme_destroy(p->cursor_theme);
-        p->cursor_theme = NULL;
-    }
+    /* No cursor surface/theme: the panel leaves the cursor to the compositor
+     * (see the cursor policy comment in tr_panel_events.c). */
     if (p->pointer) {
         wl_pointer_destroy(p->pointer);
         p->pointer = NULL;
@@ -517,11 +511,10 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     }
     tr_panel_theme_watch_init(&p);
 
-    if (p.gfx.has_wlcursor) {
-        p.cursor_theme = p.gfx.wl_cursor_theme_load(NULL, 24, p.shm);
-        p.cursor_scale = 1;
-        p.cursor_surface = wl_compositor_create_surface(p.compositor);
-    }
+    /* Cursor stopgap: do not load an Xcursor theme or create a cursor surface;
+     * the compositor draws the default system cursor over the panel (see the
+     * cursor policy comment in tr_panel_events.c). The hand-pointer
+     * affordance over interactive controls is intentionally dropped. */
 
     if (!tr_panel_wayland_create_window(&p)) {
         goto cleanup;

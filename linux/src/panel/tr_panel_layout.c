@@ -240,7 +240,8 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
         share_h = 72;
     }
     int tls_h = (int)direct_tls_card_height(st);
-    int peers_y = 80 + share_h + (tls_h > 0 ? 14 + tls_h + 18 : 18) + 24;
+    int note_h = TR_SHARE_NOTE_GAP_TOP + TR_SHARE_NOTE_H;
+    int peers_y = 80 + share_h + note_h + (tls_h > 0 ? 14 + tls_h + 18 : 18) + 24;
     int peers_h = 72;
     if (st && st->peer_count > 0) {
         size_t rows = st->peer_count;
@@ -344,6 +345,12 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         share_h = 72.0;
     }
     l->share_card = (tr_rect_t){ ox + m, share_y, cw, share_h };
+    l->share_note = (tr_rect_t){
+        l->share_card.x + pad,
+        l->share_card.y + l->share_card.h + (double)TR_SHARE_NOTE_GAP_TOP,
+        l->share_card.w - 2.0 * pad,
+        (double)TR_SHARE_NOTE_H
+    };
 
     /* Tailscale Share Card controls */
     l->qr_badge = (tr_rect_t){
@@ -429,7 +436,7 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
     if (tls_h > 0.0) {
         l->direct_tls_card = (tr_rect_t){
             ox + m,
-            l->share_card.y + l->share_card.h + 14.0,
+            l->share_note.y + l->share_note.h + 14.0,
             cw, tls_h
         };
         double tx = l->direct_tls_card.x + pad;
@@ -504,7 +511,7 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
     /* 4. My Devices Section */
     l->peers_title_y = tls_h > 0.0
         ? l->direct_tls_card.y + l->direct_tls_card.h + 18.0
-        : l->share_card.y + l->share_card.h + 18.0;
+        : l->share_note.y + l->share_note.h + 18.0;
     double peers_y = l->peers_title_y + 24.0;
     l->body_viewport = (tr_rect_t){ ox, oy + TR_HEADER_H, content_w,
                                        l->host_options.y - oy - TR_HEADER_H };

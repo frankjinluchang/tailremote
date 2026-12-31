@@ -139,7 +139,7 @@ chmod 0644 "${STAGE_DIR}/usr/share/doc/tailremote/copyright"
 
 INSTALLED_SIZE="$(du -sk "${STAGE_DIR}" | awk '{print $1}')"
 
-DLOPEN_DEPENDS="curl, libcurl4t64 | libcurl4, libwayland-cursor0, libxkbcommon0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0"
+DLOPEN_DEPENDS="curl, libcurl4t64 | libcurl4, libxkbcommon0, libcairo2, libpango-1.0-0, libpangocairo-1.0-0"
 SHLIBS_DEPENDS=""
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
     mkdir -p "${SHLIB_DIR}/debian"

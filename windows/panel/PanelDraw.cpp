@@ -28,17 +28,17 @@ static void drawControl(int id) {
                  DWRITE_TEXT_ALIGNMENT_LEADING, false, wrap);
     } else if (id == SectionLabel || id == HostLabel || id == HintLabel ||
         id == DirectTitle || id == DirectSubtitle || id == NoInterface ||
-        id == PeersTitle || id == EmptyLabel) {
+        id == PeersTitle || id == EmptyLabel || id == FirewallNote) {
         IDWriteTextFormat *fmt = id == HostLabel || id == DirectTitle         ? fmtHost.Get()
                                  : id == SectionLabel || id == PeersTitle    ? fmtMedium.Get()
-                                 : id == DirectSubtitle || id == NoInterface ? fmtSmall.Get()
+                                 : id == DirectSubtitle || id == NoInterface || id == FirewallNote ? fmtSmall.Get()
                                                                                         : fmtRegular.Get();
         bool isErrHint = (id == HintLabel && model.url.empty() && !model.networkError.empty()) ||
                          (id == DirectSubtitle && !model.directError.empty());
         COLORREF col = id == HostLabel || id == DirectTitle ? ink
                        : isErrHint                                                         ? warnOrange
                                                                                            : muted;
-        bool wrapHint = (id == HintLabel && bh > px(22));
+        bool wrapHint = (id == HintLabel && bh > px(22)) || id == FirewallNote;
         drawText(controls[id].text, fmt, 0.0f, 0.0f, float(bw), float(bh), col,
                  DWRITE_TEXT_ALIGNMENT_LEADING, false, wrapHint);
     } else if (id == TabTailscale || id == TabDirect) {
@@ -615,7 +615,8 @@ void paint() {
             rt->DrawLine(D2D1::Point2F(pxf(36.0f), pxf(divY)),
                             D2D1::Point2F(pxf(float(width - 36)), pxf(divY)), divBr.Get(), 1.0f);
             if (model.directTls.available) {
-                const float tlsDivY = cardTopF + (model.directError.empty() ? 182.0f : 224.0f);
+                const float tlsDivY = cardTopF + (model.directError.empty() ? 182.0f : 224.0f) +
+                                      float(firewallNoteHeightDip());
                 rt->DrawLine(D2D1::Point2F(pxf(36.0f), pxf(tlsDivY)),
                              D2D1::Point2F(pxf(float(width - 36)), pxf(tlsDivY)), divBr.Get(), 1.0f);
             }
@@ -633,7 +634,7 @@ void paint() {
                                             pxf(82 + cardH)-scrollY), D2D1_ANTIALIAS_MODE_ALIASED);
         for (int id : {HostLabel, HintLabel, Copy, QR, TsOpenConsole, TsGetTailscale, TsCopyAiBtn, DirectTitle, DirToggle,
                        DirectSubtitle, DirCopyAiBtn, DirPortPill, DirAddrCombo, NoInterface, DirCopyBtn,
-                       AccessBtn, DirQrBtn, TlsTitle, TlsNotice, TlsRotation, TlsSha, TlsCode, TlsValid, TlsPath,
+                       AccessBtn, DirQrBtn, FirewallNote, TlsTitle, TlsNotice, TlsRotation, TlsSha, TlsCode, TlsValid, TlsPath,
                        TlsCopyShaBtn, TlsCopyCodeBtn, TlsSaveBtn, TlsTrustBtn}) {
             if (id == AccessBtn && !model.directEnabled) continue;
             drawControl(id);

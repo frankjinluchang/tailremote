@@ -385,38 +385,10 @@ std::string readSettingsBytes(const std::wstring& primary) {
     return readFileBytes(legacyUserSettingsPath());
 }
 
-// IsValidSid only checks the revision and sub-authority count. It does not
-// verify that the buffer actually contains every sub-authority, so a truncated
-// SID would otherwise be accepted and later read out of bounds by EqualSid.
-bool completeSidBytes(const std::vector<BYTE>& bytes) {
-    if (bytes.size() < 8) return false;
-    PSID sid = reinterpret_cast<PSID>(const_cast<BYTE*>(bytes.data()));
-    if (!IsValidSid(sid)) return false;
-    const PUCHAR count = GetSidSubAuthorityCount(sid);
-    if (!count) return false;
-    return bytes.size() >= GetSidLengthRequired(*count);
-}
-
 } // namespace
 
 bool isRunningAsSystem() {
     return isRunningAsSystemImpl();
-}
-
-bool localOwnerSidAllowed(const std::vector<unsigned char>& userSid,
-                          const std::vector<unsigned char>& authorizedUserSid,
-                          bool elevated, bool administrator) {
-    if (!completeSidBytes(userSid)) return false;
-    PSID sid = reinterpret_cast<PSID>(const_cast<unsigned char*>(userSid.data()));
-    // The SYSTEM service UID is never an owner, even when elevated or a member
-    // of Administrators.
-    if (IsWellKnownSid(sid, WinLocalSystemSid)) return false;
-    if (completeSidBytes(authorizedUserSid)) {
-        PSID authorized =
-            reinterpret_cast<PSID>(const_cast<unsigned char*>(authorizedUserSid.data()));
-        if (EqualSid(sid, authorized)) return true;
-    }
-    return elevated && administrator;
 }
 
 bool createPrivateExclusiveFile(const std::wstring& path, std::string* err) {

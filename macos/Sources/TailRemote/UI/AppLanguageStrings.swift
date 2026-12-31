@@ -143,6 +143,8 @@ extension AppLanguage {
     time.minAgo
     time.hourAgo
     time.dayAgo
+    firewall.tailscale
+    firewall.direct
     """
 
     private static let rawTables: [(String, String)] = [
@@ -219,6 +221,8 @@ extension AppLanguage {
         {n}m ago
         {n}h ago
         {n}d ago
+        Firewall: allow inbound TCP 7443 and UDP 1024–65535 from your tailnet, or trust the Tailscale interface (tailscale0 on Linux).
+        Firewall: allow inbound TCP 7444 (Direct port, or your custom port if changed) and UDP 1024–65535 (media) in the host firewall.
         """),
         ("zh-Hans", """
         TailRemote · 仅本地
@@ -293,6 +297,8 @@ extension AppLanguage {
         {n} 分钟前
         {n} 小时前
         {n} 天前
+        防火墙：允许来自你的 tailnet 的入站 TCP 7443 和 UDP 1024–65535，或信任 Tailscale 接口（Linux 上为 tailscale0）。
+        防火墙：在主机防火墙中允许入站 TCP 7444（直连网络端口；若已修改则为自定义端口）和 UDP 1024–65535（媒体）。
         """),
         ("zh-Hant", """
         TailRemote · 僅本機
@@ -367,6 +373,8 @@ extension AppLanguage {
         {n} 分鐘前
         {n} 小時前
         {n} 天前
+        防火牆：允許來自你的 tailnet 的入站 TCP 7443 與 UDP 1024–65535，或信任 Tailscale 介面（Linux 上為 tailscale0）。
+        防火牆：在主機防火牆中允許入站 TCP 7444（直連網路連接埠；若已變更則為自訂連接埠）與 UDP 1024–65535（媒體）。
         """),
         ("ja", """
         TailRemote · ローカル
@@ -441,6 +449,8 @@ extension AppLanguage {
         {n}分前
         {n}時間前
         {n}日前
+        ファイアウォール：tailnet からのインバウンド TCP 7443 と UDP 1024–65535 を許可するか、Tailscale インターフェース（Linux では tailscale0）を信頼してください。
+        ファイアウォール：ホストのファイアウォールでインバウンド TCP 7444（ダイレクト接続ポート、変更した場合はカスタムポート）と UDP 1024–65535（メディア）を許可してください。
         """),
         ("ko", """
         TailRemote · 로컬
@@ -515,6 +525,8 @@ extension AppLanguage {
         {n}분 전
         {n}시간 전
         {n}일 전
+        방화벽: tailnet에서 인바운드 TCP 7443 및 UDP 1024–65535를 허용하거나 Tailscale 인터페이스(Linux에서는 tailscale0)를 신뢰하세요.
+        방화벽: 호스트 방화벽에서 인바운드 TCP 7444(직접 연결 포트, 변경한 경우 사용자 지정 포트) 및 UDP 1024–65535(미디어)를 허용하세요.
         """),
         ("de", """
         TailRemote · Lokal
@@ -589,6 +601,8 @@ extension AppLanguage {
         vor {n} Min.
         vor {n} Std.
         vor {n} T.
+        Firewall: Eingehendes TCP 7443 und UDP 1024–65535 aus deinem Tailnet zulassen oder der Tailscale-Schnittstelle (tailscale0 unter Linux) vertrauen.
+        Firewall: Eingehendes TCP 7444 (Direktnetzwerk-Port, bei Änderung deinen eigenen Port) und UDP 1024–65535 (Medien) in der Host-Firewall zulassen.
         """),
         ("fr", """
         TailRemote · Local
@@ -663,6 +677,8 @@ extension AppLanguage {
         il y a {n} min
         il y a {n} h
         il y a {n} j
+        Pare-feu : autorisez le trafic entrant TCP 7443 et UDP 1024–65535 depuis votre tailnet, ou faites confiance à l’interface Tailscale (tailscale0 sous Linux).
+        Pare-feu : autorisez le trafic entrant TCP 7444 (port du réseau direct, ou votre port personnalisé si vous l’avez modifié) et UDP 1024–65535 (média) dans le pare-feu de l’hôte.
         """),
         ("es", """
         TailRemote · Local
@@ -737,6 +753,8 @@ extension AppLanguage {
         hace {n} min
         hace {n} h
         hace {n} d
+        Firewall: permite el tráfico entrante TCP 7443 y UDP 1024–65535 desde tu tailnet, o confía en la interfaz Tailscale (tailscale0 en Linux).
+        Firewall: permite el tráfico entrante TCP 7444 (puerto de red directa, o tu puerto personalizado si lo cambiaste) y UDP 1024–65535 (multimedia) en el firewall del host.
         """),
         ("pt", """
         TailRemote · Local
@@ -811,6 +829,8 @@ extension AppLanguage {
         há {n} min
         há {n} h
         há {n} d
+        Firewall: permita tráfego de entrada TCP 7443 e UDP 1024–65535 do seu tailnet, ou confie na interface Tailscale (tailscale0 no Linux).
+        Firewall: permita tráfego de entrada TCP 7444 (porta da rede direta, ou sua porta personalizada se a alterou) e UDP 1024–65535 (mídia) no firewall do host.
         """),
     ]
 }

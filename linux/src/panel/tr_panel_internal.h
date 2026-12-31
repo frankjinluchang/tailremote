@@ -49,12 +49,6 @@ typedef struct {
     bool has_pending_decoration_mode;
     bool suspended;
 
-    struct wl_cursor_theme *cursor_theme;
-    struct wl_surface *cursor_surface;
-    uint32_t pointer_enter_serial;
-    int cursor_scale;
-    bool cursor_is_pointer;
-
     tr_output_info_t outputs[8];
     size_t output_count;
     int scale;
@@ -74,7 +68,6 @@ typedef struct {
     /* Input state */
     double ptr_x;
     double ptr_y;
-    bool ptr_inside;
     double scroll_y;
     bool scroll_dragging;
     double scroll_drag_offset;
@@ -253,7 +246,6 @@ void tr_panel_compute_buffer_size(int logical_w, int logical_h,
                                   int *out_phys_w, int *out_phys_h,
                                   double *out_sx, double *out_sy,
                                   bool *out_use_viewport);
-int tr_panel_cursor_applied_scale(uint32_t img_w, uint32_t img_h, int desired_scale);
 void tr_panel_fractional_attach(tr_wl_panel_t *p);
 void tr_panel_fractional_detach(tr_wl_panel_t *p);
 void tr_panel_fractional_disconnect(tr_wl_panel_t *p);

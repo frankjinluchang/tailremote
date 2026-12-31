@@ -4,8 +4,6 @@
 #include "tr_panel_state.h"
 #include "tr_panel_theme.h"
 
-struct wl_shm;
-
 typedef struct _cairo cairo_t;
 typedef struct _cairo_surface cairo_surface_t;
 typedef struct _cairo_pattern cairo_pattern_t;
@@ -47,28 +45,12 @@ enum {
     TR_PANGO_WRAP_WORD_CHAR = 2,
 };
 
-struct wl_cursor_theme;
-struct wl_cursor_image {
-    uint32_t width;
-    uint32_t height;
-    uint32_t hotspot_x;
-    uint32_t hotspot_y;
-    uint32_t delay;
-};
-struct wl_cursor {
-    unsigned int image_count;
-    struct wl_cursor_image **images;
-    char *name;
-};
-
 typedef struct {
     void *h_cairo;
     void *h_pango;
     void *h_pangocairo;
     void *h_gobject;
-    void *h_wlcursor;
     bool has_pango;
-    bool has_wlcursor;
 
     /* Cairo */
     cairo_surface_t *(*image_surface_create)(int format, int width, int height);
@@ -127,12 +109,6 @@ typedef struct {
     void (*pango_layout_set_single_paragraph_mode)(PangoLayout *layout, int setting);
     void (*pango_layout_get_pixel_size)(PangoLayout *layout, int *width, int *height);
     void (*g_object_unref)(void *obj);
-
-    /* libwayland-cursor (optional) */
-    struct wl_cursor_theme *(*wl_cursor_theme_load)(const char *name, int size, struct wl_shm *shm);
-    void (*wl_cursor_theme_destroy)(struct wl_cursor_theme *theme);
-    struct wl_cursor *(*wl_cursor_theme_get_cursor)(struct wl_cursor_theme *theme, const char *name);
-    struct wl_buffer *(*wl_cursor_image_get_buffer)(struct wl_cursor_image *image);
 } tr_gfx_t;
 
 typedef struct {
@@ -196,6 +172,12 @@ enum {
     TR_QR_SIZE         = 88,
     TR_HEADER_H        = 46,
     TR_FOOTER_H        = 42,
+    /* Firewall guidance note below the share card (3 explicit lines; the
+     * shared text draw is single-line + ellipsize). */
+    TR_SHARE_NOTE_LINES   = 3,
+    TR_SHARE_NOTE_LINE_H  = 16,
+    TR_SHARE_NOTE_H       = TR_SHARE_NOTE_LINES * TR_SHARE_NOTE_LINE_H,
+    TR_SHARE_NOTE_GAP_TOP = 10,
     /* Shared host-options strip above the footer: the embedded-cursor row
      * plus the taller mouse-scroll row (label/selector over a full-width
      * note).  The body viewport follows the strip height automatically. */
@@ -284,6 +266,7 @@ typedef struct {
 
     double share_title_y;
     tr_rect_t share_card;
+    tr_rect_t share_note;
     /* Tailscale tab controls */
     tr_rect_t qr_badge;
     tr_rect_t copy_btn;

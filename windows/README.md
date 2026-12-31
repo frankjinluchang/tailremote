@@ -86,8 +86,8 @@ approval is always on; both suites start the host with a per-test
 contract suite also covers certificate rotation, keep-alive/pipelining, and the absence of HSTS.
 The CTest targets `test_host_access` cover the in-process approval gate, the normal Serve
 approval flow for remote and host-own tailnet callers, unattended device administration,
-registry persistence, session binding/revocation, owner-SID decisions, the retired enrollment
-routes, and deny/expiry/rate/device caps;
+registry persistence, session binding/revocation, the retired enrollment routes, and
+deny/expiry/rate/device caps;
 `test_cli_access` covers `access device add` exclusive pre-create, exact cookie-file content,
 no raw-token output, and API/write-failure rollback;
 `test_cli_commands` covers the remaining CLI commands: `access` list/pending/devices/approve/deny/revoke,

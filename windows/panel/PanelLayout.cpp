@@ -61,6 +61,22 @@ static int directTlsExtraHeight() {
     return kTlsSectionHeight + (directTlsRotated ? kTlsRotationShift : 0);
 }
 
+constexpr int kFirewallNoteInset = 8;
+
+static std::wstring firewallNoteText() {
+    return T(shareTab == ShareTab::Tailscale ? tv::i18n::Key::FirewallTailscaleNote
+                                             : tv::i18n::Key::FirewallDirectNote);
+}
+
+int firewallNoteHeightDip() {
+    const float scaleF = float(dpi * textScale) / 9600.0f;
+    if (!fmtSmall || scaleF <= 0.0f) return 34;
+    const int noteWidthPx = std::max(1, px(std::max(156, width - 36)) - px(36));
+    const float measured = measureWrappedTextHeight(firewallNoteText(), fmtSmall.Get(), float(noteWidthPx));
+    if (measured <= 0.0f) return 34;
+    return std::max(18, int(std::ceil(measured / scaleF)) + 2);
+}
+
 static std::wstring formatFingerprintBlock(const std::wstring &display) {
     if (display.empty()) return L"SHA-256:";
     std::wstring out = L"SHA-256:\n";
@@ -196,19 +212,25 @@ bool isTailscaleUnexpectedError() {
            model.networkError != L"Tailscale is reconnecting...";
 }
 
-float desiredCardHeight() {
-    if (shareTab == ShareTab::Tailscale) {
-        if (!model.url.empty())
-            return 120.0f;
-        if (isTailscaleNotInstalled()) {
-            TsLinkLayout l = computeTsLinkLayout();
-            return l.wrapped ? std::max(90.0f, float(l.linkYOffset + l.linkH + 16)) : 72.0f;
-        }
-        return (isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f;
+static float tailscaleBaseCardHeight() {
+    if (!model.url.empty()) return 120.0f;
+    if (isTailscaleNotInstalled()) {
+        TsLinkLayout l = computeTsLinkLayout();
+        return l.wrapped ? std::max(90.0f, float(l.linkYOffset + l.linkH + 16)) : 72.0f;
     }
-    if (model.directEnabled)
-        return (model.directError.empty() ? 182.0f : 224.0f) + float(directTlsExtraHeight());
+    return (isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f;
+}
+
+static float directPreTlsCardHeight() {
+    if (model.directEnabled) return model.directError.empty() ? 182.0f : 224.0f;
     return model.directError.empty() ? 72.0f : 114.0f;
+}
+
+float desiredCardHeight() {
+    const float noteH = float(firewallNoteHeightDip());
+    if (shareTab == ShareTab::Tailscale)
+        return tailscaleBaseCardHeight() + noteH;
+    return directPreTlsCardHeight() + noteH + float(directTlsExtraHeight());
 }
 
 void fitWindowHeight() {
@@ -366,8 +388,17 @@ void layout() {
                   std::clamp(width - 292, 68, 96), 30);
     putScrollable(DirQrBtn, width - 36 - 88, cardTop + 78 + dirErrShift, 88, 88);
 
+    // Firewall port note sits at the bottom of the Share card; on the Direct
+    // tab it stays above the Connection security section, which shifts down
+    // with it.
+    const int noteH = firewallNoteHeightDip();
+    const int noteBase = shareTab == ShareTab::Tailscale
+        ? int(std::lround(tailscaleBaseCardHeight()))
+        : int(std::lround(directPreTlsCardHeight()));
+    putScrollable(FirewallNote, 36, cardTop + noteBase - kFirewallNoteInset, width - 72, noteH);
+
     // Direct Network HTTPS certificate details (visible when Direct is on).
-    const int tlsTop = cardTop + 182 + dirErrShift;
+    const int tlsTop = cardTop + 182 + dirErrShift + noteH;
     const int tlsShift = (directTlsShown() && directTlsRotated) ? kTlsRotationShift : 0;
     putScrollable(TlsRotation, 36, tlsTop + 10, width - 72, 34);
     putScrollable(TlsTitle, 36, tlsTop + 10 + tlsShift, width - 72, 20);
@@ -489,6 +520,8 @@ void render(bool forceLayout) {
         needLayout = true;
     }
 
+    set(FirewallNote, firewallNoteText());
+
     const bool urlChanged = !c.initialized || c.tailscaleQrUrl != model.url;
     if (urlChanged) {
         if (c.initialized && tsCopied) {
@@ -564,6 +597,7 @@ void render(bool forceLayout) {
     const bool showDirect = (shareTab == ShareTab::Direct);
     const bool showExpanded = showDirect && model.directEnabled;
     const bool hasDirectErr = !model.directError.empty();
+    showIfChanged(FirewallNote, true);
     set(DirectTitle, T(tv::i18n::Key::DirectCardTitle));
     set(DirPortPill, L":" + std::to_wstring(model.directPort));
     std::wstring sub = hasDirectErr        ? T(tv::i18n::Key::AiDirectFailed)

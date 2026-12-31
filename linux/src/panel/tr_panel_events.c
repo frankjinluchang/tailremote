@@ -15,77 +15,17 @@
 #define BTN_LEFT 0x110
 #endif
 
-static bool hit_is_interactive(tr_hit_t h) {
-    return h.kind != TR_HIT_NONE && h.kind != TR_HIT_HEADER_DRAG &&
-           h.kind != TR_HIT_UPDATE_SHEET_CARD && h.kind != TR_HIT_UPDATE_SHEET_BACKDROP;
-}
-
 static bool hit_equal(tr_hit_t a, tr_hit_t b) {
     return a.kind == b.kind && a.peer_index == b.peer_index;
 }
 
-static int desired_cursor_scale(const tr_wl_panel_t *p) {
-    int s = (p->scale_120 > 0) ? (int)((p->scale_120 + 119U) / 120U) : p->scale;
-    if (s < 1) s = 1;
-    if (s > 4) s = 4;
-    return s;
-}
-
-int tr_panel_cursor_applied_scale(uint32_t img_w, uint32_t img_h, int desired_scale) {
-    if (desired_scale <= 1 || img_w == 0 || img_h == 0) return 1;
-    if (desired_scale > 4) desired_scale = 4;
-    if ((img_w % (uint32_t)desired_scale) == 0 && (img_h % (uint32_t)desired_scale) == 0) {
-        return desired_scale;
-    }
-    return 1;
-}
-
-static void update_cursor_shape(tr_wl_panel_t *p, bool pointer_hand) {
-    if (!p->pointer || !p->gfx.has_wlcursor || !p->cursor_surface) {
-        return;
-    }
-    int cs = desired_cursor_scale(p);
-    bool scale_changed = false;
-    if ((!p->cursor_theme || p->cursor_scale != cs) && p->shm) {
-        struct wl_cursor_theme *next = p->gfx.wl_cursor_theme_load(NULL, 24 * cs, p->shm);
-        if (next) {
-            if (p->cursor_theme) p->gfx.wl_cursor_theme_destroy(p->cursor_theme);
-            p->cursor_theme = next;
-            p->cursor_scale = cs;
-            scale_changed = true;
-        }
-    }
-    if (!p->cursor_theme) return;
-    if (!scale_changed && p->cursor_is_pointer == pointer_hand) {
-        return;
-    }
-    p->cursor_is_pointer = pointer_hand;
-    const char *name = pointer_hand ? "pointer" : "default";
-    struct wl_cursor *cur = p->gfx.wl_cursor_theme_get_cursor(p->cursor_theme, name);
-    if (!cur && pointer_hand) {
-        cur = p->gfx.wl_cursor_theme_get_cursor(p->cursor_theme, "hand2");
-    }
-    if (!cur && !pointer_hand) {
-        cur = p->gfx.wl_cursor_theme_get_cursor(p->cursor_theme, "left_ptr");
-    }
-    if (!cur || cur->image_count == 0) return;
-
-    struct wl_cursor_image *img = cur->images[0];
-    struct wl_buffer *buf = p->gfx.wl_cursor_image_get_buffer(img);
-    if (!buf) return;
-
-    int active_cs = tr_panel_cursor_applied_scale(img->width, img->height,
-                                                  p->cursor_scale > 0 ? p->cursor_scale : 1);
-    wl_surface_set_buffer_scale(p->cursor_surface, active_cs);
-    wl_pointer_set_cursor(p->pointer, p->pointer_enter_serial, p->cursor_surface,
-                          (int32_t)img->hotspot_x / active_cs,
-                          (int32_t)img->hotspot_y / active_cs);
-    wl_surface_attach(p->cursor_surface, buf, 0, 0);
-    wl_surface_damage(p->cursor_surface, 0, 0,
-                      (int32_t)(img->width / (uint32_t)active_cs),
-                      (int32_t)(img->height / (uint32_t)active_cs));
-    wl_surface_commit(p->cursor_surface);
-}
+/* Cursor policy (minimal stopgap): the panel never calls
+ * wl_pointer.set_cursor() and never loads an Xcursor theme or creates a
+ * cursor surface, so the compositor draws the default system cursor over the
+ * panel exactly as it does elsewhere (correct theme, size and scale on every
+ * compositor). The hand-pointer affordance over interactive controls is
+ * intentionally dropped in this stopgap; hover/pressed visuals and keyboard
+ * focus still indicate interactivity. */
 
 void tr_panel_compute_buffer_size(int logical_w, int logical_h,
                                   int int_scale, uint32_t scale_120,
@@ -132,9 +72,6 @@ static void on_fractional_preferred_scale(void *data,
     if (p->scale_120 != scale) {
         p->scale_120 = scale;
         p->dirty = true;
-        if (p->ptr_inside) {
-            update_cursor_shape(p, hit_is_interactive(p->hovered));
-        }
     }
 }
 
@@ -429,15 +366,11 @@ const struct wl_surface_listener tr_panel_surface_listener = {
 
 static void on_pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
                              struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)pointer; (void)surface;
+    (void)pointer; (void)surface; (void)serial;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
-    p->pointer_enter_serial = serial;
-    p->ptr_inside = true;
     p->ptr_x = wl_fixed_to_double(sx) - (double)p->state.shadow_pad;
     p->ptr_y = wl_fixed_to_double(sy) - (double)p->state.shadow_pad;
     p->hovered = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
-    p->cursor_is_pointer = !hit_is_interactive(p->hovered); /* force update */
-    update_cursor_shape(p, hit_is_interactive(p->hovered));
     p->dirty = true;
 }
 
@@ -445,7 +378,6 @@ static void on_pointer_leave(void *data, struct wl_pointer *pointer, uint32_t se
                              struct wl_surface *surface) {
     (void)pointer; (void)serial; (void)surface;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
-    p->ptr_inside = false;
     p->scroll_dragging = false;
     p->hovered = (tr_hit_t){ TR_HIT_NONE, -1 };
     p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
@@ -473,7 +405,6 @@ static void on_pointer_motion(void *data, struct wl_pointer *pointer, uint32_t t
     tr_hit_t nh = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
     if (!hit_equal(nh, p->hovered)) {
         p->hovered = nh;
-        update_cursor_shape(p, hit_is_interactive(nh));
         p->dirty = true;
     }
 }
@@ -545,7 +476,6 @@ static void on_pointer_axis(void *data, struct wl_pointer *pointer, uint32_t tim
     if (ns != p->scroll_y) {
         p->scroll_y = ns;
         p->hovered = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
-        update_cursor_shape(p, hit_is_interactive(p->hovered));
         p->dirty = true;
     }
 }
@@ -644,7 +574,6 @@ static void on_keyboard_key(void *data, struct wl_keyboard *kbd, uint32_t serial
     }
 
     if (tr_panel_focus_key(p, key)) {
-        update_cursor_shape(p, hit_is_interactive(p->hovered));
         return;
     }
 

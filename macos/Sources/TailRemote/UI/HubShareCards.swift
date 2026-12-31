@@ -326,6 +326,7 @@ final class TailscaleShareCard {
 
     private let deviceNameLabel = HubTheme.makeLabel("", size: 15, weight: .semibold)
     private let subtitleLabel = InlineLinkLabel(size: 12.5)
+    private let firewallNoteLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor, singleLine: false)
     private let tailscaleActionButton = ModernButton(variant: .secondary, compact: true)
     private let aiCopyButton = ModernButton(variant: .secondary, compact: true, title: AppLanguage.shared.t("ai.copy"))
     private let copyButton = ModernButton(variant: .primary, compact: false)
@@ -351,8 +352,14 @@ final class TailscaleShareCard {
         let leftStack = HubTheme.makeStack([headerRow, tailscaleActionButton, aiCopyButton, copyButton], orientation: .vertical, alignment: .leading, spacing: 12)
         let spacer = HubTheme.makeSpacer(minWidth: 8, priority: .init(1))
         let mainRow = HubTheme.makeStack([leftStack, spacer, qrBadge.view], orientation: .horizontal, alignment: .centerY, spacing: 14)
-        view.addSubview(mainRow)
-        mainRow.pinEdges(to: view)
+        let contentStack = HubTheme.makeStack(
+            [mainRow, firewallNoteLabel],
+            orientation: .vertical,
+            alignment: .width,
+            spacing: 10
+        )
+        view.addSubview(contentStack)
+        contentStack.pinEdges(to: view)
     }
 
     func update(state: HubState, lang: AppLanguage) {
@@ -361,6 +368,7 @@ final class TailscaleShareCard {
         let showAI = state.networkError.map { !AITroubleshoot.isSimpleTailscalePrerequisite($0) } ?? false
 
         deviceNameLabel.stringValue = state.deviceName
+        firewallNoteLabel.stringValue = lang.t("firewall.tailscale")
         if let error = state.networkError {
             let tunRequired = error == TSAccess.AccessError.tunRequired.errorDescription
             if notInstalled, let downloadURL = URL(string: "https://tailscale.com/download/mac") {
@@ -437,6 +445,7 @@ final class DirectShareCard: NSObject {
     let portPill = HubActionControl()
     private let portLabel = HubTheme.makeLabel("", size: 11, weight: .medium, monospaced: true, color: .secondaryLabelColor)
     private let subtitleLabel = HubTheme.makeLabel("", size: 12.5, color: .secondaryLabelColor)
+    private let firewallNoteLabel = HubTheme.makeLabel("", size: 12, color: .secondaryLabelColor, singleLine: false)
     private let enableSwitch = NSSwitch()
 
     private let expandedStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 16)
@@ -547,13 +556,19 @@ final class DirectShareCard: NSObject {
         aiRow.addArrangedSubview(HubTheme.makeSpacer(priority: .init(1)))
         aiRow.isHidden = true
 
-        let rootStack = HubTheme.makeStack([topRow, aiRow, expandedStack], orientation: .vertical, alignment: .width, spacing: 12)
+        let rootStack = HubTheme.makeStack(
+            [topRow, firewallNoteLabel, aiRow, expandedStack],
+            orientation: .vertical,
+            alignment: .width,
+            spacing: 12
+        )
         view.addSubview(rootStack)
         rootStack.pinEdges(to: view)
     }
 
     func update(state: HubState, lang: AppLanguage) {
         titleLabel.stringValue = lang.t("direct.title")
+        firewallNoteLabel.stringValue = lang.t("firewall.direct")
         currentPort = state.directPort
         portLabel.stringValue = ":\(state.directPort)"
         portPill.customAccessibilityLabel = "\(lang.t("direct.portTitle")) :\(state.directPort)"

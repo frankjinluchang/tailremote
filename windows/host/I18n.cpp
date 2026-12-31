@@ -195,7 +195,9 @@ constexpr char kEnBlob[] =
     "Only trust the certificate if the SHA-256 fingerprint matches the one shown here.\n"
     "TailRemote never installs certificates automatically.\0"
     "Could not save the certificate.\0"
-    "Unattended\0";
+    "Unattended\0"
+    "Firewall: allow inbound TCP 7443 and UDP 1024–65535 from your tailnet, or trust the Tailscale interface (tailscale0 on Linux). Windows Firewall rules are added automatically; third-party firewalls may still need these ports.\0"
+    "Firewall: allow inbound TCP 7444 (Direct port, or your custom port if changed) and UDP 1024–65535 (media) in the host firewall.\0";
 
 #include "I18nLocales.inc"
 
