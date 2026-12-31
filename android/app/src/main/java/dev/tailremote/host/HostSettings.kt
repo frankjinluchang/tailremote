@@ -13,6 +13,14 @@ data class HostSettings(
     val bitrate: Int = DEFAULT_BITRATE,
     val tailnetOnly: Boolean = false
 ) {
+    /** Clamp every field into the supported range (used to validate UI input). */
+    fun sanitized(): HostSettings = copy(
+        port = port.coerceIn(MIN_PORT, MAX_PORT),
+        maxEdge = maxEdge.coerceIn(MIN_EDGE, MAX_EDGE),
+        fps = fps.coerceIn(MIN_FPS, MAX_FPS),
+        bitrate = bitrate.coerceIn(MIN_BITRATE, MAX_BITRATE)
+    )
+
     companion object {
         const val DEFAULT_PORT = 7444
         const val DEFAULT_MAX_EDGE = 1280

@@ -1,0 +1,1061 @@
+package dev.tailremote.host
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.UiAutomation
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.TextView
+import dev.tailremote.host.auth.PendingView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * Debug-only instrumented end-to-end driver for the Android host P1.
+ *
+ * Drives the PRODUCT flow on the phone, with no auto-approve and no test pattern:
+ *   Start sharing (product button) -> system consent once -> in-app ApprovalActivity
+ *   (FLAG_SECURE / obscured-touch filter / pairing code / generic notification) ->
+ *   Allow once -> viewer reload replaces its own session without approval ->
+ *   Always trust (debug-only device-auth bypass) -> persistent reload auto-connects ->
+ *   second viewer page (concurrent sessions) -> rotation while streaming ->
+ *   trusted devices UI + revoke (bypass) -> denied request (in-app Deny) ->
+ *   TLS identity survives a Stop/Start sharing restart (stable hostKey) ->
+ *   Settings screen FLAG_SECURE.
+ *
+ * The headless-Chrome viewer driver (tests/android/viewer-e2e-p1.mjs) runs on the runner
+ * concurrently and reacts to these host decisions. The runner triggers the rotation when
+ * both viewer pages are ready. Evidence is written to files/p1-results.json and the
+ * /p0/debug endpoint exposes the live counters used for cross-process synchronization.
+ */
+class P1Instrumentation : Instrumentation() {
+    companion object {
+        private const val TAG = HostLog.TAG
+        private const val RESULT_FILE = "p1-results.json"
+    }
+
+    private var flowThread: Thread? = null
+    private var ui: UiAutomation? = null
+
+    override fun onCreate(arguments: Bundle?) {
+        super.onCreate(arguments)
+        val args = arguments ?: Bundle()
+        // Real approval/trust flow: never auto-approve in the P1 harness.
+        HostConfig.autoApprove = false
+        HostConfig.relayGuestPort = argInt(args, "p1RelayGuest", 0)
+        HostConfig.relayBrowserPort = argInt(args, "p1RelayBrowser", 0)
+        HostConfig.relaySlots = argInt(args, "p1RelaySlots", 2)
+        HostConfig.httpPort = argInt(args, "p1Port", 7444)
+        HostConfig.captureMaxEdge = argInt(args, "p1MaxEdge", 1280)
+        HostConfig.fps = argInt(args, "p1Fps", 30)
+        HostConfig.maxBitrate = argInt(args, "p1Bitrate", 4_000_000)
+        HostConfig.expectSessions = argInt(args, "p1ExpectSessions", 2)
+        HostConfig.timeoutSec = argInt(args, "p1TimeoutSec", 300)
+        HostConfig.deviceAuthBypass = argBool(args, "p1DeviceAuthBypass", true)
+        HostConfig.harnessActive = true
+        Log.i(
+            TAG,
+            "STAGE p1_instrumentation_create autoApprove=false relay=${HostConfig.relayMode} " +
+                "guest=${HostConfig.relayGuestPort} browser=${HostConfig.relayBrowserPort} slots=${HostConfig.relaySlots} " +
+                "port=${HostConfig.httpPort} expectSessions=${HostConfig.expectSessions} timeout=${HostConfig.timeoutSec} " +
+                "maxEdge=${HostConfig.captureMaxEdge} deviceAuthBypass=${HostConfig.deviceAuthBypass}"
+        )
+        start()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val t = Thread({ runFlow() }, "p1-instrumentation-flow")
+        flowThread = t
+        t.start()
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    @Suppress("DEPRECATION")
+    private fun argBool(args: Bundle, key: String, def: Boolean): Boolean {
+        val v = try {
+            args.get(key)
+        } catch (_: Throwable) {
+            null
+        }
+        return when (v) {
+            null -> def
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            is String -> v.trim().equals("true", true) || v.trim() == "1"
+            else -> def
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun argInt(args: Bundle, key: String, def: Int): Int {
+        val v = try {
+            args.get(key)
+        } catch (_: Throwable) {
+            null
+        }
+        return when (v) {
+            null -> def
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull() ?: def
+            else -> def
+        }
+    }
+
+    private fun sleep(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    private fun waitUntil(timeoutMs: Long, cond: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (cond()) return true
+            sleep(100)
+        }
+        return cond()
+    }
+
+    private fun pendingCount(): Int = try {
+        HostRuntime.service?.pendingViewCount() ?: 0
+    } catch (_: Throwable) {
+        0
+    }
+
+    private fun pendingFirst(): PendingView? = try {
+        HostRuntime.service?.pendingViews()?.firstOrNull()
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun deviceViewsCount(): Int = try {
+        HostRuntime.service?.deviceViews()?.size ?: 0
+    } catch (_: Throwable) {
+        0
+    }
+
+    private fun liveSessions(): List<JSONObject> {
+        val out = ArrayList<JSONObject>()
+        return try {
+            val info = HostRuntime.service?.debugSessionInfo() ?: JSONObject()
+            val arr = info.optJSONArray("sessions") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { out.add(it) }
+            }
+            out
+        } catch (_: Throwable) {
+            out
+        }
+    }
+
+    private fun liveSessionCount(): Int = liveSessions().size
+
+    private fun liveConnectedCount(): Int = liveSessions().count { it.optBoolean("connected", false) }
+
+    private fun pendingJson(p: PendingView): JSONObject = JSONObject()
+        .put("code", p.code)
+        .put("name", p.name)
+        .put("platform", p.platform)
+        .put("ip", p.ip)
+        .put("expiresInSec", maxOf(0L, (p.expiresAtMs - System.currentTimeMillis()) / 1000L))
+        .put("requestLen", p.request.length)
+
+    private fun shell(cmd: String) {
+        try {
+            ui?.executeShellCommand(cmd)?.close()
+        } catch (t: Throwable) {
+            Log.w(TAG, "STAGE p1_shell_failed cmd=$cmd ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    // ---- UiAutomation node helpers ----
+
+    private fun collectNodes(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>, depth: Int) {
+        if (depth > 30 || out.size >= 800) return
+        out.add(node)
+        val count = node.childCount
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            }
+            if (child != null) collectNodes(child, out, depth + 1)
+        }
+    }
+
+    private fun activeNodes(automation: UiAutomation): List<AccessibilityNodeInfo> {
+        val root = try {
+            automation.rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        try {
+            collectNodes(root, nodes, 0)
+        } catch (_: Throwable) {
+        }
+        return nodes
+    }
+
+    private fun nodeLabel(n: AccessibilityNodeInfo): String =
+        (n.text?.toString() ?: "") + " " + (n.contentDescription?.toString() ?: "")
+
+    private fun nodeTexts(automation: UiAutomation): List<String> {
+        val out = ArrayList<String>()
+        for (n in activeNodes(automation)) {
+            val t = n.text?.toString() ?: ""
+            if (t.isNotEmpty()) out.add(t)
+            val d = n.contentDescription?.toString() ?: ""
+            if (d.isNotEmpty()) out.add(d)
+        }
+        return out
+    }
+
+    private fun tapNode(automation: UiAutomation, node: AccessibilityNodeInfo) {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.width() <= 0 || rect.height() <= 0) return
+        val x = rect.exactCenterX()
+        val y = rect.exactCenterY()
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(downTime, downTime + 80, MotionEvent.ACTION_UP, x, y, 0)
+        try {
+            automation.injectInputEvent(down, true)
+            automation.injectInputEvent(up, true)
+            Log.i(TAG, "STAGE p1_tap x=$x y=$y")
+        } catch (t: Throwable) {
+            Log.w(TAG, "STAGE p1_tap_failed ${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
+    }
+
+    /**
+     * Clicks the first (or last) clickable node whose text/content-description matches
+     * [pred] in the active window. Falls back to a raw tap for non-clickable labels.
+     */
+    private fun clickText(
+        automation: UiAutomation,
+        what: String,
+        timeoutMs: Long,
+        last: Boolean = false,
+        pred: (String) -> Boolean
+    ): Boolean {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            val nodes = activeNodes(automation)
+            val matches = nodes.filter { n ->
+                val label = nodeLabel(n).trim()
+                label.isNotEmpty() && pred(label)
+            }
+            val clickable = matches.filter { it.isClickable }
+            val target = when {
+                clickable.isNotEmpty() -> if (last) clickable.last() else clickable.first()
+                matches.isNotEmpty() -> if (last) matches.last() else matches.first()
+                else -> null
+            }
+            if (target != null) {
+                Log.i(
+                    TAG,
+                    "STAGE p1_click what=$what text=${target.text} desc=${target.contentDescription} " +
+                        "id=${target.viewIdResourceName} clickable=${target.isClickable}"
+                )
+                var clicked = false
+                try {
+                    clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } catch (_: Throwable) {
+                    clicked = false
+                }
+                if (!clicked) tapNode(automation, target)
+                sleep(350)
+                return true
+            }
+            sleep(150)
+        }
+        Log.w(TAG, "STAGE p1_click_timeout what=$what")
+        return false
+    }
+
+    private fun findFilterViewCount(v: View): Int {
+        var n = if (v.filterTouchesWhenObscured) 1 else 0
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) n += findFilterViewCount(v.getChildAt(i))
+        }
+        return n
+    }
+
+    private fun collectViewTexts(v: View, out: MutableList<String>) {
+        if (v is TextView) {
+            val t = v.text?.toString() ?: ""
+            if (t.isNotEmpty()) out.add(t)
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) collectViewTexts(v.getChildAt(i), out)
+        }
+    }
+
+    // ---- system dialogs (capture consent, notification permission) ----
+
+    private fun clickConsentDialog(automation: UiAutomation, timeoutMs: Int): Boolean {
+        val start = SystemClock.uptimeMillis()
+        var attempts = 0
+        while (SystemClock.uptimeMillis() - start < timeoutMs) {
+            if (HostStats.captureActive) return attempts > 0
+            val nodes = activeNodes(automation)
+            var target: AccessibilityNodeInfo? = null
+            for (n in nodes) {
+                val id = n.viewIdResourceName ?: ""
+                if (id == "android:id/button1" ||
+                    id.endsWith(":id/start_now") ||
+                    id.endsWith(":id/start_now_button") ||
+                    id.endsWith(":id/share_entire_screen") ||
+                    id.endsWith(":id/permission_allow_button")
+                ) {
+                    target = n
+                    break
+                }
+            }
+            if (target == null) {
+                for (n in nodes) {
+                    if (!n.isClickable) continue
+                    val text = (n.text?.toString() ?: "").trim()
+                    if (text.isEmpty()) continue
+                    if (isPositiveConsentText(text)) {
+                        target = n
+                        break
+                    }
+                }
+            }
+            if (target != null) {
+                attempts++
+                Log.i(
+                    TAG,
+                    "STAGE p1_system_click attempt=$attempts id=${target.viewIdResourceName} " +
+                        "text=${target.text} clickable=${target.isClickable}"
+                )
+                var clicked = false
+                try {
+                    clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } catch (_: Throwable) {
+                    clicked = false
+                }
+                if (!clicked) tapNode(automation, target)
+                sleep(800)
+                if (HostStats.captureActive) return true
+                if (attempts >= 5) break
+            }
+            sleep(400)
+        }
+        return false
+    }
+
+    private fun isPositiveConsentText(text: String): Boolean {
+        val t = text.trim().lowercase()
+        if (t.contains("?") || t.contains("casting with")) return false
+        if (t.contains("cancel") || t.contains("deny") || t.contains("stop") ||
+            t.contains("single app") || t.contains("don't show")
+        ) {
+            return false
+        }
+        if (t == "start now" || t == "start" || t == "allow" || t == "share entire screen" ||
+            t == "start recording" || t == "share screen"
+        ) {
+            return true
+        }
+        return t.contains("start now") || t.contains("start recording") || t.contains("share entire screen")
+    }
+
+    /** Tap the product Start sharing button, accept any system dialogs, wait for capture+HTTPS. */
+    private fun startSharingViaUi(automation: UiAutomation): Boolean {
+        waitUntil(5000) { HostRuntime.activityResumed }
+        if (!clickText(automation, "Start sharing", 8000) { it.trim().equals("Start sharing", ignoreCase = true) }) {
+            Log.w(TAG, "STAGE p1_start_button_not_found texts=${nodeTexts(automation).take(20)}")
+            return false
+        }
+        val clicked = clickConsentDialog(automation, 30000)
+        Log.i(TAG, "STAGE p1_start_consent clicked=$clicked")
+        return clicked
+    }
+
+    private fun openApprovalUi(automation: UiAutomation): Boolean {
+        waitUntil(4000) { HostRuntime.activityResumed }
+        if (HostRuntime.approvalActivity != null) return true
+        val ok = clickText(automation, "Review approvals", 6000) { it.trim().startsWith("Review approvals", ignoreCase = true) }
+        if (!ok) return false
+        return waitUntil(6000) { HostRuntime.approvalActivity != null }
+    }
+
+    private fun openDevicesUi(automation: UiAutomation): Boolean {
+        waitUntil(4000) { HostRuntime.activityResumed }
+        val ok = clickText(automation, "Manage trusted devices", 6000) { it.trim().equals("Manage trusted devices", ignoreCase = true) }
+        if (!ok) return false
+        return waitUntil(6000) { HostRuntime.devicesActivity != null }
+    }
+
+    private fun openSettingsUi(automation: UiAutomation): Boolean {
+        waitUntil(4000) { HostRuntime.activityResumed }
+        val ok = clickText(automation, "Settings", 6000) { it.trim().equals("Settings", ignoreCase = true) }
+        if (!ok) return false
+        return waitUntil(6000) { HostRuntime.settingsActivity != null }
+    }
+
+    // ---- evidence inspection on the admin screens (main-thread view access) ----
+
+    private fun inspectApprovalUi(automation: UiAutomation, p: PendingView): JSONObject {
+        val act = HostRuntime.approvalActivity as? Activity
+            ?: return JSONObject().put("error", "approval activity missing")
+        waitUntil(3000) { HostRuntime.adminUiResumed }
+        var flags = 0
+        var filterCount = 0
+        val texts = ArrayList<String>()
+        runOnMainSync {
+            flags = act.window.attributes.flags
+            val decor = act.window.decorView
+            filterCount = findFilterViewCount(decor)
+            collectViewTexts(decor, texts)
+        }
+        val codeShown = texts.any { it.trim() == p.code }
+        val o = JSONObject()
+        o.put("secureFlag", (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
+        o.put("statsSecure", HostStats.approvalUiSecure)
+        o.put("obscuredFilter", filterCount > 0)
+        o.put("obscuredFilterViews", filterCount)
+        o.put("statsObscuredFilter", HostStats.approvalUiObscuredFilter)
+        o.put("adminUiResumed", HostRuntime.adminUiResumed)
+        o.put("codeShown", codeShown)
+        o.put("codeSixLetters", p.code.length == 6 && p.code.all { it in 'A'..'Z' })
+        o.put("pendingCount", pendingCount())
+        o.put("textCount", texts.size)
+        o.put("pending", pendingJson(p))
+        // The UI must not expose the raw pairing request handle.
+        o.put("requestHandleNotShown", texts.none { it.contains(p.request) })
+        return o
+    }
+
+    private fun inspectDevicesUi(automation: UiAutomation): JSONObject {
+        val act = HostRuntime.devicesActivity as? Activity
+            ?: return JSONObject().put("error", "devices activity missing")
+        var flags = 0
+        var filterCount = 0
+        val texts = ArrayList<String>()
+        runOnMainSync {
+            flags = act.window.attributes.flags
+            val decor = act.window.decorView
+            filterCount = findFilterViewCount(decor)
+            collectViewTexts(decor, texts)
+        }
+        val views = try {
+            HostRuntime.service?.deviceViews() ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val first = views.firstOrNull()
+        val o = JSONObject()
+        o.put("secureFlag", (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
+        o.put("statsSecure", HostStats.devicesUiSecure)
+        o.put("obscuredFilter", filterCount > 0)
+        o.put("statsObscuredFilter", HostStats.devicesUiObscuredFilter)
+        o.put("deviceViews", views.size)
+        o.put("nameShown", first != null && texts.any { it.contains(first.name) })
+        o.put("platformShown", first != null && texts.any { it.contains(first.platform) })
+        o.put("textCount", texts.size)
+        return o
+    }
+
+    private fun inspectSettingsUi(): JSONObject {
+        val act = HostRuntime.settingsActivity as? Activity
+            ?: return JSONObject().put("error", "settings activity missing")
+        var flags = 0
+        var filterCount = 0
+        val texts = ArrayList<String>()
+        runOnMainSync {
+            flags = act.window.attributes.flags
+            val decor = act.window.decorView
+            filterCount = findFilterViewCount(decor)
+            collectViewTexts(decor, texts)
+        }
+        return JSONObject()
+            .put("secureFlag", (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
+            .put("statsSecure", HostStats.settingsUiSecure)
+            .put("obscuredFilter", filterCount > 0)
+            .put("hasSettingsTitle", texts.any { it.trim().equals("Settings", ignoreCase = true) })
+            .put("hasSave", texts.any { it.trim().equals("Save", ignoreCase = true) })
+            .put("hasPortField", texts.any { it.contains("HTTPS port") })
+    }
+
+    private fun inspectNotification(
+        code: String,
+        viewerName: String,
+        timeoutMs: Long
+    ): JSONObject {
+        val nm = targetContext.getSystemService(NotificationManager::class.java)
+        var n: Notification? = null
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            try {
+                val active = nm.activeNotifications
+                val match = active.firstOrNull { it.id == HostService.NOTIF_APPROVALS }
+                if (match != null) {
+                    n = match.notification
+                    break
+                }
+            } catch (_: Throwable) {
+            }
+            sleep(200)
+        }
+        if (n == null) return JSONObject().put("seen", false).put("generic", false)
+        val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val pub = n.publicVersion
+        val pubTitle = pub?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val pubText = pub?.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val leaks = listOf(title, text, pubTitle, pubText).any {
+            it.contains(code) || (viewerName.length >= 3 && it.contains(viewerName, ignoreCase = true))
+        }
+        val visibility = n.visibility
+        val o = JSONObject()
+        o.put("seen", true)
+        o.put("title", title)
+        o.put("text", text)
+        o.put("visibility", visibility)
+        o.put("publicTitle", pubTitle)
+        o.put("publicText", pubText)
+        o.put("hasPublicVersion", pub != null)
+        o.put("leaksCodeOrName", leaks)
+        // Generic content and a private lockscreen projection: never the code/viewer name.
+        o.put("generic", !leaks && title.isNotEmpty() && visibility == Notification.VISIBILITY_PRIVATE)
+        return o
+    }
+
+    // ---------------------------------------------------------------- flow
+
+    private fun runFlow() {
+        var failure: String? = null
+        val evidence = JSONObject()
+        val assertions = JSONObject()
+        val statsBeforeRestart = JSONObject()
+        try {
+            Log.i(TAG, "STAGE p1_flow_start")
+            val intent = Intent(targetContext, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val started = startActivitySync(intent)
+            waitUntil(8000) { HostRuntime.activity != null && HostRuntime.activityResumed }
+            val activity = HostRuntime.activity
+                ?: throw IllegalStateException("MainActivity did not start")
+            Log.i(TAG, "STAGE p1_activity_started class=${started?.javaClass?.name} resumed=${HostRuntime.activityResumed}")
+            ui = try {
+                uiAutomation
+            } catch (t: Throwable) {
+                Log.w(TAG, "STAGE p1_ui_automation_error ${t.javaClass.simpleName}: ${t.message}")
+                null
+            }
+            val automation = ui ?: throw IllegalStateException("UiAutomation unavailable")
+            // Product home must be shown (not the P0 test pattern).
+            val homeTexts = nodeTexts(automation)
+            if (homeTexts.none { it.trim().equals("Start sharing", ignoreCase = true) }) {
+                throw IllegalStateException("product home not shown; texts=${homeTexts.take(20)}")
+            }
+            evidence.put("launch", JSONObject().put("productHome", true).put("homeTexts", JSONArray(homeTexts.take(24))))
+
+            // ---- start sharing through the product UI + system consent ----
+            val startClicked = startSharingViaUi(automation)
+            evidence.put("startViaUi", startClicked)
+            if (!startClicked) throw IllegalStateException("Start sharing via UI/consent did not complete")
+            if (!waitUntil(60000) { HostStats.captureActive && HostRuntime.httpReady }) {
+                throw IllegalStateException("capture/http not ready (capture=${HostStats.captureActive} http=${HostRuntime.httpReady} lastError=${HostStats.lastError})")
+            }
+            val firstHostKey = HostStats.hostKey
+            val consentBeforeRestart = HostStats.consentRequests
+            val startsBeforeRestart = HostStats.projectionStarts
+            val stopsBeforeRestart = HostStats.projectionStops
+            val offersBeforeRestartBase = HostStats.offerCount
+            evidence.put(
+                "sharingReady",
+                JSONObject()
+                    .put("hostKey", firstHostKey)
+                    .put("captureWidth", HostStats.captureWidth)
+                    .put("captureHeight", HostStats.captureHeight)
+                    .put("encoder", HostStats.encoderName)
+                    .put("consentRequests", consentBeforeRestart)
+            )
+            Log.i(
+                TAG,
+                "STAGE p1_sharing_ready hostKey=$firstHostKey capture=${HostStats.captureWidth}x${HostStats.captureHeight} consent=$consentBeforeRestart"
+            )
+
+            // ---- Phase 1: Allow once (real in-app approval UI) ----
+            if (!waitUntil(120000) { pendingCount() >= 1 }) {
+                throw IllegalStateException("viewer approval request did not arrive (phase allowOnce)")
+            }
+            val p1 = pendingFirst() ?: throw IllegalStateException("pending request missing")
+            Log.i(TAG, "STAGE p1_pending phase=allowOnce code=${p1.code} name=${p1.name} platform=${p1.platform}")
+            if (!openApprovalUi(automation)) throw IllegalStateException("ApprovalActivity did not open")
+            val ui1 = inspectApprovalUi(automation, p1)
+            evidence.put("approvalUiAllowOnce", ui1)
+            evidence.put("notificationAllowOnce", inspectNotification(p1.code, p1.name, 8000))
+            Log.i(TAG, "STAGE p1_approval_ui phase=allowOnce $ui1")
+            // Let the browser render the pairing code overlay before the host decides
+            // (the viewer's pair-result poll is ~1.2 s); evidence must show the code was
+            // displayed to the user.
+            sleep(2200)
+            if (!clickText(automation, "Allow once", 8000) { it.trim().equals("Allow once", ignoreCase = true) }) {
+                throw IllegalStateException("Allow once button not found")
+            }
+            waitUntil(8000) { pendingCount() == 0 }
+            waitUntil(6000) { HostRuntime.approvalActivity == null }
+            if (!waitUntil(90000) { HostStats.offerCount >= 1 && HostStats.streamingCount() >= 1 && liveConnectedCount() >= 1 }) {
+                throw IllegalStateException("viewer did not connect after Allow once (offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} connected=${liveConnectedCount()})")
+            }
+            val allowOnceState = JSONObject()
+                .put("pendingAfter", pendingCount())
+                .put("trustedDevicesAfter", HostStats.trustedDeviceCount)
+                .put("approvalActivityClosed", HostRuntime.approvalActivity == null)
+                .put("offers", HostStats.offerCount)
+                .put("streaming", HostStats.streamingCount())
+                .put("liveSessions", liveSessionCount())
+                .put("connectedSessions", liveConnectedCount())
+            evidence.put("allowOnce", allowOnceState)
+            Log.i(TAG, "STAGE p1_phase allow_once_done $allowOnceState")
+
+            // ---- Phase 2: Always trust (viewer cleared its single-use cookie; real UI; debug harness bypasses device auth) ----
+            if (!waitUntil(120000) { pendingCount() >= 1 }) {
+                throw IllegalStateException("viewer approval request did not arrive (phase alwaysTrust)")
+            }
+            val p2 = pendingFirst() ?: throw IllegalStateException("pending request missing (alwaysTrust)")
+            Log.i(TAG, "STAGE p1_pending phase=alwaysTrust code=${p2.code} name=${p2.name} platform=${p2.platform}")
+            if (!openApprovalUi(automation)) throw IllegalStateException("ApprovalActivity did not open (alwaysTrust)")
+            val ui2 = inspectApprovalUi(automation, p2)
+            evidence.put("approvalUiAlwaysTrust", ui2)
+            evidence.put("notificationAlwaysTrust", inspectNotification(p2.code, p2.name, 8000))
+            Log.i(TAG, "STAGE p1_approval_ui phase=alwaysTrust $ui2")
+            sleep(2200)
+            if (!clickText(automation, "Always trust", 8000) { it.trim().equals("Always trust", ignoreCase = true) }) {
+                throw IllegalStateException("Always trust button not found")
+            }
+            if (!waitUntil(10000) { pendingCount() == 0 }) {
+                throw IllegalStateException("pending not cleared after Always trust (error=${HostStats.lastError})")
+            }
+            waitUntil(6000) { HostRuntime.approvalActivity == null }
+            if (!waitUntil(12000) { HostStats.trustedDeviceCount >= 1 && deviceViewsCount() >= 1 }) {
+                throw IllegalStateException("trusted device not created (count=${HostStats.trustedDeviceCount})")
+            }
+            val storeFile = File(targetContext.filesDir, "auth/devices.json")
+            val alwaysState = JSONObject()
+                .put("pendingAfter", pendingCount())
+                .put("trustedDeviceCount", HostStats.trustedDeviceCount)
+                .put("deviceViews", deviceViewsCount())
+                .put("deviceStoreExists", storeFile.exists())
+                .put("deviceStoreBytes", if (storeFile.exists()) storeFile.length() else 0L)
+                .put("deviceAuthBypass", HostConfig.deviceAuthBypass && BuildConfig.DEBUG)
+                .put("approvalActivityClosed", HostRuntime.approvalActivity == null)
+            evidence.put("alwaysTrust", alwaysState)
+            Log.i(TAG, "STAGE p1_phase always_trust_done $alwaysState")
+
+            // ---- Phase 3: persistent-cookie reload auto-connects without a new approval ----
+            if (!waitUntil(150000) { HostStats.offerCount >= 3 && HostStats.streamingCount() >= 3 }) {
+                throw IllegalStateException("persistent reload did not auto-connect (offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()})")
+            }
+            sleep(1000)
+            evidence.put(
+                "persistentReload",
+                JSONObject()
+                    .put("offers", HostStats.offerCount)
+                    .put("streaming", HostStats.streamingCount())
+                    .put("pending", pendingCount())
+                    .put("trustedDevices", HostStats.trustedDeviceCount)
+                    .put("liveSessions", liveSessionCount())
+            )
+            Log.i(TAG, "STAGE p1_phase persistent_reload_done offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} pending=${pendingCount()}")
+
+            // ---- Phase 5: second viewer page -> concurrent multi-session ----
+            val offersAtMulti = HostStats.offerCount
+            if (!waitUntil(120000) {
+                    HostStats.offerCount >= offersAtMulti + 1 && liveSessionCount() >= 2 && liveConnectedCount() >= 2
+                }
+            ) {
+                throw IllegalStateException("second concurrent session not established (offers=${HostStats.offerCount} live=${liveSessionCount()} connected=${liveConnectedCount()})")
+            }
+            sleep(1500)
+            val multiSessions = liveSessions()
+            val multi = JSONObject()
+                .put("offers", HostStats.offerCount)
+                .put("streaming", HostStats.streamingCount())
+                .put("liveSessions", multiSessions.size)
+                .put("connectedSessions", liveConnectedCount())
+                .put("sessionIds", JSONArray(multiSessions.map { it.optString("id") }))
+                .put("pending", pendingCount())
+                .put("trustedDevices", HostStats.trustedDeviceCount)
+            evidence.put("multiSession", multi)
+            Log.i(TAG, "STAGE p1_phase multi_session_done $multi")
+
+            // ---- Phase 6: rotation while both sessions stream (runner rotates the device) ----
+            val framesBeforeRotation = HostStats.framesSent
+            val keyframesBeforeRotation = HostStats.keyframesSent
+            val offersBeforeRotation = HostStats.offerCount
+            val capturePerRotation = JSONObject()
+                .put("captureWidthBefore", HostStats.captureWidth)
+                .put("captureHeightBefore", HostStats.captureHeight)
+            if (!waitUntil(150000) { HostStats.captureResizes >= 1 }) {
+                throw IllegalStateException("rotation resize did not happen (captureResizes=${HostStats.captureResizes})")
+            }
+            val landscapeSize = JSONObject()
+                .put("captureResizes", HostStats.captureResizes)
+                .put("captureWidth", HostStats.captureWidth)
+                .put("captureHeight", HostStats.captureHeight)
+                .put("framesSent", HostStats.framesSent)
+                .put("connectedSessions", liveConnectedCount())
+                .put("liveSessions", liveSessionCount())
+                .put("offers", HostStats.offerCount)
+            evidence.put("rotationLandscape", landscapeSize)
+            Log.i(TAG, "STAGE p1_rotation landscape $landscapeSize")
+            val framesAtLandscape = HostStats.framesSent
+            if (!waitUntil(150000) { HostStats.captureResizes >= 2 }) {
+                throw IllegalStateException("rotation back resize did not happen (captureResizes=${HostStats.captureResizes})")
+            }
+            if (!waitUntil(30000) { HostStats.framesSent > framesAtLandscape + 3 }) {
+                Log.w(TAG, "STAGE p1_rotation_frames_not_advancing frames=${HostStats.framesSent} atLandscape=$framesAtLandscape")
+            }
+            val rotation = JSONObject()
+                .put("captureResizes", HostStats.captureResizes)
+                .put("captureWidthAfter", HostStats.captureWidth)
+                .put("captureHeightAfter", HostStats.captureHeight)
+                .put("displayChangedNotifies", HostStats.displayChangedNotifies)
+                .put("framesBefore", framesBeforeRotation)
+                .put("framesAfter", HostStats.framesSent)
+                .put("framesAtLandscape", framesAtLandscape)
+                .put("keyframesBefore", keyframesBeforeRotation)
+                .put("keyframesAfter", HostStats.keyframesSent)
+                .put("offersBefore", offersBeforeRotation)
+                .put("offersAfter", HostStats.offerCount)
+                .put("liveSessionsAfter", liveSessionCount())
+                .put("connectedSessionsAfter", liveConnectedCount())
+                .put("pending", pendingCount())
+                .put("trustedDevices", HostStats.trustedDeviceCount)
+                .put("consentRequests", HostStats.consentRequests)
+                .put("projectionStops", HostStats.projectionStops)
+            evidence.put("rotation", JSONObject().put("captureWidthBefore", capturePerRotation.optInt("captureWidthBefore", 0)).put("captureHeightBefore", capturePerRotation.optInt("captureHeightBefore", 0)).put("details", rotation))
+            Log.i(TAG, "STAGE p1_rotation done $rotation")
+
+            // ---- Phase 7: trusted devices UI + revoke ----
+            if (!openDevicesUi(automation)) throw IllegalStateException("DevicesActivity did not open")
+            val devicesUi = inspectDevicesUi(automation)
+            evidence.put("devicesUi", devicesUi)
+            Log.i(TAG, "STAGE p1_devices_ui $devicesUi")
+            if (devicesUi.optInt("deviceViews", 0) <= 0) throw IllegalStateException("devices UI has no trusted device to revoke")
+            if (!clickText(automation, "Revoke row", 8000) { it.trim().equals("Revoke", ignoreCase = true) }) {
+                throw IllegalStateException("Revoke button not found")
+            }
+            sleep(700)
+            // The confirmation AlertDialog is its own window: click its positive "Revoke".
+            if (!clickText(automation, "Revoke confirm", 8000, last = true) { it.trim().equals("Revoke", ignoreCase = true) }) {
+                throw IllegalStateException("Revoke confirmation button not found")
+            }
+            if (!waitUntil(12000) { HostStats.trustedDeviceCount == 0 && deviceViewsCount() == 0 }) {
+                throw IllegalStateException("device was not revoked (count=${HostStats.trustedDeviceCount})")
+            }
+            if (!waitUntil(20000) { liveSessionCount() == 0 }) {
+                throw IllegalStateException("revoke did not end owner sessions (live=${liveSessionCount()})")
+            }
+            val revoke = JSONObject()
+                .put("trustedDevicesAfter", HostStats.trustedDeviceCount)
+                .put("deviceViewsAfter", deviceViewsCount())
+                .put("liveSessionsAfter", liveSessionCount())
+                .put("connectedSessionsAfter", liveConnectedCount())
+                .put("persisted", true)
+            evidence.put("revoke", revoke)
+            Log.i(TAG, "STAGE p1_revoke_done $revoke")
+            // Close the devices screen from inside the app (no shell BACK dependency).
+            runOnMainSync { (HostRuntime.devicesActivity as? Activity)?.finish() }
+            waitUntil(6000) { HostRuntime.devicesActivity == null }
+            waitUntil(5000) { HostRuntime.activityResumed }
+
+            // ---- Phase 8: denied request (viewer reloads with the revoked cookie) ----
+            if (!waitUntil(120000) { pendingCount() >= 1 }) {
+                throw IllegalStateException("viewer approval request did not arrive after revoke")
+            }
+            val p3 = pendingFirst() ?: throw IllegalStateException("pending request missing (deny)")
+            Log.i(TAG, "STAGE p1_pending phase=deny code=${p3.code} name=${p3.name} platform=${p3.platform}")
+            if (!openApprovalUi(automation)) throw IllegalStateException("ApprovalActivity did not open (deny)")
+            val ui3 = inspectApprovalUi(automation, p3)
+            evidence.put("approvalUiDeny", ui3)
+            Log.i(TAG, "STAGE p1_approval_ui phase=deny $ui3")
+            sleep(1400)
+            var denyAttempts = 0
+            while (denyAttempts < 8 && pendingCount() > 0) {
+                if (HostRuntime.approvalActivity == null) {
+                    openApprovalUi(automation)
+                }
+                if (!clickText(automation, "Deny", 6000) { it.trim().equals("Deny", ignoreCase = true) }) break
+                sleep(900)
+                denyAttempts++
+            }
+            if (!waitUntil(8000) { pendingCount() == 0 }) {
+                throw IllegalStateException("pending not cleared after Deny (pending=${pendingCount()})")
+            }
+            if (HostRuntime.approvalActivity != null) {
+                runOnMainSync { (HostRuntime.approvalActivity as? Activity)?.finish() }
+                waitUntil(4000) { HostRuntime.approvalActivity == null }
+            }
+            evidence.put(
+                "deny",
+                JSONObject()
+                    .put("attempts", denyAttempts)
+                    .put("pendingAfter", pendingCount())
+                    .put("trustedDevices", HostStats.trustedDeviceCount)
+            )
+            Log.i(TAG, "STAGE p1_phase deny_done attempts=$denyAttempts pending=${pendingCount()}")
+
+            // Snapshot the main flow's device-side stats before the TLS restart test.
+            val snap = HostStats.toJson()
+            for (k in snap.keys()) statsBeforeRestart.put(k, snap.get(k))
+
+            // Give the viewer time to see the denied message, screenshot and fetch /p0/debug.
+            sleep(14000)
+
+            // ---- Phase 9: TLS identity survives Stop -> Start (stable hostKey) ----
+            // The approval screen has already auto-finished; home is in front. Do NOT send
+            // BACK here: BACK on the launcher activity would background/finish it.
+            waitUntil(4000) { HostRuntime.activityResumed }
+            if (!clickText(automation, "Stop", 8000) { it.trim().equals("Stop", ignoreCase = true) }) {
+                throw IllegalStateException("Stop button not found")
+            }
+            if (!waitUntil(25000) {
+                    !HostRuntime.sharing && HostRuntime.service == null && !HostRuntime.serviceForeground
+                }
+            ) {
+                throw IllegalStateException("sharing did not stop (sharing=${HostRuntime.sharing} service=${HostRuntime.service != null})")
+            }
+            // Give MainActivity's 500 ms ticker time to reset consentRequested and re-enable Start.
+            sleep(2500)
+            if (!startSharingViaUi(automation)) throw IllegalStateException("second Start sharing via UI/consent failed")
+            if (!waitUntil(60000) { HostStats.captureActive && HostRuntime.httpReady }) {
+                throw IllegalStateException("capture/http not ready after restart (lastError=${HostStats.lastError})")
+            }
+            val secondHostKey = HostStats.hostKey
+            evidence.put(
+                "tlsRestart",
+                JSONObject()
+                    .put("firstHostKey", firstHostKey)
+                    .put("secondHostKey", secondHostKey)
+                    .put("stable", firstHostKey.isNotEmpty() && firstHostKey == secondHostKey)
+                    .put("consentRequestsAfter", HostStats.consentRequests)
+                    .put("captureActive", HostStats.captureActive)
+                    .put("httpReady", HostRuntime.httpReady)
+            )
+            Log.i(TAG, "STAGE p1_tls_restart first=$firstHostKey second=$secondHostKey stable=${firstHostKey == secondHostKey}")
+
+            // ---- Phase 10: Settings screen (FLAG_SECURE) ----
+            if (!openSettingsUi(automation)) throw IllegalStateException("SettingsActivity did not open")
+            waitUntil(1500) { HostStats.settingsUiSecure }
+            val settingsUi = inspectSettingsUi()
+            evidence.put("settingsUi", settingsUi)
+            Log.i(TAG, "STAGE p1_settings_ui $settingsUi")
+            shell("input keyevent 4")
+            waitUntil(5000) { HostRuntime.settingsActivity == null }
+
+            // ---- assertions (main-flow snapshot + restart result) ----
+            val s = statsBeforeRestart
+            val allowUi = evidence.optJSONObject("approvalUiAllowOnce") ?: JSONObject()
+            val trustUi = evidence.optJSONObject("approvalUiAlwaysTrust") ?: JSONObject()
+            val denyUi = evidence.optJSONObject("approvalUiDeny") ?: JSONObject()
+            val notif = evidence.optJSONObject("notificationAllowOnce") ?: JSONObject()
+            val allow = evidence.optJSONObject("allowOnce") ?: JSONObject()
+            val trust = evidence.optJSONObject("alwaysTrust") ?: JSONObject()
+            val persistent = evidence.optJSONObject("persistentReload") ?: JSONObject()
+            val multiEv = evidence.optJSONObject("multiSession") ?: JSONObject()
+            val rotEv = evidence.optJSONObject("rotation")?.optJSONObject("details") ?: JSONObject()
+            val devicesUiEv = evidence.optJSONObject("devicesUi") ?: JSONObject()
+            val revokeEv = evidence.optJSONObject("revoke") ?: JSONObject()
+            val denyEv = evidence.optJSONObject("deny") ?: JSONObject()
+            val settingsEv = evidence.optJSONObject("settingsUi") ?: JSONObject()
+            val tlsEv = evidence.optJSONObject("tlsRestart") ?: JSONObject()
+
+            assertions.put("productHomeShown", evidence.optJSONObject("launch")?.optBoolean("productHome", false) == true)
+            assertions.put("startViaUiAndConsent", startClicked)
+            assertions.put("consentOnceInMainFlow", consentBeforeRestart == 1)
+            assertions.put("projectionStarted", startsBeforeRestart >= 1)
+            assertions.put("noProjectionStopInMainFlow", stopsBeforeRestart == 0)
+            assertions.put("allowOnceApproved", allow.optInt("pendingAfter", -1) == 0)
+            assertions.put("allowOnceCreatedNoTrustedDevice", allow.optInt("trustedDevicesAfter", -1) == 0)
+            assertions.put("allowOnceUiClosed", allow.optBoolean("approvalActivityClosed", false))
+            assertions.put("allowOnceSessionStreamed", allow.optInt("offers", 0) >= 1 && allow.optInt("streaming", 0) >= 1 && allow.optInt("connectedSessions", 0) >= 1)
+            assertions.put("alwaysTrustCreatedDevice", trust.optInt("trustedDeviceCount", 0) >= 1 && trust.optInt("deviceViews", 0) >= 1)
+            assertions.put("alwaysTrustDeviceStorePersisted", trust.optBoolean("deviceStoreExists", false) && trust.optLong("deviceStoreBytes", 0) > 10)
+            assertions.put("deviceAuthBypassDebugHarnessOnly", trust.optBoolean("deviceAuthBypass", false))
+            assertions.put(
+                "persistentReloadAutoConnect",
+                persistent.optInt("offers", 0) >= 3 && persistent.optInt("streaming", 0) >= 3 &&
+                    persistent.optInt("pending", -1) == 0 && persistent.optInt("trustedDevices", 0) == 1
+            )
+            assertions.put(
+                "multiSessionConcurrent",
+                multiEv.optInt("liveSessions", 0) >= 2 && multiEv.optInt("connectedSessions", 0) >= 2 &&
+                    multiEv.optInt("offers", 0) >= 4
+            )
+            assertions.put("approvalUiSecureFlag", allowUi.optBoolean("secureFlag", false) && trustUi.optBoolean("secureFlag", false) && denyUi.optBoolean("secureFlag", false))
+            assertions.put("approvalUiStatsSecure", allowUi.optBoolean("statsSecure", false) && trustUi.optBoolean("statsSecure", false) && denyUi.optBoolean("statsSecure", false))
+            assertions.put(
+                "approvalUiObscuredTouchFilter",
+                allowUi.optBoolean("obscuredFilter", false) && trustUi.optBoolean("obscuredFilter", false) &&
+                    denyUi.optBoolean("obscuredFilter", false)
+            )
+            assertions.put(
+                "approvalUiObscuredTouchStats",
+                allowUi.optBoolean("statsObscuredFilter", false) && trustUi.optBoolean("statsObscuredFilter", false)
+            )
+            assertions.put("approvalUiAdminResumed", allowUi.optBoolean("adminUiResumed", false) && trustUi.optBoolean("adminUiResumed", false))
+            assertions.put(
+                "approvalCodeShownInUi",
+                allowUi.optBoolean("codeShown", false) && trustUi.optBoolean("codeShown", false) &&
+                    denyUi.optBoolean("codeShown", false) && allowUi.optBoolean("codeSixLetters", false)
+            )
+            assertions.put("approvalUiHidesRawRequest", allowUi.optBoolean("requestHandleNotShown", false) && trustUi.optBoolean("requestHandleNotShown", false))
+            assertions.put("notificationGenericAndPrivate", notif.optBoolean("seen", false) && notif.optBoolean("generic", false) && !notif.optBoolean("leaksCodeOrName", true))
+            assertions.put(
+                "rotationHandled",
+                rotEv.optInt("captureResizes", 0) >= 2 &&
+                    rotEv.optInt("captureWidthAfter", 0) == s.optInt("captureWidth", -1) &&
+                    rotEv.optInt("captureHeightAfter", 0) == s.optInt("captureHeight", -1) &&
+                    rotEv.optInt("displayChangedNotifies", 0) >= 2
+            )
+            assertions.put(
+                "rotationFramesContinued",
+                rotEv.optLong("framesAfter", 0) > rotEv.optLong("framesBefore", 0) &&
+                    rotEv.optLong("framesAfter", 0) > rotEv.optLong("framesAtLandscape", 0) + 3
+            )
+            assertions.put(
+                "rotationNoReofferOrReapproval",
+                rotEv.optInt("offersAfter", -1) == rotEv.optInt("offersBefore", -2) &&
+                    rotEv.optInt("pending", -1) == 0 && rotEv.optInt("trustedDevices", -1) == 1 &&
+                    rotEv.optInt("consentRequests", -1) == consentBeforeRestart &&
+                    rotEv.optInt("projectionStops", -1) == 0
+            )
+            assertions.put("rotationSessionsStayedConnected", rotEv.optInt("connectedSessionsAfter", 0) >= 1 && rotEv.optInt("liveSessionsAfter", 0) >= 1)
+            assertions.put("devicesUiSecureFlag", devicesUiEv.optBoolean("secureFlag", false) && devicesUiEv.optBoolean("statsSecure", false))
+            assertions.put("devicesUiObscuredTouchFilter", devicesUiEv.optBoolean("obscuredFilter", false) && devicesUiEv.optBoolean("statsObscuredFilter", false))
+            assertions.put("devicesUiListsTrustedDevice", devicesUiEv.optBoolean("nameShown", false) && devicesUiEv.optBoolean("platformShown", false))
+            assertions.put(
+                "revokeRemovedDeviceAndEndedSessions",
+                revokeEv.optInt("trustedDevicesAfter", -1) == 0 && revokeEv.optInt("deviceViewsAfter", -1) == 0 &&
+                    revokeEv.optInt("liveSessionsAfter", -1) == 0
+            )
+            assertions.put("denyClearedPending", denyEv.optInt("pendingAfter", -1) == 0 && denyEv.optInt("attempts", 0) >= 1)
+            assertions.put("settingsUiSecureFlag", settingsEv.optBoolean("secureFlag", false) && settingsEv.optBoolean("statsSecure", false))
+            assertions.put("settingsUiRendered", settingsEv.optBoolean("hasSettingsTitle", false) && settingsEv.optBoolean("hasSave", false) && settingsEv.optBoolean("hasPortField", false))
+            assertions.put("hostKeyStableAcrossRestart", tlsEv.optBoolean("stable", false) && tlsEv.optBoolean("captureActive", false) && tlsEv.optBoolean("httpReady", false))
+            assertions.put("tlsRestartRequiredNewConsent", tlsEv.optInt("consentRequestsAfter", 0) == consentBeforeRestart + 1)
+
+            // H.264: answer SDP profile-level-id aligned to the encoder's SPS.
+            val spsHex = dev.tailremote.host.rtc.H264Sdp.spsProfileLevelId(
+                s.optInt("spsProfileIdc", -1),
+                s.optInt("spsConstraint", -1),
+                s.optInt("spsLevelIdc", -1)
+            )
+            val answerProfile = s.optString("answerProfileLevelId", "")
+            val engineProfile = s.optString("sdpProfileLevelId", "")
+            assertions.put(
+                "h264AnswerProfileAlignedToSps",
+                spsHex != null && answerProfile == spsHex && spsHex != engineProfile
+            )
+            assertions.put("captureStillActive", s.optBoolean("captureActive", false))
+            assertions.put("framesSent", s.optLong("framesSent", 0) > 0)
+            assertions.put("keyframesSent", s.optLong("keyframesSent", 0) > 0)
+            assertions.put("spsRecorded", s.optInt("spsLevelIdc", -1) != -1 || s.optBoolean("firstKeyframeInBandSpsPps", false))
+            evidence.put("h264", JSONObject().put("spsProfileLevelId", spsHex ?: "").put("engineProfile", engineProfile).put("answerProfile", answerProfile))
+            evidence.put("assertions", assertions)
+            Log.i(TAG, "STAGE p1_assertions $assertions")
+        } catch (t: Throwable) {
+            failure = t.javaClass.simpleName + ": " + t.message
+            Log.e(TAG, "STAGE p1_flow_failed $failure", t)
+        }
+
+        val ok = failure == null && assertions.length() > 0 && assertions.keys().asSequence().all { assertions.optBoolean(it, false) }
+        HostStats.resultsOk = ok
+        HostStats.stage = if (ok) "done" else "failed"
+        HostStats.resultsWritten = true
+        try {
+            writeResults(ok, failure, evidence, assertions, statsBeforeRestart)
+        } catch (t: Throwable) {
+            Log.e(TAG, "STAGE p1_results_write_failed ${t.javaClass.simpleName}: ${t.message}")
+        }
+        Log.i(TAG, "P1_RESULT_READY ok=$ok")
+        // Keep the app (and its HTTPS server / /p0/debug) alive while the runner-side viewer
+        // driver finalizes viewer-result.json, then finish.
+        sleep(45000)
+        Log.i(TAG, "STAGE p1_instrumentation_done")
+        try {
+            runOnMainSync {
+                finish(if (ok) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle())
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "STAGE p1_finish_failed ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun writeResults(
+        ok: Boolean,
+        failure: String?,
+        evidence: JSONObject,
+        assertions: JSONObject,
+        statsBeforeRestart: JSONObject
+    ) {
+        val root = JSONObject()
+        root.put("instrument", "p1")
+        root.put("ok", ok)
+        root.put("success", ok)
+        root.put("phase", HostStats.stage)
+        root.put("failure", failure ?: JSONObject.NULL)
+        root.put("relayMode", HostConfig.relayMode)
+        root.put("httpPort", HostConfig.httpPort)
+        root.put("deviceAuthBypass", HostConfig.deviceAuthBypass)
+        root.put("stats", HostStats.toJson())
+        root.put("statsBeforeRestart", statsBeforeRestart)
+        root.put("evidence", evidence)
+        root.put("assertions", assertions)
+        root.put("rtcStats", HostRuntime.service?.debugRtcStats() ?: "")
+        root.put("session", HostRuntime.service?.debugSessionInfo() ?: JSONObject())
+        val text = root.toString()
+        Log.i(TAG, "P1_RESULT_JSON $text")
+        val files = ArrayList<File>()
+        files.add(File(targetContext.filesDir, RESULT_FILE))
+        val ext = targetContext.getExternalFilesDir(null)
+        if (ext != null) files.add(File(ext, RESULT_FILE))
+        for (f in files) {
+            try {
+                f.parentFile?.mkdirs()
+                val tmp = File(f.parentFile, f.name + ".tmp")
+                FileOutputStream(tmp).use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                }
+                if (!tmp.renameTo(f)) {
+                    Log.w(TAG, "STAGE p1_results_rename_failed path=${f.absolutePath}")
+                    FileOutputStream(f).use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "STAGE p1_results_write_error path=${f.absolutePath} ${t.message}")
+            }
+        }
+    }
+}

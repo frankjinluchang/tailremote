@@ -42,6 +42,13 @@ object HostStats {
     @Volatile var pendingApprovalCount: Int = 0
     @Volatile var trustedDeviceCount: Int = 0
     @Volatile var hostKey: String = ""
+    @Volatile var captureResizes: Int = 0
+    @Volatile var displayChangedNotifies: Int = 0
+    @Volatile var approvalUiSecure: Boolean = false
+    @Volatile var approvalUiObscuredFilter: Boolean = false
+    @Volatile var devicesUiSecure: Boolean = false
+    @Volatile var devicesUiObscuredFilter: Boolean = false
+    @Volatile var settingsUiSecure: Boolean = false
 
     private val sessionIds = ArrayList<String>()
     private val streamingIds = ArrayList<String>()
@@ -97,6 +104,13 @@ object HostStats {
         o.put("pendingApprovalCount", pendingApprovalCount)
         o.put("trustedDeviceCount", trustedDeviceCount)
         o.put("hostKey", hostKey)
+        o.put("captureResizes", captureResizes)
+        o.put("displayChangedNotifies", displayChangedNotifies)
+        o.put("approvalUiSecure", approvalUiSecure)
+        o.put("approvalUiObscuredFilter", approvalUiObscuredFilter)
+        o.put("devicesUiSecure", devicesUiSecure)
+        o.put("devicesUiObscuredFilter", devicesUiObscuredFilter)
+        o.put("settingsUiSecure", settingsUiSecure)
         o.put("relayMode", HostConfig.relayMode)
         o.put("relayGuestPort", HostConfig.relayGuestPort)
         o.put("relayBrowserPort", HostConfig.relayBrowserPort)

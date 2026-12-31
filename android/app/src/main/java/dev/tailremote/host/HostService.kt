@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
@@ -14,14 +15,22 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import dev.tailremote.host.auth.ApproveResult
+import dev.tailremote.host.auth.AuthLog
 import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.DeviceView
 import dev.tailremote.host.auth.FileDeviceStore
+import dev.tailremote.host.auth.PendingView
+import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.capture.CaptureController
+import dev.tailremote.host.capture.CaptureGeometry
 import dev.tailremote.host.net.AndroidAssetSource
+import dev.tailremote.host.net.AndroidKeyProtector
 import dev.tailremote.host.net.DirectServer
 import dev.tailremote.host.net.Router
 import dev.tailremote.host.net.TlsIdentity
 import dev.tailremote.host.net.TlsIdentityFactory
+import dev.tailremote.host.net.TlsIdentityStore
 import dev.tailremote.host.rtc.SessionManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,7 +48,9 @@ class HostService : Service() {
         const val ACTION_START = "dev.tailremote.host.action.START"
         const val ACTION_STOP = "dev.tailremote.host.action.STOP"
         private const val CHANNEL_SHARING = "host_sharing"
+        private const val CHANNEL_APPROVALS = "host_approvals"
         private const val NOTIF_SHARING = 1001
+        const val NOTIF_APPROVALS = 1002
         private const val HEX = "0123456789abcdef"
 
         @Volatile var running: Boolean = false
@@ -67,6 +78,8 @@ class HostService : Service() {
     private var started = false
     @Volatile private var stopping = false
     private var lastNotifText = ""
+    private var lastApprovalCount = 0
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -126,10 +139,9 @@ class HostService : Service() {
         displayWidth = w
         displayHeight = h
         displayDensity = density
-        val longEdge = maxOf(w, h, 1)
-        val scale = minOf(1.0, HostConfig.captureMaxEdge.toDouble() / longEdge.toDouble())
-        captureWidth = maxOf(2, ((w * scale).toInt() / 2) * 2)
-        captureHeight = maxOf(2, ((h * scale).toInt() / 2) * 2)
+        val (cw, ch) = CaptureGeometry.compute(w, h, HostConfig.captureMaxEdge)
+        captureWidth = cw
+        captureHeight = ch
         HostLog.stage(
             "capture_config display=${w}x${h} density=$density capture=${captureWidth}x${captureHeight} fps=${HostConfig.fps} bitrate=${HostConfig.maxBitrate} tailnetOnly=${HostConfig.tailnetOnly}"
         )
@@ -142,7 +154,14 @@ class HostService : Service() {
         sessions = sessionMgr
         val cap = CaptureController(
             onFrame = { frame -> sessionMgr.onFrame(frame) },
-            onStopped = { mainHandler.post { stopSharing("projection_stopped") } }
+            onStopped = { mainHandler.post { stopSharing("projection_stopped") } },
+            onResize = { cw, ch ->
+                captureWidth = cw
+                captureHeight = ch
+                HostStats.captureWidth = cw
+                HostStats.captureHeight = ch
+                sessionMgr.notifyDisplayChanged()
+            }
         )
         capture = cap
         try {
@@ -161,22 +180,34 @@ class HostService : Service() {
         HostStats.lastError = ""
         HostRuntime.onSharingStarted()
         updateSharingNotification(force = true)
+        registerDisplayFallback()
+        mainHandler.post { refreshPendingNotification() }
 
-        // Identity generation + HTTPS listener start off the main thread.
+        // Persistent identity (Keystore-wrapped) + HTTPS listener start off the main thread.
         Thread({
             try {
                 val sanIps = (listOf("127.0.0.1") + LocalNet.advertisedIpv4s(HostConfig.tailnetOnly)).distinct()
-                val id = TlsIdentityFactory.generate(sanIps)
+                val sanDns = buildList {
+                    add("localhost")
+                    deviceHostName()?.let { add(it) }
+                }.distinct()
+                val store = TlsIdentityStore(File(filesDir, "tls"), AndroidKeyProtector())
+                val stored = store.loadOrCreate(sanIps, sanDns)
+                val id: TlsIdentity = stored.identity
                 if (stopping) return@Thread
                 identity = id
                 HostStats.hostKey = id.hostKey
+                HostLog.stage(
+                    "tls_identity hostKey=${id.hostKey} keyReused=${stored.keyReused} createdKey=${stored.createdKey} " +
+                        "renewedCert=${stored.renewedCert} stored=${stored.stored} san=${id.sanIps} dns=$sanDns"
+                )
                 val a = AuthState(
                     hostKey = id.hostKey,
                     deviceId = deviceId,
                     store = FileDeviceStore(File(filesDir, "auth/devices.json")),
                     autoApprove = { HostConfig.autoApprove && BuildConfig.DEBUG },
                     grantInUse = { gid -> sessionMgr.isOwnerActive(gid) },
-                    log = { msg -> HostLog.stage(msg) }
+                    log = { msg -> HostLog.stage(if (BuildConfig.DEBUG) msg else AuthLog.redact(msg)) }
                 )
                 auth = a
                 val router = Router(
@@ -235,6 +266,8 @@ class HostService : Service() {
         HostStats.activeSessionCount = 0
         HostStats.stage = "stopped:$reason"
         HostRuntime.onSharingStopped()
+        unregisterDisplayFallback()
+        cancelApprovalNotification()
         val srv = server
         server = null
         try {
@@ -244,7 +277,7 @@ class HostService : Service() {
         val ss = sessions
         sessions = null
         try {
-            ss?.endCurrentSession()
+            ss?.endAll()
         } catch (_: Throwable) {
         }
         val cap = capture
@@ -296,9 +329,96 @@ class HostService : Service() {
         val s = sessions
         val a = auth
         HostStats.activeSessionCount = s?.activeCount() ?: 0
-        HostStats.pendingApprovalCount = a?.pendingCount() ?: 0
+        val pending = a?.pendingCount() ?: 0
+        HostStats.pendingApprovalCount = pending
         HostStats.trustedDeviceCount = a?.deviceCount() ?: 0
         if (HostRuntime.sharing) updateSharingNotification(force = false)
+        refreshPendingNotification(pending)
+    }
+
+    // ---------------------------------------------------------------- in-process admin access
+    // Only the app's own non-exported admin screens call these; there is no network admin route.
+
+    fun pendingViews(): List<PendingView> = try {
+        auth?.pendingViews() ?: emptyList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    fun approveOnce(request: String): Boolean = auth?.approveOnce(request) ?: false
+
+    fun approvePersistent(request: String): ApproveResult =
+        auth?.approvePersistent(request) ?: ApproveResult(false, "Sharing is not running.")
+
+    fun denyRequest(request: String): Boolean = auth?.deny(request) ?: false
+
+    fun deviceViews(): List<DeviceView> = try {
+        auth?.deviceViews() ?: emptyList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    fun revokeDeviceFromUi(deviceId: String): RevokeResult {
+        val a = auth ?: return RevokeResult(emptyList(), true)
+        val r = a.revokeDevice(deviceId)
+        val s = sessions
+        var ended = 0
+        if (s != null) {
+            for (gid in r.grants) {
+                ended += s.endSessionsForOwner(gid)
+            }
+        }
+        HostLog.stage(if (BuildConfig.DEBUG) "ui_revoke_device id=$deviceId grants=${r.grants.size} endedSessions=$ended persisted=${r.persisted}" else AuthLog.redact("ui_revoke_device id=$deviceId grants=${r.grants.size} endedSessions=$ended persisted=${r.persisted}"))
+        refreshPeriodicState()
+        return r
+    }
+
+    fun pendingViewCount(): Int = auth?.pendingCount() ?: 0
+
+    // ---------------------------------------------------------------- display rotation fallback
+
+    /**
+     * API 29-33 fallback for rotation: the default display size change drives the same
+     * CaptureController.resize path as API 34's onCapturedContentResize. API 34+ uses the
+     * callback only, so the two sources never fight.
+     */
+    private fun registerDisplayFallback() {
+        if (Build.VERSION.SDK_INT >= 34) return
+        val dm = getSystemService(DisplayManager::class.java) ?: return
+        val l = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != android.view.Display.DEFAULT_DISPLAY) return
+                val (w, h, _) = realDisplaySize()
+                HostLog.stage("display_changed display=${w}x${h}")
+                capture?.resize(w, h)
+            }
+        }
+        try {
+            dm.registerDisplayListener(l, mainHandler)
+            displayListener = l
+        } catch (t: Throwable) {
+            HostLog.warn("STAGE display_listener_failed ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun unregisterDisplayFallback() {
+        val l = displayListener
+        displayListener = null
+        if (l != null) {
+            try {
+                getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(l)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun deviceHostName(): String? = try {
+        val h = java.net.InetAddress.getLocalHost().hostName
+        h?.takeIf { it.isNotBlank() && it != "localhost" }
+    } catch (_: Throwable) {
+        null
     }
 
     private fun loadOrCreateDeviceId(): String {
@@ -357,13 +477,25 @@ class HostService : Service() {
             .put("hdr", false)
             .put("modes", JSONArray())
         val sessionsArr = JSONArray()
-        val ids = debug?.optJSONArray("activeSessionIds") ?: JSONArray()
-        for (i in 0 until ids.length()) {
-            sessionsArr.put(
-                JSONObject()
-                    .put("id", ids.optString(i))
-                    .put("connected", debug?.optBoolean("connected", false) ?: false)
-            )
+        val sess = debug?.optJSONArray("sessions")
+        if (sess != null) {
+            for (i in 0 until sess.length()) {
+                val o = sess.optJSONObject(i) ?: continue
+                sessionsArr.put(
+                    JSONObject()
+                        .put("id", o.optString("id"))
+                        .put("connected", o.optBoolean("connected", false))
+                )
+            }
+        } else {
+            val ids = debug?.optJSONArray("activeSessionIds") ?: JSONArray()
+            for (i in 0 until ids.length()) {
+                sessionsArr.put(
+                    JSONObject()
+                        .put("id", ids.optString(i))
+                        .put("connected", debug?.optBoolean("connected", false) ?: false)
+                )
+            }
         }
         val root = JSONObject()
         root.put("deviceId", deviceId)
@@ -417,6 +549,12 @@ class HostService : Service() {
             ch.setShowBadge(false)
             nm.createNotificationChannel(ch)
         }
+        if (nm.getNotificationChannel(CHANNEL_APPROVALS) == null) {
+            val ch = NotificationChannel(CHANNEL_APPROVALS, "Connection approval", NotificationManager.IMPORTANCE_HIGH)
+            ch.description = "A browser is waiting for you to approve its connection"
+            ch.setShowBadge(true)
+            nm.createNotificationChannel(ch)
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -465,6 +603,66 @@ class HostService : Service() {
             getSystemService(NotificationManager::class.java).notify(NOTIF_SHARING, buildSharingNotification(text))
         } catch (t: Throwable) {
             HostLog.warn("STAGE notify_failed ${t.message}")
+        }
+    }
+
+    private fun refreshPendingNotification(count: Int = pendingViewCount()) {
+        if (count == lastApprovalCount) return
+        lastApprovalCount = count
+        if (count > 0) postApprovalNotification(count) else cancelApprovalNotification()
+    }
+
+    /**
+     * Approval notification: generic text only (no pairing code, viewer name, IP or host
+     * key), private visibility with a generic public version, tap opens the approval
+     * screen. Updated/removed by the 1 s ticker as the pending count changes.
+     */
+    private fun postApprovalNotification(count: Int) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val open = PendingIntent.getActivity(
+                this,
+                2,
+                Intent(this, ApprovalActivity::class.java).addFlags(
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+                ),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val text = if (count == 1) "A browser wants to connect." else "$count browsers want to connect."
+            val publicVersion = Notification.Builder(this, CHANNEL_APPROVALS)
+                .setContentTitle("TailRemote")
+                .setContentText("Approval requested")
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            val n = Notification.Builder(this, CHANNEL_APPROVALS)
+                .setContentTitle("Approval requested")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
+                .setCategory(Notification.CATEGORY_EVENT)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .build()
+            getSystemService(NotificationManager::class.java).notify(NOTIF_APPROVALS, n)
+        } catch (t: Throwable) {
+            HostLog.warn("STAGE approval_notify_failed ${t.message}")
+        }
+    }
+
+    private fun cancelApprovalNotification() {
+        lastApprovalCount = 0
+        try {
+            getSystemService(NotificationManager::class.java).cancel(NOTIF_APPROVALS)
+        } catch (_: Throwable) {
         }
     }
 

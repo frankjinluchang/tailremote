@@ -9,6 +9,7 @@ import android.media.projection.MediaProjection
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import dev.tailremote.host.HostConfig
 import dev.tailremote.host.HostLog
 import android.view.Surface
 import dev.tailremote.host.HostStats
@@ -31,10 +32,16 @@ data class EncodedFrame(
  * are serialized onto that same thread via atomics to avoid concurrent codec access.
  * SPS/PPS are stored as raw NAL units without start codes for tailrtc's frame struct, and
  * are only attached to a keyframe that does not carry in-band SPS/PPS itself.
+ *
+ * Rotation/resize: MediaProjection.Callback.onCapturedContentResize (API 34+) and the
+ * service's DisplayManager fallback (API 29-33) call [resize], which recreates the encoder
+ * at the new even dimensions (long edge capped by setting), resizes the VirtualDisplay,
+ * keeps the same MediaProjection/consent, and asks for a new keyframe.
  */
 class CaptureController(
     private val onFrame: (EncodedFrame) -> Unit,
-    private val onStopped: () -> Unit
+    private val onStopped: () -> Unit,
+    private val onResize: (Int, Int) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = HostLog.TAG
@@ -50,6 +57,13 @@ class CaptureController(
     private var virtualDisplay: VirtualDisplay? = null
     private var projection: MediaProjection? = null
     private var drainThread: Thread? = null
+    private var inputSurface: Surface? = null
+    private var codecWidth: Int = 0
+    private var codecHeight: Int = 0
+    private var densityDpi: Int = 0
+    private var fps: Int = 30
+    private var bitrate: Int = 4_000_000
+    @Volatile private var drainGen: Int = 0
     @Volatile private var spsNal: ByteArray? = null
     @Volatile private var ppsNal: ByteArray? = null
     private var keyframePayloadLogged = false
@@ -67,6 +81,15 @@ class CaptureController(
                 onStopped()
             }
         }
+
+        override fun onCapturedContentResize(width: Int, height: Int) {
+            HostLog.stage("projection_content_resize content=${width}x${height}")
+            try {
+                resize(width, height)
+            } catch (t: Throwable) {
+                HostLog.error("STAGE capture_resize_exception ${t.javaClass.simpleName}: ${t.message}", t)
+            }
+        }
     }
 
     fun start(
@@ -78,12 +101,76 @@ class CaptureController(
         bitrate: Int
     ) {
         if (running) throw IllegalStateException("capture already running")
+        stopped = false
         this.projection = projection
+        this.densityDpi = densityDpi
+        this.fps = fps
+        this.bitrate = bitrate
         // Android 14+ requires the callback to be registered before createVirtualDisplay().
         projection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
 
+        var c: MediaCodec? = null
+        var surface: Surface? = null
+        try {
+            val pair = createEncoder(width, height, fps, bitrate)
+            c = pair.first
+            surface = pair.second
+            val vd = projection.createVirtualDisplay(
+                "TailRemote",
+                width,
+                height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surface,
+                null,
+                null
+            )
+            virtualDisplay = vd
+            codec = c
+            inputSurface = surface
+            codecWidth = width
+            codecHeight = height
+            running = true
+            val gen = ++drainGen
+            val t = Thread({ drainLoop(c, gen) }, "tailremote-encoder-drain")
+            drainThread = t
+            t.start()
+            HostLog.stage(
+                "capture_started encoder=${HostStats.encoderName} size=${width}x${height} density=$densityDpi fps=$fps bitrate=$bitrate profile=${HostStats.chosenProfile} level=${HostStats.chosenLevel} profiles=${HostStats.encoderProfiles}"
+            )
+        } catch (t: Throwable) {
+            HostLog.error("STAGE capture_start_error ${t.javaClass.simpleName}: ${t.message}")
+            try {
+                projection.unregisterCallback(projectionCallback)
+            } catch (_: Throwable) {
+            }
+            try {
+                virtualDisplay?.release()
+            } catch (_: Throwable) {
+            }
+            virtualDisplay = null
+            try {
+                surface?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                c?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                c?.release()
+            } catch (_: Throwable) {
+            }
+            codec = null
+            inputSurface = null
+            this.projection = null
+            throw t
+        }
+    }
+
+    /** Creates, configures and starts an H.264 encoder with a surface input. */
+    private fun createEncoder(width: Int, height: Int, fps: Int, bitrate: Int): Pair<MediaCodec, Surface> {
         val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec = c
         try {
             val info = c.codecInfo
             HostStats.encoderName = info.name
@@ -139,7 +226,6 @@ class CaptureController(
                     c.configure(buildFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     HostStats.chosenProfile = "default"
                     HostStats.chosenLevel = "default"
-                    configured = true
                 } catch (t: Throwable) {
                     HostLog.error("STAGE encoder_configure_failed ${t.javaClass.simpleName}: ${t.message}")
                     throw IllegalStateException("MediaCodec configure failed: ${t.message}", t)
@@ -147,34 +233,8 @@ class CaptureController(
             }
             val surface: Surface = c.createInputSurface()
             c.start()
-            val vd = projection.createVirtualDisplay(
-                "TailRemote",
-                width,
-                height,
-                densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                surface,
-                null,
-                null
-            )
-            virtualDisplay = vd
-            running = true
-            val t = Thread({ drainLoop(c) }, "p0-encoder-drain")
-            drainThread = t
-            t.start()
-            HostLog.stage("capture_started encoder=${info.name} size=${width}x${height} density=$densityDpi fps=$fps bitrate=$bitrate profile=${HostStats.chosenProfile} level=${HostStats.chosenLevel} profiles=${HostStats.encoderProfiles}"
-            )
+            return c to surface
         } catch (t: Throwable) {
-            HostLog.error("STAGE capture_start_error ${t.javaClass.simpleName}: ${t.message}")
-            try {
-                projection.unregisterCallback(projectionCallback)
-            } catch (_: Throwable) {
-            }
-            try {
-                virtualDisplay?.release()
-            } catch (_: Throwable) {
-            }
-            virtualDisplay = null
             try {
                 c.stop()
             } catch (_: Throwable) {
@@ -183,8 +243,6 @@ class CaptureController(
                 c.release()
             } catch (_: Throwable) {
             }
-            codec = null
-            this.projection = null
             throw t
         }
     }
@@ -197,6 +255,115 @@ class CaptureController(
         pendingBitrate.set(bps)
     }
 
+    /**
+     * Resize the capture to the new content dimensions, keeping the long edge at most the
+     * configured maxEdge and both dimensions even. Keeps the projection/consent; re-creates
+     * the encoder and switches the VirtualDisplay surface. Called from the projection
+     * resize callback or the display listener; safe to call from the main thread.
+     */
+    fun resize(contentWidth: Int, contentHeight: Int) {
+        if (contentWidth <= 0 || contentHeight <= 0) return
+        val (wantW, wantH) = CaptureGeometry.compute(contentWidth, contentHeight, HostConfig.captureMaxEdge)
+        var notify = false
+        synchronized(stopLock) {
+            if (stopped || !running) return
+            if (wantW == codecWidth && wantH == codecHeight) return
+            val vd = virtualDisplay ?: return
+            val oldCodec = codec
+            val oldSurface = inputSurface
+            val oldThread = drainThread
+            HostLog.stage(
+                "capture_resize from=${codecWidth}x${codecHeight} to=${wantW}x${wantH} content=${contentWidth}x${contentHeight}"
+            )
+            drainGen += 1
+            running = false
+            try {
+                oldThread?.join(2000)
+            } catch (_: Throwable) {
+            }
+            var newCodec: MediaCodec? = null
+            var newSurface: Surface? = null
+            val oldSps = spsNal
+            val oldPps = ppsNal
+            try {
+                val pair = createEncoder(wantW, wantH, fps, bitrate)
+                newCodec = pair.first
+                newSurface = pair.second
+                vd.resize(wantW, wantH, densityDpi)
+                vd.setSurface(newSurface)
+                spsNal = null
+                ppsNal = null
+                codec = newCodec
+                inputSurface = newSurface
+                codecWidth = wantW
+                codecHeight = wantH
+                running = true
+                val gen = ++drainGen
+                val t = Thread({ drainLoop(newCodec, gen) }, "tailremote-encoder-drain")
+                drainThread = t
+                t.start()
+                HostStats.captureResizes = HostStats.captureResizes + 1
+                HostStats.captureWidth = wantW
+                HostStats.captureHeight = wantH
+                HostLog.stage("capture_resized size=${wantW}x${wantH}")
+                try {
+                    oldThread?.join(500)
+                } catch (_: Throwable) {
+                }
+                try {
+                    oldSurface?.release()
+                } catch (_: Throwable) {
+                }
+                try {
+                    oldCodec?.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    oldCodec?.release()
+                } catch (_: Throwable) {
+                }
+                notify = true
+            } catch (t: Throwable) {
+                HostLog.error("STAGE capture_resize_failed ${t.javaClass.simpleName}: ${t.message}", t)
+                try {
+                    newCodec?.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    newCodec?.release()
+                } catch (_: Throwable) {
+                }
+                try {
+                    newSurface?.release()
+                } catch (_: Throwable) {
+                }
+                spsNal = oldSps
+                ppsNal = oldPps
+                // Resume the old encoder/drain so sharing continues at the old size.
+                val oc = oldCodec
+                if (oc != null) {
+                    try {
+                        vd.setSurface(oldSurface)
+                    } catch (_: Throwable) {
+                    }
+                    running = true
+                    val gen = ++drainGen
+                    val t2 = Thread({ drainLoop(oc, gen) }, "tailremote-encoder-drain")
+                    drainThread = t2
+                    t2.start()
+                }
+            }
+        }
+        if (notify) {
+            try {
+                onResize(wantW, wantH)
+            } catch (t: Throwable) {
+                HostLog.error("STAGE capture_resize_callback_error ${t.javaClass.simpleName}: ${t.message}", t)
+            }
+            requestKeyframe()
+        }
+    }
+
     /** External stop (service teardown); does not invoke the onStopped callback. */
     fun stop() {
         stopInternal(fromProjection = false)
@@ -206,17 +373,20 @@ class CaptureController(
         synchronized(stopLock) {
             if (stopped) return false
             stopped = true
+            running = false
+            drainGen += 1
         }
-        running = false
         HostLog.stage("capture_stopping fromProjection=$fromProjection")
         val c = codec
         val vd = virtualDisplay
         val p = projection
         val t = drainThread
+        val s = inputSurface
         codec = null
         virtualDisplay = null
         projection = null
         drainThread = null
+        inputSurface = null
         if (vd != null) {
             try {
                 vd.release()
@@ -239,6 +409,12 @@ class CaptureController(
             } catch (_: Throwable) {
             }
         }
+        if (s != null) {
+            try {
+                s.release()
+            } catch (_: Throwable) {
+            }
+        }
         if (p != null) {
             try {
                 p.unregisterCallback(projectionCallback)
@@ -256,8 +432,8 @@ class CaptureController(
         return true
     }
 
-    private fun drainLoop(c: MediaCodec) {
-        while (running) {
+    private fun drainLoop(c: MediaCodec, gen: Int) {
+        while (running && drainGen == gen) {
             try {
                 if (syncRequested.compareAndSet(true, false)) {
                     try {
@@ -290,7 +466,7 @@ class CaptureController(
                     idx >= 0 -> handleOutput(c, idx)
                 }
             } catch (t: Throwable) {
-                if (running) {
+                if (running && drainGen == gen) {
                     HostLog.error("STAGE drain_error ${t.javaClass.simpleName}: ${t.message}")
                 }
                 break

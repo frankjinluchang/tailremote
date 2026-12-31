@@ -39,6 +39,12 @@ data class ApproveResult(
     val deviceId: String? = null
 )
 
+/** Result of revoking a trusted device: revoked grant ids + whether the store write succeeded. */
+data class RevokeResult(
+    val grants: List<String>,
+    val persisted: Boolean
+)
+
 sealed class AuthCheck {
     data class Allowed(val grantId: String, val once: Boolean, val deviceId: String?) : AuthCheck()
     object Denied : AuthCheck()
@@ -187,7 +193,16 @@ class AuthState(
     fun pairResult(body: JSONObject?, peerIp: String, secure: Boolean): ApiOutcome {
         synchronized(lock) {
             reapLocked()
-            if (isDeniedLocked(peerIp)) return deniedOutcome(clearCookie = true)
+            if (isDeniedLocked(peerIp)) {
+                // A denied IP is rejected before pending matching; drop its denied pending
+                // entries so they do not occupy the approval queue until the TTL (finding J).
+                val it = pending.values.iterator()
+                while (it.hasNext()) {
+                    val p = it.next()
+                    if (p.decision == PDENY && p.ip == peerIp) it.remove()
+                }
+                return deniedOutcome(clearCookie = true)
+            }
             val att = attemptsLocked(peerIp)
             if (att.fails >= FAIL_MAX) return tooMany("Too many requests.", 60)
             val request = (body?.opt("request") as? String) ?: ""
@@ -298,11 +313,24 @@ class AuthState(
         }
     }
 
-    fun bindSession(grantId: String, sessionId: String) {
+    /**
+     * Bind an in-flight offer's new session to its grant. Returns false when the grant no
+     * longer exists: it was revoked, or a single-use grant ended because its old session
+     * was deleted/reaped while this offer was negotiating. The caller MUST then tear down
+     * the just-created session (`SessionManager.deleteSession`) and deny the response.
+     *
+     * This check closes the revoke/end TOCTOU: a revoke that removes the grant before this
+     * call makes bind return false (the caller deletes the new session); a revoke after
+     * this call returns true happens before HostService calls `endSessionsForOwner`, which
+     * then sees the already-added session and removes it. Lock order stays AuthState-local:
+     * the caller invokes this without holding the SessionManager lock.
+     */
+    fun bindSession(grantId: String, sessionId: String): Boolean {
         synchronized(lock) {
             offerPending.remove(grantId)
-            val g = grants.firstOrNull { it.id == grantId } ?: return
+            val g = grants.firstOrNull { it.id == grantId } ?: return false
             if (g.once) g.sid = sessionId
+            return true
         }
     }
 
@@ -407,15 +435,23 @@ class AuthState(
             p.decision = PDENY
             p.cookie = ""
             addDeniedLocked(p.ip)
+            // Finding J: an in-app deny is answered from the denied-IP set, so the pending
+            // entry does not need to occupy the approval queue until the TTL.
+            pending.remove(request)
             log("pair_decision request=$request decision=deny code=${p.code} name=${p.name} peer=${p.ip}")
             return true
         }
     }
 
-    /** Revoke a trusted device and every grant derived from it. Returns revoked grant ids. */
-    fun revokeDevice(deviceId: String): List<String> {
+    /**
+     * Revoke a trusted device and every grant derived from it. Returns the revoked grant ids
+     * and whether the device store write succeeded (finding E: the device is already gone
+     * from memory; a failed save means it would come back after a restart, so the UI can
+     * tell the user).
+     */
+    fun revokeDevice(deviceId: String): RevokeResult {
         synchronized(lock) {
-            if (devices.none { it.id == deviceId }) return emptyList()
+            if (devices.none { it.id == deviceId }) return RevokeResult(emptyList(), true)
             devices.removeAll { it.id == deviceId }
             val removed = ArrayList<String>()
             val it = grants.iterator()
@@ -434,9 +470,9 @@ class AuthState(
                     pend.remove()
                 }
             }
-            persistLocked()
-            log("device_revoked id=$deviceId grants=${removed.size}")
-            return removed
+            val persisted = persistLocked()
+            log("device_revoked id=$deviceId grants=${removed.size} persisted=$persisted")
+            return RevokeResult(removed, persisted)
         }
     }
 

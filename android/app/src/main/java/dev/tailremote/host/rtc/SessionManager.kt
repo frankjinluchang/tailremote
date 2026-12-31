@@ -8,51 +8,207 @@ import dev.tailremote.host.capture.EncodedFrame
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Owns the tailrtc engine instance(s) for viewer sessions.
+ * Owns the tailrtc engine instances for the viewer sessions of one sharing period.
  *
- * P1a keeps one active session at a time: an offer from the same persistent grant replaces
- * its own previous session, an offer from a different viewer while a session is active is
- * rejected with "busy" (P1b adds multiple concurrent sessions). The capture pipeline is
- * independent: it lives for the whole sharing period and is never restarted for a viewer.
+ * Up to [maxSessions] concurrent sessions (default [HostConfig.maxSessions], relay-slot
+ * limited in CI). Each session has its own tailrtc handle and RtcListener. The capture
+ * pipeline is independent: it lives for the whole sharing period and fans frames out to
+ * every connected session.
+ *
+ * Locking (handle lifetime): `lock` guards the session map, relay slots, per-session
+ * keyframe state AND every call into a native tailrtc handle. That includes
+ * [RtcHandleOps.stats] (statsFor/currentStats), [RtcHandleOps.sendVideoFrame] (onFrame),
+ * offer negotiation (createSession) and [RtcHandleOps.destroy], because nativeDestroy
+ * frees the p0_rtc_t: any call on that handle that overlaps or follows destroy is a use
+ * after free. Do not move stats, frame sends or destroy outside `lock`.
+ *
+ * tailrtc callbacks arrive on its I/O thread and never take `lock`, never use a handle and
+ * never call destroy; a disconnected session is reaped ~[reapDelayMs] later on a private
+ * single-thread executor (outside the callback thread). AuthState (whose lock is taken
+ * while calling [onSessionEnded]) only ever reads the volatile owner snapshot via
+ * [isOwnerActive], and [onSessionEnded] is always invoked after `lock` is released, so the
+ * only lock order is SessionManager lock -> AuthState lock.
  */
-class SessionManager(
+class SessionManager private constructor(
     private val keyframeRequester: () -> Unit,
     private val bitrateSetter: (Int) -> Unit,
-    private val onSessionEnded: (ownerGrantId: String, sessionId: String) -> Unit = { _, _ -> }
-) : RtcListener, SessionApi {
+    private val onSessionEnded: (ownerGrantId: String, sessionId: String) -> Unit,
+    private val maxSessions: () -> Int,
+    private val relaySlotCount: () -> Int,
+    private val reapDelayMs: Long,
+    private val rtc: RtcHandleOps
+) : SessionApi {
+    constructor(
+        keyframeRequester: () -> Unit,
+        bitrateSetter: (Int) -> Unit,
+        onSessionEnded: (ownerGrantId: String, sessionId: String) -> Unit = { _, _ -> },
+        maxSessions: () -> Int = { HostConfig.maxSessions },
+        relaySlotCount: () -> Int = { HostConfig.relaySlots },
+        reapDelayMs: Long = 10_000L
+    ) : this(
+        keyframeRequester,
+        bitrateSetter,
+        onSessionEnded,
+        maxSessions,
+        relaySlotCount,
+        reapDelayMs,
+        JniRtcHandleOps
+    )
+
     companion object {
         private const val HEX = "0123456789abcdef"
+        private val PROFILE_RE = Regex("(?:^|;)profile=([0-9a-fA-F]{6})(?:;|$)")
+
+        /** JVM-test entry point: injects a fake native handle implementation. */
+        internal fun forTest(
+            rtc: RtcHandleOps,
+            keyframeRequester: () -> Unit = {},
+            bitrateSetter: (Int) -> Unit = {},
+            onSessionEnded: (ownerGrantId: String, sessionId: String) -> Unit = { _, _ -> },
+            maxSessions: () -> Int = { HostConfig.maxSessions },
+            relaySlotCount: () -> Int = { HostConfig.relaySlots },
+            reapDelayMs: Long = 10_000L
+        ): SessionManager = SessionManager(
+            keyframeRequester,
+            bitrateSetter,
+            onSessionEnded,
+            maxSessions,
+            relaySlotCount,
+            reapDelayMs,
+            rtc
+        )
+    }
+
+    private class Session(
+        val id: String,
+        val ownerGrantId: String,
+        /** Relay slot in relay mode (0..); -1 when not using the emulator relay. */
+        val relaySlot: Int,
+        val createdAtMs: Long,
+        val listenerRef: AtomicReference<Session?>
+    ) {
+        @Volatile var handle: Long = 0L
+        @Volatile var connected: Boolean = false
+        @Volatile var awaitingKeyframe: Boolean = true
+        @Volatile var hadKeyframe: Boolean = false
+        @Volatile var streamingNoted: Boolean = false
+        @Volatile var disconnectedAtMs: Long = 0L
+        @Volatile var closed: Boolean = false
+        val reapScheduled = AtomicBoolean(false)
     }
 
     private val lock = Any()
     private val random = SecureRandom()
-    private var handle: Long = 0L
-    @Volatile private var currentSessionId: String? = null
-    @Volatile private var currentOwnerGrantId: String? = null
-    private var awaitingKeyframe = true
-    private var sessionHadKeyframe = false
-    @Volatile private var connected = false
+    private val sessions = LinkedHashMap<String, Session>()
+    private val usedSlots = HashSet<Int>()
+    /**
+     * Set by [endAll] (sharing stopped): sessions may no longer be created. This closes the
+     * stop-sharing TOCTOU where an in-flight offer's createSession runs after endAll removed
+     * the existing sessions, which would otherwise add a session to the discarded manager.
+     * Guarded by `lock`.
+     */
+    private var ended = false
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "tailremote-session-reap").apply { isDaemon = true }
+    }
+    /** Snapshot of owner grant id -> live session count; read without `lock` by AuthState. */
+    @Volatile private var ownerCounts: Map<String, Int> = emptyMap()
 
     private fun nextSessionId(): String = randomHex(16)
 
-    override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
-        synchronized(lock) {
-            val existingId = currentSessionId
-            if (existingId != null) {
-                val oldOwner = currentOwnerGrantId ?: ownerGrantId
-                endCurrentSessionLocked()
-                // Same-grant reload replace: keep the single-use grant and let the router
-                // rebind it to the new session id; a different owner's grant ends here.
-                if (oldOwner != ownerGrantId) {
-                    onSessionEnded(oldOwner, existingId)
-                }
+    private fun updateOwnerSnapshotLocked() {
+        val m = HashMap<String, Int>()
+        for (s in sessions.values) m[s.ownerGrantId] = (m[s.ownerGrantId] ?: 0) + 1
+        ownerCounts = m
+    }
+
+    private inner class SessionListener(private val ref: AtomicReference<Session?>) : RtcListener {
+        override fun onRtcConnected() {
+            val s = ref.get() ?: return
+            s.connected = true
+            s.disconnectedAtMs = 0L
+            s.reapScheduled.set(false)
+            HostStats.rtcConnectedCount = HostStats.rtcConnectedCount + 1
+            HostLog.stage("rtc_connected session=${s.id}")
+            keyframeRequester()
+        }
+
+        override fun onRtcDisconnected() {
+            val s = ref.get() ?: return
+            val wasConnected = s.connected
+            s.connected = false
+            s.disconnectedAtMs = System.currentTimeMillis()
+            HostLog.stage("rtc_disconnected session=${s.id} wasConnected=$wasConnected")
+            scheduleReap(s)
+        }
+
+        override fun onRtcKeyframeRequest() {
+            HostStats.keyframeRequests = HostStats.keyframeRequests + 1
+            keyframeRequester()
+        }
+
+        override fun onRtcTargetBitrate(bitrateBps: Int) {
+            HostStats.bitrateUpdates = HostStats.bitrateUpdates + 1
+            bitrateSetter(bitrateBps)
+        }
+
+        override fun onRtcDataChannelOpen(label: String) {
+            HostLog.stage("dc_open session=${ref.get()?.id} label=$label")
+        }
+
+        override fun onRtcDataChannelMessage(data: ByteArray) {
+            val text = String(data, Charsets.UTF_8)
+            if (text == "request-keyframe") {
+                HostStats.keyframeRequests = HostStats.keyframeRequests + 1
+                keyframeRequester()
             }
-            val newId = nextSessionId()
+            HostLog.stage("dc_message session=${ref.get()?.id} bytes=${data.size} text=${text.take(40)}")
+        }
+    }
+
+    override fun createSession(offerSdp: String, ownerGrantId: String, replaceSid: String?): JSONObject {
+        var newSessionId = ""
+        synchronized(lock) {
+            // Sharing has stopped and this manager was discarded: never create a handle
+            // after endAll (otherwise the new session would survive Stop sharing).
+            if (ended) throw SessionBusyException("Sharing is not running.")
+            // A single-use grant may replace its own bound session (reload before DELETE).
+            val replaced = if (replaceSid != null) {
+                sessions[replaceSid]?.takeIf { it.ownerGrantId == ownerGrantId }
+            } else {
+                null
+            }
+            if (replaced != null) {
+                removeLocked(replaced)
+                // Already under `lock`: free the old handle under the same lock every
+                // handle operation holds.
+                destroySessionLocked(replaced)
+                HostLog.stage("session_replaced old=${replaced.id} owner=$ownerGrantId")
+            }
+            val limit = maxOf(1, maxSessions())
+            if (sessions.size >= limit) {
+                throw SessionBusyException()
+            }
             val relay = HostConfig.relayMode
+            val slot = if (relay) {
+                RelaySlots.nextFree(maxOf(1, relaySlotCount()), usedSlots) ?: throw SessionBusyException()
+            } else {
+                -1
+            }
+            val id = nextSessionId()
+            val ref = AtomicReference<Session?>()
+            val s = Session(id, ownerGrantId, slot, System.currentTimeMillis(), ref)
+            ref.set(s)
+            val listener = SessionListener(ref)
             val h = try {
-                RtcNative.nativeCreate(this)
+                rtc.create(listener)
             } catch (t: Throwable) {
                 HostLog.error("STAGE native_create_failed ${t.javaClass.simpleName}: ${t.message}")
                 0L
@@ -60,225 +216,336 @@ class SessionManager(
             if (h == 0L) {
                 throw IllegalStateException("tailrtc_create failed")
             }
-            RtcNative.nativePreferredCodec(h, "H264")
-            RtcNative.nativeSetTailscaleOnly(h, HostConfig.tailnetOnly)
-            RtcNative.nativeSetBitrateLimits(h, 300_000, HostConfig.maxBitrate)
-
-            val offerForEngine = if (relay) rewriteOfferForRelay(offerSdp, HostConfig.relayGuestPort) else offerSdp
-            val hostIps: Array<String> = if (relay) {
-                arrayOf("127.0.0.1")
-            } else {
-                val ips = advertisedIps()
-                if (ips.isEmpty()) arrayOf("127.0.0.1") else ips.toTypedArray()
-            }
-            val answer0: String? = try {
-                RtcNative.nativeHandleOffer(h, offerForEngine, hostIps)
+            try {
+                rtc.preferCodec(h, "H264")
+                rtc.setTailscaleOnly(h, HostConfig.tailnetOnly)
+                rtc.setBitrateLimits(h, 300_000, HostConfig.maxBitrate)
+                val guestPort = HostConfig.relayGuestPort + slot * RelaySlots.RELAY_PORT_STRIDE
+                val browserPort = HostConfig.relayBrowserPort + slot * RelaySlots.RELAY_PORT_STRIDE
+                val offerForEngine = if (relay) rewriteOfferForRelay(offerSdp, guestPort) else offerSdp
+                val hostIps: Array<String> = if (relay) {
+                    arrayOf("127.0.0.1")
+                } else {
+                    val ips = advertisedIps()
+                    if (ips.isEmpty()) arrayOf("127.0.0.1") else ips.toTypedArray()
+                }
+                val answer0: String? = try {
+                    rtc.handleOffer(h, offerForEngine, hostIps)
+                } catch (t: Throwable) {
+                    HostLog.error("STAGE handle_offer_exception ${t.javaClass.simpleName}: ${t.message}")
+                    null
+                }
+                if (answer0 == null) throw IllegalStateException("tailrtc_handle_offer failed")
+                val localPort = rtc.localPort(h)
+                val answerRaw = if (relay) {
+                    rewriteAnswerForRelay(answer0, localPort, browserPort)
+                } else {
+                    answer0
+                }
+                val engineStats = try {
+                    rtc.stats(h)
+                } catch (_: Throwable) {
+                    ""
+                }
+                val engineProfile = PROFILE_RE.find(engineStats)?.groupValues?.get(1)?.lowercase()
+                    ?: H264Sdp.profileLevelIdOf(answerRaw)
+                val spsProfile = H264Sdp.spsProfileLevelId(
+                    HostStats.spsProfileIdc,
+                    HostStats.spsConstraint,
+                    HostStats.spsLevelIdc
+                )
+                val aligned = H264Sdp.alignAnswerProfile(
+                    answerRaw,
+                    HostStats.spsProfileIdc,
+                    HostStats.spsConstraint,
+                    HostStats.spsLevelIdc
+                )
+                val answer = aligned.sdp
+                s.handle = h
+                sessions[id] = s
+                if (relay) usedSlots.add(slot)
+                updateOwnerSnapshotLocked()
+                newSessionId = id
+                HostStats.offerCount = HostStats.offerCount + 1
+                HostStats.noteSession(id)
+                HostStats.activeSessionCount = sessions.size
+                HostStats.sdpProfileLevelId = engineProfile
+                HostStats.answerProfileLevelId = aligned.profileLevelId.ifEmpty { H264Sdp.profileLevelIdOf(answer) }
+                HostLog.stage(
+                    "offer_ok session=$id owner=$ownerGrantId relay=$relay slot=$slot localPort=$localPort " +
+                        "engineProfile=$engineProfile profile=${HostStats.sdpProfileLevelId} offerLen=${offerSdp.length} answerLen=${answer.length}"
+                )
+                HostLog.stage(
+                    "profile_aligned engine=$engineProfile answer=${HostStats.answerProfileLevelId} " +
+                        "sps=${spsProfile ?: "missing"} aligned=${aligned.changed}"
+                )
+                keyframeRequester()
+                val out = JSONObject()
+                out.put("sessionID", id)
+                out.put("sdp", answer)
+                return out
             } catch (t: Throwable) {
-                HostLog.error("STAGE handle_offer_exception ${t.javaClass.simpleName}: ${t.message}")
-                null
+                s.closed = true
+                s.handle = 0L
+                // Still inside synchronized(lock): free the not-yet-published handle under
+                // the same lock as every other native handle call.
+                destroyHandleLocked(s.id, h)
+                throw t
             }
-            if (answer0 == null) {
-                RtcNative.nativeDestroy(h)
-                throw IllegalStateException("tailrtc_handle_offer failed")
-            }
-            val localPort = RtcNative.nativeLocalPort(h)
-            val answer = if (relay) {
-                rewriteAnswerForRelay(answer0, localPort, HostConfig.relayBrowserPort)
-            } else {
-                answer0
-            }
-            handle = h
-            currentSessionId = newId
-            currentOwnerGrantId = ownerGrantId
-            awaitingKeyframe = true
-            sessionHadKeyframe = false
-            connected = false
-            HostStats.offerCount = HostStats.offerCount + 1
-            HostStats.noteSession(newId)
-            HostStats.activeSessionCount = 1
-            val answerProfile = Regex("profile-level-id=([0-9a-fA-F]{6})").find(answer)?.groupValues?.get(1) ?: ""
-            HostStats.answerProfileLevelId = answerProfile
-            val prof = Regex("(?:^|;)profile=([0-9a-fA-F]{6})(?:;|$)").find(RtcNative.nativeStats(h))?.groupValues?.get(1) ?: ""
-            HostStats.sdpProfileLevelId = prof.ifEmpty { answerProfile }
-            HostLog.stage(
-                "offer_ok session=$newId relay=$relay localPort=$localPort profile=${HostStats.sdpProfileLevelId} offerLen=${offerSdp.length} answerLen=${answer.length}"
-            )
-            keyframeRequester()
-            val out = JSONObject()
-            out.put("sessionID", newId)
-            out.put("sdp", answer)
-            return out
         }
     }
 
     override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean {
-        synchronized(lock) {
-            if (sessionId != currentSessionId || ownerGrantId != currentOwnerGrantId) return false
-            endCurrentSessionLocked()
-            onSessionEnded(ownerGrantId, sessionId)
-            return true
+        val s = synchronized(lock) {
+            val cur = sessions[sessionId] ?: return false
+            if (cur.ownerGrantId != ownerGrantId) return false
+            removeLocked(cur)
+            cur
         }
+        destroySession(s)
+        onSessionEnded(ownerGrantId, sessionId)
+        return true
     }
 
-    override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean =
-        sessionId == currentSessionId && ownerGrantId == currentOwnerGrantId
+    override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean = synchronized(lock) {
+        sessions[sessionId]?.ownerGrantId == ownerGrantId
+    }
 
     override fun currentSessionIdForOwner(ownerGrantId: String): String? = synchronized(lock) {
-        val sid = currentSessionId
-        if (sid != null && currentOwnerGrantId == ownerGrantId) sid else null
+        sessions.values.lastOrNull { it.ownerGrantId == ownerGrantId }?.id
     }
 
     override fun endSessionsForOwner(ownerGrantId: String): Int {
-        synchronized(lock) {
-            if (handle == 0L || currentOwnerGrantId != ownerGrantId) return 0
-            val sid = currentSessionId
-            endCurrentSessionLocked()
-            if (sid != null) onSessionEnded(ownerGrantId, sid)
-            return 1
+        val removed = synchronized(lock) {
+            val list = sessions.values.filter { it.ownerGrantId == ownerGrantId }
+            for (s in list) removeLocked(s)
+            list
+        }
+        for (s in removed) {
+            destroySession(s)
+            onSessionEnded(ownerGrantId, s.id)
+        }
+        return removed.size
+    }
+
+    /** Ends every session (service stop) and shuts the reaper down. */
+    fun endAll() {
+        val removed = synchronized(lock) {
+            ended = true
+            val list = sessions.values.toList()
+            for (s in list) removeLocked(s)
+            list
+        }
+        for (s in removed) {
+            destroySession(s)
+            onSessionEnded(s.ownerGrantId, s.id)
+        }
+        try {
+            scheduler.shutdownNow()
+        } catch (_: Throwable) {
         }
     }
 
     override fun statsFor(sessionId: String): String? = synchronized(lock) {
-        if (sessionId == currentSessionId && handle != 0L) RtcNative.nativeStats(handle) else null
+        val s = sessions[sessionId]
+        if (s == null) {
+            null
+        } else {
+            val h = s.handle
+            // nativeStats while holding `lock`: destroySession cannot free the handle.
+            if (h != 0L) rtc.stats(h) else null
+        }
     }
 
-    override fun activeCount(): Int = if (handle != 0L) 1 else 0
+    override fun activeCount(): Int = synchronized(lock) { sessions.size }
 
     override fun currentStats(): String = synchronized(lock) {
-        if (handle == 0L) "" else RtcNative.nativeStats(handle)
+        val s = sessions.values.lastOrNull { it.handle != 0L }
+        if (s == null) "" else rtc.stats(s.handle)
     }
 
-    /** True when a live session is owned by [grantId] (used by auth grant eviction). */
-    fun isOwnerActive(grantId: String): Boolean = synchronized(lock) {
-        handle != 0L && currentOwnerGrantId == grantId
-    }
+    /** True when a live session is owned by [grantId] (read by AuthState grant eviction, no lock). */
+    fun isOwnerActive(grantId: String): Boolean = (ownerCounts[grantId] ?: 0) > 0
 
-    fun endCurrentSession() {
-        synchronized(lock) {
-            val sid = currentSessionId
-            val owner = currentOwnerGrantId
-            endCurrentSessionLocked()
-            if (sid != null && owner != null) onSessionEnded(owner, sid)
-        }
-    }
-
-    private fun endCurrentSessionLocked() {
-        val h = handle
-        handle = 0L
-        currentSessionId = null
-        currentOwnerGrantId = null
-        connected = false
-        awaitingKeyframe = true
-        sessionHadKeyframe = false
-        HostStats.activeSessionCount = 0
-        if (h != 0L) {
-            try {
-                RtcNative.nativeDestroy(h)
-            } catch (t: Throwable) {
-                HostLog.error("STAGE native_destroy_failed ${t.javaClass.simpleName}: ${t.message}")
+    /**
+     * Called after a capture resize (rotation). Every session drops non-keyframes until the
+     * next keyframe, because the encoder restarted with a new SPS/PPS and size; then a fresh
+     * keyframe is requested from the encoder.
+     *
+     * Deliberately does NOT send the viewer "display-configuration-changed": the existing
+     * web viewer treats that message as "re-select the display from /api/status", which for
+     * a touch viewer changes the offer max size (portrait vs landscape), forces a full
+     * reconnect (DELETE + new offer) and would end a single-use grant and re-prompt for
+     * approval on every rotation. Instead the host keeps the session and the WebRTC track's
+     * resolution change reaches the viewer's video element directly; /api/status already
+     * reports the new display width/height for the next metadata refresh.
+     */
+    fun notifyDisplayChanged() {
+        val count = synchronized(lock) {
+            for (s in sessions.values) {
+                s.awaitingKeyframe = true
+                s.hadKeyframe = false
             }
+            sessions.values.size
         }
+        HostStats.displayChangedNotifies = HostStats.displayChangedNotifies + 1
+        HostLog.stage("display_resize_notify sessions=$count")
+        keyframeRequester()
     }
 
     fun onFrame(frame: EncodedFrame) {
         synchronized(lock) {
-            val h = handle
-            if (h == 0L) return
-            if (!connected) {
-                HostStats.framesDroppedBeforeReady = HostStats.framesDroppedBeforeReady + 1
-                return
-            }
-            if (awaitingKeyframe && !frame.keyframe) {
-                HostStats.framesDroppedBeforeReady = HostStats.framesDroppedBeforeReady + 1
-                return
-            }
-            val sps = if (frame.keyframe) frame.sps else null
-            val pps = if (frame.keyframe) frame.pps else null
-            val rc = try {
-                RtcNative.nativeSendVideoFrame(h, frame.data, frame.ptsUs, frame.keyframe, sps, pps)
-            } catch (t: Throwable) {
-                HostLog.error("STAGE send_frame_exception ${t.javaClass.simpleName}: ${t.message}")
-                -1
-            }
-            if (rc <= 0) {
-                HostStats.framesDroppedBeforeReady = HostStats.framesDroppedBeforeReady + 1
-                if (rc < 0) HostStats.lastError = "nativeSendVideoFrame rc=$rc"
-                return
-            }
-            if (awaitingKeyframe && frame.keyframe) {
-                awaitingKeyframe = false
-            }
-            HostStats.framesSent = HostStats.framesSent + 1
-            if (frame.keyframe) {
-                HostStats.keyframesSent = HostStats.keyframesSent + 1
-                val sid = currentSessionId
-                if (sid != null && !sessionHadKeyframe) {
-                    sessionHadKeyframe = true
-                    HostStats.noteSessionStreaming(sid)
-                    HostLog.stage(
-                        "keyframe_sent session=$sid size=${frame.data.size} sps=${frame.sps?.size ?: 0} pps=${frame.pps?.size ?: 0} totalKeyframes=${HostStats.keyframesSent}"
-                    )
+            if (sessions.isEmpty()) return
+            var anyConnected = false
+            var sent = 0
+            var dropped = 0
+            for (s in sessions.values) {
+                if (s.closed || !s.connected) continue
+                anyConnected = true
+                if (s.awaitingKeyframe && !frame.keyframe) {
+                    dropped++
+                    continue
+                }
+                val sps = if (frame.keyframe) frame.sps else null
+                val pps = if (frame.keyframe) frame.pps else null
+                val rc = try {
+                    // Under `lock`: destroySession waits for this call to finish before
+                    // freeing the handle.
+                    rtc.sendVideoFrame(s.handle, frame.data, frame.ptsUs, frame.keyframe, sps, pps)
+                } catch (t: Throwable) {
+                    HostLog.error("STAGE send_frame_exception session=${s.id} ${t.javaClass.simpleName}: ${t.message}")
+                    -1
+                }
+                if (rc <= 0) {
+                    dropped++
+                    if (rc < 0) HostStats.lastError = "nativeSendVideoFrame rc=$rc"
+                    continue
+                }
+                sent++
+                s.awaitingKeyframe = false
+                if (frame.keyframe) {
+                    HostStats.keyframesSent = HostStats.keyframesSent + 1
+                    s.hadKeyframe = true
+                    if (!s.streamingNoted) {
+                        s.streamingNoted = true
+                        HostStats.noteSessionStreaming(s.id)
+                        HostLog.stage(
+                            "keyframe_sent session=${s.id} size=${frame.data.size} sps=${frame.sps?.size ?: 0} pps=${frame.pps?.size ?: 0} totalKeyframes=${HostStats.keyframesSent}"
+                        )
+                    }
                 }
             }
+            if (sent > 0) HostStats.framesSent = HostStats.framesSent + sent
+            if (!anyConnected || (sent == 0 && dropped > 0)) {
+                HostStats.framesDroppedBeforeReady = HostStats.framesDroppedBeforeReady + 1
+            }
         }
     }
 
-    override fun debugInfo(): JSONObject {
+    override fun debugInfo(): JSONObject = synchronized(lock) {
+        val o = JSONObject()
+        val latest = sessions.values.lastOrNull { it.handle != 0L } ?: sessions.values.lastOrNull()
+        o.put("handleActive", sessions.values.any { it.handle != 0L })
+        o.put("currentSessionId", latest?.id ?: "")
+        o.put("connected", latest?.connected ?: false)
+        o.put("awaitingKeyframe", latest?.awaitingKeyframe ?: true)
+        o.put("sessionLimit", maxOf(1, maxSessions()))
+        o.put("relaySlotLimit", if (HostConfig.relayMode) maxOf(1, relaySlotCount()) else 0)
+        val active = JSONArray()
+        val arr = JSONArray()
+        for (s in sessions.values) {
+            active.put(s.id)
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("connected", s.connected)
+                    .put("awaitingKeyframe", s.awaitingKeyframe)
+                    .put("hadKeyframe", s.hadKeyframe)
+                    .put("relaySlot", s.relaySlot)
+                    .put("createdAt", s.createdAtMs)
+                    .put("disconnected", s.disconnectedAtMs > 0L && !s.connected)
+            )
+        }
+        o.put("activeSessionIds", active)
+        o.put("sessions", arr)
+        val ids = JSONArray()
+        for (id in HostStats.snapshotStreamingIds()) ids.put(id)
+        o.put("streamingSessionIds", ids)
+        o
+    }
+
+    // ---- internals ----
+
+    /**
+     * Removes from the map and frees the relay slot. The caller frees the handle afterwards
+     * via [destroySession] or, when already under `lock`, [destroySessionLocked].
+     */
+    private fun removeLocked(s: Session) {
+        sessions.remove(s.id)
+        s.closed = true
+        if (s.relaySlot >= 0) usedSlots.remove(s.relaySlot)
+        HostStats.activeSessionCount = sessions.size
+        updateOwnerSnapshotLocked()
+    }
+
+    /**
+     * Frees a native handle. Caller MUST hold `lock`: [RtcHandleOps.destroy] invokes
+     * nativeDestroy, which frees the p0_rtc_t; a concurrent or later native call on the
+     * same handle is a use-after-free. The handle is cleared before the call so a second
+     * teardown cannot double-free.
+     */
+    private fun destroyHandleLocked(sessionId: String, h: Long) {
+        if (h == 0L) return
+        try {
+            rtc.destroy(h)
+        } catch (t: Throwable) {
+            HostLog.error("STAGE native_destroy_failed session=$sessionId ${t.javaClass.simpleName}: ${t.message}", t)
+        }
+    }
+
+    /** Caller MUST hold `lock`. */
+    private fun destroySessionLocked(s: Session) {
+        val h = s.handle
+        s.handle = 0L
+        destroyHandleLocked(s.id, h)
+    }
+
+    /** Acquires `lock` before tearing the handle down; see the class locking note. */
+    private fun destroySession(s: Session) {
+        synchronized(lock) { destroySessionLocked(s) }
+    }
+
+    private fun scheduleReap(s: Session) {
+        if (!s.reapScheduled.compareAndSet(false, true)) return
+        try {
+            scheduler.schedule({ reapSession(s) }, reapDelayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            s.reapScheduled.set(false)
+        }
+    }
+
+    private fun reapSession(s: Session) {
+        var removed: Session? = null
         synchronized(lock) {
-            val o = JSONObject()
-            o.put("handleActive", handle != 0L)
-            o.put("currentSessionId", currentSessionId ?: "")
-            o.put("connected", connected)
-            o.put("awaitingKeyframe", awaitingKeyframe)
-            val active = JSONArray()
-            val sid = currentSessionId
-            if (sid != null) active.put(sid)
-            o.put("activeSessionIds", active)
-            val ids = JSONArray()
-            for (id in HostStats.snapshotStreamingIds()) ids.put(id)
-            o.put("streamingSessionIds", ids)
-            return o
+            val cur = sessions[s.id]
+            if (cur == null) {
+                s.reapScheduled.set(false)
+                return
+            }
+            if (!cur.closed && !cur.connected && cur.disconnectedAtMs > 0L &&
+                System.currentTimeMillis() - cur.disconnectedAtMs >= reapDelayMs
+            ) {
+                removeLocked(cur)
+                removed = cur
+            } else {
+                s.reapScheduled.set(false)
+            }
         }
+        val r = removed ?: return
+        HostLog.stage("session_reaped session=${r.id}")
+        destroySession(r)
+        onSessionEnded(r.ownerGrantId, r.id)
     }
-
-    // ---- RtcListener callbacks (tailrtc I/O thread). Never take `lock` from here. ----
-
-    override fun onRtcConnected() {
-        connected = true
-        HostStats.rtcConnectedCount = HostStats.rtcConnectedCount + 1
-        HostLog.stage("rtc_connected session=${currentSessionId}")
-        keyframeRequester()
-    }
-
-    override fun onRtcDisconnected() {
-        connected = false
-        HostLog.stage("rtc_disconnected session=${currentSessionId}")
-    }
-
-    override fun onRtcKeyframeRequest() {
-        HostStats.keyframeRequests = HostStats.keyframeRequests + 1
-        keyframeRequester()
-    }
-
-    override fun onRtcTargetBitrate(bitrateBps: Int) {
-        HostStats.bitrateUpdates = HostStats.bitrateUpdates + 1
-        bitrateSetter(bitrateBps)
-    }
-
-    override fun onRtcDataChannelOpen(label: String) {
-        HostLog.stage("dc_open label=$label")
-    }
-
-    override fun onRtcDataChannelMessage(data: ByteArray) {
-        val text = String(data, Charsets.UTF_8)
-        if (text == "request-keyframe") {
-            HostStats.keyframeRequests = HostStats.keyframeRequests + 1
-            keyframeRequester()
-        }
-        HostLog.stage("dc_message label_bytes=${data.size} text=${text.take(40)}")
-    }
-
-    // ---- helpers ----
 
     private fun advertisedIps(): List<String> {
         val all = LocalNet.localIpv4s()

@@ -57,6 +57,11 @@ class MainActivity : Activity() {
     private lateinit var errorView: TextView
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
+    private lateinit var approvalView: TextView
+    private lateinit var reviewButton: Button
+    private lateinit var devicesView: TextView
+    private lateinit var manageButton: Button
+    private lateinit var settingsButton: Button
     private var clockView: TextView? = null
     private var testPattern = false
     private var ticks = 0
@@ -92,6 +97,9 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         HostRuntime.activityResumed = true
+        if (!HostConfig.harnessActive && !HostRuntime.sharing && !HostRuntime.serviceForeground) {
+            HostConfig.applySettings(HostSettings.load(this))
+        }
         refreshUi()
     }
 
@@ -162,6 +170,46 @@ class MainActivity : Activity() {
             marginStart = dp(8)
         })
         root.addView(buttons)
+
+        root.addView(label("ACCESS", 12f, MUTED).apply { setPadding(0, dp(24), 0, dp(4)) })
+        approvalView = label("Approval needed: 0", 16f, TEXT).apply {
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(8), 0, 0)
+        }
+        root.addView(approvalView)
+        reviewButton = Button(this).apply {
+            text = "Review approvals"
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(ACCENT)
+            setOnClickListener { startActivity(Intent(this@MainActivity, ApprovalActivity::class.java)) }
+        }
+        root.addView(reviewButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+
+        devicesView = label("Trusted devices: 0", 16f, TEXT).apply {
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(16), 0, 0)
+        }
+        root.addView(devicesView)
+        manageButton = Button(this).apply {
+            text = "Manage trusted devices"
+            setOnClickListener { startActivity(Intent(this@MainActivity, DevicesActivity::class.java)) }
+        }
+        root.addView(manageButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+
+        settingsButton = Button(this).apply {
+            text = "Settings"
+            setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        }
+        root.addView(settingsButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
 
         root.addView(label("OPEN IN A BROWSER", 12f, MUTED).apply { setPadding(0, dp(24), 0, dp(4)) })
         urlView = label("—", 15f, ACCENT).apply {
@@ -343,5 +391,12 @@ class MainActivity : Activity() {
         errorView.visibility = if (HostStats.lastError.isEmpty()) View.GONE else View.VISIBLE
         startButton.isEnabled = !sharing && !HostRuntime.serviceForeground && !consentRequested
         stopButton.isEnabled = sharing || HostRuntime.serviceForeground || consentRequested
+        val pending = HostStats.pendingApprovalCount
+        approvalView.text = if (pending > 0) "Approval needed: $pending" else "No approval requests"
+        approvalView.setTextColor(if (pending > 0) ACCENT else TEXT)
+        reviewButton.text = if (pending > 0) "Review approvals ($pending)" else "Review approvals"
+        reviewButton.isEnabled = sharing || pending > 0
+        devicesView.text = "Trusted devices: ${HostStats.trustedDeviceCount}"
+        manageButton.isEnabled = HostRuntime.service != null
     }
 }

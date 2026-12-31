@@ -8,4 +8,11 @@
         android:functionalTest="true"
         android:label="TailRemote P0 harness" />
 
+    <!-- P1 product-flow harness: am instrument dev.tailremote.host/dev.tailremote.host.P1Instrumentation -->
+    <instrumentation
+        android:name="dev.tailremote.host.P1Instrumentation"
+        android:targetPackage="dev.tailremote.host"
+        android:functionalTest="true"
+        android:label="TailRemote P1 harness" />
+
 </manifest>

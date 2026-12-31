@@ -32,6 +32,11 @@ class DirectServer(
     @Volatile private var serverSocket: SSLServerSocket? = null
     @Volatile private var acceptThread: Thread? = null
 
+    companion object {
+        /** Total deadline for TLS handshake + request headers + body (finding H). */
+        const val REQUEST_DEADLINE_MS = 15_000L
+    }
+
     fun start(sslContext: SSLContext, onReady: () -> Unit): Boolean {
         synchronized(lifecycle) {
             if (stopped) {
@@ -45,15 +50,23 @@ class DirectServer(
                 ss.enabledProtocols = arrayOf("TLSv1.2", "TLSv1.3")
             } catch (t: Throwable) {
                 log("tls_protocols_error ${t.javaClass.simpleName}: ${t.message}")
+                closeServerQuietly(ss)
+                return false
             }
             try {
                 ss.needClientAuth = false
             } catch (_: Throwable) {
             }
-            try {
+            val ciphersOk = try {
                 restrictCiphers(ss)
             } catch (t: Throwable) {
                 log("tls_ciphers_error ${t.javaClass.simpleName}: ${t.message}")
+                false
+            }
+            if (!ciphersOk) {
+                log("tls_restriction_failed")
+                closeServerQuietly(ss)
+                return false
             }
             serverSocket = ss
             running = true
@@ -95,7 +108,7 @@ class DirectServer(
         }
     }
 
-    private fun restrictCiphers(ss: SSLServerSocket) {
+    private fun restrictCiphers(ss: SSLServerSocket): Boolean {
         val wanted = listOf(
             "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
             "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
@@ -112,9 +125,10 @@ class DirectServer(
         if (chosen.isNotEmpty()) {
             ss.enabledCipherSuites = chosen.toTypedArray()
             log("tls_ciphers suites=${chosen.size}")
-        } else {
-            log("tls_ciphers default")
+            return true
         }
+        log("tls_ciphers none")
+        return false
     }
 
     private fun acceptLoop(ss: SSLServerSocket) {
@@ -148,6 +162,7 @@ class DirectServer(
 
     private fun handle(socket: SSLSocket) {
         try {
+            val deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS
             socket.soTimeout = 10_000
             socket.startHandshake()
             val input = BufferedInputStream(socket.inputStream)
@@ -157,7 +172,7 @@ class DirectServer(
                 ""
             }
             val request = try {
-                HttpParser.read(input, peerIp, true)
+                HttpParser.read(input, peerIp, true, deadline)
             } catch (e: HttpParseException) {
                 log("parse_error status=${e.status} reason=${e.message}")
                 writeResponse(socket.outputStream, errorResponse(e.status), false)
@@ -218,7 +233,14 @@ class DirectServer(
         out.flush()
     }
 
-    private fun closeQuietly(socket: SSLSocket) {
+    private fun closeQuietly(socket: java.net.Socket) {
+        try {
+            socket.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun closeServerQuietly(socket: SSLServerSocket) {
         try {
             socket.close()
         } catch (_: Throwable) {
@@ -234,6 +256,7 @@ class DirectServer(
         403 -> "Forbidden"
         404 -> "Not Found"
         405 -> "Method Not Allowed"
+        408 -> "Request Timeout"
         409 -> "Conflict"
         410 -> "Gone"
         411 -> "Length Required"

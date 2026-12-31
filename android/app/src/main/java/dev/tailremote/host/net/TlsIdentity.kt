@@ -13,10 +13,12 @@ import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import java.math.BigInteger
 import java.net.Socket
+import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Principal
 import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
@@ -41,21 +43,44 @@ data class TlsIdentity(
  * SANs (localhost + current IPs), random positive serial, and
  * hostKey = base64url(SHA-256(SPKI)) without padding. The HTTPS server uses the platform
  * TLS stack (Conscrypt) via SSLContext.
+ *
+ * P1b keeps the key pair and certificate in [TlsIdentityStore] (Keystore-wrapped at rest)
+ * so the hostKey stays stable across sharing starts and app restarts; this factory still
+ * provides the pure key/cert/SAN primitives and is used directly by unit tests.
  */
 object TlsIdentityFactory {
-    fun generate(sanIps: List<String>, sanDns: List<String> = listOf("localhost")): TlsIdentity {
+    /** Desktop `TR_CERT_RENEW_BEFORE`: 30 days + 12 hours before notAfter. */
+    const val RENEW_BEFORE_MS = (30L * 24L + 12L) * 3600L * 1000L
+    const val VALIDITY_MS = 397L * 24L * 3600L * 1000L
+
+    fun generateKeyPair(): KeyPair {
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
-        val kp = kpg.generateKeyPair()
-        val random = SecureRandom()
-        val serialBytes = ByteArray(16)
-        random.nextBytes(serialBytes)
-        val serial = BigInteger(1, serialBytes).max(BigInteger.ONE)
-        val now = System.currentTimeMillis()
-        val notBefore = Date(now - 3600L * 1000L)
-        val notAfter = Date(now + 397L * 24L * 3600L * 1000L)
+        return kpg.generateKeyPair()
+    }
+
+    fun hostKeyFor(publicKey: PublicKey): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(publicKey.encoded)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    fun buildCertificate(
+        keyPair: KeyPair,
+        sanIps: List<String>,
+        sanDns: List<String> = listOf("localhost"),
+        nowMs: Long = System.currentTimeMillis(),
+        serial: BigInteger? = null
+    ): X509Certificate {
+        val serialValue = serial ?: run {
+            val random = SecureRandom()
+            val serialBytes = ByteArray(16)
+            random.nextBytes(serialBytes)
+            BigInteger(1, serialBytes).max(BigInteger.ONE)
+        }
+        val notBefore = Date(nowMs - 3600L * 1000L)
+        val notAfter = Date(nowMs + VALIDITY_MS)
         val name = X500Name("CN=TailRemote")
-        val builder = JcaX509v3CertificateBuilder(name, serial, notBefore, notAfter, name, kp.public)
+        val builder = JcaX509v3CertificateBuilder(name, serialValue, notBefore, notAfter, name, keyPair.public)
         builder.addExtension(Extension.basicConstraints, true, BasicConstraints(false))
         builder.addExtension(Extension.keyUsage, true, KeyUsage(KeyUsage.digitalSignature))
         builder.addExtension(
@@ -67,13 +92,60 @@ object TlsIdentityFactory {
         for (dns in sanDns) names.add(GeneralName(GeneralName.dNSName, dns))
         for (ip in sanIps) names.add(GeneralName(GeneralName.iPAddress, ip))
         builder.addExtension(Extension.subjectAlternativeName, false, GeneralNames(names.toTypedArray()))
-        val signer = JcaContentSignerBuilder("SHA256withECDSA").build(kp.private)
+        val signer = JcaContentSignerBuilder("SHA256withECDSA").build(keyPair.private)
         val holder = builder.build(signer)
-        val cert = JcaX509CertificateConverter().getCertificate(holder)
-        val spki = kp.public.encoded
-        val digest = MessageDigest.getInstance("SHA-256").digest(spki)
-        val hostKey = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
-        return TlsIdentity(cert, kp.private, hostKey, sanIps)
+        return JcaX509CertificateConverter().getCertificate(holder)
+    }
+
+    fun generate(sanIps: List<String>, sanDns: List<String> = listOf("localhost")): TlsIdentity {
+        val kp = generateKeyPair()
+        val cert = buildCertificate(kp, sanIps, sanDns)
+        return TlsIdentity(cert, kp.private, hostKeyFor(kp.public), sanIps)
+    }
+
+    /** SAN IPs (type 7) and DNS names (type 2) present in [cert]. */
+    fun certSans(cert: X509Certificate): Pair<Set<String>, Set<String>> {
+        val ips = HashSet<String>()
+        val dns = HashSet<String>()
+        val alt = try {
+            cert.subjectAlternativeNames
+        } catch (_: Throwable) {
+            null
+        } ?: return ips to dns
+        for (entry in alt) {
+            if (entry.size < 2) continue
+            val type = when (val t = entry[0]) {
+                is Int -> t
+                is Number -> t.toInt()
+                else -> -1
+            }
+            val value = entry[1] as? String ?: continue
+            when (type) {
+                7 -> ips.add(value)
+                2 -> dns.add(value)
+            }
+        }
+        return ips to dns
+    }
+
+    /**
+     * Renewal policy: missing/empty SANs, less than 30.5 days left, SAN IP set differs from
+     * the current addresses, or a required DNS name is missing. The key pair is retained
+     * across renewal, so hostKey stays stable.
+     */
+    fun certNeedsRenewal(
+        cert: X509Certificate?,
+        sanIps: List<String>,
+        sanDns: List<String> = listOf("localhost"),
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (cert == null) return true
+        val (ips, dns) = certSans(cert)
+        if (ips.isEmpty() && dns.isEmpty()) return true
+        if (cert.notAfter.time - nowMs < RENEW_BEFORE_MS) return true
+        if (ips != sanIps.toSet()) return true
+        if (!dns.containsAll(sanDns.toSet())) return true
+        return false
     }
 
     fun buildSslContext(identity: TlsIdentity): SSLContext {
@@ -97,7 +169,7 @@ object TlsIdentityFactory {
         override fun getPrivateKey(alias: String?): PrivateKey? = if (alias == ALIAS) key else null
 
         companion object {
-            private const val ALIAS = "tailremote-p0"
+            private const val ALIAS = "tailremote"
         }
     }
 }

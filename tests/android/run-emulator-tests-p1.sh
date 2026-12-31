@@ -1,0 +1,504 @@
+#!/usr/bin/env bash
+# Runs inside the GitHub Actions emulator step (after the emulator has booted) for Android P1.
+#
+#   1. pushes and runs the portable tailrtc C tests (built for x86_64) on the emulator
+#   2. installs the debug host APK (debug build only: P1Instrumentation is debug-only)
+#   3. starts two UDP relay pairs (slots 0 and 1) and P1Instrumentation, which drives the
+#      PRODUCT flow on the phone (no auto-approve, no test pattern): Start sharing, system
+#      consent once, in-app ApprovalActivity (FLAG_SECURE + obscured-touch filter + pairing
+#      code), Allow once, Always trust, trusted devices revoke, Deny, TLS identity restart,
+#      Settings
+#   4. starts headless Chrome on the runner and drives the real web viewer through CDP:
+#      pairing-code overlay -> video (Allow once), cookie-clear -> overlay -> video (Always
+#      trust), persistent reload auto-connect, second tab multi-session, rotation while
+#      streaming, revoke -> overlay -> denied message + /api/auth-info 403
+#   5. collects results, screenshots, logcat, dumpsys notification and computes a pass/fail
+#      summary
+#
+# Artifacts: artifacts/android-p1/. Exit code 1 if any native test or E2E assertion fails.
+set -u -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+  cd "$GITHUB_WORKSPACE"
+fi
+
+ART="${ANDROID_P1_ARTIFACTS:-$REPO_ROOT/artifacts/android-p1}"
+BUILD_DIR="${ANDROID_P1_BUILD_DIR:-$REPO_ROOT/artifacts/build}"
+mkdir -p "$ART/native" "$ART/viewer"
+
+ADB=(adb)
+if [ -n "${ANDROID_SERIAL:-}" ]; then
+  ADB=(adb -s "$ANDROID_SERIAL")
+fi
+
+FAIL=0
+INSTR_PID=""
+VIEWER_PID=""
+ROTATE_PID=""
+CHROME_PID=""
+RELAY_PID=""
+RELAY_PID2=""
+LOG_PID=""
+FORWARD_SET=0
+DEVICE_TESTS="/data/local/tmp/trtests"
+
+say() { echo "[run-emulator-tests-p1 $(date -u +%H:%M:%S)] $*"; }
+fail_step() { echo "STEP FAILED: $*" >&2; FAIL=1; }
+
+cleanup() {
+  set +e
+  if [ "$FORWARD_SET" = "1" ]; then "${ADB[@]}" forward --remove tcp:17444 >/dev/null 2>&1; fi
+  "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
+  for pid in "$VIEWER_PID" "$ROTATE_PID" "$CHROME_PID" "$RELAY_PID" "$RELAY_PID2" "$LOG_PID" "$INSTR_PID"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null
+      sleep 1
+      kill -9 "$pid" 2>/dev/null
+    fi
+  done
+}
+trap cleanup EXIT
+
+APK="${ANDROID_P1_APK:-}"
+if [ -z "$APK" ]; then
+  APK="$(find "$BUILD_DIR" -name 'app-debug.apk' 2>/dev/null | head -1)"
+fi
+NATIVE_DIR="${ANDROID_P1_NATIVE_DIR:-}"
+if [ -z "$NATIVE_DIR" ]; then
+  NATIVE_DIR="$(find "$BUILD_DIR" -type d -name bin -path '*native-tests*' 2>/dev/null | head -1)"
+fi
+say "workspace=$REPO_ROOT artifacts=$ART"
+say "apk=${APK:-MISSING}"
+say "native tests dir=${NATIVE_DIR:-MISSING}"
+
+# ---------------------------------------------------------------- device sanity
+say "device state:"
+"${ADB[@]}" wait-for-device || true
+"${ADB[@]}" shell getprop ro.build.version.sdk > "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell getprop ro.product.cpu.abi >> "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell getprop ro.build.fingerprint >> "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell wm size >> "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell wm density >> "$ART/device-info.txt" 2>&1 || true
+say "device: $(tr '\n' ' ' < "$ART/device-info.txt")"
+
+# Deterministic portrait start for the rotation test.
+"${ADB[@]}" shell settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
+"${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------- native tests on device
+NATIVE_PASS=0
+NATIVE_FAIL=0
+NATIVE_RETRIED=0
+# Same retry policy as the P0 runner: each test gets at most ONE retry and only when the
+# failed attempt aborted with exit 134 (known tailrtc timing assertions under emulator load).
+if [ -z "$NATIVE_DIR" ] || [ ! -d "$NATIVE_DIR" ]; then
+  fail_step "native test binaries not found under $BUILD_DIR"
+  echo "native-summary: MISSING" > "$ART/native-summary.txt"
+else
+  say "pushing native tests from $NATIVE_DIR"
+  "${ADB[@]}" shell "rm -rf $DEVICE_TESTS && mkdir -p $DEVICE_TESTS"
+  "${ADB[@]}" push "$NATIVE_DIR/." "$DEVICE_TESTS/" > "$ART/native-push.log" 2>&1 || fail_step "adb push native tests failed"
+  "${ADB[@]}" shell "chmod 755 $DEVICE_TESTS/test_*" >> "$ART/native-push.log" 2>&1 || true
+  : > "$ART/native-summary.txt"
+  for f in "$NATIVE_DIR"/test_*; do
+    [ -f "$f" ] || continue
+    t="$(basename "$f")"
+    attempt=1
+    first_fail=""
+    while :; do
+      if [ "$attempt" -eq 2 ]; then
+        log="$ART/native/$t.retry.log"
+        say "retrying $t once (attempt 1: $first_fail)"
+      else
+        log="$ART/native/$t.log"
+        say "running $t"
+      fi
+      timeout 240 "${ADB[@]}" shell "$DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
+      host_rc=$?
+      tr_exit="$(grep -o 'TR_EXIT:[0-9]\{1,3\}' "$log" | tail -1 | cut -d: -f2)"
+      if [ "$host_rc" -eq 124 ]; then
+        outcome="TIMEOUT"
+        detail="TIMEOUT"
+      elif [ -z "$tr_exit" ]; then
+        outcome="FAIL"
+        detail="FAIL(no TR_EXIT marker, host_rc=$host_rc)"
+      elif [ "$tr_exit" = "0" ]; then
+        outcome="PASS"
+        detail="PASS"
+      else
+        outcome="FAIL"
+        detail="FAIL(exit=$tr_exit)"
+      fi
+      if [ "$attempt" -eq 1 ] && [ "$outcome" = "FAIL" ] && [ "$tr_exit" = "134" ]; then
+        echo "$t $detail RETRY" >> "$ART/native-summary.txt"
+        first_fail="$detail"
+        attempt=2
+        continue
+      fi
+      if [ "$attempt" -eq 2 ]; then
+        if [ "$outcome" = "PASS" ]; then
+          echo "$t RETRY PASS" >> "$ART/native-summary.txt"
+          NATIVE_RETRIED=$((NATIVE_RETRIED + 1))
+          NATIVE_PASS=$((NATIVE_PASS + 1))
+          say "$t passed on retry"
+        else
+          echo "$t RETRY $detail" >> "$ART/native-summary.txt"
+          NATIVE_FAIL=$((NATIVE_FAIL + 1))
+          say "$t still failed on retry ($detail)"
+        fi
+      elif [ "$outcome" = "PASS" ]; then
+        echo "$t PASS" >> "$ART/native-summary.txt"
+        NATIVE_PASS=$((NATIVE_PASS + 1))
+      else
+        echo "$t $detail" >> "$ART/native-summary.txt"
+        NATIVE_FAIL=$((NATIVE_FAIL + 1))
+      fi
+      break
+    done
+  done
+  echo "native tests: pass=$NATIVE_PASS fail=$NATIVE_FAIL retried=$NATIVE_RETRIED (retry policy: one retry per test only on exit 134)" | tee -a "$ART/native-summary.txt"
+  if [ "$NATIVE_FAIL" -ne 0 ]; then fail_step "native tests failed ($NATIVE_FAIL)"; fi
+fi
+
+# ---------------------------------------------------------------- install + wake + instrument
+"${ADB[@]}" install -r "$APK" > "$ART/adb-install.log" 2>&1
+INSTALL_RC=$?
+if [ "$INSTALL_RC" -ne 0 ] || ! grep -q 'Success' "$ART/adb-install.log"; then
+  fail_step "adb install failed (rc=$INSTALL_RC)"; cat "$ART/adb-install.log" >&2
+fi
+"${ADB[@]}" shell svc power stayon true >/dev/null 2>&1 || true
+"${ADB[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+"${ADB[@]}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+# Notifications permission: the product path requests it on first Start; grant it up front
+# so the test does not depend on the OEM permission dialog. Instrumentation still handles
+# the dialog if it appears.
+"${ADB[@]}" shell pm grant dev.tailremote.host android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+"${ADB[@]}" logcat -c >/dev/null 2>&1 || true
+
+# Background logcat capture so STAGE lines survive a buffer wrap.
+"${ADB[@]}" logcat -v threadtime -s TailRemote:* > "$ART/p1-logcat.txt" 2>&1 &
+LOG_PID=$!
+
+say "starting UDP relays (slot 0: 19556/19557, slot 1: 19656/19657)"
+node "$REPO_ROOT/tests/android/udp-relay.mjs" 19556 19557 5000 > "$ART/relay.log" 2>&1 &
+RELAY_PID=$!
+node "$REPO_ROOT/tests/android/udp-relay.mjs" 19656 19657 5000 > "$ART/relay2.log" 2>&1 &
+RELAY_PID2=$!
+sleep 1
+
+say "starting P1 instrumentation (real approval/trust UI flow)"
+timeout 900 "${ADB[@]}" shell am instrument -w -r \
+  -e p1AutoApprove false \
+  -e p1RelayGuest 19556 \
+  -e p1RelayBrowser 19557 \
+  -e p1RelaySlots 2 \
+  -e p1Port 7444 \
+  -e p1ExpectSessions 2 \
+  -e p1TimeoutSec 300 \
+  -e p1MaxEdge 1280 \
+  -e p1Fps 30 \
+  -e p1Bitrate 4000000 \
+  -e p1DeviceAuthBypass true \
+  dev.tailremote.host/dev.tailremote.host.P1Instrumentation > "$ART/instrument.log" 2>&1 &
+INSTR_PID=$!
+
+"${ADB[@]}" forward tcp:17444 tcp:7444 > "$ART/adb-forward.log" 2>&1
+FORWARD_SET=1
+
+# Wait for the HTTPS server to answer 401 on /api/status (unauthenticated).
+HTTP_CODE=""
+for i in $(seq 1 150); do
+  HTTP_CODE="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 https://127.0.0.1:17444/api/status 2>/dev/null || true)"
+  if [ "$HTTP_CODE" = "401" ]; then break; fi
+  if [ $((i % 10)) -eq 0 ]; then say "waiting for HTTPS (status=${HTTP_CODE:-none})"; fi
+  if ! kill -0 "$INSTR_PID" 2>/dev/null; then say "instrumentation exited before HTTPS was ready"; break; fi
+  sleep 1
+done
+if [ "$HTTP_CODE" != "401" ]; then
+  fail_step "HTTPS server did not return 401 on /api/status (last=${HTTP_CODE:-none})"
+  "${ADB[@]}" logcat -d > "$ART/logcat-https-failure.txt" 2>&1 || true
+  cp "$ART/p1-logcat.txt" "$ART/p1-logcat-https-failure.txt" 2>/dev/null || true
+  "${ADB[@]}" exec-out uiautomator dump /dev/tty > "$ART/ui-failure.xml" 2>/dev/null || true
+else
+  say "HTTPS server is up (401 before approval)"
+
+  CHROME_BIN="${CHROME_BIN:-}"
+  if [ -z "$CHROME_BIN" ]; then
+    for c in google-chrome google-chrome-stable chromium chromium-browser; do
+      p="$(command -v "$c" 2>/dev/null || true)"
+      if [ -n "$p" ]; then CHROME_BIN="$p"; break; fi
+    done
+  fi
+  if [ -z "$CHROME_BIN" ]; then
+    fail_step "no Chrome/Chromium binary found on the runner"
+  else
+    say "starting headless Chrome: $CHROME_BIN"
+    "$CHROME_BIN" \
+      --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+      --remote-debugging-port=9222 --remote-allow-origins='*' \
+      --user-data-dir="$ART/chrome-profile" \
+      --ignore-certificate-errors \
+      --disable-features=WebRtcHideLocalIpsWithMdns \
+      --autoplay-policy=no-user-gesture-required \
+      --disable-background-timer-throttling \
+      --disable-renderer-backgrounding \
+      --disable-backgrounding-occluded-windows \
+      --window-size=1280,800 --no-first-run --no-default-browser-check \
+      about:blank > "$ART/chrome.log" 2>&1 &
+    CHROME_PID=$!
+    for i in $(seq 1 40); do
+      if curl -s --max-time 2 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then break; fi
+      sleep 0.5
+    done
+    if ! curl -s --max-time 2 http://127.0.0.1:9222/json/version > "$ART/chrome-version.json" 2>&1; then
+      fail_step "Chrome DevTools endpoint did not come up"
+    else
+      say "Chrome CDP up: $(head -c 200 "$ART/chrome-version.json")"
+      say "starting viewer P1 E2E in the background"
+      timeout 780 node "$REPO_ROOT/tests/android/viewer-e2e-p1.mjs" \
+        --cdp 9222 \
+        --url https://127.0.0.1:17444/ \
+        --out "$ART/viewer" \
+        --debug-url https://127.0.0.1:17444/p0/debug > "$ART/viewer-e2e.log" 2>&1 &
+      VIEWER_PID=$!
+
+      # Rotation coordinator: once the viewer has both pages streaming and is waiting
+      # (P1_PHASE rotation_ready in its log), rotate the emulator to landscape, wait for
+      # the host's onCapturedContentResize path, then rotate back to portrait.
+      (
+        say "rotation: waiting for viewer rotation_ready"
+        ready=0
+        deadline=$((SECONDS + 360))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          if grep -q 'P1_PHASE rotation_ready' "$ART/viewer-e2e.log" 2>/dev/null && kill -0 "$VIEWER_PID" 2>/dev/null; then
+            ready=1
+            break
+          fi
+          kill -0 "$VIEWER_PID" 2>/dev/null || break
+          sleep 1
+        done
+        if [ "$ready" = "1" ]; then
+          sleep 2
+          say "rotation: to landscape (user_rotation 1)"
+          "${ADB[@]}" shell settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
+          "${ADB[@]}" shell settings put system user_rotation 1 >/dev/null 2>&1 || true
+          resizes=0
+          for i in $(seq 1 45); do
+            resizes="$(curl -sk --max-time 3 https://127.0.0.1:17444/p0/debug 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
+            if [ "${resizes:-0}" -ge 1 ]; then break; fi
+            sleep 1
+          done
+          say "rotation: landscape observed captureResizes=${resizes:-0}"
+          sleep 12
+          say "rotation: back to portrait (user_rotation 0)"
+          "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
+          for i in $(seq 1 45); do
+            resizes="$(curl -sk --max-time 3 https://127.0.0.1:17444/p0/debug 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
+            if [ "${resizes:-0}" -ge 2 ]; then break; fi
+            sleep 1
+          done
+          say "rotation: portrait observed captureResizes=${resizes:-0}"
+        else
+          say "rotation: viewer never reached rotation_ready; skipping"
+        fi
+      ) > "$ART/rotation.log" 2>&1 &
+      ROTATE_PID=$!
+
+      wait "$VIEWER_PID" 2>/dev/null
+      VIEWER_RC=$?
+      tail -60 "$ART/viewer-e2e.log" | sed 's/^/[viewer-e2e] /'
+      say "viewer-e2e exit=$VIEWER_RC"
+      if [ "$VIEWER_RC" -ne 0 ]; then fail_step "viewer P1 E2E failed (exit $VIEWER_RC)"; fi
+      if [ -n "$ROTATE_PID" ] && kill -0 "$ROTATE_PID" 2>/dev/null; then
+        for i in $(seq 1 120); do
+          kill -0 "$ROTATE_PID" 2>/dev/null || break
+          sleep 1
+        done
+        kill "$ROTATE_PID" 2>/dev/null || true
+      fi
+      wait "$ROTATE_PID" 2>/dev/null || true
+      cat "$ART/rotation.log" 2>/dev/null | sed 's/^/[rotation] /' || true
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- collect device-side results
+say "waiting for p1-results.json from instrumentation"
+GOT_RESULTS=0
+for i in $(seq 1 600); do
+  TMP_RES="$ART/p1-results.json.tmp"
+  if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p1-results.json > "$TMP_RES" 2>/dev/null; then
+    if grep -q '"resultsWritten":true' "$TMP_RES" 2>/dev/null; then
+      mv "$TMP_RES" "$ART/p1-results.json"
+      GOT_RESULTS=1
+      break
+    fi
+  fi
+  rm -f "$TMP_RES"
+  if ! kill -0 "$INSTR_PID" 2>/dev/null; then
+    if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p1-results.json > "$ART/p1-results.json" 2>/dev/null && [ -s "$ART/p1-results.json" ]; then
+      GOT_RESULTS=1
+    fi
+    break
+  fi
+  sleep 1
+done
+
+"${ADB[@]}" exec-out screencap -p > "$ART/emulator-screen.png" 2>/dev/null || true
+say "screencap bytes=$(wc -c < "$ART/emulator-screen.png" 2>/dev/null || echo 0)"
+
+if kill -0 "$INSTR_PID" 2>/dev/null; then
+  for i in $(seq 1 90); do
+    kill -0 "$INSTR_PID" 2>/dev/null || break
+    sleep 1
+  done
+fi
+if kill -0 "$INSTR_PID" 2>/dev/null; then
+  say "instrumentation still running; terminating adb shell process"
+  kill "$INSTR_PID" 2>/dev/null || true
+fi
+wait "$INSTR_PID" 2>/dev/null
+INSTR_RC=$?
+say "instrumentation finished (adb rc=$INSTR_RC)"
+tail -20 "$ART/instrument.log" 2>/dev/null | sed 's/^/[instrument] /' || true
+
+if [ "$GOT_RESULTS" != "1" ]; then
+  if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p1-results.json > "$ART/p1-results.json" 2>/dev/null && [ -s "$ART/p1-results.json" ]; then
+    GOT_RESULTS=1
+  fi
+fi
+if [ "$GOT_RESULTS" != "1" ]; then
+  "${ADB[@]}" exec-out cat /sdcard/Android/data/dev.tailremote.host/files/p1-results.json > "$ART/p1-results.json" 2>/dev/null || true
+  if [ -s "$ART/p1-results.json" ]; then GOT_RESULTS=1; fi
+fi
+if [ "$GOT_RESULTS" != "1" ]; then
+  fail_step "p1-results.json was not produced"
+fi
+
+say "collecting logcat and service state"
+"${ADB[@]}" logcat -d -v threadtime > "$ART/logcat.txt" 2>&1 || true
+"${ADB[@]}" shell dumpsys activity services dev.tailremote.host > "$ART/dumpsys-services.txt" 2>&1 || true
+"${ADB[@]}" shell dumpsys media_projection > "$ART/dumpsys-media-projection.txt" 2>&1 || true
+"${ADB[@]}" shell dumpsys notification --noredact > "$ART/dumpsys-notification.txt" 2>&1 || true
+"${ADB[@]}" shell run-as dev.tailremote.host ls -lR files > "$ART/app-files.txt" 2>&1 || true
+"${ADB[@]}" shell settings get system user_rotation > "$ART/final-user-rotation.txt" 2>&1 || true
+
+# ---------------------------------------------------------------- summary / assertions
+python3 - "$ART" "$NATIVE_PASS" "$NATIVE_FAIL" "$NATIVE_RETRIED" <<'PY'
+import json, os, re, sys
+art, npass, nfail, nretried = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+def load(name):
+    p = os.path.join(art, name)
+    try:
+        return json.load(open(p, encoding='utf-8'))
+    except Exception as e:
+        return {"_load_error": f"{name}: {e}"}
+res = load('p1-results.json')
+view = load('viewer/viewer-result.json')
+lines = []
+ok = True
+def check(name, cond, detail=""):
+    global ok
+    lines.append(f"{'PASS' if cond else 'FAIL'} {name}{(' :: ' + str(detail)) if detail else ''}")
+    if not cond:
+        ok = False
+
+logcat = ""
+lc = os.path.join(art, 'logcat.txt')
+if os.path.isfile(lc):
+    logcat = open(lc, encoding='utf-8', errors='replace').read()
+p1log = ""
+plc = os.path.join(art, 'p1-logcat.txt')
+if os.path.isfile(plc):
+    p1log = open(plc, encoding='utf-8', errors='replace').read()
+stage_log = p1log if p1log.strip() else logcat
+
+# Native tests
+check('native.tests_all_passed', nfail == 0 and npass > 0, f"pass={npass} fail={nfail} retried={nretried}")
+try:
+    for line in open(os.path.join(art, 'native-summary.txt'), encoding='utf-8'):
+        line = line.strip()
+        if line.startswith('test_'):
+            lines.append('  native ' + line)
+except Exception:
+    pass
+
+# Device-side result
+stats = res.get('statsBeforeRestart', {}) if isinstance(res, dict) else {}
+final_stats = res.get('stats', {}) if isinstance(res, dict) else {}
+check('device.results_present', isinstance(res, dict) and '_load_error' not in res, res.get('_load_error', '') if isinstance(res, dict) else 'missing')
+check('device.instrument_ok', res.get('ok') is True, res.get('failure', ''))
+for k, v in (res.get('assertions') or {}).items():
+    check(f'device.{k}', v is True)
+check('device.consent_requests_once', stats.get('consentRequests') == 1, stats.get('consentRequests'))
+check('device.projection_starts', (stats.get('projectionStarts') or 0) >= 1, stats.get('projectionStarts'))
+check('device.no_unexpected_projection_stop', stats.get('projectionStops') == 0, stats.get('projectionStops'))
+check('device.offers_main_flow', (stats.get('offerCount') or 0) >= 4, stats.get('offerCount'))
+check('device.streaming_sessions', len(stats.get('streamingSessionIds') or []) >= 4, len(stats.get('streamingSessionIds') or []))
+check('device.rotation_resizes', (stats.get('captureResizes') or 0) >= 2, stats.get('captureResizes'))
+check('device.capture_still_active', stats.get('captureActive') is True)
+check('device.keyframes_sent', (stats.get('keyframesSent') or 0) > 0, stats.get('keyframesSent'))
+check('device.sdp_profile_recorded', bool(stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId')), stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId'))
+# H.264 SPS -> aligned answer profile-level-id.
+sps_parts = [stats.get('spsProfileIdc'), stats.get('spsConstraint'), stats.get('spsLevelIdc')]
+sps_hex = None
+if all(isinstance(v, int) and 0 <= v <= 255 for v in sps_parts):
+    sps_hex = ''.join(f'{v:02x}' for v in sps_parts)
+check('device.h264_sps_recorded', sps_hex is not None, sps_parts)
+check('device.h264_answer_aligned_to_sps', sps_hex is not None and stats.get('answerProfileLevelId') == sps_hex and sps_hex != stats.get('sdpProfileLevelId'), f"sps={sps_hex} engine={stats.get('sdpProfileLevelId')} answer={stats.get('answerProfileLevelId')}")
+
+# Device logcat markers (STAGE lines are TailRemote-tagged; debug build only).
+check('logcat.profile_aligned', len(re.findall(r'STAGE profile_aligned', stage_log)) >= 1 and 'aligned=true' in stage_log)
+check('logcat.capture_resized', len(re.findall(r'STAGE capture_resized', stage_log)) >= 2, len(re.findall(r'STAGE capture_resized', stage_log)))
+check('logcat.device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass', stage_log)) >= 2, len(re.findall(r'STAGE device_auth_bypass', stage_log)))
+tls_lines = re.findall(r'STAGE tls_identity [^\n]*', stage_log)
+check('logcat.tls_identity_two_starts', len(tls_lines) >= 2 and any('keyReused=true' in l for l in tls_lines[1:]), f"starts={len(tls_lines)}")
+check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve_once', r'STAGE ui_approve_always', r'STAGE ui_deny', r'STAGE ui_revoke_device']))
+check('logcat.p1_result_ready_ok', 'P1_RESULT_READY ok=true' in stage_log or 'P1_RESULT_READY ok=true' in logcat)
+check('logcat.no_flow_failed', 'STAGE p1_flow_failed' not in stage_log and 'STAGE flow_failed' not in stage_log)
+
+# Viewer-side result
+vassert = view.get('assertions', {}) if isinstance(view, dict) else {}
+check('viewer.result_present', isinstance(view, dict) and '_load_error' not in view and bool(vassert), view.get('_load_error', '') if isinstance(view, dict) else 'missing')
+for k, v in vassert.items():
+    check(f'viewer.{k}', v is True)
+for name in ['viewer-approval-once.png', 'viewer-once.png', 'viewer-approval-always.png', 'viewer-always.png',
+             'viewer-persistent.png', 'viewer-multisession.png', 'viewer-rotation-landscape.png',
+             'viewer-rotation-portrait.png', 'viewer-approval-denied.png', 'viewer-denied.png']:
+    shot = os.path.join(art, 'viewer', name)
+    check(f'viewer.screenshot_{name}', os.path.isfile(shot) and os.path.getsize(shot) > 5000,
+          f"{os.path.getsize(shot) if os.path.isfile(shot) else 0} bytes")
+check('artifacts.emulator_screenshot', os.path.isfile(os.path.join(art, 'emulator-screen.png')) and os.path.getsize(os.path.join(art, 'emulator-screen.png')) > 5000)
+check('artifacts.logcat', os.path.isfile(os.path.join(art, 'logcat.txt')) and os.path.getsize(os.path.join(art, 'logcat.txt')) > 1000)
+check('artifacts.dumpsys_notification', os.path.isfile(os.path.join(art, 'dumpsys-notification.txt')) and os.path.getsize(os.path.join(art, 'dumpsys-notification.txt')) > 200)
+check('artifacts.tls_store_exists', 'identity.json' in open(os.path.join(art, 'app-files.txt'), encoding='utf-8', errors='replace').read() if os.path.isfile(os.path.join(art, 'app-files.txt')) else False)
+
+lines.append('')
+lines.append('P1 evidence:')
+for section in ['approvalUiAllowOnce', 'approvalUiAlwaysTrust', 'approvalUiDeny', 'notificationAllowOnce', 'allowOnce',
+                'alwaysTrust', 'persistentReload', 'multiSession', 'rotation', 'devicesUi', 'revoke', 'deny', 'tlsRestart', 'settingsUi', 'h264']:
+    ev = (res.get('evidence') or {}).get(section) if isinstance(res, dict) else None
+    if ev is not None:
+        lines.append(f'  {section}={json.dumps(ev)}')
+lines.append(f"  hostKey(first)={((res.get('evidence') or {}).get('tlsRestart') or {}).get('firstHostKey')}")
+lines.append(f"  hostKey(second)={((res.get('evidence') or {}).get('tlsRestart') or {}).get('secondHostKey')}")
+lines.append(f'  final.consentRequests={final_stats.get("consentRequests")} projectionStops={final_stats.get("projectionStops")} captureActive={final_stats.get("captureActive")}')
+lines.append('')
+lines.append(f'OVERALL: {"PASS" if ok else "FAIL"}')
+text = '\n'.join(lines) + '\n'
+open(os.path.join(art, 'summary.txt'), 'w', encoding='utf-8').write(text)
+print(text)
+sys.exit(0 if ok else 1)
+PY
+SUMMARY_RC=$?
+if [ "$SUMMARY_RC" -ne 0 ]; then FAIL=1; fi
+
+say "artifacts:"
+find "$ART" -maxdepth 2 -type f -printf '%10s  %p\n' 2>/dev/null | sort -k2 || ls -lR "$ART"
+if [ "$FAIL" -ne 0 ]; then
+  echo "RUN_EMULATOR_TESTS_P1 result=FAIL"
+  exit 1
+fi
+echo "RUN_EMULATOR_TESTS_P1 result=OK"

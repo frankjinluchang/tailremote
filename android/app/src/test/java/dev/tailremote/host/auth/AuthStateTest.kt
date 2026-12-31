@@ -135,7 +135,7 @@ class AuthStateTest {
         assertFalse(auth.reserveOffer(grant.grantId))
         auth.releaseOffer(grant.grantId)
         assertTrue(auth.reserveOffer(grant.grantId))
-        auth.bindSession(grant.grantId, "sid-1")
+        assertTrue(auth.bindSession(grant.grantId, "sid-1"))
         assertFalse(auth.reserveOffer(grant.grantId))
 
         auth.endSession(grant.grantId, "sid-1")
@@ -151,18 +151,51 @@ class AuthStateTest {
         val cookie = rawCookie(auth.pairResult(JSONObject().put("request", request), ip, true))
         val g = auth.authenticate("tr_sess=$cookie", ip, true) as AuthCheck.Allowed
         assertTrue(auth.reserveOffer(g.grantId, null))
-        auth.bindSession(g.grantId, "sid-1")
+        assertTrue(auth.bindSession(g.grantId, "sid-1"))
         // Re-offer with the same grant while bound to sid-1: allowed only when it names
         // its own current session to replace.
         assertFalse(auth.reserveOffer(g.grantId, null))
         assertFalse(auth.reserveOffer(g.grantId, "other-sid"))
         assertTrue(auth.reserveOffer(g.grantId, "sid-1"))
-        auth.bindSession(g.grantId, "sid-2")
+        assertTrue(auth.bindSession(g.grantId, "sid-2"))
         // The old session ending must not remove the grant that now owns sid-2.
         auth.endSession(g.grantId, "sid-1")
         assertTrue(auth.authenticate("tr_sess=$cookie", ip, true) is AuthCheck.Allowed)
         assertFalse(auth.reserveOffer(g.grantId, null))
         assertTrue(auth.reserveOffer(g.grantId, "sid-2"))
+    }
+
+    @Test
+    fun bindSessionFailsWhenPersistentGrantIsRevokedBetweenReserveAndBind() {
+        val (auth, _, _) = newAuth()
+        val req = requestId(pairRequest(auth, name = "A"))
+        val devId = auth.approvePersistent(req).deviceId!!
+        val cookie = rawCookie(auth.pairResult(JSONObject().put("request", req), ip, true))
+        val g = auth.authenticate("tr_sess=$cookie", ip, true) as AuthCheck.Allowed
+        assertTrue(auth.reserveOffer(g.grantId))
+        // Host revoke completes while the offer is in flight: the grant is gone before
+        // bind. bindSession must report that so the caller tears down the new session.
+        val rev = auth.revokeDevice(devId)
+        assertEquals(listOf(g.grantId), rev.grants)
+        assertFalse("bindSession must report the grant is gone", auth.bindSession(g.grantId, "sid-late"))
+        assertTrue(auth.authenticate("tr_sess=$cookie", ip, true) is AuthCheck.Unauthorized)
+    }
+
+    @Test
+    fun bindSessionFailsWhenSingleUseGrantEndsDuringReloadOffer() {
+        val (auth, _, _) = newAuth()
+        val req = requestId(pairRequest(auth))
+        assertTrue(auth.approveOnce(req))
+        val cookie = rawCookie(auth.pairResult(JSONObject().put("request", req), ip, true))
+        val g = auth.authenticate("tr_sess=$cookie", ip, true) as AuthCheck.Allowed
+        assertTrue(auth.reserveOffer(g.grantId, null))
+        assertTrue(auth.bindSession(g.grantId, "sid-1"))
+        // Reload in flight: reserve replaces sid-1, then the old session ends (DELETE) and
+        // removes the single-use grant before the new session can be bound.
+        assertTrue(auth.reserveOffer(g.grantId, "sid-1"))
+        auth.endSession(g.grantId, "sid-1")
+        assertFalse("bindSession must report the single-use grant is gone", auth.bindSession(g.grantId, "sid-2"))
+        assertTrue(auth.authenticate("tr_sess=$cookie", ip, true) is AuthCheck.Unauthorized)
     }
 
     @Test
@@ -201,9 +234,9 @@ class AuthStateTest {
         val g1 = restarted.authenticate("tr_sess=$cookie", ip, true) as AuthCheck.Allowed
         assertFalse(g1.once)
         assertTrue(restarted.reserveOffer(g1.grantId))
-        restarted.bindSession(g1.grantId, "sid-a")
+        assertTrue(restarted.bindSession(g1.grantId, "sid-a"))
         assertTrue(restarted.reserveOffer(g1.grantId))
-        restarted.bindSession(g1.grantId, "sid-b")
+        assertTrue(restarted.bindSession(g1.grantId, "sid-b"))
         restarted.endSession(g1.grantId, "sid-a")
         assertTrue(restarted.authenticate("tr_sess=$cookie", ip, true) is AuthCheck.Allowed)
         assertTrue(restarted.authenticate("tr_sess=deadbeef", ip, true) is AuthCheck.Unauthorized)
@@ -226,6 +259,42 @@ class AuthStateTest {
         assertEquals(0, auth.deviceCount())
         assertTrue(store.devices.isEmpty())
         assertEquals(0, auth.pendingCount())
+    }
+
+    @Test
+    fun revokeDeviceReportsPersistFailureButStillRevokesInMemory() {
+        val store = FakeStore()
+        val (auth, _, _) = newAuth(store)
+        val req = requestId(pairRequest(auth, name = "A"))
+        val dev = auth.approvePersistent(req).deviceId!!
+        val cookie = rawCookie(auth.pairResult(JSONObject().put("request", req), ip, true))
+        store.failSave = true
+        val r = auth.revokeDevice(dev)
+        assertEquals(1, r.grants.size)
+        assertFalse(r.persisted)
+        // In-memory revocation is immediate and complete even when the store write failed.
+        assertEquals(0, auth.deviceCount())
+        assertTrue(auth.authenticate("tr_sess=$cookie", ip, true) is AuthCheck.Unauthorized)
+    }
+
+    @Test
+    fun deniedPendingEntriesDoNotOccupyApprovalQueue() {
+        val (auth, _, _) = newAuth(FakeStore())
+        // 16 different IPs each get one request denied; a denied pending entry must not
+        // keep occupying one of the 16 queue slots until its TTL (finding J).
+        for (i in 0 until 16) {
+            val peer = "10.0.0.$i"
+            val req = requestId(pairRequest(auth, name = "R$i", peer = peer))
+            assertTrue(auth.deny(req))
+            assertEquals(0, auth.pendingCount())
+        }
+        // The denied IP is still rejected at pair-result (from the denied-IP set).
+        val denied = auth.pairResult(JSONObject().put("request", "0".repeat(32)), "10.0.0.0", true)
+        assertEquals(403, denied.status)
+        // And the queue is empty, so a fresh IP can enqueue immediately.
+        val other = pairRequest(auth, name = "Other", peer = ip2)
+        assertEquals(202, other.status)
+        assertEquals(1, auth.pendingCount())
     }
 
     @Test
@@ -390,15 +459,18 @@ class AuthStateTest {
         assertEquals(2, auth.deviceCount())
         val cookieB = rawCookie(auth.pairResult(JSONObject().put("request", reqB), ip, true))
 
-        val removedGrants = auth.revokeDevice(devA)
-        assertEquals(1, removedGrants.size)
+        val revA = auth.revokeDevice(devA)
+        assertTrue(revA.persisted)
+        assertEquals(1, revA.grants.size)
         assertEquals(1, auth.deviceCount())
         assertTrue(auth.authenticate("tr_sess=$cookieA", ip, true) is AuthCheck.Unauthorized)
         assertTrue(auth.authenticate("tr_sess=$cookieB", ip, true) is AuthCheck.Allowed)
         assertEquals(1, store.devices.size)
         assertEquals(devB, store.devices[0].id)
 
-        assertTrue(auth.revokeDevice(devB).isNotEmpty())
+        val revB = auth.revokeDevice(devB)
+        assertTrue(revB.grants.isNotEmpty())
+        assertTrue(revB.persisted)
         assertTrue(auth.authenticate("tr_sess=$cookieB", ip, true) is AuthCheck.Unauthorized)
         assertEquals(0, auth.deviceCount())
         assertTrue(store.devices.isEmpty())
@@ -406,7 +478,9 @@ class AuthStateTest {
         val reqC = requestId(pairRequest(auth, name = "C"))
         val devC = auth.approvePersistent(reqC).deviceId!!
         assertEquals(1, auth.deviceCount())
-        assertTrue(auth.revokeDevice(devC).isEmpty())
+        val revC = auth.revokeDevice(devC)
+        assertTrue(revC.grants.isEmpty())
+        assertTrue(revC.persisted)
         assertEquals(0, auth.deviceCount())
         assertEquals(0, auth.pendingCount())
         assertEquals(410, auth.pairResult(JSONObject().put("request", reqC), ip, true).status)

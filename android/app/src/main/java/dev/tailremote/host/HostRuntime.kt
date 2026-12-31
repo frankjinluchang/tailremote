@@ -1,6 +1,7 @@
 package dev.tailremote.host
 
 import android.media.projection.MediaProjection
+import android.app.Activity
 
 /**
  * Process-wide handoff between the Activity (consent + UI), the foreground service and the
@@ -21,7 +22,14 @@ object HostRuntime {
     /** Set while a privileged in-app approval/revocation UI is resumed (input gate for P2). */
     @Volatile var adminUiResumed: Boolean = false
 
+    /** Currently resumed privileged admin screen, if any (debug harness evidence). */
+    @Volatile var adminActivity: Activity? = null
+    @Volatile var approvalActivity: Activity? = null
+    @Volatile var devicesActivity: Activity? = null
+    @Volatile var settingsActivity: Activity? = null
+
     private val lock = Any()
+    private var adminUiDepth: Int = 0
     private var pendingProjection: MediaProjection? = null
 
     /** Activity obtained the MediaProjection; hand it to the service (or queue until it is foreground). */
@@ -61,6 +69,20 @@ object HostRuntime {
     fun clearPendingProjection() {
         synchronized(lock) {
             pendingProjection = null
+        }
+    }
+
+    fun onAdminUiResumed() {
+        synchronized(lock) {
+            adminUiDepth += 1
+            adminUiResumed = adminUiDepth > 0
+        }
+    }
+
+    fun onAdminUiPaused() {
+        synchronized(lock) {
+            adminUiDepth = maxOf(0, adminUiDepth - 1)
+            adminUiResumed = adminUiDepth > 0
         }
     }
 

@@ -36,10 +36,19 @@ object HttpParser {
     private const val MAX_REQUEST_LINE = 8 * 1024
     private val METHOD_TOKEN = Regex("^[A-Z]{1,16}$")
 
-    fun read(input: InputStream, peerIp: String, secure: Boolean = true): HttpRequest {
+    fun read(
+        input: InputStream,
+        peerIp: String,
+        secure: Boolean = true,
+        deadlineMs: Long = 0L,
+        nowMs: () -> Long = { System.currentTimeMillis() }
+    ): HttpRequest {
         val headerBytes = ByteArrayOutputStream()
         var last4 = 0
         while (true) {
+            if (deadlineMs > 0 && nowMs() > deadlineMs) {
+                throw HttpParseException(408, "Request timeout.")
+            }
             val b = input.read()
             if (b < 0) throw HttpParseException(400, "Incomplete request.")
             headerBytes.write(b)
@@ -71,6 +80,10 @@ object HttpParser {
         for (i in 1 until lines.size) {
             val line = lines[i]
             if (line.isEmpty()) continue
+            // Obs-fold continuation lines are not valid HTTP/1.1 (finding C).
+            if (line[0] == ' ' || line[0] == '\t') {
+                throw HttpParseException(400, "Malformed header.")
+            }
             val idx = line.indexOf(':')
             if (idx <= 0) throw HttpParseException(400, "Malformed header.")
             val name = line.substring(0, idx).trim().lowercase()
@@ -78,6 +91,11 @@ object HttpParser {
                 throw HttpParseException(400, "Malformed header name.")
             }
             val value = line.substring(idx + 1).trim()
+            for (c in value) {
+                if ((c.code < 0x20 && c.code != 0x09) || c.code == 0x7f) {
+                    throw HttpParseException(400, "Malformed header value.")
+                }
+            }
             val prev = headers[name]
             if (prev != null) {
                 if (name == "content-length") throw HttpParseException(400, "Duplicate Content-Length.")
@@ -101,6 +119,9 @@ object HttpParser {
         val body = ByteArray(contentLength)
         var off = 0
         while (off < contentLength) {
+            if (deadlineMs > 0 && nowMs() > deadlineMs) {
+                throw HttpParseException(408, "Request timeout.")
+            }
             val n = input.read(body, off, contentLength - off)
             if (n < 0) throw HttpParseException(400, "Incomplete request body.")
             off += n

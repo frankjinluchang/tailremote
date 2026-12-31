@@ -1,12 +1,26 @@
-# TailRemote Android host — P0 spike
+# TailRemote Android host — P0 spike + P1 product flow
 
-This directory is the **debug-only P0 spike** for making Android a TailRemote *host*
-(remote-control the phone), validated entirely in CI on an Android emulator
-(`.github/workflows/android-p0.yml`). It is not a product build: no release signing, no
-settings UI, no input/audio, and a single capture session.
+This directory builds two debug-only Android host lanes, both validated in CI on an
+Android emulator:
 
-The full design and phased plan are in `tmp/android-host-design.md` (task-114); this
-README documents how the P0 tree is built and tested.
+- **P0 spike** (`.github/workflows/android-p0.yml`, `P0Instrumentation`): stop/go proof
+  that `tailrtc` + Mbed TLS cross-compile for Android and that
+  `MediaProjection` → `VirtualDisplay` → `MediaCodec` H.264 → JNI → `tailrtc` → browser
+  `RTCPeerConnection` delivers the phone screen to the existing `web/` viewer over a
+  Direct HTTPS server. It uses an explicit debug `autoApprove` hook and the blue test
+  pattern.
+- **P1 product flow** (`.github/workflows/android-p1.yml`, `P1Instrumentation`): the
+  product shell — Start/Stop sharing, the real approval state machine with the in-app
+  approval screen (6-letter pairing code), trusted devices (persistent browsers) and
+  revoke, settings, notification, `FLAG_SECURE`/obscured-touch protection, device-auth
+  gating (with a debug-only harness bypass), multi-session (up to 4 concurrent viewer
+  sessions, 409 when full), rotation/resize while streaming, H.264 SPS/SDP profile-level
+  alignment, and a persistent Keystore-wrapped TLS identity (stable `hostKey`). No
+  auto-approve, no test pattern.
+
+It is still not a release build: no release signing and no remote input/audio yet (those
+are P2/P3). The phased design is in `tmp/android-host-design.md` (task-114) and the P1
+status/evidence report is in `tmp/android-p1-report.md`.
 
 ## What P0 proves
 
@@ -19,6 +33,66 @@ README documents how the P0 tree is built and tested.
 3. A second viewer session (page reload) reconnects without a second consent prompt.
 4. H.264 profile/level negotiation and CSD/SPS/PPS behavior are recorded as evidence.
 
+## What P1 adds
+
+1. **Real approval UI** (`ApprovalActivity`, non-exported): pending browser requests with
+   viewer name, platform, IP, expiry and the 6-letter display-only pairing code;
+   Allow once / Always trust / Deny. The approval screen is `FLAG_SECURE` (no
+   screenshots/recents/MediaProjection capture) and rejects touches flagged as coming
+   from an overlay (`filterTouchesWhenObscured` + `AdminUi` flag check). Always trust
+   requires device auth (`BiometricPrompt` with strong biometric or device credential on
+   API 30+, keyguard confirm-credential on API 29), with a bypass that is only honoured
+   in debug builds with the harness flag (`DeviceAuthPolicy`).
+2. **Trusted devices UI** (`DevicesActivity`): lists trusted browsers (name, platform, IP,
+   trusted/last-seen times); Revoke is device-auth gated, confirms, persists the removal,
+   ends every session owned by that device's grants, and surfaces a persistence failure.
+3. **Settings UI** (`SettingsActivity`): port, capture long edge, fps, max bitrate,
+   tailnet-only, validated/clamped (`HostSettings.sanitized()`), saved to
+   app-private SharedPreferences and applied on the next Start (read-only while the debug
+   harness owns the config).
+4. **Generic approval notification** (`host_approvals` channel): title "Approval
+   requested", generic text, `VISIBILITY_PRIVATE` with a generic `publicVersion`; it never
+   contains the pairing code or viewer name. The pairing code is only shown on the
+   approval screen and in debug-build logcat; release AuthState logs redact
+   request/code/name/device material (`AuthLog`).
+5. **Multi-session `SessionManager`**: up to `HostConfig.maxSessions` (hard cap 4)
+   concurrent tailrtc sessions, one `RtcListener` per session; capacity full → 409
+   (`SessionBusyException`); per-grant ownership; relay slots allocated with port stride
+   100 (`10656/10657`-style: `relayGuestPort + slot*100`, `relayBrowserPort + slot*100`);
+   disconnected sessions are reaped off the tailrtc callback thread (~10 s); the frame
+   fan-out is one lock-guarded send per connected session.
+6. **Rotation/resize while streaming**: `MediaProjection.Callback.onCapturedContentResize`
+   (API 34+) and a `DisplayManager` fallback (API 29-33) recreate the encoder at the new
+   even dimensions (`CaptureGeometry`, long edge capped), resize/retarget the
+   `VirtualDisplay`, wait for a keyframe carrying the new SPS/PPS, and keep all viewer
+   sessions connected — no new consent, no reconnect. Rotation is detected by the viewer
+   from the WebRTC track resolution itself (the host deliberately does not send
+   `display-configuration-changed`, which the touch viewer would treat as a display
+   re-selection and a full re-offer).
+7. **H.264 SPS/SDP alignment** (`H264Sdp`): the offer answer's `a=fmtp`
+   `profile-level-id` is rewritten to the encoder's in-band SPS profile/constraint/level
+   (`4d001f` engine value → `4d4032` from SPS 77/64/50 on the emulator), logged as
+   `profile_aligned engine=... answer=... sps=... aligned=...`.
+8. **Persistent TLS identity** (`TlsIdentityStore` + `AndroidKeyProtector`): app-private
+   `files/tls/identity.json` with a Keystore-wrapped PKCS#8 EC key (AES-256-GCM,
+   `AndroidKeyStore` alias `tailremote_tls_identity_v1`) and the certificate chain; the
+   key is reused when it matches the cert (stable `hostKey`) and the cert is renewed in
+   place when missing SAN/expiring within 30.5 days/SAN IP or DNS set changed (desktop
+   `cert_needs_renewal` parity). Corrupt/unwrappable stores or a key/cert mismatch
+   produce a new key pair; a failed protector/write still yields a usable in-memory
+   identity for that sharing period.
+9. **Hardening** from the P1a security review: HTTP parser rejects obs-fold and control
+   characters in header values (HTAB allowed), enforces a total per-request deadline
+   (15 s → 408); TLS protocol/cipher restriction fails closed (`start()` returns false,
+   binds nothing); `revokeDevice` reports persistence failure; denied pending entries do
+   not occupy the approval queue; a failed single-use reload negotiation ends the stale
+   grant; `DirectServer.start()` after `stop()` is rejected; debug extras
+   (`p0_autostart`/`p0_test_pattern`) are gated on `BuildConfig.DEBUG`.
+10. **P1 CI proof**: `P1Instrumentation` drives the real phone UI; `viewer-e2e-p1.mjs`
+    drives the real web viewer; `run-emulator-tests-p1.sh` coordinates rotation and
+    combines device + viewer evidence; `android-p1.yml` mirrors the P0 JDK 17 pins and
+    runner setup. `android-p0.yml` is unchanged and stays green.
+
 ## Layout
 
 | Path | Purpose |
@@ -26,61 +100,125 @@ README documents how the P0 tree is built and tested.
 | `gradlew`, `gradle/wrapper/` | Gradle 8.14.3 wrapper (jar sha256 verified; distribution SHA pinned) |
 | `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties` | Root build: AGP 8.13.2, Kotlin 2.2.21, JDK 17 |
 | `app/build.gradle.kts` | minSdk 29, compile/target 36, NDK 27.3.13750724, CMake 3.31.5, `web/` as assets |
-| `app/src/main/AndroidManifest.xml` | Permissions, launcher Activity, `mediaProjection` foreground service |
-| `app/src/debug/AndroidManifest.xml` | Debug-only `P0Instrumentation` component |
-| `app/src/main/java/dev/tailremote/host/` | Kotlin host: UI, service, capture, RTC session, TLS/HTTPS/API |
+| `app/src/main/AndroidManifest.xml` | Permissions, launcher + admin Activities, `mediaProjection` foreground service |
+| `app/src/debug/AndroidManifest.xml` | Debug-only `P0Instrumentation` and `P1Instrumentation` components |
+| `app/src/main/java/dev/tailremote/host/` | Kotlin host: product UI (`MainActivity`, `AdminActivity`, `ApprovalActivity`, `DevicesActivity`, `SettingsActivity`), service, capture, RTC sessions, TLS/HTTPS/API, auth |
+| `app/src/main/java/dev/tailremote/host/auth/` | Approval state machine, device store, log redaction |
+| `app/src/main/java/dev/tailremote/host/net/` | HTTP parser, TLS listener, router, static assets, TLS identity + Keystore-wrapped store |
+| `app/src/main/java/dev/tailremote/host/rtc/` | JNI wrapper, multi-session manager, H.264 SDP alignment, relay slots |
+| `app/src/main/java/dev/tailremote/host/capture/` | MediaProjection → MediaCodec capture, geometry helpers, rotation/resize |
 | `app/src/main/cpp/jni/tailremote_jni.c` | JNI bridge over the unchanged `tailrtc` C API |
 | `app/src/main/cpp/CMakeLists.txt` | Builds `tailrtc` sources + `libtailremote_host.so` |
-| `app/src/debug/java/dev/tailremote/host/P0Instrumentation.kt` | CI driver: consent click, waits, evidence JSON |
+| `app/src/debug/java/dev/tailremote/host/P0Instrumentation.kt` | P0 CI driver: test pattern, auto-approve, waits, evidence JSON |
+| `app/src/debug/java/dev/tailremote/host/P1Instrumentation.kt` | P1 CI driver: real Start/approval/trust/revoke/deny/rotation/restart/settings flow |
 | `scripts/build-mbedtls-android.sh` | Mbed TLS 3.6.4 cross-build (existing tailrtc config, SHA pinned) |
 | `scripts/build-native-tests.sh` | Builds the 8 upstream `tailrtc` C tests for Android |
 | `tests-native/CMakeLists.txt` | `add_subdirectory(tailrtc)` for tests with `-Wno-error` |
-| `../tests/android/` | UDP relay harness, CDP viewer E2E, build verifier, emulator runner |
-| `../.github/workflows/android-p0.yml` | Two-job CI workflow |
+| `../tests/android/` | UDP relay, P0/P1 CDP viewer E2E, P0/P1 emulator runners, build verifier |
+| `../.github/workflows/android-p0.yml`, `android-p1.yml` | Two-job CI workflows (P0 lane unchanged) |
 
 ## Toolchain (pinned)
 
 AGP 8.13.2, Gradle 8.14.3, Kotlin 2.2.21, JDK 17, compileSdk/targetSdk 36, minSdk 29,
-NDK 27.3.13750724, SDK CMake 3.31.5, BouncyCastle `bcpkix-jdk18on:1.86` (P0 TLS identity
-only), Mbed TLS 3.6.4 (existing `tailrtc/third_party/mbedtls_tailrtc_config.h`).
+NDK 27.3.13750724, SDK CMake 3.31.5, BouncyCastle `bcpkix-jdk18on:1.86` (self-signed TLS
+certificate + KeyStore), Mbed TLS 3.6.4 (existing
+`tailrtc/third_party/mbedtls_tailrtc_config.h`).
 
-## Build locally (or on a runner with the Android SDK)
+## Build and test locally
 
 ```sh
 cd android
-./gradlew --no-daemon :app:assembleDebug
+./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
 bash ../tests/android/verify-build.sh ../artifacts/build
 bash scripts/build-native-tests.sh x86_64
+cd ..
+node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.test.mjs
+bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.sh
 ```
 
-No signing material is committed: debug builds use the local auto-generated debug
-keystore. `android/.gitignore` excludes `build/`, `.gradle/`, `.cxx/`, `local.properties`
-and `*.keystore`/`*.jks`.
+The JVM unit tests (78 at P1) cover the approval/auth state machine, HTTP parser
+(hardening + deadline), router/auth routes, TLS identity + persistent store, capture
+geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
+debug-only device-auth bypass policy. No signing material is committed: debug builds use
+the local auto-generated debug keystore. `android/.gitignore` excludes `build/`,
+`.gradle/`, `.cxx/`, `local.properties` and `*.keystore`/`*.jks`.
 
 ## How the emulator proof works
 
-The workflow's second job runs `tests/android/run-emulator-tests.sh` inside
-`ReactiveCircus/android-emulator-runner` (API 35, `google_apis`, `x86_64`). That script:
+**P0** (`tests/android/run-emulator-tests.sh`, `android-p0.yml`): pushes/runs the 8 C tests,
+installs the APK, starts two UDP relay pairs (slot 0 + slot 1), starts
+`P0Instrumentation` (`autoApprove=true`, test pattern), forwards `tcp:17444 -> tcp:7444`,
+starts headless Chrome and `viewer-e2e.mjs` (blue test pattern render, reload/reconnect
+without re-consent), then collects `p0-results.json`, `viewer-result.json`, screenshots,
+logcat, `dumpsys` and computes `summary.txt`.
 
-1. pushes and runs the 8 compiled C tests in `/data/local/tmp/trtests`;
-2. installs the debug APK and starts `P0Instrumentation` via `am instrument`;
-3. runs a Node UDP relay (`tests/android/udp-relay.mjs`) because the emulator is behind
-   slirp NAT — see `SessionManager.kt` relay mode and the relay's header comment;
-4. starts headless Google Chrome on the runner, forwards `tcp:17444 -> tcp:7444`, and
-   drives the viewer with `tests/android/viewer-e2e.mjs` over CDP: check H.264 receive
-   capability, wait for the blue test pattern to render in `<video>`, screenshot, reload,
-   wait for the second session, screenshot;
-5. collects `p0-results.json`, `viewer-result.json`, screenshots, logcat, `dumpsys`, and
-   computes `summary.txt` (exit 1 on any failure).
+**P1** (`tests/android/run-emulator-tests-p1.sh`, `android-p1.yml`): same device setup
+(native tests, install, wake, notifications permission grant, two UDP relay pairs, logcat
+capture) then:
 
-## P0-only shortcuts (do not ship)
+1. starts `P1Instrumentation` (`autoApprove=false`, `deviceAuthBypass=true` debug harness);
+   it taps the product **Start sharing** button, accepts the system consent dialog, waits
+   for capture + `httpReady`;
+2. the runner starts headless Chrome and `viewer-e2e-p1.mjs` (in the background) and a
+   rotation coordinator that watches the viewer log (`P1_PHASE rotation_ready`) and
+   `/p0/debug`;
+3. viewer: fresh browser → approval overlay/code → host taps **Allow once** → video;
+   clear cookies + reload → overlay/code → host taps **Always trust** → video; persistent
+   reload → auto-connect, no overlay; second tab → two concurrent sessions; both videos
+   rotate to landscape and back (runner drives `settings put system user_rotation 1/0`)
+   while continuing to play; close second tab → host revokes via the trusted-devices UI →
+   reload → approval overlay → host taps **Deny** → denied message and `/api/auth-info`
+   403 `denied:true`;
+4. instrument then verifies the TLS identity across a product **Stop** → **Start sharing**
+   restart (same `hostKey`, log `keyReused=true`, one new consent) and opens the Settings
+   screen (`FLAG_SECURE`);
+5. collects `p1-results.json`, `viewer/viewer-result.json`, 10 viewer screenshots,
+   logcat, `dumpsys notification/media_projection/services`, app files listing, and
+   computes `summary.txt` (exit 1 on any failed assertion, native test, missing artifact,
+   or missing log marker).
 
-- Self-signed TLS identity generated in-app with BouncyCastle (design called for native
-  Mbed TLS x509write / Keystore in P1).
-- Approval is a stub: the CI instrumentation sets `autoApprove=true`, so `POST
-  /api/pair-request` is approved immediately; `/p0/debug` is an unauthenticated debug
-  endpoint (release builds do not register it).
-- Emulator UDP relay SDP rewriting (`SessionManager.kt`).
-- No audio (`/api/sessions/<id>/audio` returns 400), no input/DataChannel handling, no
-  multiple displays, no persistence, no release signing.
-- `tests-native/CMakeLists.txt` adds `-Wno-error` for newer NDK clang warnings.
+`P1Instrumentation` writes evidence and assertions to `files/p1-results.json`; the
+runner/`summary.txt` cross-checks them against `viewer-result.json` and device logcat
+markers (`profile_aligned ... aligned=true`, `capture_resized` ×2,
+`device_auth_bypass` ×2, `tls_identity ... keyReused=true` on the second start,
+`ui_approve_once`/`ui_approve_always`/`ui_deny`/`ui_revoke_device`, `P1_RESULT_READY
+ok=true`).
+
+## Security model (P1)
+
+- The only authority to approve, trust, deny or revoke is the phone UI. The admin
+  Activities are `android:exported="false"`, and the HTTP router exposes no admin routes.
+  `/p0/debug` is registered only in debug builds.
+- Approval/devices/settings screens set `FLAG_SECURE` and set
+  `filterTouchesWhenObscured` on the root view; `AdminActivity.dispatchTouchEvent` also
+  drops touch events with `FLAG_WINDOW_IS_OBSCURED`/`FLAG_WINDOW_IS_PARTIALLY_OBSCURED`.
+- Reusing a pairing code is not possible: the code is display-only; the browser only
+  submits the opaque request handle and receives a host-issued cookie. Codes, request
+  handles, viewer names and device/grant ids are redacted from logs in release builds.
+- The approval notification never contains the code or viewer name, and sets a generic
+  lockscreen `publicVersion` with `VISIBILITY_PRIVATE`.
+- Always trust and revoke require device auth (strong biometric or device credential).
+  The bypass (`DeviceAuthPolicy`) requires `BuildConfig.DEBUG && harnessActive &&
+  deviceAuthBypass` and is only set by `P1Instrumentation`.
+- HTTPS: TLS 1.2+ only, ECDSA/ECDHE-GCM suite intersection, restrictions fail closed,
+  COOP/CSP/X-Frame-Options on the viewer shell, same-origin + `Sec-Fetch-Site` CSRF
+  checks, 16-connection cap, per-request deadline, strict bounded HTTP parser, one
+  request per connection, `Content-Length` only, no transfer codings.
+- TLS identity key is wrapped by an AndroidKeyStore AES-256-GCM key (non-exportable) and
+  stored only in app-private storage; device cookies are stored only as SHA-256 hashes;
+  the identity JSON is never copied into CI artifacts (only its listing is).
+- Known limits: `tailnetOnly` is implemented at the engine level (`nativeSetTailscaleOnly`)
+  while the HTTPS listener still binds `0.0.0.0` (desktop parity); deny is an in-memory
+  per-IP block for the sharing period; rotation on API 29-33 uses the display-listener
+  fallback, which is not exercised by the API 35 CI (API 34+ uses
+  `onCapturedContentResize`); the debug harness does not test the biometric prompt
+  itself, only the device-auth gate/bypass policy.
+
+## Not shipped yet (P2/P3)
+
+- Remote input / DataChannel control, audio (`/api/sessions/<id>/audio` still 400),
+  multiple displays, clipboard/file transfer, release signing and update checks.
+- A UI test for editing/saving settings (form validation is unit-tested and the screen
+  is opened under `FLAG_SECURE` in CI; the harness keeps the form read-only).
+- Release packaging, VPN/tailnet discovery helpers, and desktop-parity admin routes
+  (intentionally absent).

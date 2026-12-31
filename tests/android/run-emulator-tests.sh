@@ -30,6 +30,7 @@ FAIL=0
 INSTR_PID=""
 CHROME_PID=""
 RELAY_PID=""
+RELAY_PID2=""
 LOG_PID=""
 FORWARD_SET=0
 DEVICE_TESTS="/data/local/tmp/trtests"
@@ -40,7 +41,7 @@ fail_step() { echo "STEP FAILED: $*" >&2; FAIL=1; }
 cleanup() {
   set +e
   if [ "$FORWARD_SET" = "1" ]; then "${ADB[@]}" forward --remove tcp:17444 >/dev/null 2>&1; fi
-  for pid in "$CHROME_PID" "$RELAY_PID" "$LOG_PID" "$INSTR_PID"; do
+  for pid in "$CHROME_PID" "$RELAY_PID" "$RELAY_PID2" "$LOG_PID" "$INSTR_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null
       sleep 1
@@ -164,9 +165,13 @@ fi
 "${ADB[@]}" logcat -v threadtime -s TailRemote:* > "$ART/p0-logcat.txt" 2>&1 &
 LOG_PID=$!
 
-say "starting UDP relay (guest 19556, browser 19557)"
+say "starting UDP relays (slot 0: 19556/19557, slot 1: 19656/19657)"
 node "$REPO_ROOT/tests/android/udp-relay.mjs" 19556 19557 5000 > "$ART/relay.log" 2>&1 &
 RELAY_PID=$!
+# P1b multi-session support: a second relay pair for relay slot 1 (ports +100) so a
+# lingering old session plus a new session never point the browser at an unbound port.
+node "$REPO_ROOT/tests/android/udp-relay.mjs" 19656 19657 5000 > "$ART/relay2.log" 2>&1 &
+RELAY_PID2=$!
 sleep 1
 
 say "starting instrumentation"

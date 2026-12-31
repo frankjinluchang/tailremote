@@ -27,6 +27,8 @@ object HostConfig {
     @Volatile var timeoutSec: Int = 180
     /** True when the debug harness owns the config (product UI must not overwrite it). */
     @Volatile var harnessActive: Boolean = false
+    /** Debug harness only: skip the system device-auth prompt for Always trust / revoke. */
+    @Volatile var deviceAuthBypass: Boolean = false
 
     /** Emulator-only UDP relay harness: engine talks to relayGuestPort, browser to relayBrowserPort. */
     val relayMode: Boolean
@@ -45,6 +47,7 @@ object HostConfig {
 
     fun resetHarnessOverrides() {
         harnessActive = false
+        deviceAuthBypass = false
         autoApprove = false
         relayGuestPort = 0
         relayBrowserPort = 0

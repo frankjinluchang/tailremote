@@ -2,6 +2,7 @@ package dev.tailremote.host.net
 
 import dev.tailremote.host.auth.AuthState
 import dev.tailremote.host.auth.DeviceRecord
+import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.auth.DeviceStore
 import dev.tailremote.host.rtc.SessionApi
 import dev.tailremote.host.rtc.SessionBusyException
@@ -10,6 +11,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,14 +31,17 @@ class RouterTest {
         var busy = false
         var failOffer = false
         var createCalls = 0
-        /** When true, a new session from the same owner replaces that owner's old one. */
-        var replaceOwned = false
+        var lastReplaceSid: String? = null
+        /** Test hook run after reserveOffer and before the new session is inserted. */
+        var onCreate: ((ownerGrantId: String) -> Unit)? = null
 
-        override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
+        override fun createSession(offerSdp: String, ownerGrantId: String, replaceSid: String?): JSONObject {
             createCalls++
+            lastReplaceSid = replaceSid
+            onCreate?.invoke(ownerGrantId)
+            if (replaceSid != null && sessions[replaceSid] == ownerGrantId) sessions.remove(replaceSid)
             if (busy) throw SessionBusyException()
             if (failOffer) throw IllegalStateException("bad offer")
-            if (replaceOwned) sessions.entries.removeAll { it.value == ownerGrantId }
             val id = (next++).toString(16).padStart(32, '0')
             sessions[id] = ownerGrantId
             return JSONObject().put("sessionID", id).put("sdp", "v=0\r\no=- test\r\n")
@@ -345,7 +350,6 @@ class RouterTest {
     @Test
     fun onceGrantReloadWithoutDeleteReplacesItsOwnSession() {
         val fx = fixture()
-        fx.sessions.replaceOwned = true
         val cookie = onceCookie(fx)
         val first = offer(fx, cookie)
         assertEquals(200, first.status)
@@ -367,6 +371,34 @@ class RouterTest {
         // The new session can still be deleted by its owner, which ends the once grant.
         assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid2", cookie = cookie, headers = sameOrigin)).status)
         assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+    }
+
+    @Test
+    fun failedOnceReloadEndsStaleGrantAndOldSession() {
+        val fx = fixture()
+        val cookie = onceCookie(fx)
+        val first = offer(fx, cookie)
+        assertEquals(200, first.status)
+        val sid1 = body(first).getString("sessionID")
+        // Reload negotiation fails after the old session was already replaced: the
+        // single-use grant must not remain bound to the dead session.
+        fx.sessions.failOffer = true
+        assertEquals(400, offer(fx, cookie).status)
+        assertTrue(fx.sessions.sessions.isEmpty())
+        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+        assertEquals(401, offer(fx, cookie).status)
+        // A late DELETE for the old session is unauthenticated now (grant ended) and harmless.
+        assertEquals(401, fx.router.handle(req("DELETE", "/api/sessions/$sid1", cookie = cookie, headers = sameOrigin)).status)
+    }
+
+    @Test
+    fun persistentGrantOffersNeverReplaceItsOtherSessions() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+        assertEquals(200, offer(fx, cookie).status)
+        assertEquals(200, offer(fx, cookie).status)
+        assertEquals(2, fx.sessions.sessions.size)
+        assertNull(fx.sessions.lastReplaceSid)
     }
 
     @Test
@@ -398,6 +430,33 @@ class RouterTest {
             JSONObject().put("cookieSha256", it.cookieSha256).put("id", it.id)
         }))
         assertFalse(saved.toString().contains(cookie.removePrefix("tr_sess=")))
+    }
+
+    @Test
+    fun revokeDuringInFlightOfferDeletesNewSessionAndDenies() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+        val deviceId = fx.auth.deviceViews().single().id
+        var revoked: RevokeResult? = null
+        // Recreate the verifier's race: authenticate + reserveOffer succeed, then the host
+        // revoke removes the grant and runs endSessionsForOwner while the offer still has
+        // not inserted its new session; createSession then adds one for the removed grant.
+        fx.sessions.onCreate = { grantId ->
+            revoked = fx.auth.revokeDevice(deviceId)
+            fx.sessions.endSessionsForOwner(grantId)
+        }
+        val res = offer(fx, cookie)
+        assertEquals(403, res.status)
+        assertEquals("Approval required.", body(res).getString("error"))
+        assertEquals(1, revoked!!.grants.size)
+        assertEquals(1, fx.sessions.createCalls)
+        // The just-created session must be torn down, not left owned by the revoked grant.
+        assertTrue("session owned by revoked grant survived", fx.sessions.sessions.isEmpty())
+        // Revoke is complete: old cookie dead, further offers denied, no grants left.
+        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+        // Further offers with the revoked cookie are unauthenticated (401), not pending.
+        assertEquals(401, offer(fx, cookie).status)
+        assertEquals(0, fx.auth.revokeDevice(deviceId).grants.size)
     }
 
     // ---------------------------------------------------------------- ownership

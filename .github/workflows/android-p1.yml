@@ -1,0 +1,181 @@
+name: Android P1 Product Flow
+
+# Android host P1 product-proof lane (task-156 milestone 2):
+#   job 1: Gradle debug APK + JVM unit tests (approval/auth state machine, HTTP parser,
+#          H.264 SDP alignment, TLS identity store, capture geometry, ...) + Android NDK
+#          build of tailrtc + portable C tests (x86_64)
+#   job 2: API 35 google_apis x86_64 emulator: native C tests on device, P1Instrumentation
+#          drives the PRODUCT flow on the phone (no auto-approve, no test pattern):
+#          Start sharing -> consent once -> in-app ApprovalActivity (FLAG_SECURE,
+#          obscured-touch filter, pairing code, generic notification) -> Allow once ->
+#          Always trust (debug-only device-auth bypass) -> trusted devices revoke -> Deny ->
+#          TLS identity restart (stable hostKey) -> Settings; headless Chrome on the runner
+#          drives the real web viewer through pair-approval overlay -> video, persistent
+#          auto-connect, second tab multi-session, rotation while streaming, revoke/deny.
+#
+# Native C tests are run on the emulator by tests/android/run-emulator-tests-p1.sh, which
+# gives a failed binary at most one retry and only when it aborts with exit 134 (known
+# tailrtc timing assertions under emulator load), same policy as the P0 lane.
+#
+# Deliberately separate from release.yml / ci-checks.yml / android-p0.yml. Trigger paths
+# are limited to the Android P1 files so unrelated lanes (windows/**, macos/**, linux/**,
+# docs/**) never run it. Push is restricted to main so a release push plus its tag push does
+# not run the workflow twice; forks of the tree can still use workflow_dispatch.
+#
+# JDK 17 is pinned with setup-java in both jobs: the runner's default `java` has moved to
+# JDK 25, which Gradle 8.14.3's embedded Kotlin DSL cannot parse (JavaVersion.parse fails
+# with "25.0.5.1"). The emulator job also needs a supported JDK for avdmanager/sdkmanager.
+#
+# The Gradle/Mbed TLS cache key is shared with the P0 lane (same Gradle inputs) so the two
+# lanes warm each other's cache; cache entries are immutable, so whichever runs first wins.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'android/**'
+      - 'tests/android/**'
+      - '.github/workflows/android-p1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-p1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-unit-tests:
+    name: Build APK + unit tests + native tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          uname -a
+          java -version 2>&1 | head -3
+          echo "JAVA_HOME=${JAVA_HOME:-}"
+          echo "ANDROID_HOME=${ANDROID_HOME:-} ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-} ANDROID_NDK_ROOT=${ANDROID_NDK_ROOT:-}"
+          ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms" || true
+          ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" || true
+          ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmake" || true
+          ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" || true
+          node --version
+          python3 --version
+          git rev-parse HEAD
+
+      - name: Cache Gradle and Mbed TLS
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            android/.cxx/mbedtls
+          key: android-p0-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/build.gradle.kts', 'android/app/build.gradle.kts', 'android/scripts/build-mbedtls-android.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h') }}
+          restore-keys: |
+            android-p0-${{ runner.os }}-
+
+      - name: Build debug APK and run JVM unit tests
+        working-directory: android
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest --stacktrace
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-p1-unit-tests
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest
+            android/app/build/test-results/testDebugUnitTest
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Verify APK (assets, 16 KB alignment)
+        run: bash tests/android/verify-build.sh artifacts/build
+
+      - name: Build tailrtc native tests for Android
+        run: bash android/scripts/build-native-tests.sh x86_64
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/build/native-tests/x86_64/bin
+          cp -a android/.cxx/native-tests/x86_64/bin/. artifacts/build/native-tests/x86_64/bin/
+          ls -l artifacts/build
+          ls -l artifacts/build/native-tests/x86_64/bin
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-p1-build
+          path: artifacts/build
+          if-no-files-found: error
+          retention-days: 7
+
+  emulator-proof:
+    name: Emulator proof (API 35, real approval UI)
+    needs: build-and-unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # android-emulator-runner uses avdmanager/sdkmanager (Java); pin the same supported JDK.
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ubuntu-latest needs KVM permissions for hardware-accelerated emulation.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Download build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-p1-build
+          path: artifacts/build
+
+      - name: Emulator proof
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: true
+          emulator-boot-timeout: 600
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: |
+            cd "$GITHUB_WORKSPACE"
+            bash tests/android/run-emulator-tests-p1.sh
+
+      - name: Upload emulator evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-p1-evidence
+          path: artifacts/android-p1
+          if-no-files-found: warn
+          retention-days: 14

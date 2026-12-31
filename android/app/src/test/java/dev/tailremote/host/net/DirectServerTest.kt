@@ -36,7 +36,7 @@ class DirectServerTest {
 
     private class Sessions : SessionApi {
         val map = LinkedHashMap<String, String>()
-        override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
+        override fun createSession(offerSdp: String, ownerGrantId: String, replaceSid: String?): JSONObject {
             val id = "s".padEnd(32, '0')
             map[id] = ownerGrantId
             return JSONObject().put("sessionID", id).put("sdp", "v=0\r\n")
