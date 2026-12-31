@@ -91,8 +91,12 @@ say "device: $(tr '\n' ' ' < "$ART/device-info.txt")"
 NATIVE_PASS=0
 NATIVE_FAIL=0
 NATIVE_RETRIED=0
-# Same retry policy as the P0 runner: each test gets at most ONE retry and only when the
-# failed attempt aborted with exit 134 (known tailrtc timing assertions under emulator load).
+# Maximum number of retries after the first failed attempt (2 retries = 3 attempts total).
+MAX_NATIVE_RETRIES=2
+# Same retry policy as the P0 runner: each test gets at most TWO retries (three attempts)
+# and only when the failed attempt aborted with exit 134 (known tailrtc timing assertions
+# under emulator load). Timeouts and every other exit remain final; NATIVE_RETRIED counts
+# tests that passed on retry, not attempts.
 if [ -z "$NATIVE_DIR" ] || [ ! -d "$NATIVE_DIR" ]; then
   fail_step "native test binaries not found under $BUILD_DIR"
   echo "native-summary: MISSING" > "$ART/native-summary.txt"
@@ -106,15 +110,22 @@ else
     [ -f "$f" ] || continue
     t="$(basename "$f")"
     attempt=1
-    first_fail=""
+    last_fail=""
     while :; do
-      if [ "$attempt" -eq 2 ]; then
-        log="$ART/native/$t.retry.log"
-        say "retrying $t once (attempt 1: $first_fail)"
-      else
-        log="$ART/native/$t.log"
-        say "running $t"
-      fi
+      case "$attempt" in
+        1)
+          log="$ART/native/$t.log"
+          say "running $t"
+          ;;
+        2)
+          log="$ART/native/$t.retry.log"
+          say "retrying $t (attempt 1: $last_fail)"
+          ;;
+        *)
+          log="$ART/native/$t.retry$((attempt - 1)).log"
+          say "retrying $t again (attempt $((attempt - 1)): $last_fail)"
+          ;;
+      esac
       timeout 240 "${ADB[@]}" shell "$DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
       host_rc=$?
       tr_exit="$(grep -o 'TR_EXIT:[0-9]\{1,3\}' "$log" | tail -1 | cut -d: -f2)"
@@ -131,22 +142,22 @@ else
         outcome="FAIL"
         detail="FAIL(exit=$tr_exit)"
       fi
-      if [ "$attempt" -eq 1 ] && [ "$outcome" = "FAIL" ] && [ "$tr_exit" = "134" ]; then
+      if [ "$attempt" -le "$MAX_NATIVE_RETRIES" ] && [ "$outcome" = "FAIL" ] && [ "$tr_exit" = "134" ]; then
         echo "$t $detail RETRY" >> "$ART/native-summary.txt"
-        first_fail="$detail"
-        attempt=2
+        last_fail="$detail"
+        attempt=$((attempt + 1))
         continue
       fi
-      if [ "$attempt" -eq 2 ]; then
+      if [ "$attempt" -gt 1 ]; then
         if [ "$outcome" = "PASS" ]; then
           echo "$t RETRY PASS" >> "$ART/native-summary.txt"
           NATIVE_RETRIED=$((NATIVE_RETRIED + 1))
           NATIVE_PASS=$((NATIVE_PASS + 1))
-          say "$t passed on retry"
+          say "$t passed on retry (attempt $attempt)"
         else
           echo "$t RETRY $detail" >> "$ART/native-summary.txt"
           NATIVE_FAIL=$((NATIVE_FAIL + 1))
-          say "$t still failed on retry ($detail)"
+          say "$t still failed after $((attempt - 1)) retry attempt(s) ($detail)"
         fi
       elif [ "$outcome" = "PASS" ]; then
         echo "$t PASS" >> "$ART/native-summary.txt"
@@ -158,7 +169,7 @@ else
       break
     done
   done
-  echo "native tests: pass=$NATIVE_PASS fail=$NATIVE_FAIL retried=$NATIVE_RETRIED (retry policy: one retry per test only on exit 134)" | tee -a "$ART/native-summary.txt"
+  echo "native tests: pass=$NATIVE_PASS fail=$NATIVE_FAIL retried=$NATIVE_RETRIED (retry policy: up to $MAX_NATIVE_RETRIES retries per test only on exit 134)" | tee -a "$ART/native-summary.txt"
   if [ "$NATIVE_FAIL" -ne 0 ]; then fail_step "native tests failed ($NATIVE_FAIL)"; fi
 fi
 

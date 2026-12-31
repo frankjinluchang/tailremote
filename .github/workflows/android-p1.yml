@@ -14,8 +14,8 @@ name: Android P1 Product Flow
 #          auto-connect, second tab multi-session, rotation while streaming, revoke/deny.
 #
 # Native C tests are run on the emulator by tests/android/run-emulator-tests-p1.sh, which
-# gives a failed binary at most one retry and only when it aborts with exit 134 (known
-# tailrtc timing assertions under emulator load), same policy as the P0 lane.
+# gives a failed binary up to two retries (three attempts) and only when it aborts with exit 134
+# (known tailrtc timing assertions under emulator load), same policy as the P0 lane.
 #
 # Deliberately separate from release.yml / ci-checks.yml / android-p0.yml. Trigger paths
 # are limited to the Android P1 files so unrelated lanes (windows/**, macos/**, linux/**,

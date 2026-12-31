@@ -815,6 +815,20 @@ class P1Instrumentation : Instrumentation() {
             if (!waitUntil(150000) { HostStats.captureResizes >= 2 }) {
                 throw IllegalStateException("rotation back resize did not happen (captureResizes=${HostStats.captureResizes})")
             }
+            // SessionManager posts the second display_resize_notify from the session thread
+            // just after the resize counter advances; wait briefly before snapshotting the
+            // rotation evidence so displayChangedNotifies cannot lag the snapshot by a few ms.
+            // The rotationHandled assertion still requires >= 2 (this wait is not the check).
+            if (!waitUntil(10000) {
+                    HostStats.captureResizes >= 2 && HostStats.displayChangedNotifies >= 2
+                }
+            ) {
+                Log.w(
+                    TAG,
+                    "STAGE p1_rotation_notify_timeout resizes=${HostStats.captureResizes} " +
+                        "notifies=${HostStats.displayChangedNotifies} frames=${HostStats.framesSent}"
+                )
+            }
             if (!waitUntil(30000) { HostStats.framesSent > framesAtLandscape + 3 }) {
                 Log.w(TAG, "STAGE p1_rotation_frames_not_advancing frames=${HostStats.framesSent} atLandscape=$framesAtLandscape")
             }
@@ -1084,7 +1098,17 @@ class P1Instrumentation : Instrumentation() {
             Log.e(TAG, "STAGE p1_flow_failed $failure", t)
         }
 
-        val ok = failure == null && assertions.length() > 0 && assertions.keys().asSequence().all { assertions.optBoolean(it, false) }
+        val assertionTotal = assertions.length()
+        val failedAssertions = assertions.keys().asSequence().filter { !assertions.optBoolean(it, false) }.toList()
+        if (failure == null) {
+            failure = when {
+                failedAssertions.isNotEmpty() ->
+                    "assertion(s) failed (${failedAssertions.size}/$assertionTotal): " + failedAssertions.joinToString(", ")
+                assertionTotal == 0 -> "no assertions recorded"
+                else -> null
+            }
+        }
+        val ok = failure == null && assertionTotal > 0 && failedAssertions.isEmpty()
         HostStats.resultsOk = ok
         HostStats.stage = if (ok) "done" else "failed"
         HostStats.resultsWritten = true
@@ -1093,7 +1117,7 @@ class P1Instrumentation : Instrumentation() {
         } catch (t: Throwable) {
             Log.e(TAG, "STAGE p1_results_write_failed ${t.javaClass.simpleName}: ${t.message}")
         }
-        Log.i(TAG, "P1_RESULT_READY ok=$ok")
+        Log.i(TAG, "P1_RESULT_READY ok=$ok failure=${(failure ?: "none").replace('\n', ' ')}")
         // Keep the app (and its HTTPS server / /p0/debug) alive while the runner-side viewer
         // driver finalizes viewer-result.json, then finish.
         sleep(45000)
