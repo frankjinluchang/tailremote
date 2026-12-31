@@ -55,7 +55,7 @@ final class UnifiedAuthTests: XCTestCase {
 
     func start(prompt: PairPrompt? = nil, preferredPort: UInt16 = 0) async throws {
         let approval = prompt ?? PairPrompt(available: { [available] in available.withLock { $0 } },
-                                           show: { [choice, peer] request in
+                                           show: { [choice, peer] request, _, _ in
             peer.withLock { $0 = request }
             while !Task.isCancelled {
                 if let result = choice.withLock({ $0 }) { return result }
@@ -246,7 +246,7 @@ final class UnifiedAuthTests: XCTestCase {
         XCTAssertEqual(fifth.status, 429)
         let snapshot = await server.accessSnapshot()
         XCTAssertEqual(snapshot.pending.count, 4)
-        let local = await call("access", local: true)
+        let local = try await call("access", local: true)
         XCTAssertEqual(local.status, 200)
         let limits = try XCTUnwrap(local.json["limits"] as? [String: Any])
         XCTAssertEqual(limits["maxPending"] as? Int, 16)
@@ -287,7 +287,7 @@ final class UnifiedAuthTests: XCTestCase {
         let cookie = "tr_sess=" + unattended.cookieValue
         for enabled in [true, false] {
             await MainActor.run { host.directConfig.enabled = enabled }
-            let result = try await call("offer", body, tailnet: true, cookie: cookie)
+            let result = try await call("offer", body, cookie: cookie, tailnet: true)
             let answer = try XCTUnwrap(result.json["sdp"] as? String)
             let candidates = answer.components(separatedBy: "\r\n").filter { $0.hasPrefix("a=candidate:") }
             XCTAssertTrue(candidates.contains { $0.contains(" 100.64.0.10 ") })
@@ -295,7 +295,7 @@ final class UnifiedAuthTests: XCTestCase {
                 XCTAssertEqual(candidates.contains { $0.contains(" \(lan) ") }, enabled)
             }
             let id = try XCTUnwrap(result.json["sessionID"] as? String)
-            let close = try await call("sessions/\(id)", delete: true, tailnet: true, cookie: cookie)
+            let close = try await call("sessions/\(id)", cookie: cookie, delete: true, tailnet: true)
             XCTAssertEqual(close.status, 200)
         }
         let request = try await call("pair-request", client, tailnet: true)

@@ -67,7 +67,7 @@ enum AccessTimestamp {
         return nil
     }
 
-    static func bool(_ raw: Any?, default defaultValue: Bool) -> Bool {
+    static func bool(_ raw: Any?, defaultValue: Bool) -> Bool {
         if let text = raw as? String {
             switch text.lowercased() {
             case "true", "1", "yes": return true
@@ -385,8 +385,8 @@ struct DirectCredentials: Sendable {
             id: id,
             name: name,
             platform: row["platform"] ?? "",
-            unattended: AccessTimestamp.bool(row["unattended"], default: false),
-            secure: AccessTimestamp.bool(row["secure"], default: true),
+            unattended: AccessTimestamp.bool(row["unattended"], defaultValue: false),
+            secure: AccessTimestamp.bool(row["secure"], defaultValue: true),
             transport: row["transport"].flatMap { $0.isEmpty ? nil : $0 } ?? "direct",
             ip: row["ip"] ?? "",
             login: login,

@@ -418,7 +418,7 @@ int main() {
         cfg.enabled = true;
         cfg.port = 7444;
         auto doc = directStatusDoc(cfg, {});
-        auto root = doc.root();
+        auto root = doc.root().view();
         CHECK(root.boolean("enabled", false));
         bool sawAddress = false;
         bool addressOk = true;

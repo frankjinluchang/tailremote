@@ -298,11 +298,16 @@ test('real DataChannel loss recovers input while RTP stays connected', { timeout
     });
   } finally {
     cdp?.ws.close();
-    const exited = once(proc, 'exit');
-    proc.kill('SIGTERM');
-    await exited;
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = once(proc, 'exit');
+      proc.kill('SIGTERM');
+      await exited;
+    }
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    await rm(profile, { recursive: true, force: true });
+    // Chromium helper processes can still be removing profile files after the
+    // browser process exits. Retry transient ENOTEMPTY/EBUSY errors with a
+    // bounded backoff instead of failing cleanup.
+    await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 });

@@ -110,8 +110,8 @@ struct DirectIdentity: Sendable {
 
         key = signingKey.x963Representation
         certificate = cert
-        dnsNames = resolvedDNS
-        ipAddresses = resolvedIPs
+        self.dnsNames = resolvedDNS
+        self.ipAddresses = resolvedIPs
         self.notAfter = notAfter
         hostKey = Data(SHA256.hash(data: signingKey.publicKey.derRepresentation)).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")

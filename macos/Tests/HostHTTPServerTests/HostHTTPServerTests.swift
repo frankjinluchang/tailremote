@@ -368,7 +368,7 @@ final class HostHTTPServerTests: XCTestCase {
 
     func testLoopbackHostOriginAndFunnelSecurity() async throws {
         await server.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
-        let remoteCookie = "tr_sess=" + (try await mintUnattended().token)
+        let remoteCookie = "tr_sess=" + (try await mintUnattended()).token
         XCTAssertEqual(try request(headers: ["Tailscale-Funnel-Request": "true"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "unknown.test"]).status, 403)
         XCTAssertEqual(try request(headers: ["Host": "unknown.test", "X-Forwarded-For": "100.64.0.9"]).status, 403)
@@ -474,7 +474,7 @@ final class HostHTTPServerTests: XCTestCase {
     func testDirectCookieAuthenticationAndSpoofedForwarding() async throws {
         let directPort = try unusedPort()
         try await direct(directPort)
-        let cookie = "tr_sess=" + (try await mintUnattended().token)
+        let cookie = "tr_sess=" + (try await mintUnattended()).token
         let denied = try request("/api/state", on: directPort, tls: true)
         XCTAssertEqual(denied.status, 401)
         XCTAssertEqual(denied.json["authRequired"] as? Bool, true)
@@ -506,7 +506,7 @@ final class HostHTTPServerTests: XCTestCase {
             XCTAssertEqual(response.status, 401)
             XCTAssertEqual(response.json["authRequired"] as? Bool, true)
         }
-        let cookie = "tr_sess=" + (try await mintUnattended().token)
+        let cookie = "tr_sess=" + (try await mintUnattended()).token
         XCTAssertEqual(try request("/api/files/upload", method: "POST", headers: ["Cookie": cookie], on: directPort, tls: true).status, 403)
         let uploaded = try request("/api/files/upload", method: "POST", headers: [
             "cookie": cookie, "origin": directOrigin, "x-filename": "direct.bin"
@@ -609,7 +609,7 @@ final class HostHTTPServerTests: XCTestCase {
         let secondPort = await server.directBoundPort
         XCTAssertEqual(try request(on: secondPort, tls: true).status, 200)
         XCTAssertThrowsError(try TCPClient(port: firstPort))
-        let session = "tr_sess=" + (try await mintUnattended().token)
+        let session = "tr_sess=" + (try await mintUnattended()).token
         let (occupiedFD, occupiedPort) = try reservePort()
         defer { Darwin.close(occupiedFD) }
         do {
@@ -663,7 +663,7 @@ final class HostHTTPServerTests: XCTestCase {
     func testWrongEmptyAndUnknownDirectCookies() async throws {
         let directPort = try unusedPort()
         try await direct(directPort)
-        let session = "tr_sess=" + (try await mintUnattended().token)
+        let session = "tr_sess=" + (try await mintUnattended()).token
         let unknown = "tr_sess=" + String(repeating: "a", count: 64)
         for cookie in ["tr_sess=wrong", "tr_sess="] {
             XCTAssertEqual(try request("/api/state", headers: ["Cookie": cookie], on: directPort, tls: true).status, 401)

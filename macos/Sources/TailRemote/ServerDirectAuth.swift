@@ -6,7 +6,7 @@ extension HostHTTPServer {
     private static let authMaxTrackedPeers = 256
     private static let maxAdminBodyBytes = 4096
 
-    private enum AuthGateResult {
+    enum AuthGateResult {
         case respond(HostResponse)
         case allowed(DirectAuthorization?)
     }
@@ -45,7 +45,7 @@ extension HostHTTPServer {
 
     // MARK: - Shared transport-neutral auth gate
 
-    private func authGate(
+    func authGate(
         to request: HTTPRequest,
         transport: AuthTransport,
         ip: String,

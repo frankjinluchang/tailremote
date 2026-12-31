@@ -1,5 +1,10 @@
 #include "support.h"
 
+typedef struct captured_rtp_s {
+    uint16_t len;
+    uint8_t data[2048];
+} captured_rtp_t;
+
 static void make_padded_opus(uint8_t *packet, size_t size)
 {
     memset(packet, 0, size);
@@ -434,44 +439,113 @@ void run_m3_audio_renegotiation_and_dc_scenario(void)
     CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame), audio_sent * 960u) == 0);
     int fragments = tailrtc_send_video_frame_ex(rtc, &frame);
     CHECK(fragments > 450);
+    /*
+     * Capture raw RTP packets first and defer SRTP authentication until after
+     * the burst window.  Under ASan, unprotecting every packet inline made the
+     * test consumer slower than the 240 Mbps LAN pacer, so the test queued its
+     * next audio packet late; the measured video run then reflected test
+     * scheduling rather than product pacing.  SRTP leaves the RTP header in
+     * the clear, so payload type / marker / timestamp drive the audio
+     * feedback and burst accounting here, and payloads are authenticated in
+     * the verification pass below.
+     *
+     * At most one audio packet is queued per non-final video packet, so a
+     * frame of N fragments has at most N video + (N + 1) audio RTP packets.
+     */
+    size_t capture_cap = (size_t)fragments * 2u + 16u;
+    size_t capture_count = 0;
+    captured_rtp_t *captured = malloc(capture_cap * sizeof(*captured));
+    CHECK(captured != NULL);
+
     int video_received = 0, audio_at = -1;
     int last_audio_at = 0, peak_burst = 0, pending = 1;
+    int video_done = 0, warmup = 1, warmup_audio = 0, warmup_videos = 0;
     deadline = tailrtc_now_ms() + 2000u;
-    while (tailrtc_now_ms() < deadline) {
+    while (!(video_done && !pending) && tailrtc_now_ms() < deadline) {
         if (!test_poll_read(peer_sock, 10)) continue;
-        uint8_t rx[2048];
-        ssize_t n = tailrtc_recvfrom(peer_sock, rx, sizeof(rx), 0, NULL, NULL);
-        if (n <= 0 || tailrtc_demux_packet(rx, (size_t)n) != TAILRTC_PKT_RTP) continue;
-        int len = (int)n;
-        CHECK(tailrtc_srtp_unprotect_rtp(peer_srtp, rx, &len) == 0);
-        if ((rx[1] & 127u) == 111u) {
-            CHECK(pending && tailrtc_rd_be32(rx + 4) == audio_sent * 960u);
-            if (audio_at < 0) audio_at = video_received;
-            last_audio_at = video_received;
-            pending = 0;
-            if (video_received == fragments) break;
-            continue;
+        for (;;) {
+            uint8_t rx[2048];
+            ssize_t n = tailrtc_recvfrom(peer_sock, rx, sizeof(rx), 0, NULL, NULL);
+            if (n <= 0) break;
+            if (tailrtc_demux_packet(rx, (size_t)n) != TAILRTC_PKT_RTP) continue;
+            CHECK((size_t)n <= sizeof(captured[0].data));
+            CHECK(capture_count < capture_cap);
+            memcpy(captured[capture_count].data, rx, (size_t)n);
+            captured[capture_count].len = (uint16_t)n;
+            capture_count++;
+            if ((rx[1] & 127u) == 111u) {
+                CHECK(pending);
+                if (audio_at < 0) {
+                    audio_at = video_received;
+                    warmup_audio = 1;
+                }
+                last_audio_at = video_received;
+                pending = 0;
+            } else {
+                CHECK((rx[1] & 127u) == 104u);
+                CHECK(!video_done && video_received < fragments);
+                video_received++;
+                if (!warmup) {
+                    int burst = video_received - last_audio_at;
+                    if (burst > peak_burst) peak_burst = burst;
+                }
+                if (rx[1] & 128u) {
+                    CHECK(video_received == fragments);
+                    video_done = 1;
+                } else if (!warmup && !pending) {
+                    audio_sent++;
+                    CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame), audio_sent * 960u) == 0);
+                    pending = 1;
+                }
+            }
         }
-        CHECK((rx[1] & 127u) == 104u);
-        video_received++;
-        int burst = video_received - last_audio_at;
-        if (burst > peak_burst) peak_burst = burst;
-        if (rx[1] & 128u) {
-            CHECK(video_received == fragments);
-            if (!pending) break;
-        } else if (!pending) {
-            audio_sent++;
-            CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame), audio_sent * 960u) == 0);
-            pending = 1;
+        if (warmup && warmup_audio) {
+            /*
+             * The initial audio was queued before the test packetized the
+             * IDR.  Under ASan packetization can take long enough for the IO
+             * thread to emit dozens of paced video packets before the test
+             * enters this loop.  That startup run was not caused by a failed
+             * audio refill, so drain it first and begin measuring after the
+             * first audio packet queued from inside the loop.
+             */
+            warmup = 0;
+            warmup_videos = video_received;
+            if (!video_done) {
+                audio_sent++;
+                CHECK(tailrtc_send_audio_packet(rtc, opus_frame, sizeof(opus_frame), audio_sent * 960u) == 0);
+                pending = 1;
+                last_audio_at = video_received;
+            }
         }
     }
-    CHECK(video_received == fragments && !pending);
+    CHECK(video_received == fragments && video_done && !pending);
+    /* The frame must not finish entirely during startup drain, or no in-loop
+     * audio feedback was exercised. */
+    CHECK(warmup_videos < fragments);
     uint64_t elapsed_us = tailrtc_now_us() - start_us;
     printf("Startup IDR: %llu us, audio after %d/%d, longest video run %d packets\n",
            (unsigned long long)elapsed_us, audio_at, fragments, peak_burst);
     CHECK(audio_at >= 0 && audio_at <= 16);
     CHECK(peak_burst <= 30);
     CHECK(elapsed_us <= 35000u);
+
+    uint32_t expected_audio_ts = 7u * 960u;
+    size_t audio_validated = 0;
+    for (size_t i = 0; i < capture_count; ++i) {
+        uint8_t *pkt = captured[i].data;
+        int pkt_len = (int)captured[i].len;
+        CHECK(tailrtc_srtp_unprotect_rtp(peer_srtp, pkt, &pkt_len) == 0);
+        uint8_t pt = (uint8_t)(pkt[1] & 127u);
+        if (pt == 111u) {
+            CHECK(tailrtc_rd_be32(pkt + 4) == expected_audio_ts);
+            expected_audio_ts += 960u;
+            audio_validated++;
+        } else {
+            CHECK(pt == 104u);
+        }
+    }
+    CHECK(audio_validated == (size_t)(audio_sent - 7u + 1u));
+    free(captured);
 
     /* Part C: Renegotiate offer to DISABLE audio (a=inactive audio m-section) -> verify audio_enabled clears & packets drop */
     char inactive_audio_offer[2560];

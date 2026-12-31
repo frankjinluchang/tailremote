@@ -301,9 +301,9 @@ enum TailRemoteCLI {
         }
         switch action {
         case "trusted", "credentials":
-            return runAccess(["devices"] + Array(args.dropFirst()))
+            return runAccess(args: ["devices"] + Array(args.dropFirst()))
         case "revoke":
-            return runAccess(["revoke"] + Array(args.dropFirst()))
+            return runAccess(args: ["revoke"] + Array(args.dropFirst()))
         default:
             break
         }
