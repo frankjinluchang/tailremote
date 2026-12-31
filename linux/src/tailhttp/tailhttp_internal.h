@@ -34,6 +34,7 @@ struct tailhttp_server {
     dev_t unix_dev;
     ino_t unix_ino;
     bool unix_bound;
+    bool unix_identity_known;
     tailhttp_channel_t channel;
     int listen_fd;
     int wake_pipe[2];

@@ -290,14 +290,44 @@ static void reset_wake_pipe(tailhttp_server_t *srv) {
     }
 }
 
+static bool unix_parent_is_private(const char *path) {
+    char parent[sizeof(((tailhttp_server_t *)0)->unix_path)];
+    int n = snprintf(parent, sizeof(parent), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(parent)) return false;
+    char *slash = strrchr(parent, '/');
+    if (!slash || slash == parent) return false;
+    *slash = '\0';
+    struct stat st;
+    if (lstat(parent, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        return false;
+    }
+    /* Only the current user may add or remove entries in this directory. */
+    return (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
 static void cleanup_unix_path(tailhttp_server_t *srv) {
     if (!srv->unix_mode || !srv->unix_bound) return;
+    bool may_unlink = false;
     struct stat st;
-    if (lstat(srv->unix_path, &st) == 0 && S_ISSOCK(st.st_mode) &&
-        st.st_dev == srv->unix_dev && st.st_ino == srv->unix_ino) {
-        (void)unlink(srv->unix_path);
+    if (lstat(srv->unix_path, &st) == 0) {
+        if (S_ISSOCK(st.st_mode) && st.st_uid == geteuid()) {
+            if (srv->unix_identity_known) {
+                may_unlink = st.st_dev == srv->unix_dev && st.st_ino == srv->unix_ino;
+            } else {
+                /* bind() succeeded but the first lstat() failed. Removing the
+                 * just-bound path is safe only when no other user can modify
+                 * the parent directory. */
+                may_unlink = unix_parent_is_private(srv->unix_path);
+            }
+        }
+    } else if (errno != ENOENT && unix_parent_is_private(srv->unix_path)) {
+        /* The path cannot be inspected, but in a private parent no other user
+         * can have replaced the entry created by our successful bind(). */
+        may_unlink = true;
     }
+    if (may_unlink) (void)unlink(srv->unix_path);
     srv->unix_bound = false;
+    srv->unix_identity_known = false;
 }
 
 int tailhttp_start(tailhttp_server_t *srv) {
@@ -322,6 +352,7 @@ int tailhttp_start(tailhttp_server_t *srv) {
     }
     if (pipe(srv->wake_pipe) != 0) return -1;
     srv->unix_bound = false;
+    srv->unix_identity_known = false;
 
     int fd = -1;
     if (srv->unix_mode) {
@@ -332,15 +363,23 @@ int tailhttp_start(tailhttp_server_t *srv) {
         addr.sun_family = AF_UNIX;
         memcpy(addr.sun_path, srv->unix_path, strlen(srv->unix_path) + 1);
         if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto fail;
+        /* From here the path belongs to this bind(); cleanup_unix_path() must
+         * remove it if any later setup or verification step fails. */
+        srv->unix_bound = true;
 
         struct stat st1;
-        if (lstat(srv->unix_path, &st1) != 0 || !S_ISSOCK(st1.st_mode) ||
-            st1.st_uid != geteuid()) {
+        if (lstat(srv->unix_path, &st1) != 0) {
+            if (errno == ENOENT) srv->unix_bound = false;
+            goto fail;
+        }
+        if (!S_ISSOCK(st1.st_mode) || st1.st_uid != geteuid()) {
+            /* The path was replaced after bind; never unlink someone else's file. */
+            srv->unix_bound = false;
             goto fail;
         }
         srv->unix_dev = st1.st_dev;
         srv->unix_ino = st1.st_ino;
-        srv->unix_bound = true;
+        srv->unix_identity_known = true;
         if (listen(fd, 64) != 0) goto fail;
         if (chmod(srv->unix_path, 0600) != 0) goto fail;
         struct stat st2;

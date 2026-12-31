@@ -273,6 +273,12 @@ jobs:
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 
+      - name: Cross-UID admin socket boundary test
+        env:
+          TAILREMOTE_REQUIRE_CROSS_UID: "1"
+        run: |
+          python3 tests/linux/test_cross_uid_admin.py --bin build-linux/tailremote
+
       - name: Package and verify .deb
         run: |
           ldd build-linux/tailremote

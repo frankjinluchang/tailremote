@@ -464,6 +464,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_tailhttp_guards PRIVATE
     tailhttp
     pthread
+    ${CMAKE_DL_LIBS}
   )
   add_test(NAME test_tailhttp_guards COMMAND test_tailhttp_guards)
 

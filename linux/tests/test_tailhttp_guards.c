@@ -6,6 +6,7 @@
 #include "transfer_pacer.h"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -20,6 +21,28 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+static int g_fail_lstat_count;
+
+/* Test-only fault injection for the post-bind lstat() window. All other calls
+ * are forwarded to libc; the fail count is zero outside the specific test. */
+int lstat(const char *restrict path, struct stat *restrict st) {
+    static int (*real_lstat)(const char *restrict, struct stat *restrict);
+    if (!real_lstat) {
+        real_lstat = (int (*)(const char *restrict, struct stat *restrict))dlsym(
+            RTLD_NEXT, "lstat");
+        if (!real_lstat) {
+            errno = ENOSYS;
+            return -1;
+        }
+    }
+    if (g_fail_lstat_count > 0) {
+        g_fail_lstat_count--;
+        errno = EIO;
+        return -1;
+    }
+    return real_lstat(path, st);
+}
 
 #define CHECK(cond)                                                              \
     do {                                                                         \
@@ -648,6 +671,64 @@ static void test_unix_rejects_invalid_configs(void) {
     CHECK(unlink(path) == 0);
 }
 
+static void test_unix_post_bind_lstat_failure_cleanup(void) {
+    /* 1 failure: only the post-bind lstat() in tailhttp_start() fails.
+     * 2 failures: cleanup's own lstat() also fails, forcing the private-parent
+     * fallback instead of the identity-unknown lstat branch. */
+    for (int failures = 1; failures <= 2; ++failures) {
+        char dir[] = "/tmp/tailhttp-cleanup-priv-XXXXXX";
+        CHECK(mkdtemp(dir) != NULL);
+        char path[256];
+        snprintf(path, sizeof(path), "%s/admin.sock", dir);
+
+        tailhttp_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.unix_socket_path = path;
+        cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+        cfg.on_request = uds_handler;
+        tailhttp_server_t *srv = tailhttp_create(&cfg);
+        CHECK(srv != NULL);
+
+        g_fail_lstat_count = failures;
+        CHECK(tailhttp_start(srv) != 0);
+        g_fail_lstat_count = 0;
+
+        /* The private 0700 parent lets cleanup remove the just-bound socket. */
+        struct stat st;
+        CHECK(lstat(path, &st) != 0 && errno == ENOENT);
+        tailhttp_destroy(srv);
+        CHECK(rmdir(dir) == 0);
+    }
+}
+
+static void test_unix_post_bind_lstat_failure_nonprivate_parent(void) {
+    char dir[] = "/tmp/tailhttp-cleanup-open-XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    CHECK(chmod(dir, 0777) == 0);
+    char path[256];
+    snprintf(path, sizeof(path), "%s/admin.sock", dir);
+
+    tailhttp_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.unix_socket_path = path;
+    cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+    cfg.on_request = uds_handler;
+    tailhttp_server_t *srv = tailhttp_create(&cfg);
+    CHECK(srv != NULL);
+
+    g_fail_lstat_count = 1;
+    CHECK(tailhttp_start(srv) != 0);
+    g_fail_lstat_count = 0;
+
+    /* A world-writable parent is not private, so cleanup must not blindly
+     * unlink the path when identity could not be established. */
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISSOCK(st.st_mode));
+    CHECK(unlink(path) == 0);
+    tailhttp_destroy(srv);
+    CHECK(rmdir(dir) == 0);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_suppressed_second_response_after_bytes();
@@ -658,5 +739,7 @@ int main(void) {
     test_unix_transport_and_peer_identity();
     test_unix_cleanup_respects_identity();
     test_unix_rejects_invalid_configs();
+    test_unix_post_bind_lstat_failure_cleanup();
+    test_unix_post_bind_lstat_failure_nonprivate_parent();
     return 0;
 }
