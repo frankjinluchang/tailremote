@@ -13,6 +13,7 @@ on:
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/windows/**'
+      - 'tests/gui/**'
       - 'tests/media/**'
       - '.github/workflows/build-windows.yml'
   pull_request:
@@ -27,6 +28,7 @@ on:
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/windows/**'
+      - 'tests/gui/**'
       - 'tests/media/**'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
@@ -45,6 +47,7 @@ jobs:
   build-windows:
     name: Build Windows x64
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -116,6 +119,18 @@ jobs:
           }
           python tests/windows/test_http_contract.py --host "$httpHost"
           if ($LASTEXITCODE -ne 0) { throw 'Windows HTTP contract tests failed' }
+
+      # The GUI smoke opens real Win32 windows and drives UIAutomation; it
+      # needs an interactive desktop/window station and is never skipped.
+      - name: Run Windows GUI smoke and fuzzer
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $exe = Join-Path "${{ steps.build.outputs.out_dir }}" 'TailRemote.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "TailRemote.exe not found at $exe"
+          }
+          ./tests/gui/windows_ui_smoke.ps1 -ExePath $exe
 
       - name: Package unsigned Windows x64 release artifacts
         shell: pwsh

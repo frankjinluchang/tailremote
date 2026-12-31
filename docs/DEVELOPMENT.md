@@ -143,4 +143,4 @@ That suite covers HTTPS-only Direct, TLS pinning, approval, credential login, un
 .\tests\gui\windows_panel_render.ps1 -ExePath "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\TailRemote.exe" -CaptureDirectory "$env:RUNNER_TEMP\panel-render"
 ```
 
-`windows_panel_render.ps1` runs the smoke first and then captures screenshots. The `Build Windows (Unsigned)` workflow runs CTest and `test_http_contract.py`; the GUI smoke runs in the release workflow through `windows_panel_render.ps1`.
+`windows_panel_render.ps1` runs the smoke first and then captures screenshots. The `Build Windows (Unsigned)` workflow runs CTest, `test_http_contract.py`, and `windows_ui_smoke.ps1`; the release workflow runs `windows_panel_render.ps1` for the smoke and screenshots. The GUI smoke requires an interactive Windows desktop session.

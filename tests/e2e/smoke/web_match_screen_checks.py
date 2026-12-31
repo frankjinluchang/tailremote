@@ -127,6 +127,23 @@ def run_match_screen_checks(
     if mac_after != {"label": "Matched (1280 × 800)", "disabled": True, "dotHidden": True}:
         raise RuntimeError(f"Notched macOS fullscreen post-match mismatch: {mac_after!r}")
 
+    # The mode fieldset stays disabled until the Match Screen POST and its
+    # follow-up reconnect settle. A click on a disabled control is ignored, so
+    # wait for the Retina control to be actionable before selecting it.
+    wait_until(
+        lambda: cdp.evaluate(
+            """(() => {
+              const fieldset = document.querySelector('#panel fieldset');
+              const button = document.querySelector('#panel [data-scale="2"]');
+              return Boolean(fieldset && !fieldset.disabled && button &&
+                             !button.disabled && !button.matches(':disabled') &&
+                             button.getAttribute('aria-pressed') === 'false');
+            })()""",
+            session_id,
+        ),
+        lambda: f"Timed out waiting for the macOS Retina 2x control to become actionable: {match_diag()!r}",
+    )
+
     # 1b) Manual Retina 2x remains selectable and is applied after the 1x default.
     cdp.evaluate("document.querySelector('#panel [data-scale=\"2\"]').click()", session_id)
     wait_until(
@@ -135,6 +152,13 @@ def run_match_screen_checks(
     )
     if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": True}):
         raise RuntimeError(f"Unexpected manual Retina mode POST payload: {mode_requests[-1]!r}")
+    wait_until(
+        lambda: cdp.evaluate(
+            "(() => { const fieldset = document.querySelector('#panel fieldset'); return Boolean(fieldset && !fieldset.disabled); })()",
+            session_id,
+        ),
+        lambda: f"Timed out waiting for manual Retina 2x mode POST to settle: {match_diag()!r}",
+    )
     if read_match_state() != {"label": "Matched (1280 × 800)", "disabled": True, "dotHidden": True}:
         raise RuntimeError(f"Manual Retina post-match mismatch: {read_match_state()!r}")
 

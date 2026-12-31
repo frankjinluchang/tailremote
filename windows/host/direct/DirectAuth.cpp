@@ -447,7 +447,7 @@ bool issueSessionLocked(HostState& state, const Req& r, Res& res, AuthTransport 
     return true;
 }
 
-bool authenticateCookieLocked(HostState& state, const Req& r, AuthTransport transport,
+bool authenticateCookieLocked(HostState& state, Req& r, AuthTransport transport,
                               bool& invalidCookie) {
     invalidCookie = false;
     std::string cookie;
