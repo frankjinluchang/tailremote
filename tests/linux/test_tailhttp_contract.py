@@ -14,6 +14,7 @@ from pathlib import Path
 import queue
 import socket
 import struct
+import stat
 import subprocess
 import sys
 import tempfile
@@ -113,6 +114,18 @@ class RawWire:
             if cl > 0:
                 body = self.read_exact(cl)
         return status, headers, body
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=5.0):
+        super().__init__('localhost', timeout=timeout)
+        self.socket_path = str(socket_path)
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.socket_path)
+        self.sock = sock
 
 
 class TailHTTPContractTest(unittest.TestCase):
@@ -654,10 +667,18 @@ class TailHTTPContractTest(unittest.TestCase):
 class DirectTransportTest(unittest.TestCase):
     @contextlib.contextmanager
     def standalone(self, root):
+        admin_sock = root / 'admin.sock'
+        port_file = root / 'local-admin.port'
+        for stale in (admin_sock, port_file):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
         env = dict(
             os.environ,
             HOME=str(root),
             TAILREMOTE_SETTINGS_PATH=str(root / 'settings.json'),
+            TAILREMOTE_ADMIN_SOCKET=str(admin_sock),
             XDG_CONFIG_HOME=str(root / 'xdg'),
             XDG_RUNTIME_DIR=str(root),
             TAILREMOTE_WOL_CACHE_PATH=str(root / 'wol-cache.json'),
@@ -665,9 +686,6 @@ class DirectTransportTest(unittest.TestCase):
         for name in ('DISPLAY', 'WAYLAND_DISPLAY', 'HYPRLAND_INSTANCE_SIGNATURE',
                      'TAILREMOTE_HOST_PORT'):
             env.pop(name, None)
-        key_file = root / 'local.key'
-        if key_file.exists():
-            key_file.unlink()
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -680,12 +698,13 @@ class DirectTransportTest(unittest.TestCase):
             while time.monotonic() < deadline:
                 if host.poll() is not None:
                     self.fail('tailremote exited: ' + host.stderr.read())
-                if key_file.exists() and key_file.stat().st_size >= 64:
+                if (admin_sock.is_socket() and port_file.exists() and
+                        port_file.read_text().strip() == str(port)):
                     break
                 time.sleep(0.05)
             else:
                 self.fail('timed out waiting for Direct host startup')
-            self.local_key = key_file.read_text().strip()
+            self.admin_sock = admin_sock
             yield port
         finally:
             host.terminate()
@@ -698,9 +717,11 @@ class DirectTransportTest(unittest.TestCase):
             finally:
                 host.stderr.close()
             self.assertEqual(rc, 0)
+            self.assertFalse(admin_sock.exists(), 'admin socket left behind')
+            self.assertFalse(port_file.exists(), 'local-admin.port left behind')
 
     def call(self, port, method, path, payload=None, tls=True, headers=None,
-             local_key=None, status=200, context=None, with_origin=True):
+             status=200, context=None, with_origin=True):
         if tls:
             ctx = context or ssl._create_unverified_context()
             conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=5, context=ctx)
@@ -711,11 +732,8 @@ class DirectTransportTest(unittest.TestCase):
         if payload is not None:
             body = json.dumps(payload)
             hdrs.setdefault('Content-Type', 'application/json')
-        if local_key is not None:
-            hdrs['X-TailRemote-Local'] = local_key
         if body is not None and with_origin:
-            origin = ('http' if local_key is not None else 'https') + f'://127.0.0.1:{port}'
-            hdrs.setdefault('Origin', origin)
+            hdrs.setdefault('Origin', f'https://127.0.0.1:{port}')
         try:
             conn.request(method, path, body=body, headers=hdrs)
             reply = conn.getresponse()
@@ -727,6 +745,38 @@ class DirectTransportTest(unittest.TestCase):
         self.assertEqual(status_got, status, (method, path, data))
         return data, resp_headers
 
+    def admin_call(self, method, path, payload=None, headers=None, status=200):
+        conn = UnixHTTPConnection(self.admin_sock, timeout=5)
+        hdrs = dict(headers or {})
+        body = None
+        if payload is not None:
+            body = json.dumps(payload)
+            hdrs.setdefault('Content-Type', 'application/json')
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            reply = conn.getresponse()
+            data = reply.read()
+            status_got = reply.status
+            resp_headers = {k.lower(): v for k, v in reply.getheaders()}
+        finally:
+            conn.close()
+        self.assertEqual(status_got, status, (method, path, data))
+        self.assertNotIn('set-cookie', resp_headers)
+        self.assertIn('no-store', resp_headers.get('cache-control', ''))
+        return data, resp_headers
+
+    def plaintext_closed(self, port, request):
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+            sock.settimeout(3)
+            sock.sendall(request)
+            try:
+                data = sock.recv(1024)
+            except (ConnectionResetError, BrokenPipeError):
+                data = b''
+            except socket.timeout:
+                self.fail('server kept a plaintext TCP connection open')
+        self.assertEqual(data, b'', 'plaintext TCP must not yield an HTTP response')
+
     def test_direct_transport_and_persistent_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -734,21 +784,54 @@ class DirectTransportTest(unittest.TestCase):
             asset = make_payload(320000)
             (root / 'web' / 'test.js').write_bytes(asset)
             with self.standalone(root) as port:
-                # Plaintext Direct is only accepted from the same-UID loopback
-                # admin with the local key; everything else needs TLS.
-                self.call(port, 'GET', '/api/auth-info', tls=False, status=403)
-                self.assertIn('HTTPS required', json.loads(self.call(
-                    port, 'GET', '/api/status', tls=False, status=403)[0])['error'])
-                self.call(port, 'GET', '/api/status', tls=False,
-                          local_key='0' * 64, status=403)
-                status, _ = self.call(port, 'GET', '/api/status', tls=False,
-                                      local_key=self.local_key)
-                self.assertTrue(json.loads(status)['deviceId'])
+                # Public Direct listeners are TLS-only: plaintext requests are
+                # dropped before any HTTP response, even with legacy headers.
+                self.plaintext_closed(
+                    port,
+                    f'GET /api/auth-info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                    f'Connection: close\r\n\r\n'.encode('ascii'))
+                self.plaintext_closed(
+                    port,
+                    f'GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                    f'X-TailRemote-Local: {("0" * 64)}\r\n'
+                    f'Origin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n'.encode('ascii'))
+
+                hostile = {
+                    'Origin': 'http://evil.example',
+                    'X-TailRemote-Local': '0' * 64,
+                    'X-Forwarded-For': '203.0.113.9',
+                    'X-Real-IP': '203.0.113.9',
+                    'Forwarded': 'for=203.0.113.9',
+                }
+                status_data = json.loads(
+                    self.admin_call('GET', '/api/status', headers=hostile)[0])
+                self.assertTrue(status_data['localSettings'])
+                self.assertRegex(status_data['deviceId'], r'^[0-9a-f]{32}$')
+                self.assertTrue(status_data['direct']['enabled'])
+                self.assertEqual(status_data['direct']['port'], port)
+                self.assertNotIn('token', status_data['direct'])
+
+                # Only the admin allowlist exists on the AF_UNIX channel.
+                for method, path, payload in (
+                    ('GET', '/api/device', None),
+                    ('GET', '/api/auth-info', None),
+                    ('POST', '/api/auth', {'method': 'code', 'code': 'A3K9M7'}),
+                    ('POST', '/api/pair-request', {'name': 'X', 'platform': 'Linux'}),
+                    ('GET', '/', None),
+                    ('GET', '/index.html', None),
+                    ('GET', '/T/pair', None),
+                    ('POST', '/api/offer', {}),
+                ):
+                    self.admin_call(method, path, payload=payload, status=404)
+                denied = self.admin_call(
+                    'POST', '/api/direct', payload={'enabled': False}, status=403)[0]
+                self.assertIn('Local access required.', json.loads(denied)['error'])
 
                 info = json.loads(self.call(port, 'GET', '/api/auth-info')[0])
                 self.assertEqual(info['methods'], ['approval', 'credential'])
                 self.assertRegex(info['hostKey'], '^[A-Za-z0-9_-]{43}$')
                 self.assertRegex(info['deviceId'], '^[0-9a-f]{32}$')
+                self.assertEqual(status_data['deviceId'], info['deviceId'])
                 self.assertNotIn('code', info)
 
                 self.call(port, 'GET', '/api/device', status=401)
@@ -763,17 +846,19 @@ class DirectTransportTest(unittest.TestCase):
                     port, 'POST', '/api/pair-request',
                     {'name': 'Test', 'platform': 'Linux'}, status=202)[0])
                 self.assertEqual(handle['expiresIn'], 600)
-                pending = json.loads(self.call(
-                    port, 'GET', '/api/access', tls=False,
-                    local_key=self.local_key)[0])['pending']
+                pending = json.loads(self.admin_call('GET', '/api/access')[0])['pending']
                 self.assertEqual([row['id'] for row in pending], [handle['request']])
-                self.call(port, 'POST', f"/api/access/pending/{handle['request']}/approve",
-                          {'scope': 'persistent'}, tls=False,
-                          local_key=self.local_key, status=403, with_origin=False)
-                approved, _ = self.call(
-                    port, 'POST', f"/api/access/pending/{handle['request']}/approve",
-                    {'scope': 'persistent'}, tls=False, local_key=self.local_key)
+
+                # Admin actions need no Origin header on the AF_UNIX socket.
+                approved = self.admin_call(
+                    'POST', f"/api/access/pending/{handle['request']}/approve",
+                    {'scope': 'persistent'})[0]
                 self.assertTrue(json.loads(approved)['ok'])
+                # Hostile browser/proxy headers are ignored on the admin socket.
+                cursor = self.admin_call(
+                    'POST', '/api/embedded-cursor', {'enabled': True},
+                    headers=hostile)[0]
+                self.assertTrue(json.loads(cursor)['enabled'])
 
                 result, rh = self.call(port, 'POST', '/api/pair-result',
                                        {'request': handle['request']})
@@ -819,9 +904,14 @@ class DirectTransportTest(unittest.TestCase):
                     key = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip('=')
                     self.assertEqual(key, info['hostKey'])
 
-                for name in ('direct.pem', 'settings.json', 'local.key', 'local-admin.port'):
+                for name in ('direct.pem', 'settings.json', 'local-admin.port'):
                     self.assertEqual((root / name).stat().st_mode & 0o777, 0o600, name)
                 self.assertEqual(int((root / 'local-admin.port').read_text().strip()), port)
+                self.assertFalse((root / 'local.key').exists())
+                self.assertTrue(stat.S_ISSOCK(self.admin_sock.stat().st_mode))
+                self.assertEqual(self.admin_sock.stat().st_mode & 0o777, 0o600)
+                lock = root / 'admin.sock.lock'
+                self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
 
             with self.standalone(root) as port:
                 restarted = json.loads(self.call(port, 'GET', '/api/auth-info')[0])
@@ -829,12 +919,11 @@ class DirectTransportTest(unittest.TestCase):
                 data = json.loads(self.call(
                     port, 'GET', '/api/device', headers={'Cookie': cookie})[0])
                 self.assertEqual(data['deviceId'], info['deviceId'])
-                listing = json.loads(self.call(
-                    port, 'GET', '/api/access', tls=False,
-                    local_key=self.local_key)[0])
+                listing = json.loads(self.admin_call('GET', '/api/access')[0])
                 self.assertEqual(len(listing['devices']), 1)
                 self.assertNotIn(result['credential'], json.dumps(listing))
                 self.assertNotIn(cookie.split('=', 1)[1], json.dumps(listing))
+                self.assertFalse((root / 'local.key').exists())
 
 
 if __name__ == '__main__':

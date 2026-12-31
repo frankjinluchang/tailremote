@@ -481,7 +481,7 @@ static void *embedded_cursor_toggle_worker(void *arg) {
         if (emsg && emsg[0]) {
             snprintf(err, sizeof(err), "%s", emsg);
         } else if (status == 401) {
-            snprintf(err, sizeof(err), "Host rejected the local key");
+            snprintf(err, sizeof(err), "Host rejected the local admin request");
         } else if (status == 403) {
             snprintf(err, sizeof(err), "Host rejected the request");
         } else if (status == 404) {
@@ -663,7 +663,7 @@ static void *scroll_direction_worker(void *arg) {
         if (emsg && emsg[0]) {
             snprintf(err, sizeof(err), "%s", emsg);
         } else if (status == 401) {
-            snprintf(err, sizeof(err), "Host rejected the local key");
+            snprintf(err, sizeof(err), "Host rejected the local admin request");
         } else if (status == 403) {
             snprintf(err, sizeof(err), "Host rejected the request");
         } else if (status == 404) {
@@ -873,7 +873,7 @@ static void *access_worker_main(void *arg) {
         } else if (rstatus == 403) {
             snprintf(err, sizeof(err), "Host rejected the action");
         } else if (rstatus == 401) {
-            snprintf(err, sizeof(err), "Host rejected the local key");
+            snprintf(err, sizeof(err), "Host rejected the local admin request");
         } else {
             snprintf(err, sizeof(err), "Device request failed");
         }

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -440,8 +441,6 @@ static void test_advancing_manifest_refresh(void) {
     unsetenv("TAILREMOTE_UPDATE_URL");
 }
 
-static const char *g_http_local_key = NULL;
-
 static int http_req(uint16_t port, const char *method, const char *path,
                     const char *origin, const char *cookie, const char *body,
                     char *resp_buf, size_t resp_cap, const char **json_out) {
@@ -464,10 +463,6 @@ static int http_req(uint16_t port, const char *method, const char *path,
     if (cookie) {
         off += snprintf(req + off, sizeof(req) - (size_t)off, "Cookie: tr_sess=%s\r\n", cookie);
     }
-    if (g_http_local_key) {
-        off += snprintf(req + off, sizeof(req) - (size_t)off,
-                        "X-TailRemote-Local: %s\r\n", g_http_local_key);
-    }
     if (body) {
         off += snprintf(req + off, sizeof(req) - (size_t)off,
                         "Content-Type: application/json\r\nContent-Length: %zu\r\n",
@@ -479,6 +474,63 @@ static int http_req(uint16_t port, const char *method, const char *path,
     if (body) off += snprintf(req + off, sizeof(req) - (size_t)off, "%s", body);
     CHECK(off > 0 && (size_t)off < sizeof(req));
     CHECK(send(fd, req, (size_t)off, 0) == (ssize_t)off);
+    size_t total = 0;
+    while (total + 1 < resp_cap) {
+        ssize_t r = recv(fd, resp_buf + total, resp_cap - 1 - total, 0);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    close(fd);
+    resp_buf[total] = '\0';
+    int status = -1;
+    (void)sscanf(resp_buf, "HTTP/%*d.%*d %d", &status);
+    char *sep = strstr(resp_buf, "\r\n\r\n");
+    if (sep && json_out) *json_out = sep + 4;
+    return status;
+}
+
+static int admin_req(const char *sock_path, const char *method, const char *path,
+                     const char *origin, const char *body,
+                     char *resp_buf, size_t resp_cap, const char **json_out) {
+    if (json_out) *json_out = NULL;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return -1;
+    }
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    char req[2048];
+    int off = snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: localhost\r\n", method, path);
+    if (origin) {
+        off += snprintf(req + off, sizeof(req) - (size_t)off, "Origin: %s\r\n", origin);
+    }
+    if (body) {
+        off += snprintf(req + off, sizeof(req) - (size_t)off,
+                        "Content-Type: application/json\r\nContent-Length: %zu\r\n",
+                        strlen(body));
+    } else {
+        off += snprintf(req + off, sizeof(req) - (size_t)off, "Content-Length: 0\r\n");
+    }
+    off += snprintf(req + off, sizeof(req) - (size_t)off, "Connection: close\r\n\r\n");
+    if (body) off += snprintf(req + off, sizeof(req) - (size_t)off, "%s", body);
+    CHECK(off > 0 && (size_t)off < sizeof(req));
+    size_t sent = 0;
+    while (sent < (size_t)off) {
+        ssize_t w = send(fd, req + sent, (size_t)off - sent, 0);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
     size_t total = 0;
     while (total + 1 < resp_cap) {
         ssize_t r = recv(fd, resp_buf + total, resp_cap - 1 - total, 0);
@@ -517,12 +569,12 @@ static void cleanup_http_contract(void) {
         close(g_http_cleanup.mctx.srv_fd);
         g_http_cleanup.mctx.srv_fd = -1;
     }
-    g_http_local_key = NULL;
     if (g_http_cleanup.tmpdir[0]) {
         static const char *const kFiles[] = {
             "launched", "fail_term", "settings.json", "settings.json.lock", "direct.pem",
             "direct.pem.lock", "local.key", "local.key.lock", "local-admin.port",
-            "local-admin.port.lock", "bin/omarchy-launch-floating-terminal-with-presentation",
+            "local-admin.port.lock", "admin.sock", "admin.sock.lock",
+            "bin/omarchy-launch-floating-terminal-with-presentation",
             "bin/curl", "web/index.html"
         };
         char p[384];
@@ -585,12 +637,12 @@ static void test_http_update_contract(const char *host_bin) {
     atexit(cleanup_http_contract);
 
     char bin_dir[256], web_dir[256], idx_path[300], settings_path[300];
-    char local_key_path[320], curl_link[300], term_path[320], fail_path[300], marker_path[300];
+    char admin_sock[320], curl_link[300], term_path[320], fail_path[300], marker_path[300];
     snprintf(bin_dir, sizeof(bin_dir), "%s/bin", tmpdir);
     snprintf(web_dir, sizeof(web_dir), "%s/web", tmpdir);
     snprintf(idx_path, sizeof(idx_path), "%s/index.html", web_dir);
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", tmpdir);
-    snprintf(local_key_path, sizeof(local_key_path), "%s/local.key", tmpdir);
+    snprintf(admin_sock, sizeof(admin_sock), "%s/admin.sock", tmpdir);
     snprintf(curl_link, sizeof(curl_link), "%s/curl", bin_dir);
     snprintf(term_path, sizeof(term_path), "%s/omarchy-launch-floating-terminal-with-presentation", bin_dir);
     snprintf(fail_path, sizeof(fail_path), "%s/fail_term", tmpdir);
@@ -600,8 +652,8 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(mkdir(web_dir, 0755) == 0);
     write_exec_script(idx_path, "<!doctype html><script></script>");
     CHECK(symlink(curl_path, curl_link) == 0);
-    /* Keep the update contract test on the plaintext local listener (no Direct
-     * listener, no Tailscale Serve) and authenticate with the local key. */
+    /* Keep the update contract test on its isolated admin socket (no Direct
+     * listener, no Tailscale Serve). */
     write_exec_script(settings_path, "{\"directNetwork\":{\"enabled\":false}}\n");
 
     char term_script[768];
@@ -636,6 +688,7 @@ static void test_http_update_contract(const char *host_bin) {
         }
         setenv("TAILREMOTE_UPDATE_URL", upd_url, 1);
         setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+        setenv("TAILREMOTE_ADMIN_SOCKET", admin_sock, 1);
         setenv("PATH", bin_dir, 1);
         setenv("XDG_RUNTIME_DIR", tmpdir, 1);
         unsetenv("WAYLAND_DISPLAY");
@@ -652,38 +705,26 @@ static void test_http_update_contract(const char *host_bin) {
     char resp[8192];
     const char *body = NULL;
     int st = -1;
-    char local_key[128] = {0};
     bool ready = false;
     for (int i = 0; i < 200; ++i) {
-        FILE *kf = fopen(local_key_path, "r");
-        if (kf) {
-            char got[128] = {0};
-            if (fscanf(kf, "%127[0-9a-f]", got) == 1 && strlen(got) == 64) {
-                memcpy(local_key, got, 65);
-                g_http_local_key = local_key;
-                st = http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
-                              resp, sizeof(resp), &body);
-                if (st == 200) ready = true;
-            }
-            fclose(kf);
-        }
+        st = admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                       resp, sizeof(resp), &body);
+        if (st == 200) ready = true;
         if (ready) break;
         nap_ms(50);
     }
     CHECK(ready);
 
-    /* Unauthenticated loopback requests are not local admin and cannot run
+    /* Unauthenticated loopback TCP requests are not local admin and cannot run
      * state-changing update calls. */
-    g_http_local_key = NULL;
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
                    resp, sizeof(resp), &body) == 403);
     CHECK(http_req(host_port, "GET", "/api/device", NULL, NULL, NULL,
                    resp, sizeof(resp), &body) == 403);
-    g_http_local_key = local_key;
 
     /* Passive /api/status omits "available", /api/update/install returns 409,
      * and neither triggers a fetch. */
-    CHECK(http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
+    CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     tr_jv_t *root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -692,15 +733,16 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(tr_jv_get(upd, "available") == NULL);
     tr_json_free(root);
 
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
+    CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
                    resp, sizeof(resp), &body) == 409);
     nap_ms(300);
     CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 0);
     atomic_store(&g_http_cleanup.mctx.allow_manifest, true);
-    CHECK(http_req(host_port, "GET", "/", NULL, NULL, NULL, resp, sizeof(resp), &body) == 200);
+    CHECK(admin_req(admin_sock, "GET", "/api/status?checkUpdate=1", NULL, NULL,
+                    resp, sizeof(resp), &body) == 200);
     bool got_avail = false;
     for (int i = 0; i < 80; ++i) {
-        st = http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
+        st = admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
                       resp, sizeof(resp), &body);
         if (st == 200 && body) {
             root = tr_json_parse(body, strlen(body));
@@ -720,19 +762,17 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(got_avail);
     CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 1);
 
-    CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", NULL, NULL,
-                   resp, sizeof(resp), &body) == 403);
-
     /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
     if (!tr_update_platform_key()) {
-        CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
+        CHECK(admin_req(admin_sock, "POST", "/api/update/install", origin, NULL,
                        resp, sizeof(resp), &body) == 409);
         CHECK(access(marker_path, F_OK) != 0);
         cleanup_http_contract();
         return;
     }
 
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
+    /* Origin is irrelevant on the OS-authenticated admin channel. */
+    CHECK(admin_req(admin_sock, "POST", "/api/update/install", "http://evil.example", NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -742,7 +782,7 @@ static void test_http_update_contract(const char *host_bin) {
     tr_json_free(root);
     bool failed_launch = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
+        CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -756,7 +796,7 @@ static void test_http_update_contract(const char *host_bin) {
 
     /* Terminal launch success returns 200 with state "available" */
     CHECK(unlink(fail_path) == 0);
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
+    CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
@@ -783,7 +823,7 @@ static void test_http_update_contract(const char *host_bin) {
     off_t first_size = mst.st_size;
     bool ready_after = false;
     for (int i = 0; i < 100; ++i) {
-        CHECK(http_req(host_port, "GET", "/api/status", NULL, NULL, NULL,
+        CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
         upd = tr_jv_get(root, "update");
@@ -796,7 +836,7 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(ready_after);
 
     /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
-    CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
+    CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);

@@ -56,10 +56,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True, type=Path)
     args = parser.parse_args()
-    server, port = start_mock_host(MockHostState())
+    temp = tempfile.TemporaryDirectory(prefix="tailremote-theme-test-")
+    pre_root = Path(temp.name)
+    pre_env = build_isolated_env(pre_root)
+    state = MockHostState()
+    server, port = start_mock_host(state, Path(pre_env["XDG_CONFIG_HOME"]))
     try:
-        with tempfile.TemporaryDirectory(prefix="tailremote-theme-test-") as temp:
-            root = Path(temp)
+        with temp as temp_name:
+            root = Path(temp_name)
             env = build_isolated_env(root)
             env["XDG_STATE_HOME"] = str(root / "state")
             env["XDG_CURRENT_DESKTOP"] = "Hyprland"
@@ -175,6 +179,7 @@ def main() -> None:
     finally:
         server.shutdown()
         server.server_close()
+    assert state.forbidden_headers == 0, sorted(state.forbidden_header_names)
 
 
 if __name__ == "__main__":

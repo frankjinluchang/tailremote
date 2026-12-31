@@ -115,7 +115,7 @@ typedef enum {
     STATUS_Q_NOT_RUNNING = 1,
     STATUS_Q_TIMEOUT = 2,
     STATUS_Q_BAD_RESPONSE = 3,
-    STATUS_Q_UNVERIFIED = 4,
+    STATUS_Q_PERMISSION_DENIED = 4,
 } status_query_err_t;
 
 static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
@@ -130,7 +130,7 @@ static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
         if (err_out) {
             if (err == TR_CLI_HTTP_NOT_RUNNING) *err_out = STATUS_Q_NOT_RUNNING;
             else if (err == TR_CLI_HTTP_TIMEOUT) *err_out = STATUS_Q_TIMEOUT;
-            else if (err == TR_CLI_HTTP_UNVERIFIED) *err_out = STATUS_Q_UNVERIFIED;
+            else if (err == TR_CLI_HTTP_PERMISSION_DENIED) *err_out = STATUS_Q_PERMISSION_DENIED;
         }
         return NULL;
     }
@@ -292,14 +292,17 @@ static int cmd_status(int argc, char **argv) {
                                                   &http_status, &body, &body_len);
         if (err != TR_CLI_HTTP_OK || http_status != 200 || !body) {
             if (err == TR_CLI_HTTP_NOT_RUNNING) {
-                fprintf(stderr, "TailRemote host is not running on 127.0.0.1:%u.\n", (unsigned)port);
-            } else if (err == TR_CLI_HTTP_UNVERIFIED) {
-                fprintf(stderr, "Local host on 127.0.0.1:%u is not owned by the current user; refusing to connect.\n",
+                fprintf(stderr, "TailRemote host is not running (local admin socket for port %u unavailable).\n",
+                        (unsigned)port);
+            } else if (err == TR_CLI_HTTP_PERMISSION_DENIED) {
+                fprintf(stderr, "Cannot access the local admin socket for port %u: permission denied.\n",
                         (unsigned)port);
             } else if (err == TR_CLI_HTTP_TIMEOUT) {
-                fprintf(stderr, "Timed out querying 127.0.0.1:%u.\n", (unsigned)port);
+                fprintf(stderr, "Timed out waiting for the local admin socket on port %u.\n",
+                        (unsigned)port);
             } else {
-                fprintf(stderr, "TailRemote host is unavailable on 127.0.0.1:%u.\n", (unsigned)port);
+                fprintf(stderr, "TailRemote local admin socket for port %u is unavailable.\n",
+                        (unsigned)port);
             }
             free(body);
             return 1;
@@ -319,12 +322,14 @@ static int cmd_status(int argc, char **argv) {
         if (qerr == STATUS_Q_NOT_RUNNING) {
             printf("Status:     Not running (start with: systemctl --user start tailremote-host.service)\n");
         } else if (qerr == STATUS_Q_TIMEOUT) {
-            printf("Status:     Unresponsive (timed out querying 127.0.0.1:%u/api/status)\n", (unsigned)port);
-        } else if (qerr == STATUS_Q_UNVERIFIED) {
-            printf("Status:     Unavailable (local host on 127.0.0.1:%u is not owned by the current user; refusing to connect)\n",
+            printf("Status:     Unresponsive (timed out on the local admin socket for port %u)\n",
+                   (unsigned)port);
+        } else if (qerr == STATUS_Q_PERMISSION_DENIED) {
+            printf("Status:     Unavailable (permission denied for the local admin socket on port %u)\n",
                    (unsigned)port);
         } else {
-            printf("Status:     Error (invalid response from 127.0.0.1:%u/api/status)\n", (unsigned)port);
+            printf("Status:     Error (invalid response from the local admin socket for port %u)\n",
+                   (unsigned)port);
         }
         print_local_diagnostics();
         return 1;
@@ -539,7 +544,9 @@ static int cmd_up(int argc, char **argv) {
         return 1;
     }
     if (tr_host_start(host) != 0) {
-        fprintf(stderr, "Failed to start HTTP server on port %u\n", (unsigned)cfg.port);
+        const char *start_err = tr_host_startup_error(host);
+        fprintf(stderr, "Failed to start TailRemote host on port %u: %s\n", (unsigned)cfg.port,
+                (start_err && start_err[0]) ? start_err : "HTTP server or local admin channel unavailable");
         tr_host_destroy(host);
         return 1;
     }

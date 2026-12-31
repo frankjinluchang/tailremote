@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import socketserver
 import stat
 import struct
 import zlib
@@ -56,6 +57,28 @@ ACCESS_EMPTY_PREVIEW_H = 448
 ACCESS_PREVIEW_W = 460
 
 
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address) -> None:
+        return
+
+    def server_close(self) -> None:
+        path = self.server_address
+        super().server_close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def pick_free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
 class MockHostState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -74,8 +97,8 @@ class MockHostState:
         self.access_deny = 0
         self.access_revoke = 0
         self.access_bad_requests = 0
-        self.uid_mismatch_fixture = ""
-        self.uid_mismatch_connections = 0
+        self.forbidden_headers = 0
+        self.forbidden_header_names: set[str] = set()
         now = int(time.time())
         self.access_pending: list[dict[str, object]] = [
             {
@@ -131,31 +154,20 @@ class MockHostState:
         ]
 
 
-def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServer, int]:
+def start_mock_host(
+    state: MockHostState, cfg_home: Path
+) -> tuple[ThreadingUnixHTTPServer, int]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
             return
 
-        def setup(self) -> None:
-            super().setup()
-            fixture = state.uid_mismatch_fixture
-            if not fixture:
-                return
-            local = self.connection.getsockname()
-            peer = self.connection.getpeername()
-            # Mirror the panel-side socket as if it belonged to another local
-            # user. The atomically installed fixture is what the panel's
-            # /proc/net/tcp lookup must treat as the loopback server socket.
-            row = (
-                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
-                f"   0: 0100007F:{local[1]:04X} 0100007F:{peer[1]:04X} 01 00000000:00000000 00:00000000 00000000 "
-                f"{(os.geteuid() ^ 1) & 0xFFFFFFFF:5d}        0 12345\n"
-            )
-            tmp = f"{fixture}.{os.getpid()}.{threading.get_ident()}.tmp"
-            Path(tmp).write_text(row, encoding="ascii")
-            os.replace(tmp, fixture)
-            with state.lock:
-                state.uid_mismatch_connections += 1
+        def _check_headers(self) -> None:
+            for name in self.headers.keys():
+                lname = name.lower()
+                if lname in ("x-tailremote-local", "origin"):
+                    with state.lock:
+                        state.forbidden_headers += 1
+                        state.forbidden_header_names.add(lname)
 
         def _send_json(self, code: int, payload: dict[str, object]) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -167,6 +179,7 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
+            self._check_headers()
             path = self.path.split("?", 1)[0]
             if path == "/api/status":
                 with state.lock:
@@ -217,6 +230,7 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
             return None
 
         def do_POST(self) -> None:
+            self._check_headers()
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(max(0, min(length, 65536)))
             path = self.path.split("?", 1)[0]
@@ -338,9 +352,19 @@ def start_mock_host(state: MockHostState) -> tuple[http.server.ThreadingHTTPServ
 
             self._send_json(404, {"error": "not found"})
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    port = int(server.server_address[1])
+    port = pick_free_port()
+    admin_dir = Path(cfg_home) / "tailremote"
+    admin_dir.mkdir(parents=True, exist_ok=True)
+    admin_dir.chmod(0o700)
+    sock_path = admin_dir / f"admin-{port}.sock"
+    try:
+        sock_path.unlink()
+    except FileNotFoundError:
+        pass
+    server = ThreadingUnixHTTPServer(str(sock_path), Handler)
+    server.server_name = "localhost"
+    server.server_port = port
+    os.chmod(sock_path, 0o600)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, port
@@ -498,6 +522,8 @@ def build_isolated_env(tmp_dir: Path) -> dict[str, str]:
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["TAILREMOTE_PANEL_TRACE_MAPPED"] = "1"
     env["TAILREMOTE_PANEL_NO_PEER_PROBE"] = "1"
+    env.pop("TAILREMOTE_ADMIN_SOCKET", None)
+    env.pop("TAILREMOTE_HOST_PORT", None)
     sig = detect_hyprland_sig(env)
     if sig:
         env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
@@ -632,155 +658,171 @@ def run_l1_lifecycle(
     }
 
 
-_PROC_NET_TCP_PRELOAD_C = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+class TcpAcceptCounter:
+    """Counts TCP accepts on an ephemeral loopback port during a panel run."""
 
-typedef FILE *(*fopen_fn)(const char *, const char *);
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = int(self.sock.getsockname()[1])
+        self.sock.listen(16)
+        self.sock.settimeout(0.05)
+        self._lock = threading.Lock()
+        self._count = 0
+        self._stop = False
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
 
-FILE *fopen(const char *path, const char *mode) {
-    static fopen_fn real_fopen;
-    if (!real_fopen) real_fopen = (fopen_fn)dlsym(RTLD_NEXT, "fopen");
-    if (!real_fopen) return NULL;
-    if (path && strcmp(path, "/proc/net/tcp") == 0) {
-        const char *override = getenv("TAILREMOTE_PANEL_TEST_PROC_TCP");
-        if (override && override[0]) path = override;
-    }
-    return real_fopen(path, mode);
-}
-"""
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if self._stop:
+                    return
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with self._lock:
+                self._count += 1
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    @property
+    def count(self) -> int:
+        with self._lock:
+            return self._count
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
 
 
-def run_l1_uid_mismatch_guard(
+def run_panel_no_tcp_case(
+    label: str,
+    binary: Path,
+    env: dict[str, str],
+    deadline: float,
+) -> dict[str, object]:
+    t0 = time.monotonic()
+    probe = TcpAcceptCounter()
+    out_f = tempfile.TemporaryFile(mode="w+b")
+    err_f = tempfile.TemporaryFile(mode="w+b")
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [str(binary), "panel", "--no-tray", "--port", str(probe.port)],
+            env=env,
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=True,
+        )
+        mapped = False
+        wait_deadline = min(time.monotonic() + 3.0, deadline)
+        while time.monotonic() < wait_deadline:
+            if proc.poll() is not None:
+                break
+            out_f.seek(0)
+            if b"[panel] mapped\n" in out_f.read():
+                mapped = True
+                break
+            time.sleep(0.025)
+        if proc.poll() is not None:
+            out_f.seek(0)
+            err_f.seek(0)
+            out = out_f.read().decode("utf-8", errors="replace")
+            err = err_f.read().decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"L1b {label}: panel exited early (rc={proc.returncode}): {(err or out).strip()}"
+            )
+        if not mapped:
+            raise RuntimeError(f"L1b {label}: panel Wayland window did not map before timeout")
+
+        # Give the panel time to attempt status/access requests while ensuring
+        # it never falls back to the loopback TCP port.
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+        if proc.poll() is not None:
+            raise RuntimeError(f"L1b {label}: panel exited during fallback check (rc={proc.returncode})")
+        accepts = probe.count
+        if accepts != 0:
+            raise RuntimeError(f"L1b {label}: panel fell back to TCP ({accepts} connection(s))")
+
+        kill_process_group(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=min(4.0, max(0.05, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"L1b {label}: panel did not exit after SIGTERM")
+        finally:
+            if proc.poll() is None:
+                kill_process_group(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=2.0)
+        out_f.seek(0)
+        err_f.seek(0)
+        out = out_f.read().decode("utf-8", errors="replace")
+        err = err_f.read().decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"L1b {label}: panel non-zero exit (rc={proc.returncode}): {(err or out).strip()}"
+            )
+        if FATAL_RE.search(err) or FATAL_RE.search(out):
+            raise RuntimeError(f"L1b {label}: panel fatal output: {(err or out).strip()}")
+        if probe.count != 0:
+            raise RuntimeError(f"L1b {label}: panel fell back to TCP after shutdown")
+        return {"elapsed_s": time.monotonic() - t0, "port": probe.port}
+    finally:
+        if proc is not None and proc.poll() is None:
+            kill_process_group(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2.0)
+        probe.close()
+        out_f.close()
+        err_f.close()
+
+
+def run_l1_no_tcp_fallback(
     binary: Path,
     env: dict[str, str],
     tmp_dir: Path,
     deadline: float,
 ) -> dict[str, object]:
-    """The panel must fail closed when /proc/net/tcp says the server socket is foreign.
-
-    A tiny LD_PRELOAD helper redirects the panel's /proc/net/tcp reads to a
-    fixture whose UID is deliberately different from the panel's EUID. The mock
-    server records whether any HTTP request (and therefore X-TailRemote-Local)
-    reached it; with the same-UID guard in place there must be none.
-    """
+    """Missing/permission-denied admin sockets must never fall back to TCP."""
     t0 = time.monotonic()
-    compiler = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
-    if not compiler:
-        raise RuntimeError(
-            "L1b same-UID guard test requires a C compiler (set CC or install cc/gcc)"
-        )
-    preload_src = tmp_dir / "panel_proc_net_tcp_preload.c"
-    preload_so = tmp_dir / "panel_proc_net_tcp_preload.so"
-    preload_src.write_text(_PROC_NET_TCP_PRELOAD_C, encoding="utf-8")
-    cc = subprocess.run(
-        [compiler, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-o", str(preload_so),
-         str(preload_src), "-ldl"],
-        capture_output=True,
-        text=True,
-        timeout=30.0,
-        check=False,
-    )
-    if cc.returncode != 0 or not preload_so.is_file():
-        raise RuntimeError(f"L1b preload build failed: {(cc.stderr or cc.stdout).strip()}")
 
-    fixture = tmp_dir / "proc-net-tcp-uid-mismatch"
-    state = MockHostState()
-    state.uid_mismatch_fixture = str(fixture)
-    server, mock_port = start_mock_host(state)
-    test_env = env.copy()
-    preload = test_env.get("LD_PRELOAD", "")
-    test_env["LD_PRELOAD"] = f"{preload_so}:{preload}" if preload else str(preload_so)
-    test_env["TAILREMOTE_PANEL_TEST_PROC_TCP"] = str(fixture)
+    # Case A: no admin socket exists for this port (default config directory).
+    env_a = env.copy()
+    result_a = run_panel_no_tcp_case("missing admin socket", binary, env_a, deadline)
+    sock_a = (Path(env_a["XDG_CONFIG_HOME"]) / "tailremote" /
+              f"admin-{result_a['port']}.sock")
+    if sock_a.exists():
+        raise RuntimeError(f"L1b created a socket unexpectedly: {sock_a}")
+
+    # Case B: the explicit admin socket path is under a non-searchable 0700
+    # config dir chmod'ed to 0000, so connect() fails with EACCES for non-root.
+    denied_root = tmp_dir / "denied-config"
+    denied_dir = denied_root / "tailremote"
+    denied_dir.mkdir(parents=True)
+    denied_dir.chmod(0o000)
+    env_b = env.copy()
+    env_b["XDG_CONFIG_HOME"] = str(denied_root)
+    env_b["TAILREMOTE_ADMIN_SOCKET"] = str(denied_dir / "admin.sock")
     try:
-        with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
-            proc = subprocess.Popen(
-                [str(binary), "panel", "--no-tray", "--port", str(mock_port)],
-                env=test_env,
-                stdout=out_f,
-                stderr=err_f,
-                start_new_session=True,
-            )
-            try:
-                mapped = False
-                wait_deadline = min(time.monotonic() + 3.0, deadline)
-                while time.monotonic() < wait_deadline:
-                    if proc.poll() is not None:
-                        break
-                    if not mapped:
-                        out_f.seek(0)
-                        if b"[panel] mapped\n" in out_f.read():
-                            mapped = True
-                    with state.lock:
-                        connections = state.uid_mismatch_connections
-                    if mapped and connections >= 1:
-                        break
-                    time.sleep(0.025)
-
-                if proc.poll() is not None:
-                    out_f.seek(0)
-                    err_f.seek(0)
-                    out = out_f.read().decode("utf-8", errors="replace")
-                    err = err_f.read().decode("utf-8", errors="replace")
-                    raise RuntimeError(
-                        f"L1b panel exited early (rc={proc.returncode}): {(err or out).strip()}"
-                    )
-                if not mapped:
-                    raise RuntimeError("L1b panel Wayland window did not map before timeout")
-                with state.lock:
-                    connections = state.uid_mismatch_connections
-                if connections < 1:
-                    raise RuntimeError("L1b panel never attempted a loopback HTTP connection")
-
-                # Give an unguarded panel time to send its request. The handler
-                # would increment status_hits/access_hits if any request arrived.
-                time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
-                if proc.poll() is not None:
-                    raise RuntimeError(f"L1b panel exited during guard check (rc={proc.returncode})")
-                with state.lock:
-                    hits = (state.status_hits, state.access_hits,
-                            state.embedded_cursor_posts, state.scroll_direction_posts)
-                if hits != (0, 0, 0, 0):
-                    raise RuntimeError(
-                        "L1b same-UID guard leaked local HTTP request(s): "
-                        f"status_hits={hits[0]} access_hits={hits[1]} "
-                        f"cursor_posts={hits[2]} scroll_posts={hits[3]}"
-                    )
-
-                kill_process_group(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=min(4.0, max(0.05, deadline - time.monotonic())))
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError("L1b panel did not exit after SIGTERM")
-            finally:
-                if proc.poll() is None:
-                    kill_process_group(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=2.0)
-                else:
-                    kill_process_group(proc.pid, signal.SIGKILL)
-
-            out_f.seek(0)
-            err_f.seek(0)
-            out = out_f.read().decode("utf-8", errors="replace")
-            err = err_f.read().decode("utf-8", errors="replace")
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"L1b panel non-zero exit (rc={proc.returncode}): {(err or out).strip()}"
-                )
-            if FATAL_RE.search(err) or FATAL_RE.search(out):
-                raise RuntimeError(f"L1b panel fatal output: {(err or out).strip()}")
+        result_b = run_panel_no_tcp_case("permission denied", binary, env_b, deadline)
     finally:
-        server.shutdown()
-        server.server_close()
+        denied_dir.chmod(0o700)
 
     return {
         "elapsed_s": time.monotonic() - t0,
-        "connections": connections,
-        "status_hits": 0,
-        "access_hits": 0,
+        "cases": 2,
+        "ports": (result_a["port"], result_b["port"]),
+        "tcp_accepts": 0,
     }
 
 
@@ -1246,9 +1288,9 @@ def main() -> int:
         return 1
 
     state = MockHostState()
-    server, mock_port = start_mock_host(state)
     tmp_dir = Path(tempfile.mkdtemp(prefix="tailremote-linux-panel-test-"))
     env = build_isolated_env(tmp_dir)
+    server, mock_port = start_mock_host(state, Path(env["XDG_CONFIG_HOME"]))
     capture_dir = Path(env.get("TAILREMOTE_PANEL_SCROLL_CAPTURE", str(tmp_dir / "scroll")))
     capture_dir.mkdir(parents=True, exist_ok=True)
     env["TAILREMOTE_PANEL_SCROLL_CAPTURE"] = str(capture_dir)
@@ -1266,11 +1308,11 @@ def main() -> int:
                 f"status_hits={l1['status_hits']} access_hits={l1['access_hits']} "
                 f"({l1['elapsed_s']:.2f}s)"
             )
-            print("==> L1b: Linux Wayland Panel same-UID loopback guard")
-            l1b = run_l1_uid_mismatch_guard(binary, env, tmp_dir, deadline)
+            print("==> L1b: Linux Wayland Panel no-TCP admin fallback")
+            l1b = run_l1_no_tcp_fallback(binary, env, tmp_dir, deadline)
             print(
-                f"    L1b PASS: foreign server uid rejected, attempts={l1b['connections']} "
-                f"requests=0 key_sent=0 ({l1b['elapsed_s']:.2f}s)"
+                f"    L1b PASS: cases={l1b['cases']} tcp_accepts={l1b['tcp_accepts']} "
+                f"({l1b['elapsed_s']:.2f}s)"
             )
 
         if ns.mode in ("all", "l2"):
@@ -1312,6 +1354,11 @@ def main() -> int:
                 f"direct_qr={l4['direct_qr_bright']}/{l4['direct_qr_dark']} "
                 f"access_buttons={l4['access_once_bright']}/{l4['access_trust_bright']}/"
                 f"{l4['access_deny_bright']}/{l4['access_revoke_bright']}"
+            )
+        if state.forbidden_headers:
+            raise RuntimeError(
+                "Panel leaked legacy local-admin headers over UDS: "
+                f"{sorted(state.forbidden_header_names)} ({state.forbidden_headers} times)"
             )
     except Exception as exc:
         sys.stderr.write(f"FAIL: {exc}\n")

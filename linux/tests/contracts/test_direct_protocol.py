@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -27,6 +28,18 @@ ONCE_COOKIE = re.compile(
     r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Secure$")
 
 
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=5.0):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = str(socket_path)
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.socket_path)
+        self.sock = sock
+
+
 class DirectProtocol(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -34,11 +47,12 @@ class DirectProtocol(unittest.TestCase):
         self.root = Path(tmp.name)
         (self.root / "web").mkdir()
         (self.root / "web" / "asset.txt").write_text("asset-body")
-        self.key_path = self.root / "local.key"
+        self.admin_sock = self.root / "admin.sock"
         self.env = dict(
             os.environ,
             HOME=str(self.root),
             TAILREMOTE_SETTINGS_PATH=str(self.root / "settings.json"),
+            TAILREMOTE_ADMIN_SOCKET=str(self.admin_sock),
             XDG_CONFIG_HOME=str(self.root / "xdg"),
             XDG_RUNTIME_DIR=str(self.root),
             TAILREMOTE_WOL_CACHE_PATH=str(self.root / "wol-cache.json"),
@@ -58,7 +72,9 @@ class DirectProtocol(unittest.TestCase):
             if self.direct == 0:
                 self.direct = self.main
             self.env["TAILREMOTE_HOST_PORT"] = str(self.main)
-            self.local_key = self.key_path.read_text().strip() if self.key_path.exists() else ""
+            self.assertTrue(self.admin_sock.is_socket(),
+                            "admin socket missing after direct_host startup")
+            self.assertFalse((self.root / "local.key").exists())
             try:
                 yield
             finally:
@@ -66,22 +82,21 @@ class DirectProtocol(unittest.TestCase):
                     proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=5), 0)
                 self.remaining = set(proc.stdout.read().decode().splitlines())
+                self.assertFalse(self.admin_sock.exists(),
+                                 "admin socket left behind after shutdown")
 
-    def call(self, path, body=None, *, tls=False, tailnet=False, direct_plain=False,
-             cookie=None, method=None, status=200, source="127.0.0.1", raw_body=None,
+    def call(self, path, body=None, *, tls=False, tailnet=False, cookie=None,
+             method=None, status=200, source="127.0.0.1", raw_body=None,
              headers=None):
         opts = dict(timeout=5, source_address=(source, 0))
         if tailnet:
             port = self.main
             cls = http.client.HTTPConnection
             hdr = dict(TAILNET)
-        elif tls or direct_plain:
+        elif tls:
             port = self.direct
-            if tls:
-                cls = http.client.HTTPSConnection
-                opts["context"] = ssl._create_unverified_context()
-            else:
-                cls = http.client.HTTPConnection
+            cls = http.client.HTTPSConnection
+            opts["context"] = ssl._create_unverified_context()
             hdr = {}
         else:
             port = self.main
@@ -115,18 +130,11 @@ class DirectProtocol(unittest.TestCase):
         finally:
             conn.close()
 
-    def local_call(self, method, path, body=None, *, origin=True, key=True, status=200,
-                   port=None, headers=None):
-        port = port or self.main
-        hdr = {"Host": f"127.0.0.1:{port}", "Connection": "close"}
-        if key:
-            hdr["X-TailRemote-Local"] = self.local_key
-        if origin and method != "GET":
-            hdr["Origin"] = f"http://127.0.0.1:{port}"
+    def admin_call(self, method, path, body=None, *, status=200, headers=None):
+        hdr = dict(headers or {})
         if body is not None:
             hdr["Content-Type"] = "application/json"
-        hdr.update(headers or {})
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = UnixHTTPConnection(self.admin_sock, timeout=5)
         try:
             conn.request(method, path, None if body is None else json.dumps(body), hdr)
             response = conn.getresponse()
@@ -134,6 +142,8 @@ class DirectProtocol(unittest.TestCase):
             out_headers = {k.lower(): v for k, v in response.getheaders()}
             if status is not None:
                 self.assertEqual(response.status, status, (path, raw))
+            self.assertNotIn("set-cookie", out_headers)
+            self.assertIn("no-store", out_headers.get("cache-control", ""))
             try:
                 parsed = json.loads(raw) if raw else None
             except (ValueError, UnicodeDecodeError):
@@ -141,6 +151,18 @@ class DirectProtocol(unittest.TestCase):
             return response.status, parsed, out_headers
         finally:
             conn.close()
+
+    def plaintext_closed(self, port, request):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.settimeout(3)
+            sock.sendall(request)
+            try:
+                data = sock.recv(1024)
+            except (ConnectionResetError, BrokenPipeError):
+                data = b""
+            except socket.timeout:
+                self.fail("server kept a plaintext TCP connection open")
+        self.assertEqual(data, b"", "plaintext TCP must not yield an HTTP response")
 
     def cli(self, args, *, check=True, timeout=15):
         result = subprocess.run([CLI, *args], env=self.env, stdout=subprocess.PIPE,
@@ -205,8 +227,10 @@ class DirectProtocol(unittest.TestCase):
             self.assertNotIn("hostKey", sinfo)
             self.assertNotIn("code", sinfo)
 
-            _, data, _ = self.call("/api/auth-info", direct_plain=True, status=403)
-            self.assertIn("HTTPS required", data["error"])
+            self.plaintext_closed(
+                self.direct,
+                f"GET /api/auth-info HTTP/1.1\r\nHost: 127.0.0.1:{self.direct}\r\n"
+                f"Connection: close\r\n\r\n".encode("ascii"))
 
             for payload in ({"method": "code", "code": "A3K9M7"},
                             {"token": "A3K9M7"}, {}):
@@ -216,6 +240,9 @@ class DirectProtocol(unittest.TestCase):
 
             for path in ("/T/ABCDEF", "/t/ABCDEF", "/T/pair", "/t/", "/T/"):
                 self.call(path, tls=True, status=404)
+            # Admin-only routes are absent from both TCP listeners.
+            self.call("/api/access", status=404)
+            self.call("/api/direct", {"enabled": False}, status=404)
 
             _, data, headers = self.call("/api/device", tls=True, status=401)
             self.assertTrue(data["authRequired"])
@@ -259,8 +286,7 @@ class DirectProtocol(unittest.TestCase):
             _, device, _ = self.call("/api/device", tls=True, cookie=cookie)
             self.assertEqual(device["service"], "tailremote")
             self.assertIn("hostKey", device)
-            _, data, _ = self.call("/api/access", tls=True, cookie=cookie, status=403)
-            self.assertIn("Local access required", data["error"])
+            self.call("/api/access", tls=True, cookie=cookie, status=404)
 
             listing = json.loads(self.cli(["access", "list", "--json"]).stdout)
             self.assertEqual(listing["pending"], [])
@@ -341,8 +367,7 @@ class DirectProtocol(unittest.TestCase):
             cookie = self.session(set_cookie)
             self.assertFalse(list(self.root.glob("trusted-*")))
             self.call("/api/device", tls=True, cookie=cookie)
-            _, data, _ = self.call("/api/access", tls=True, cookie=cookie, status=403)
-            self.assertIn("Local access required", data["error"])
+            self.call("/api/access", tls=True, cookie=cookie, status=404)
             # A token-shaped cookie never authenticates.
             self.call("/api/device", tls=True, cookie="tr_sess=A3K9M7", status=401)
         with self.host():
@@ -390,9 +415,7 @@ class DirectProtocol(unittest.TestCase):
             _, device, _ = self.call("/api/device", tailnet=True, cookie=cookie)
             self.assertEqual(device["deviceId"], sinfo["deviceId"])
             self.assertIn("hostKey", device)
-            _, data, _ = self.call("/api/access", tailnet=True, cookie=cookie,
-                                   status=403)
-            self.assertIn("Local access required", data["error"])
+            self.call("/api/access", tailnet=True, cookie=cookie, status=404)
             self.call("/api/peers", tailnet=True, status=401)
 
             listing = json.loads(self.cli(["access", "list", "--json"]).stdout)
@@ -567,10 +590,13 @@ class DirectProtocol(unittest.TestCase):
             self.assertEqual(info["methods"], ["approval", "credential"])
             self.assertRegex(info["hostKey"], r"^[A-Za-z0-9_-]{43}$")
 
-            _, data, _ = self.call("/api/status", direct_plain=True, status=403)
-            self.assertIn("HTTPS required", data["error"])
+            self.plaintext_closed(
+                self.direct,
+                f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{self.direct}\r\n"
+                f"X-TailRemote-Local: {('0' * 64)}\r\n"
+                f"Origin: http://127.0.0.1:{self.direct}\r\nConnection: close\r\n\r\n".encode("ascii"))
 
-            _, status, _ = self.local_call("GET", "/api/status")
+            _, status, _ = self.admin_call("GET", "/api/status")
             self.assertTrue(status["direct"]["enabled"])
             self.assertEqual(status["direct"]["port"], self.direct)
             self.assertNotIn("token", status["direct"])
@@ -580,7 +606,7 @@ class DirectProtocol(unittest.TestCase):
             self.assertIsInstance(status["access"]["deviceCount"], int)
             self.assertNotIn('"token"', json.dumps(status))
 
-            _, access, _ = self.local_call("GET", "/api/access")
+            _, access, _ = self.admin_call("GET", "/api/access")
             self.assertTrue(access["enabled"])
             self.assertEqual(access["pending"], [])
             self.assertEqual(access["devices"], [])
@@ -589,19 +615,21 @@ class DirectProtocol(unittest.TestCase):
             self.assertEqual(access["limits"]["maxDevices"], 64)
             self.assertEqual(access["limits"]["pendingTtlSec"], 600)
 
-            # Local admin mutations require the local key AND same-origin.
-            self.local_call("POST", "/api/access/devices",
-                            {"label": "NoOrigin", "unattended": True},
-                            origin=False, status=403)
-            self.local_call("POST", "/api/access/devices",
-                            {"label": "NoKey", "unattended": True},
-                            key=False, status=403)
-            self.local_call("POST", "/api/access/devices",
+            # Admin mutations over AF_UNIX need no Origin or key; hostile
+            # browser/proxy headers are ignored. TCP listeners never expose them.
+            self.call("/api/access", tls=True, status=404)
+            self.call("/api/direct", {"enabled": False}, tls=True, status=404)
+            _, denied, _ = self.admin_call("POST", "/api/direct", {"enabled": False}, status=403)
+            self.assertIn("Local access required", denied["error"])
+            self.admin_call("GET", "/api/device", status=404)
+            self.admin_call("POST", "/api/access/devices",
                             {"label": "x", "unattended": True, "secure": False},
                             status=400)
-            _, added, _ = self.local_call(
+            _, added, _ = self.admin_call(
                 "POST", "/api/access/devices",
-                {"label": "Direct Automation", "unattended": True}, status=201)
+                {"label": "Direct Automation", "unattended": True},
+                headers={"Origin": "http://evil.example",
+                         "X-TailRemote-Local": "0" * 64}, status=201)
             self.assertEqual(added["device"]["transport"] if "transport" in added["device"]
                              else "unattended", "unattended")
             token2 = added["cookie"]["value"]
@@ -610,15 +638,15 @@ class DirectProtocol(unittest.TestCase):
             cookie2 = f"tr_sess={token2}"
             self.call("/api/device", tls=True, cookie=cookie2)
 
-            _, tog, _ = self.local_call("POST", "/api/embedded-cursor",
+            _, tog, _ = self.admin_call("POST", "/api/embedded-cursor",
                                         {"enabled": False})
             self.assertEqual(tog, {"ok": True, "enabled": False})
-            _, scroll, _ = self.local_call("POST", "/api/scroll-direction",
+            _, scroll, _ = self.admin_call("POST", "/api/scroll-direction",
                                            {"direction": "traditional"})
             self.assertEqual(scroll, {"ok": True, "direction": "traditional"})
-            self.local_call("POST", "/api/scroll-direction",
+            self.admin_call("POST", "/api/scroll-direction",
                             {"direction": "sideways"}, status=400)
-            _, status, _ = self.local_call("GET", "/api/status")
+            _, status, _ = self.admin_call("GET", "/api/status")
             self.assertFalse(status["embeddedCursor"])
             self.assertEqual(status["scrollDirection"], "traditional")
 
@@ -632,8 +660,11 @@ class DirectProtocol(unittest.TestCase):
             self.call("/api/device", tls=True, cookie=once_cookie)
 
             self.call("/T/ABCDEF", tls=True, status=404)
-            self.local_call("GET", "/T/ABCDEF", status=404)
+            self.admin_call("GET", "/T/ABCDEF", status=404)
             self.assertEqual((self.root / "direct.pem").stat().st_mode & 0o777, 0o600)
+            self.assertTrue(self.admin_sock.is_socket())
+            self.assertEqual(self.admin_sock.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((self.root / "local.key").exists())
 
         # Restart in Direct mode: identity persists, unattended cookie restores,
         # once cookie does not.
@@ -668,8 +699,7 @@ class DirectProtocol(unittest.TestCase):
             cookie = f"tr_sess={token}"
 
             self.call("/api/device", tls=True, cookie=cookie)
-            _, data, _ = self.call("/api/access", tls=True, cookie=cookie, status=403)
-            self.assertIn("Local access required", data["error"])
+            self.call("/api/access", tls=True, cookie=cookie, status=404)
             _, data, h = self.call("/api/auth",
                                    {"method": "credential", "id": device["id"],
                                     "credential": token}, tls=True)
@@ -701,22 +731,19 @@ class DirectProtocol(unittest.TestCase):
             self.assertFalse((self.root / "x").exists())
 
             # Admin JSON is strict; secure=false is always refused.
-            self.local_call("POST", "/api/access/devices",
-                            {"label": "NoOrigin", "unattended": True},
-                            origin=False, status=403)
             for body in ({"label": "x", "unattended": True, "secure": False},
                          {"label": "x", "unattended": True, "extra": 1},
                          {"label": "x", "unattended": False},
                          {"label": "", "unattended": True}):
-                self.local_call("POST", "/api/access/devices", body, status=400)
+                self.admin_call("POST", "/api/access/devices", body, status=400)
 
             # Legacy credential aliases expose metadata only.
-            _, creds, _ = self.local_call("GET", "/api/direct/credentials")
+            _, creds, _ = self.admin_call("GET", "/api/direct/credentials")
             self.assertEqual(len(creds), 1)
             self.assertEqual(set(creds[0].keys()), {"id", "name", "platform", "createdAt"})
             self.assertEqual(creds[0]["id"], device["id"])
             self.assertNotIn(token, json.dumps(creds))
-            _, rev, _ = self.local_call("DELETE", f"/api/direct/credentials/{device['id']}")
+            _, rev, _ = self.admin_call("DELETE", f"/api/direct/credentials/{device['id']}")
             self.assertEqual(rev, {"ok": True, "sessionsClosed": 0})
             self.call("/api/device", tls=True, cookie=cookie, status=401)
 
@@ -729,9 +756,9 @@ class DirectProtocol(unittest.TestCase):
             self.assertIn(device2["id"], res.stdout)
             res = self.cli(["direct", "revoke", device2["id"]])
             self.assertIn("Revoked device", res.stdout)
-            _, creds, _ = self.local_call("GET", "/api/direct/credentials")
+            _, creds, _ = self.admin_call("GET", "/api/direct/credentials")
             self.assertEqual(creds, [])
-            _, access, _ = self.local_call("GET", "/api/access")
+            _, access, _ = self.admin_call("GET", "/api/access")
             self.assertEqual(access["devices"], [])
             self.assertEqual(access["pending"], [])
 

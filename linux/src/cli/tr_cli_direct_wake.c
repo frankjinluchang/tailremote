@@ -34,7 +34,7 @@ static bool load_direct_state(uint16_t host_port, bool *enabled_out, uint16_t *p
         }
         tr_json_free(status);
     }
-    if (status_err == TR_CLI_HTTP_UNVERIFIED) return false;
+    if (status_err == TR_CLI_HTTP_PERMISSION_DENIED) return false;
 
     tr_direct_settings_t cfg;
     tr_settings_load_direct(&cfg);
@@ -43,10 +43,10 @@ static bool load_direct_state(uint16_t host_port, bool *enabled_out, uint16_t *p
     return true;
 }
 
-static int fail_unverified_local_host(uint16_t port) {
-    char msg[192];
+static int fail_admin_permission_denied(uint16_t port) {
+    char msg[320];
     snprintf(msg, sizeof(msg),
-             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send the local key.",
+             "Cannot access the local TailRemote admin socket for port %u: permission denied.",
              (unsigned)port);
     return tr_cli_fail(msg);
 }
@@ -103,7 +103,7 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         bool enabled = false;
         uint16_t port = TR_DIRECT_DEFAULT_PORT;
         if (!load_direct_state(host_port, &enabled, &port, NULL)) {
-            return fail_unverified_local_host(host_port);
+            return fail_admin_permission_denied(host_port);
         }
         print_direct_summary(enabled, port, false);
         return 0;
@@ -186,9 +186,9 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         free(resp_body);
         return tr_cli_fail("Timed out waiting for TailRemote host to update Direct Network settings.");
     }
-    if (herr == TR_CLI_HTTP_UNVERIFIED) {
+    if (herr == TR_CLI_HTTP_PERMISSION_DENIED) {
         free(resp_body);
-        return fail_unverified_local_host(host_port);
+        return fail_admin_permission_denied(host_port);
     }
     if (herr == TR_CLI_HTTP_TOO_LARGE) {
         free(resp_body);

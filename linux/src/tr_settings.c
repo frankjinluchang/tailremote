@@ -493,12 +493,69 @@ bool tr_settings_file_path(char *out, size_t cap, const char *name) {
     return n > 0 && (size_t)n < cap;
 }
 
-bool tr_settings_local_key_path(char *out, size_t cap) {
-    return tr_settings_file_path(out, cap, "local.key");
-}
-
 bool tr_settings_local_admin_port_path(char *out, size_t cap) {
     return tr_settings_file_path(out, cap, "local-admin.port");
+}
+
+/* Admin IPC uses the per-user config directory. It is intentionally separate
+ * from the settings-file override so host and clients always agree on the
+ * socket location. TAILREMOTE_ADMIN_SOCKET is an explicit absolute override
+ * for test harnesses and advanced setups; its parent is validated by the host. */
+bool tr_settings_admin_socket_path(uint16_t port, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    const char *override = getenv("TAILREMOTE_ADMIN_SOCKET");
+    if (override && override[0]) {
+        if (!settings_path_override_is_safe(override)) return false;
+        size_t len = strlen(override);
+        if (len >= TR_ADMIN_SOCKET_SUN_PATH_MAX || len >= cap) return false;
+        memcpy(out, override, len + 1);
+        return true;
+    }
+    if (port == 0) return false;
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
+    int n = snprintf(out, cap, "%s/admin-%u.sock", dir, (unsigned)port);
+    return n > 0 && (size_t)n < cap && (size_t)n < TR_ADMIN_SOCKET_SUN_PATH_MAX;
+}
+
+bool tr_settings_ensure_admin_config_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    char dir[PATH_MAX];
+    if (!tr_settings_config_dir(dir, sizeof(dir))) return false;
+    for (char *p = dir + 1; *p; ++p) {
+        if (*p != '/') continue;
+        *p = '\0';
+        if (mkdir(dir, 0755) != 0 && errno != EEXIST) return false;
+        *p = '/';
+    }
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return false;
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return false;
+    if ((st.st_mode & 0777) != 0700 && chmod(dir, 0700) != 0) return false;
+    int n = snprintf(out, cap, "%s", dir);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool tr_settings_remove_legacy_local_key(void) {
+    char path[PATH_MAX];
+    if (!tr_settings_file_path(path, sizeof(path), "local.key")) return false;
+    if (!verify_or_repair_parent_dir(path, false)) return false;
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    bool ok = false;
+    if (lstat(path, &st) != 0) {
+        ok = errno == ENOENT;
+    } else if (S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+               (st.st_mode & 0077) == 0) {
+        ok = unlink(path) == 0;
+    }
+    tr_settings_lock_release(lock_fd);
+    return ok;
 }
 
 bool tr_settings_write_local_admin_port(uint16_t port) {
@@ -567,97 +624,6 @@ void tr_settings_remove_local_admin_port(uint16_t expected_port) {
         (!tr_settings_read_local_admin_port(&current) || current != expected_port)) {
         tr_settings_lock_release(lock_fd);
         return;
-    }
-    (void)unlink(path);
-    tr_settings_lock_release(lock_fd);
-}
-
-bool tr_settings_is_valid_local_key(const char *key) {
-    if (!key) return false;
-    size_t len = strlen(key);
-    if (len != TR_LOCAL_KEY_HEX_LEN) return false;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)key[i];
-        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        if (!ok) return false;
-    }
-    return true;
-}
-
-bool tr_settings_write_local_key(const char *key) {
-    if (!tr_settings_is_valid_local_key(key)) return false;
-    char path[PATH_MAX];
-    if (!tr_settings_local_key_path(path, sizeof(path))) return false;
-    int lock_fd = tr_settings_lock_acquire(path);
-    if (lock_fd < 0) return false;
-    char payload[TR_LOCAL_KEY_HEX_LEN + 2];
-    int n = snprintf(payload, sizeof(payload), "%s\n", key);
-    bool ok = (n == TR_LOCAL_KEY_HEX_LEN + 1) &&
-              tr_settings_write_atomic_0600(path, payload, (size_t)n);
-    tr_settings_lock_release(lock_fd);
-    return ok;
-}
-
-bool tr_settings_read_local_key(char *out, size_t cap) {
-    if (!out || cap < TR_LOCAL_KEY_HEX_LEN + 1) return false;
-    out[0] = '\0';
-    char path[PATH_MAX];
-    if (!tr_settings_local_key_path(path, sizeof(path))) return false;
-    if (!verify_or_repair_parent_dir(path, false)) return false;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 0077) != 0 || st.st_size <= 0 || st.st_size > 256) {
-        close(fd);
-        return false;
-    }
-    char buf[257];
-    size_t n = 0;
-    while (n < sizeof(buf) - 1) {
-        ssize_t r = read(fd, buf + n, sizeof(buf) - 1 - n);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return false;
-        }
-        if (r == 0) break;
-        n += (size_t)r;
-    }
-    close(fd);
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' ||
-                     buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
-        --n;
-    }
-    buf[n] = '\0';
-    if (!tr_settings_is_valid_local_key(buf)) return false;
-    memcpy(out, buf, TR_LOCAL_KEY_HEX_LEN + 1);
-    return true;
-}
-
-static bool local_key_const_time_eq(const char *a, const char *b) {
-    if (!a || !b) return false;
-    size_t la = strlen(a), lb = strlen(b);
-    if (la == 0 || la != lb) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < la; ++i) {
-        diff |= (unsigned char)a[i] ^ (unsigned char)b[i];
-    }
-    return diff == 0;
-}
-
-void tr_settings_remove_local_key(const char *expected_key) {
-    char path[PATH_MAX];
-    if (!tr_settings_local_key_path(path, sizeof(path))) return;
-    int lock_fd = tr_settings_lock_acquire(path);
-    if (lock_fd < 0) return;
-    if (expected_key && expected_key[0]) {
-        char current[TR_LOCAL_KEY_HEX_LEN + 1];
-        if (!tr_settings_read_local_key(current, sizeof(current)) ||
-            !local_key_const_time_eq(current, expected_key)) {
-            tr_settings_lock_release(lock_fd);
-            return;
-        }
     }
     (void)unlink(path);
     tr_settings_lock_release(lock_fd);

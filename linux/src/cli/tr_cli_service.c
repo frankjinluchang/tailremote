@@ -44,12 +44,12 @@ static bool status_is_ready(const tr_jv_t *status) {
     return tr_jv_bool(tr_jv_get(direct, "enabled"), false);
 }
 
-static int fail_unverified_local_host(uint16_t port) {
+static int fail_admin_permission_denied(uint16_t port) {
     char msg[384];
     snprintf(msg, sizeof(msg),
-             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send "
-             "the local key. Run this command as the host user (for example: sudo -u "
-             "<host-user> tailremote start).",
+             "Cannot access the local TailRemote admin socket for port %u: permission denied. "
+             "Run this command as the host user (for example: sudo -u <host-user> "
+             "tailremote start).",
              (unsigned)port);
     return tr_cli_fail(msg);
 }
@@ -73,8 +73,8 @@ int tr_cli_cmd_start(int argc, char **argv) {
         tr_json_free(existing);
         return 0;
     }
-    if (status_err == TR_CLI_HTTP_UNVERIFIED) {
-        return fail_unverified_local_host(port);
+    if (status_err == TR_CLI_HTTP_PERMISSION_DENIED) {
+        return fail_admin_permission_denied(port);
     }
 
     if (!tr_proc_find_in_path("systemctl")) {
@@ -102,9 +102,9 @@ int tr_cli_cmd_start(int argc, char **argv) {
     for (int i = 0; i < 60; ++i) {
         tr_cli_http_err_t poll_err = TR_CLI_HTTP_OK;
         tr_jv_t *st = tr_cli_fetch_status(port, &poll_err);
-        if (!st && poll_err == TR_CLI_HTTP_UNVERIFIED) {
+        if (!st && poll_err == TR_CLI_HTTP_PERMISSION_DENIED) {
             tr_json_free(last_status);
-            return fail_unverified_local_host(port);
+            return fail_admin_permission_denied(port);
         }
         if (st) {
             tr_json_free(last_status);
@@ -125,7 +125,9 @@ int tr_cli_cmd_start(int argc, char **argv) {
     }
 
     char msg[128];
-    snprintf(msg, sizeof(msg), "Timed out waiting for TailRemote host on 127.0.0.1:%u.", (unsigned)port);
+    snprintf(msg, sizeof(msg),
+             "Timed out waiting for the TailRemote host admin socket on port %u.",
+             (unsigned)port);
     return tr_cli_fail(msg);
 }
 

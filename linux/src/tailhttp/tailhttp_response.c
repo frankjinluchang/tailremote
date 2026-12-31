@@ -209,6 +209,48 @@ static bool conn_can_keep_alive(tailhttp_conn_t *conn, int status) {
     return true;
 }
 
+static bool header_line_has_prefix(const char *line, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    return len >= plen && strncasecmp(line, prefix, plen) == 0;
+}
+
+/* The admin socket never relies on ambient browser credentials. Strip any
+ * Set-Cookie a reused handler may emit and keep admin responses uncached. */
+static const char *admin_response_headers(const tailhttp_conn_t *conn, const char *extra,
+                                          char *scratch, size_t scratch_cap) {
+    if (!conn || !conn->srv || conn->srv->channel != TAILHTTP_CHANNEL_ADMIN_UNIX) return extra;
+    if (!scratch || scratch_cap < 32) return "";
+    bool has_cache_control = false;
+    size_t used = 0;
+    scratch[0] = '\0';
+    if (extra) {
+        const char *p = extra;
+        while (*p) {
+            const char *nl = strstr(p, "\r\n");
+            size_t len = nl ? (size_t)(nl - p) : strlen(p);
+            if (header_line_has_prefix(p, len, "Cache-Control:")) has_cache_control = true;
+            if (!header_line_has_prefix(p, len, "Set-Cookie:") &&
+                used + len + 2 < scratch_cap) {
+                memcpy(scratch + used, p, len);
+                used += len;
+                scratch[used++] = '\r';
+                scratch[used++] = '\n';
+                scratch[used] = '\0';
+            }
+            if (!nl) break;
+            p = nl + 2;
+        }
+    }
+    if (!has_cache_control) {
+        char combined[2048];
+        int n = snprintf(combined, sizeof(combined), "Cache-Control: no-store\r\n%s", scratch);
+        if (n > 0 && (size_t)n < sizeof(combined) && (size_t)n < scratch_cap) {
+            memcpy(scratch, combined, (size_t)n + 1);
+        }
+    }
+    return scratch;
+}
+
 int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_type,
                        const void *data, size_t len, const char *extra_headers) {
     if (!conn || conn->response_sent || conn->send_failed) return -1;
@@ -234,6 +276,9 @@ int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_t
     bool no_body_status = (status == 204 || status == 304);
     bool omit_cl = (status == 204);
     bool suppress_body = conn->is_head || no_body_status;
+    char admin_hdr[2048];
+    const char *response_extra = admin_response_headers(conn, extra_headers,
+                                                        admin_hdr, sizeof(admin_hdr));
     char cl_hdr[64] = "";
     if (!omit_cl) {
         snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %zu\r\n", len);
@@ -252,7 +297,7 @@ int tailhttp_send_bytes(tailhttp_conn_t *conn, int status, const char *content_t
         content_type ? content_type : "application/octet-stream",
         cl_hdr,
         keep ? "keep-alive" : "close",
-        extra_headers ? extra_headers : "");
+        response_extra ? response_extra : "");
     if (n <= 0 || (size_t)n >= sizeof(hdr)) {
         conn->send_failed = true;
         conn->keep_alive = false;

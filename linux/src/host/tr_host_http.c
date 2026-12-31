@@ -66,30 +66,8 @@ bool tr_host_auth_client_ip(const tr_host_t *host, const tailhttp_req_t *req, bo
 }
 
 bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req) {
-    if (!host || !req || (is_direct_req && !host->cfg.direct_mode)) return false;
-    if (!is_loopback_ip(req->peer_ip)) return false;
-    if (tailhttp_header(req, "X-Forwarded-For") != NULL ||
-        tailhttp_header(req, "Forwarded") != NULL ||
-        tailhttp_header(req, "X-Real-IP") != NULL) return false;
-    const char *host_hdr = NULL;
-    for (size_t i = 0; i < req->header_count; ++i) {
-        if (req->headers[i].name && strcasecmp(req->headers[i].name, "Host") == 0) {
-            if (host_hdr != NULL) return false;
-            host_hdr = req->headers[i].value;
-        }
-    }
-    if (!host_hdr || !host_hdr[0]) return false;
-    uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
-    if (bound_port == 0) return false;
-    /* Loopback alone is not enough: the peer socket must belong to this same
-     * UID. A foreign local user's connection is never treated as local. */
-    if (!tr_loopback_peer_same_user(req->peer_ip, req->peer_port, bound_port)) return false;
-    char expected_host[64];
-    snprintf(expected_host, sizeof(expected_host), "127.0.0.1:%u", (unsigned)bound_port);
-    if (strcmp(host_hdr, expected_host) != 0) return false;
-    const char *local_hdr = tailhttp_header(req, TR_LOCAL_KEY_HEADER);
-    if (!local_hdr || !local_hdr[0] || !host->local_key[0]) return false;
-    return tailhttp_const_time_eq(local_hdr, host->local_key);
+    (void)host;
+    return req && !is_direct_req && req->channel == TAILHTTP_CHANNEL_ADMIN_UNIX;
 }
 
 static bool is_tailnet_ip(const char *ip) {
@@ -111,6 +89,88 @@ static bool is_tailnet_ip(const char *ip) {
 static bool host_is_streaming(const tailhttp_req_t *req, void *userdata) {
     (void)userdata;
     return strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/files/upload") == 0;
+}
+
+static bool admin_segment_ok(const char *s, size_t n) {
+    if (n == 0) return false;
+    if ((n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.')) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '/' || s[i] == '\0') return false;
+    }
+    return true;
+}
+
+static bool admin_single_segment(const char *rest) {
+    return rest[0] && admin_segment_ok(rest, strlen(rest));
+}
+
+/* Matches "<single-segment><action>" where action starts with '/'. */
+static bool admin_segment_action(const char *rest, const char *action) {
+    size_t rlen = strlen(rest);
+    size_t alen = strlen(action);
+    if (rlen <= alen || strcmp(rest + rlen - alen, action) != 0) return false;
+    return admin_segment_ok(rest, rlen - alen);
+}
+
+/* Explicit method+path allowlist for the AF_UNIX admin listener. Everything
+ * not listed here is rejected with 404 before any handler runs. */
+static bool admin_route_allowed(const tailhttp_req_t *req) {
+    if (!req || !req->method[0] || !req->path[0]) return false;
+    const char *m = req->method;
+    const char *p = req->path;
+    bool get = strcmp(m, "GET") == 0;
+    bool post = strcmp(m, "POST") == 0;
+    bool del = strcmp(m, "DELETE") == 0;
+
+    if (get && (!strcmp(p, "/api/access") || !strcmp(p, "/api/direct/credentials") ||
+                !strcmp(p, "/api/status") || !strcmp(p, "/api/peers") ||
+                !strcmp(p, "/api/displays")))
+        return true;
+    if (post && (!strcmp(p, "/api/access/devices") || !strcmp(p, "/api/direct") ||
+                 !strcmp(p, "/api/embedded-cursor") || !strcmp(p, "/api/scroll-direction") ||
+                 !strcmp(p, "/api/wake") || !strcmp(p, "/api/update/install") ||
+                 !strcmp(p, "/api/displays") || !strcmp(p, "/api/displays/virtual")))
+        return true;
+
+    static const char access_pending_prefix[] = "/api/access/pending/";
+    if (post && !strncmp(p, access_pending_prefix, sizeof(access_pending_prefix) - 1)) {
+        const char *rest = p + sizeof(access_pending_prefix) - 1;
+        if (admin_segment_action(rest, "/approve") || admin_segment_action(rest, "/deny"))
+            return true;
+    }
+
+    static const char access_devices_prefix[] = "/api/access/devices/";
+    if (!strncmp(p, access_devices_prefix, sizeof(access_devices_prefix) - 1)) {
+        const char *rest = p + sizeof(access_devices_prefix) - 1;
+        if (del && admin_single_segment(rest)) return true;
+        if (post && admin_segment_action(rest, "/revoke")) return true;
+    }
+
+    static const char credentials_prefix[] = "/api/direct/credentials/";
+    if (del && !strncmp(p, credentials_prefix, sizeof(credentials_prefix) - 1))
+        return admin_single_segment(p + sizeof(credentials_prefix) - 1);
+
+    static const char displays_prefix[] = "/api/displays/";
+    if (!strncmp(p, displays_prefix, sizeof(displays_prefix) - 1)) {
+        const char *rest = p + sizeof(displays_prefix) - 1;
+        if (get && admin_segment_action(rest, "/modes")) return true;
+        if (post && admin_segment_action(rest, "/mode")) return true;
+        if (del && admin_single_segment(rest)) return true;
+    }
+    return false;
+}
+
+/* Local-admin routes are not exposed on any TCP listener. Reject them before
+ * Host/Origin/proxy/auth checks so old keys and loopback cannot reach them. */
+static bool tcp_admin_only_route(const tailhttp_req_t *req) {
+    const char *p = req->path;
+    const char *m = req->method;
+    if (!strcmp(p, "/api/access") || !strncmp(p, "/api/access/", 12) ||
+        !strcmp(p, "/api/direct/credentials") || !strncmp(p, "/api/direct/credentials/", 24))
+        return true;
+    return strcmp(m, "POST") == 0 &&
+           (!strcmp(p, "/api/direct") || !strcmp(p, "/api/embedded-cursor") ||
+            !strcmp(p, "/api/scroll-direction"));
 }
 
 static void host_on_direct_request(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata);
@@ -327,6 +387,64 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
 
 static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
                                 tailhttp_req_t *req, bool is_direct_req) {
+    if (req->channel == TAILHTTP_CHANNEL_ADMIN_UNIX) {
+        if (is_direct_req || !admin_route_allowed(req)) {
+            tailhttp_send_error(conn, 404, "Not found", NULL, false);
+            return;
+        }
+        if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/status") == 0) {
+            tr_host_handle_status(host, conn, req, false);
+            return;
+        }
+        if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/peers") == 0) {
+            tr_host_handle_peers(host, conn, req);
+            return;
+        }
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/wake") == 0) {
+            tr_host_handle_wake(host, conn, req, false, true);
+            return;
+        }
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/update/install") == 0) {
+            tr_host_handle_update_install(host, conn);
+            return;
+        }
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/direct") == 0) {
+            if (host->cfg.direct_mode) {
+                tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
+                return;
+            }
+            handle_direct_control(host, conn, req);
+            return;
+        }
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/embedded-cursor") == 0) {
+            handle_embedded_cursor_control(host, conn, req);
+            return;
+        }
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/scroll-direction") == 0) {
+            handle_scroll_direction_control(host, conn, req);
+            return;
+        }
+        if (!strcmp(req->path, "/api/access") || !strncmp(req->path, "/api/access/", 12) ||
+            !strcmp(req->path, "/api/direct/credentials") ||
+            !strncmp(req->path, "/api/direct/credentials/", 24)) {
+            tr_host_handle_access_admin(host, conn, req);
+            return;
+        }
+        if (!strcmp(req->path, "/api/displays") || !strncmp(req->path, "/api/displays/", 14)) {
+            tr_host_handle_displays(host, conn, req);
+            return;
+        }
+        tailhttp_send_error(conn, 404, "Not found", NULL, false);
+        return;
+    }
+
+    /* TCP listeners never grant local authority. Admin-only routes are not
+     * registered here; reject them before Host/Origin/proxy/auth checks. */
+    if (tcp_admin_only_route(req)) {
+        tailhttp_send_error(conn, 404, "Not found", NULL, false);
+        return;
+    }
+
     /* Reject public Tailscale Funnel requests */
     if (tailhttp_header(req, "Tailscale-Funnel-Request") != NULL) {
         tailhttp_send_error(conn, 403, "Private connection required.", NULL, false);
@@ -339,8 +457,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
 
-    bool local = tr_host_is_local_request(host, req, is_direct_req);
-    if (is_direct_req && !local && !req->is_tls) {
+    if (is_direct_req && !req->is_tls) {
         tailhttp_send_error(conn, 403, "HTTPS required.", NULL, false);
         return;
     }
@@ -348,17 +465,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     expected_origin[0] = '\0';
 
     if (is_direct_req) {
-        if (local) {
-            uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
-            snprintf(expected_origin, sizeof(expected_origin), "http://127.0.0.1:%u",
-                     (unsigned)bound_port);
-        } else {
-            snprintf(expected_origin, sizeof(expected_origin), "https://%s", host_hdr);
-        }
-    } else if (local) {
-        uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
-        snprintf(expected_origin, sizeof(expected_origin), "http://127.0.0.1:%u",
-                 (unsigned)bound_port);
+        snprintf(expected_origin, sizeof(expected_origin), "https://%s", host_hdr);
     } else {
         char caller_ip[64] = {0};
         uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
@@ -397,35 +504,16 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
     }
 
-    bool admin_path = !strcmp(req->path, "/api/access") ||
-                      !strncmp(req->path, "/api/access/", 12) ||
-                      !strcmp(req->path, "/api/direct/credentials") ||
-                      !strncmp(req->path, "/api/direct/credentials/", 24);
-    if (local && admin_path) {
-        if (state_change && !origin_validated) {
-            tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
-            return;
-        }
-        tr_host_handle_access_admin(host, conn, req);
-        return;
-    }
-
     uint64_t direct_auth_gen = 0;
-    if (!local) {
-        tr_auth_transport_t transport = is_direct_req ? TR_AUTH_TRANSPORT_DIRECT
-                                                      : TR_AUTH_TRANSPORT_SERVE;
-        if (!tr_auth_authorize(host, conn, req, transport, false, &direct_auth_gen)) return;
-    }
+    tr_auth_transport_t transport = is_direct_req ? TR_AUTH_TRANSPORT_DIRECT
+                                                  : TR_AUTH_TRANSPORT_SERVE;
+    if (!tr_auth_authorize(host, conn, req, transport, false, &direct_auth_gen)) return;
     /* A cookie/credential-authenticated remote state change must carry a
      * same-origin signal. Local-key/CLI requests and unauthenticated auth
      * endpoints are exempt. */
-    if (state_change && !local && req->auth_id[0] && !origin_validated &&
+    if (state_change && req->auth_id[0] && !origin_validated &&
         !sec_fetch_site_same_origin(req)) {
         tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
-        return;
-    }
-    if (admin_path) {
-        tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
         return;
     }
 
@@ -467,34 +555,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/wake") == 0) {
-        tr_host_handle_wake(host, conn, req, is_direct_req, local);
-        return;
-    }
-
-    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/direct") == 0) {
-        if (!local || is_direct_req) {
-            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
-            return;
-        }
-        handle_direct_control(host, conn, req);
-        return;
-    }
-
-    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/embedded-cursor") == 0) {
-        if (!local) {
-            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
-            return;
-        }
-        handle_embedded_cursor_control(host, conn, req);
-        return;
-    }
-
-    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/scroll-direction") == 0) {
-        if (!local) {
-            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
-            return;
-        }
-        handle_scroll_direction_control(host, conn, req);
+        tr_host_handle_wake(host, conn, req, is_direct_req, false);
         return;
     }
 
@@ -550,7 +611,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     /* SPA entry points & static web/ assets */
     if (strcmp(req->path, "/") == 0 || strcmp(req->path, "/index.html") == 0 ||
         strncmp(req->path, "/display/", 9) == 0) {
-        tr_host_handle_index_html(host, conn, req, is_direct_req, local || req->auth_id[0], NULL);
+        tr_host_handle_index_html(host, conn, req, is_direct_req, req->auth_id[0], NULL);
         return;
     }
 
@@ -565,6 +626,38 @@ static void host_on_request(tailhttp_conn_t *conn, tailhttp_req_t *req, void *us
 static void host_on_direct_request(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata) {
     tr_host_t *host = (tr_host_t *)userdata;
     host_handle_request(host, conn, req, true);
+}
+
+static void host_on_admin_request(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata) {
+    tr_host_t *host = (tr_host_t *)userdata;
+    host_handle_request(host, conn, req, false);
+}
+
+int tr_host_start_admin(tr_host_t *host) {
+    if (!host) return -1;
+    host->startup_error[0] = '\0';
+    if (!host->http) {
+        snprintf(host->startup_error, sizeof(host->startup_error),
+                 "cannot start the local admin channel without the HTTP server");
+        return -1;
+    }
+    uint16_t port = tailhttp_port(host->http);
+    if (port == 0) port = host->cfg.port;
+    if (tr_admin_socket_start(&host->admin_socket, port, host_on_admin_request, NULL, host,
+                              &host->admin_http, host->startup_error,
+                              sizeof(host->startup_error)) != 0) {
+        if (!host->startup_error[0]) {
+            snprintf(host->startup_error, sizeof(host->startup_error),
+                     "could not start the local admin socket on port %u", (unsigned)port);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+void tr_host_stop_admin(tr_host_t *host) {
+    if (!host) return;
+    tr_admin_socket_stop(&host->admin_socket, &host->admin_http);
 }
 
 int tr_host_start_http(tr_host_t *host) {

@@ -2,6 +2,7 @@
     tests/test_local_auth.c
     src/tr_settings.c
     src/tr_json.c
+    src/host/tr_admin_socket.c
   )
   target_link_libraries(test_local_auth PRIVATE tailhttp)
   target_include_directories(test_local_auth PRIVATE
@@ -53,7 +54,7 @@
   add_executable(test_local_http_transport
     tests/test_local_http_transport.c
     src/cli/tr_cli_http.c
-    src/host/tr_tailscale_proxy_peer.c
+    src/tr_uds_http.c
     src/tr_settings.c
     src/tr_json.c
   )
@@ -64,7 +65,6 @@
   )
   target_compile_definitions(test_local_http_transport PRIVATE
     _GNU_SOURCE
-    TAILREMOTE_PROXY_PEER_TEST_HOOKS
   )
   target_compile_options(test_local_http_transport PRIVATE
     -Wall -Wextra -Werror

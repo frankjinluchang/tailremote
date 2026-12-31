@@ -311,8 +311,11 @@ void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tailhttp_send_error(conn, 500, "Failed to start peer discovery.", NULL, false);
         return;
     }
+    /* Forced peer discovery is a local-admin side effect. Serve requests may
+     * read the cache but must not trigger it via ?refresh=1. */
     char refresh[8] = {0};
-    if (req) tailhttp_query_param(req, "refresh", refresh, sizeof(refresh));
+    bool admin_channel = req && req->channel == TAILHTTP_CHANNEL_ADMIN_UNIX;
+    if (admin_channel) tailhttp_query_param(req, "refresh", refresh, sizeof(refresh));
     tr_host_peer_row_t *rows = calloc(TR_DISCOVERY_MAX_PEERS, sizeof(*rows));
     if (!rows) {
         tr_ts_status_free(&ts);

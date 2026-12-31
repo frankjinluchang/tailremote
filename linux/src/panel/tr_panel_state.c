@@ -6,6 +6,7 @@
 #include "tr_json.h"
 #include "tr_proc.h"
 #include "tr_settings.h"
+#include "tr_uds_http.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -265,7 +266,12 @@ bool tr_panel_sync_peer_incoming_flags(tr_panel_state_t *st) {
     return changed;
 }
 
-/* Shared non-blocking loopback HTTP client for 127.0.0.1:<port> */
+static void panel_wipe(void *ptr, size_t len) {
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    while (len--) *p++ = 0;
+}
+
+/* Local admin requests use the per-user AF_UNIX admin socket for <port>. */
 bool tr_panel_local_http_request(uint16_t port, const char *method, const char *path,
                                  const char *json_body, int timeout_ms,
                                  char *resp_buf, size_t resp_cap,
@@ -276,99 +282,30 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
     if (body_len_out) *body_len_out = 0;
     if (!resp_buf || resp_cap < 32) return false;
 
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return false;
-    }
-
-    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-    if (poll(&pfd, 1, 300) <= 0) {
-        close(fd);
-        return false;
-    }
-    int so_err = 0;
-    socklen_t so_len = sizeof(so_err);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-        close(fd);
-        return false;
-    }
-
-    /* Fail closed: never read or send X-TailRemote-Local until the accepted
-     * loopback server socket is proven to be owned by this user. */
-    if (!tr_loopback_connected_server_same_user(fd)) {
-        close(fd);
-        return false;
-    }
-
-    char local_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
-    char local_hdr[128] = {0};
-    if (tr_settings_read_local_key(local_key, sizeof(local_key))) {
-        snprintf(local_hdr, sizeof(local_hdr), "%s: %s\r\n", TR_LOCAL_KEY_HEADER, local_key);
-    }
-
-    char req[1280];
-    int rlen = 0;
-    if (json_body) {
-        size_t blen = strlen(json_body);
-        rlen = snprintf(req, sizeof(req),
-                        "%s %s HTTP/1.1\r\n"
-                        "Host: 127.0.0.1:%u\r\n"
-                        "Origin: http://127.0.0.1:%u\r\n"
-                        "%s"
-                        "Content-Type: application/json\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Connection: close\r\n\r\n%s",
-                        method, path, (unsigned)port, (unsigned)port, local_hdr, blen, json_body);
-    } else {
-        rlen = snprintf(req, sizeof(req),
-                        "%s %s HTTP/1.1\r\n"
-                        "Host: 127.0.0.1:%u\r\n"
-                        "%s"
-                        "Connection: close\r\n\r\n",
-                        method, path, (unsigned)port, local_hdr);
-    }
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
-        send(fd, req, (size_t)rlen, MSG_NOSIGNAL) != rlen) {
-        close(fd);
-        return false;
-    }
-
-    size_t total = 0;
-    int64_t deadline = tr_panel_monotonic_ms() + timeout_ms;
-    while (total + 1 < resp_cap) {
-        int64_t rem = deadline - tr_panel_monotonic_ms();
-        if (rem <= 0) break;
-        pfd.events = POLLIN;
-        if (poll(&pfd, 1, (int)rem) <= 0) break;
-        ssize_t n = recv(fd, resp_buf + total, resp_cap - 1 - total, 0);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
-    close(fd);
-    resp_buf[total] = '\0';
-
     int status = 0;
-    if (strncmp(resp_buf, "HTTP/1.", 7) == 0) {
-        const char *sp = strchr(resp_buf, ' ');
-        if (sp) status = atoi(sp + 1);
-    }
+    char *raw = NULL;
+    size_t raw_len = 0;
+    tr_uds_http_err_t err = tr_uds_http_request(port, method, path, json_body, timeout_ms,
+                                                &status, &raw, &raw_len);
     if (http_status_out) *http_status_out = status;
-
-    const char *body = strstr(resp_buf, "\r\n\r\n");
-    if (!body) return false;
-    body += 4;
-    if (body_out) *body_out = body;
-    if (body_len_out) *body_len_out = total - (size_t)(body - resp_buf);
+    if (err != TR_UDS_HTTP_OK || !raw) {
+        if (raw) {
+            if (raw_len > 0) panel_wipe(raw, raw_len);
+            free(raw);
+        }
+        return false;
+    }
+    if (raw_len + 1 > resp_cap) {
+        if (raw_len > 0) panel_wipe(raw, raw_len);
+        free(raw);
+        return false;
+    }
+    memcpy(resp_buf, raw, raw_len);
+    resp_buf[raw_len] = '\0';
+    if (raw_len > 0) panel_wipe(raw, raw_len);
+    free(raw);
+    if (body_out) *body_out = resp_buf;
+    if (body_len_out) *body_len_out = raw_len;
     return status > 0;
 }
 
@@ -522,7 +459,7 @@ static void access_copy_field(const tr_jv_t *obj, const char *key, char *dst, si
     }
 }
 
-/* Local-key admin endpoint for device approval: GET /api/access.  Response
+/* Local admin socket endpoint for device approval: GET /api/access.  Response
  * shape is defined by the host: pending rows expose the display-only 6-letter
  * code and device rows expose transport/security metadata; no raw secrets or
  * credentials ever appear here. */
@@ -537,8 +474,7 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                                      buf, sizeof(buf), &body, &blen, &status) ||
         status != 200 || !body || blen == 0) {
         snprintf(st->access_error, sizeof(st->access_error), "%s",
-                 status == 401 ? "Host rejected the local key"
-                               : "Could not load device approval");
+                 "Could not load device approval");
         return false;
     }
 

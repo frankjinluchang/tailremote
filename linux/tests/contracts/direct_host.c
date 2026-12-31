@@ -60,10 +60,8 @@ int main(int argc, char **argv) {
     strcpy(h->ts.url, "https://desk.ts.net:7443");
     h->session_inactive = argc > 1 && !strcmp(argv[1], "inactive");
     h->session_locked = argc > 1 && !strcmp(argv[1], "locked");
-    assert(tr_host_generate_random_hex(h->local_key, TR_LOCAL_KEY_BYTES));
     assert(tr_host_start_http(h) == 0);
-    assert(tr_settings_write_local_key(h->local_key));
-    h->local_key_written = true;
+    assert(tr_host_start_admin(h) == 0);
     if (!cfg.direct_mode && (argc == 1 || strcmp(argv[1], "off"))) {
         h->direct_http = tr_host_start_direct_listener(h, 0);
         assert(h->direct_http);

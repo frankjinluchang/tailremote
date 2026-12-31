@@ -40,12 +40,12 @@ static void access_usage(FILE *stream) {
             "  --port <N>                        Local admin port override\n");
 }
 
-static int access_fail_unverified(uint16_t port) {
+static int access_fail_permission_denied(uint16_t port) {
     char msg[384];
     snprintf(msg, sizeof(msg),
-             "Local host on 127.0.0.1:%u is not owned by the current user; refusing to send "
-             "the local key. Run this command as the host user (for example: sudo -u "
-             "<host-user> tailremote access ...).",
+             "Cannot access the local TailRemote admin socket for port %u: permission denied. "
+             "Run this command as the host user (for example: sudo -u <host-user> "
+             "tailremote access ...).",
              (unsigned)port);
     return tr_cli_fail(msg);
 }
@@ -55,14 +55,6 @@ static int report_api_error(uint16_t port, int status, const char *body, size_t 
     if (!tr_cli_extract_error(body, body_len, msg, sizeof(msg))) {
         if (status > 0) snprintf(msg, sizeof(msg), "Request failed (HTTP %d).", status);
         else snprintf(msg, sizeof(msg), "Request failed.");
-    }
-    if (status == 403) {
-        char full[640];
-        snprintf(full, sizeof(full),
-                 "%s Run this command as the host user (for example: sudo -u <host-user> "
-                 "tailremote access ...).",
-                 msg);
-        return tr_cli_fail(full);
     }
     (void)port;
     return tr_cli_fail(msg);
@@ -84,25 +76,26 @@ static bool access_api_call(uint16_t port, const char *method, const char *path,
     if (err != TR_CLI_HTTP_OK) {
         if (body && body_len > 0) secure_wipe_cli(body, body_len);
         free(body);
-        if (err == TR_CLI_HTTP_UNVERIFIED) {
-            (void)access_fail_unverified(port);
+        if (err == TR_CLI_HTTP_PERMISSION_DENIED) {
+            (void)access_fail_permission_denied(port);
             return false;
         }
-        char msg[256];
+        char msg[384];
         if (err == TR_CLI_HTTP_NOT_RUNNING) {
             snprintf(msg, sizeof(msg),
-                     "TailRemote host is not running or the local admin endpoint is "
-                     "unreachable on 127.0.0.1:%u.",
+                     "TailRemote host is not running, or the local admin socket for port %u is "
+                     "unavailable. If the host was upgraded, restart it.",
                      (unsigned)port);
         } else if (err == TR_CLI_HTTP_TIMEOUT) {
-            snprintf(msg, sizeof(msg), "Timed out querying 127.0.0.1:%u.", (unsigned)port);
+            snprintf(msg, sizeof(msg), "Timed out waiting for the local admin socket on port %u.",
+                     (unsigned)port);
         } else if (err == TR_CLI_HTTP_TOO_LARGE) {
             snprintf(msg, sizeof(msg),
-                     "Local admin response from 127.0.0.1:%u is too large to read "
+                     "Local admin response from port %u is too large to read "
                      "(exceeds 512 KiB).",
                      (unsigned)port);
         } else {
-            snprintf(msg, sizeof(msg), "Local admin request to 127.0.0.1:%u failed.",
+            snprintf(msg, sizeof(msg), "Local admin request on port %u failed.",
                      (unsigned)port);
         }
         tr_cli_fail(msg);

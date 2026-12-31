@@ -10,6 +10,7 @@ struct tailhttp_conn {
     SSL *ssl;
     char peer_ip[64];
     uint16_t peer_port;
+    uid_t peer_uid;
     uint8_t *rx_buf;
     size_t rx_len;
     size_t rx_pos;
@@ -28,6 +29,12 @@ struct tailhttp_server {
     SSL_CTX *tls;
     char bind_addr[64];
     uint16_t port;
+    bool unix_mode;
+    char unix_path[108];
+    dev_t unix_dev;
+    ino_t unix_ino;
+    bool unix_bound;
+    tailhttp_channel_t channel;
     int listen_fd;
     int wake_pipe[2];
     tailhttp_handler_cb on_request;

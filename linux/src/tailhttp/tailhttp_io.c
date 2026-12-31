@@ -47,28 +47,13 @@ static int peek_byte(tailhttp_conn_t *conn, int64_t deadline) {
     return -1;
 }
 
-static bool peer_is_loopback(const char *ip) {
-    if (!ip || !ip[0]) return false;
-    struct in_addr v4;
-    if (inet_pton(AF_INET, ip, &v4) == 1) {
-        return (ntohl(v4.s_addr) & 0xFF000000u) == 0x7F000000u;
-    }
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, ip, &v6) == 1) {
-        static const unsigned char lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-        static const unsigned char lo4m[16] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff,127,0,0,1};
-        return memcmp(v6.s6_addr, lo6, 16) == 0 || memcmp(v6.s6_addr, lo4m, 16) == 0;
-    }
-    return false;
-}
-
 bool tailhttp_negotiate(tailhttp_conn_t *conn) {
     int64_t deadline = monotonic_ms() + TAILHTTP_INITIAL_IDLE_MS;
     int b = peek_byte(conn, deadline);
     if (b < 0) return false;
-    /* A TLS listener never serves plaintext to a remote peer. Plaintext is
-     * accepted only from loopback for local-key admin/CLI on --direct. */
-    if (b != 0x16) return peer_is_loopback(conn->peer_ip);
+    /* A TLS listener (including the Direct listener) is TLS-only for every
+     * peer. Local admin uses the separate AF_UNIX listener. */
+    if (b != 0x16) return false;
     if (fcntl(conn->fd, F_SETFL, O_NONBLOCK) < 0) return false;
     conn->ssl = SSL_new(conn->srv->tls);
     if (!conn->ssl || SSL_set_fd(conn->ssl, conn->fd) != 1) return false;

@@ -10,9 +10,9 @@
 
 set -euo pipefail
 
-# Query through the verified CLI status path (default 127.0.0.1:7442; override
-# with TAILREMOTE_HOST_PORT). The CLI verifies the loopback listener belongs to
-# this user before sending the local key and never puts it in process argv.
+# Query through the CLI status path over the per-user local admin socket
+# (default port 7442; override with TAILREMOTE_HOST_PORT). The Waybar module
+# never talks to the admin socket or performs HTTP itself.
 TAILREMOTE_CLI="${TAILREMOTE_CLI:-tailremote}"
 
 json_escape() {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tr_host.h"
+#include "tr_admin_socket.h"
 #include "direct/tr_direct.h"
 #include "tr_settings.h"
 #include "tr_capture_fit.h"
@@ -149,8 +150,6 @@ struct tr_host {
     bool prompt_available;
     bool prompt_locked;
     bool session_inactive;
-    char local_key[65];
-    bool local_key_written;
     bool embedded_cursor;
     tr_scroll_direction_t scroll_direction;
     char url[320];
@@ -159,6 +158,9 @@ struct tr_host {
     bool serve_owned;
 
     tailhttp_server_t *http;
+    tailhttp_server_t *admin_http;
+    tr_admin_socket_t admin_socket;
+    char startup_error[256];
     tailhttp_server_t *direct_http;
     tr_mdns_t *direct_mdns;
     uint16_t direct_port;
@@ -224,6 +226,8 @@ bool tr_host_auth_client_ip(const tr_host_t *host, const tailhttp_req_t *req, bo
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port);
 void tr_host_sync_direct_mdns(tr_host_t *host);
 int tr_host_start_http(tr_host_t *host);
+int tr_host_start_admin(tr_host_t *host);
+void tr_host_stop_admin(tr_host_t *host);
 
 /* tr_host_status.c */
 void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d, bool hdr, tr_capture_backend_t backend);

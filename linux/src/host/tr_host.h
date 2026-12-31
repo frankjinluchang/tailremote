@@ -27,6 +27,7 @@ void tr_host_destroy(tr_host_t *host);
 
 uint16_t tr_host_http_port(const tr_host_t *host);
 const char *tr_host_url(const tr_host_t *host);
+const char *tr_host_startup_error(const tr_host_t *host);
 
 void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
                                      char *out, size_t cap);

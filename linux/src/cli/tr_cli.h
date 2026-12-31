@@ -15,7 +15,7 @@ typedef enum {
     TR_CLI_HTTP_NOT_RUNNING = 1,
     TR_CLI_HTTP_TIMEOUT = 2,
     TR_CLI_HTTP_ERROR = 3,
-    TR_CLI_HTTP_UNVERIFIED = 4,
+    TR_CLI_HTTP_PERMISSION_DENIED = 4,
     TR_CLI_HTTP_TOO_LARGE = 5,
 } tr_cli_http_err_t;
 

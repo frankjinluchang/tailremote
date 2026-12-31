@@ -1,6 +1,8 @@
 #include "tailhttp_request_internal.h"
 #include <limits.h>
 #include <openssl/ssl.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 typedef struct {
     char *buf;
     size_t len;
@@ -59,11 +61,13 @@ static void *conn_worker(void *arg) {
     int one = 1;
     setsockopt(conn->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    int nodelay = 1;
-    setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    if (!srv->unix_mode) {
+        int nodelay = 1;
+        setsockopt(conn->fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    }
 
     int req_count = 0;
-    if (srv->tls && !tailhttp_negotiate(conn)) goto finish;
+    if (!srv->unix_mode && srv->tls && !tailhttp_negotiate(conn)) goto finish;
     while (atomic_load_explicit(&srv->running, memory_order_relaxed)) {
         if (conn->rx_pos >= conn->rx_len) {
             int idle_ms = (req_count == 0) ? TAILHTTP_INITIAL_IDLE_MS : TAILHTTP_KEEPALIVE_IDLE_MS;
@@ -175,6 +179,18 @@ static void *accept_loop(void *arg) {
             int cfd = accept(srv->listen_fd, (struct sockaddr *)&ss, &slen);
             if (cfd < 0) continue;
 
+            uid_t peer_uid = (uid_t)-1;
+            if (srv->unix_mode) {
+                struct ucred cred;
+                socklen_t clen = sizeof(cred);
+                if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+                    clen != sizeof(cred) || cred.uid != geteuid()) {
+                    close(cfd);
+                    continue;
+                }
+                peer_uid = cred.uid;
+            }
+
             if (atomic_load(&srv->active_conns) >= TAILHTTP_MAX_CONNS) {
                 close(cfd);
                 continue;
@@ -187,6 +203,7 @@ static void *accept_loop(void *arg) {
             }
             conn->fd = cfd;
             conn->srv = srv;
+            conn->peer_uid = peer_uid;
             conn->rx_cap = 16384;
             conn->rx_buf = (uint8_t *)malloc(conn->rx_cap);
             if (!conn->rx_buf) {
@@ -194,7 +211,10 @@ static void *accept_loop(void *arg) {
                 free(conn);
                 continue;
             }
-            if (ss.ss_family == AF_INET) {
+            if (srv->unix_mode) {
+                snprintf(conn->peer_ip, sizeof(conn->peer_ip), "unix");
+                conn->peer_port = 0;
+            } else if (ss.ss_family == AF_INET) {
                 struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
                 inet_ntop(AF_INET, &s4->sin_addr, conn->peer_ip, sizeof(conn->peer_ip));
                 conn->peer_port = ntohs(s4->sin_port);
@@ -238,6 +258,16 @@ tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg) {
              (cfg->bind_addr && cfg->bind_addr[0]) ? cfg->bind_addr : "127.0.0.1");
     srv->port = cfg->port;
     srv->tls = cfg->tls;
+    srv->channel = cfg->channel;
+    srv->unix_mode = cfg->unix_socket_path != NULL && cfg->unix_socket_path[0] != '\0';
+    if (srv->unix_mode) {
+        size_t path_len = strlen(cfg->unix_socket_path);
+        if (path_len < sizeof(srv->unix_path)) {
+            memcpy(srv->unix_path, cfg->unix_socket_path, path_len + 1);
+        } else {
+            srv->unix_path[0] = '\0';
+        }
+    }
     srv->listen_fd = -1;
     srv->wake_pipe[0] = -1;
     srv->wake_pipe[1] = -1;
@@ -249,49 +279,97 @@ tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg) {
     return srv;
 }
 
+static void reset_wake_pipe(tailhttp_server_t *srv) {
+    if (srv->wake_pipe[0] >= 0) {
+        close(srv->wake_pipe[0]);
+        srv->wake_pipe[0] = -1;
+    }
+    if (srv->wake_pipe[1] >= 0) {
+        close(srv->wake_pipe[1]);
+        srv->wake_pipe[1] = -1;
+    }
+}
+
+static void cleanup_unix_path(tailhttp_server_t *srv) {
+    if (!srv->unix_mode || !srv->unix_bound) return;
+    struct stat st;
+    if (lstat(srv->unix_path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+        st.st_dev == srv->unix_dev && st.st_ino == srv->unix_ino) {
+        (void)unlink(srv->unix_path);
+    }
+    srv->unix_bound = false;
+}
+
 int tailhttp_start(tailhttp_server_t *srv) {
     if (!srv || srv->started) return -1;
-    /* Fail closed: a listener without TLS must never bind a non-loopback
-     * address. Remote access is HTTPS-only. */
-    if (!srv->tls) {
-        struct in_addr bind_addr;
-        if (inet_pton(AF_INET, srv->bind_addr, &bind_addr) != 1 ||
-            (ntohl(bind_addr.s_addr) & 0xFF000000u) != 0x7F000000u) {
+    if (srv->unix_mode) {
+        if (srv->tls || srv->channel != TAILHTTP_CHANNEL_ADMIN_UNIX) return -1;
+        size_t path_len = strlen(srv->unix_path);
+        if (path_len == 0 || path_len >= sizeof(srv->unix_path) || srv->unix_path[0] != '/') {
             return -1;
+        }
+    } else {
+        if (srv->channel != TAILHTTP_CHANNEL_TCP) return -1;
+        /* Fail closed: a listener without TLS must never bind a non-loopback
+         * address. Remote access is HTTPS-only. */
+        if (!srv->tls) {
+            struct in_addr bind_addr;
+            if (inet_pton(AF_INET, srv->bind_addr, &bind_addr) != 1 ||
+                (ntohl(bind_addr.s_addr) & 0xFF000000u) != 0x7F000000u) {
+                return -1;
+            }
         }
     }
     if (pipe(srv->wake_pipe) != 0) return -1;
+    srv->unix_bound = false;
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        close(srv->wake_pipe[0]);
-        close(srv->wake_pipe[1]);
-        srv->wake_pipe[0] = srv->wake_pipe[1] = -1;
-        return -1;
-    }
+    int fd = -1;
+    if (srv->unix_mode) {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) goto fail;
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, srv->unix_path, strlen(srv->unix_path) + 1);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto fail;
 
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        struct stat st1;
+        if (lstat(srv->unix_path, &st1) != 0 || !S_ISSOCK(st1.st_mode) ||
+            st1.st_uid != geteuid()) {
+            goto fail;
+        }
+        srv->unix_dev = st1.st_dev;
+        srv->unix_ino = st1.st_ino;
+        srv->unix_bound = true;
+        if (listen(fd, 64) != 0) goto fail;
+        if (chmod(srv->unix_path, 0600) != 0) goto fail;
+        struct stat st2;
+        if (lstat(srv->unix_path, &st2) != 0 || !S_ISSOCK(st2.st_mode) ||
+            st2.st_uid != geteuid() || (st2.st_mode & 0777) != 0600 ||
+            st2.st_dev != st1.st_dev || st2.st_ino != st1.st_ino) {
+            goto fail;
+        }
+    } else {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) goto fail;
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(srv->port);
-    if (inet_pton(AF_INET, srv->bind_addr, &addr.sin_addr) != 1) {
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    }
+        int opt = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) {
-        close(fd);
-        close(srv->wake_pipe[0]);
-        close(srv->wake_pipe[1]);
-        srv->wake_pipe[0] = srv->wake_pipe[1] = -1;
-        return -1;
-    }
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(srv->port);
+        if (inet_pton(AF_INET, srv->bind_addr, &addr.sin_addr) != 1) {
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        }
 
-    socklen_t alen = sizeof(addr);
-    if (getsockname(fd, (struct sockaddr *)&addr, &alen) == 0) {
-        srv->port = ntohs(addr.sin_port);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 64) != 0) goto fail;
+
+        socklen_t alen = sizeof(addr);
+        if (getsockname(fd, (struct sockaddr *)&addr, &alen) == 0) {
+            srv->port = ntohs(addr.sin_port);
+        }
     }
 
     srv->listen_fd = fd;
@@ -300,13 +378,18 @@ int tailhttp_start(tailhttp_server_t *srv) {
         atomic_store(&srv->running, false);
         close(fd);
         srv->listen_fd = -1;
-        close(srv->wake_pipe[0]);
-        close(srv->wake_pipe[1]);
-        srv->wake_pipe[0] = srv->wake_pipe[1] = -1;
+        cleanup_unix_path(srv);
+        reset_wake_pipe(srv);
         return -1;
     }
     srv->started = true;
     return 0;
+
+fail:
+    if (fd >= 0) close(fd);
+    cleanup_unix_path(srv);
+    reset_wake_pipe(srv);
+    return -1;
 }
 
 void tailhttp_stop(tailhttp_server_t *srv) {
@@ -327,14 +410,8 @@ void tailhttp_stop(tailhttp_server_t *srv) {
         close(srv->listen_fd);
         srv->listen_fd = -1;
     }
-    if (srv->wake_pipe[0] >= 0) {
-        close(srv->wake_pipe[0]);
-        srv->wake_pipe[0] = -1;
-    }
-    if (srv->wake_pipe[1] >= 0) {
-        close(srv->wake_pipe[1]);
-        srv->wake_pipe[1] = -1;
-    }
+    cleanup_unix_path(srv);
+    reset_wake_pipe(srv);
 }
 
 void tailhttp_destroy(tailhttp_server_t *srv) {

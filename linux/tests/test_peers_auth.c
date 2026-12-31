@@ -9,10 +9,12 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 void tr_transfer_clipboard_begin(tr_transfer_t *t) { (void)t; }
@@ -117,14 +119,31 @@ void tr_host_handle_upload(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_
 typedef struct {
     int status;
     int discovery_complete;
+    bool any_set_cookie;
+    bool cache_no_store;
     char body[4096];
     char cookie[65];
 } http_reply_t;
 
-static http_reply_t send_http(uint16_t port, const char *raw_req) {
+static http_reply_t parse_http_reply(const char *buf) {
     http_reply_t rep;
     memset(&rep, 0, sizeof(rep));
+    rep.discovery_complete = strstr(buf, "X-Discovery-Complete: 1\r\n") ? 1 :
+                             strstr(buf, "X-Discovery-Complete: 0\r\n") ? 0 : -1;
+    rep.any_set_cookie = strstr(buf, "Set-Cookie:") != NULL;
+    rep.cache_no_store = strstr(buf, "Cache-Control: no-store\r\n") != NULL;
+    const char *set = strstr(buf, "Set-Cookie: tr_sess=");
+    if (set) assert(sscanf(set, "Set-Cookie: tr_sess=%64[0-9a-f]", rep.cookie) == 1);
+    const char *sp = strchr(buf, ' ');
+    if (sp) rep.status = atoi(sp + 1);
+    const char *sep = strstr(buf, "\r\n\r\n");
+    if (sep) {
+        snprintf(rep.body, sizeof(rep.body), "%s", sep + 4);
+    }
+    return rep;
+}
 
+static http_reply_t send_http(uint16_t port, const char *raw_req) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(fd >= 0);
 
@@ -139,7 +158,7 @@ static http_reply_t send_http(uint16_t port, const char *raw_req) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, raw_req + off, len - off);
-        assert(n > 0);
+        if (n <= 0) break;
         off += (size_t)n;
     }
 
@@ -152,18 +171,63 @@ static http_reply_t send_http(uint16_t port, const char *raw_req) {
     }
     buf[total] = '\0';
     close(fd);
+    return parse_http_reply(buf);
+}
 
-    rep.discovery_complete = strstr(buf, "X-Discovery-Complete: 1\r\n") ? 1 :
-                             strstr(buf, "X-Discovery-Complete: 0\r\n") ? 0 : -1;
-    const char *set = strstr(buf, "Set-Cookie: tr_sess=");
-    if (set) assert(sscanf(set, "Set-Cookie: tr_sess=%64[0-9a-f]", rep.cookie) == 1);
-    char *sp = strchr(buf, ' ');
-    if (sp) rep.status = atoi(sp + 1);
-    char *sep = strstr(buf, "\r\n\r\n");
-    if (sep) {
-        snprintf(rep.body, sizeof(rep.body), "%s", sep + 4);
+static http_reply_t send_admin_http(const char *sock_path, const char *raw_req) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    assert(strlen(sock_path) < sizeof(addr.sun_path));
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+    assert(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+
+    size_t len = strlen(raw_req);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, raw_req + off, len - off);
+        assert(n > 0);
+        off += (size_t)n;
     }
-    return rep;
+    char buf[8192];
+    size_t total = 0;
+    while (total + 1 < sizeof(buf)) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    buf[total] = '\0';
+    close(fd);
+    return parse_http_reply(buf);
+}
+
+static void expect_admin_404(const char *sock_path, const char *method, const char *path,
+                             const char *body) {
+    char req[1024];
+    if (body) {
+        int n = snprintf(req, sizeof(req),
+                         "%s %s HTTP/1.1\r\n"
+                         "Host: localhost\r\n"
+                         "Origin: http://evil.example\r\n"
+                         "Content-Type: application/json\r\n"
+                         "Content-Length: %zu\r\n"
+                         "Connection: close\r\n\r\n%s",
+                         method, path, strlen(body), body);
+        assert(n > 0 && (size_t)n < sizeof(req));
+    } else {
+        int n = snprintf(req, sizeof(req),
+                         "%s %s HTTP/1.1\r\n"
+                         "Host: localhost\r\n"
+                         "Origin: http://evil.example\r\n"
+                         "Connection: close\r\n\r\n",
+                         method, path);
+        assert(n > 0 && (size_t)n < sizeof(req));
+    }
+    http_reply_t rep = send_admin_http(sock_path, req);
+    assert(rep.status == 404);
+    assert(!rep.any_set_cookie);
 }
 
 static void assert_peer_row_json(const char *body) {
@@ -213,10 +277,21 @@ static void *slow_tls_peer(void *arg) {
     }
     return NULL;
 }
-typedef struct { uint16_t port; const char *request; const char *last_seen; } peer_call_t;
+typedef struct {
+    const char *sock_path;
+    uint16_t port;
+    const char *request;
+    const char *last_seen;
+} peer_call_t;
+
+static http_reply_t send_call(const peer_call_t *call) {
+    return call->sock_path ? send_admin_http(call->sock_path, call->request)
+                           : send_http(call->port, call->request);
+}
+
 static void *concurrent_peers(void *arg) {
     peer_call_t *call = arg;
-    http_reply_t reply = send_http(call->port, call->request);
+    http_reply_t reply = send_call(call);
     assert(reply.status == 200);
     assert_peer_row_json(reply.body);
     tr_jv_t *json = tr_json_parse(reply.body, strlen(reply.body));
@@ -229,9 +304,11 @@ static void *concurrent_peers(void *arg) {
 }
 
 int main(void) {
-    alarm(20);
+    alarm(45);
+    signal(SIGPIPE, SIG_IGN);
     unsetenv("DISPLAY");
     unsetenv("WAYLAND_DISPLAY");
+    unsetenv("TAILREMOTE_ADMIN_SOCKET");
     char tmpl[] = "/tmp/tr-peers-auth-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
@@ -241,6 +318,27 @@ int main(void) {
     assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
     snprintf(wol_env, sizeof(wol_env), "%s/wol-cache.json", dir);
     assert(setenv("TAILREMOTE_WOL_CACHE_PATH", wol_env, 1) == 0);
+
+    char admin_main[700], admin_direct[700];
+    snprintf(admin_main, sizeof(admin_main), "%s/admin-main.sock", dir);
+    snprintf(admin_direct, sizeof(admin_direct), "%s/admin-direct.sock", dir);
+
+    /* Provision a secure Serve device cookie up front so admin-channel and
+     * Serve refresh-side-effect tests can use it without reordering setup. */
+    char serve_cookie[65];
+    memset(serve_cookie, 'a', 64);
+    serve_cookie[64] = '\0';
+    tr_auth_device_t sdev;
+    memset(&sdev, 0, sizeof(sdev));
+    snprintf(sdev.id, sizeof(sdev.id), "22222222222222222222222222222222");
+    snprintf(sdev.name, sizeof(sdev.name), "Phone");
+    snprintf(sdev.platform, sizeof(sdev.platform), "iOS");
+    snprintf(sdev.transport, sizeof(sdev.transport), "serve");
+    sdev.secure = true;
+    sdev.created_at = 1700000000;
+    sdev.last_seen = sdev.created_at;
+    assert(tr_auth_sha256_hex(serve_cookie, sdev.cookie));
+    assert(tr_credential_store_device(&sdev));
 
     tr_wol_cached_peer_t cached[2];
     memset(cached, 0, sizeof(cached));
@@ -277,8 +375,6 @@ int main(void) {
     pthread_mutex_init(&host->reaper_mu, NULL);
     pthread_cond_init(&host->reaper_cv, NULL);
     snprintf(host->hostname, sizeof(host->hostname), "Omarchy-Test");
-    snprintf(host->local_key, sizeof(host->local_key),
-             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     host->ts.running = true;
     snprintf(host->ts.url, sizeof(host->ts.url), "https://linux.ts.net:7443");
     host->ts.peers = calloc(601, sizeof(*host->ts.peers));
@@ -331,18 +427,32 @@ int main(void) {
     uint16_t direct_port = tailhttp_port(host->direct_http);
     assert(direct_port > 0);
 
-    char req[1024];
+    assert(setenv("TAILREMOTE_ADMIN_SOCKET", admin_main, 1) == 0);
+    assert(tr_host_start_admin(host) == 0);
+    assert(host->admin_http != NULL && host->admin_socket.active);
+    assert(strcmp(host->admin_socket.socket_path, admin_main) == 0);
+    char key_path[700];
+    snprintf(key_path, sizeof(key_path), "%s/local.key", dir);
+    assert(access(key_path, F_OK) != 0);
 
-    /* 1. Local panel request -> 200 */
-    snprintf(req, sizeof(req),
+    char req[1024];
+    char admin_req[1024];
+    char admin_manual[1024];
+
+    /* 1. Local panel request over the admin socket -> 200. Headers that used
+     * to affect local authority (Host/Origin/proxy/key) are ignored. */
+    snprintf(admin_req, sizeof(admin_req),
              "GET /api/peers HTTP/1.1\r\n"
-             "Host: 127.0.0.1:%u\r\n"
-             "X-TailRemote-Local: %s\r\n"
-             "Connection: close\r\n\r\n",
-             (unsigned)main_port, host->local_key);
+             "Host: evil.example\r\n"
+             "Origin: http://evil.example\r\n"
+             "X-Forwarded-For: 203.0.113.9\r\n"
+             "X-Real-IP: 203.0.113.9\r\n"
+             "Forwarded: for=203.0.113.9\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Connection: close\r\n\r\n");
     snprintf(host->ts.peers[254].last_seen, sizeof(host->ts.peers[254].last_seen), "first");
-    peer_call_t first = {main_port, req, "first"};
-    peer_call_t call = {main_port, req, "second"};
+    peer_call_t first = { .sock_path = admin_main, .request = admin_req, .last_seen = "first" };
+    peer_call_t call = { .sock_path = admin_main, .request = admin_req, .last_seen = "second" };
     pthread_t callers[8];
     double cold_start = precise_ms();
     assert(pthread_create(&callers[0], NULL, concurrent_peers, &first) == 0);
@@ -357,44 +467,141 @@ int main(void) {
     assert(cold_ms >= 250);
     assert(atomic_load(&probe_count) == 1);
     double warm_start = precise_ms();
-    http_reply_t r = send_http(main_port, req);
+    http_reply_t r = send_admin_http(admin_main, admin_req);
     assert(r.status == 200);
     assert(r.discovery_complete == 1);
+    assert(!r.any_set_cookie);
+    assert(r.cache_no_store);
     assert_peer_row_json(r.body);
 
     double warm_ms = precise_ms() - warm_start;
     assert(warm_ms < 10);
     assert(atomic_load(&probe_count) == 1);
-    char manual[1024];
-    snprintf(manual, sizeof(manual), "GET /api/peers?refresh=1 HTTP/1.1\r\n"
-        "Host: 127.0.0.1:%u\r\nX-TailRemote-Local: %s\r\nConnection: close\r\n\r\n",
-        (unsigned)main_port, host->local_key);
+    snprintf(admin_manual, sizeof(admin_manual),
+             "GET /api/peers?refresh=1 HTTP/1.1\r\n"
+             "Host: localhost\r\nConnection: close\r\n\r\n");
     warm_start = precise_ms();
-    assert(send_http(main_port, manual).status == 200);
+    assert(send_admin_http(admin_main, admin_manual).status == 200);
     assert(precise_ms() - warm_start < 10);
-    for (size_t i = 0; i < 8; ++i) assert(send_http(main_port, manual).status == 200);
+    for (size_t i = 0; i < 8; ++i)
+        assert(send_admin_http(admin_main, admin_manual).status == 200);
     usleep(400000);
     assert(atomic_load(&probe_count) == 2);
+
+    /* Serve may read the cache, but ?refresh=1 must not trigger discovery. */
+    snprintf(req, sizeof(req),
+             "GET /api/peers?refresh=1 HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Cookie: tr_sess=%s\r\n"
+             "Connection: close\r\n\r\n", serve_cookie);
+    r = send_http(main_port, req);
+    assert(r.status == 200);
+    assert_peer_row_json(r.body);
+    usleep(400000);
+    assert(atomic_load(&probe_count) == 2);
+
     usleep(5100000);
     warm_start = precise_ms();
-    assert(send_http(main_port, req).status == 200);
+    assert(send_admin_http(admin_main, admin_req).status == 200);
     assert(precise_ms() - warm_start < 10);
     usleep(400000);
     assert(atomic_load(&probe_count) == 3);
     printf("peer cache: cold=%.3f ms warm=%.3f ms, 8 cold callers=1 sweep, manual/stale refresh=1 sweep each\n",
            cold_ms, warm_ms);
 
-    /* 1c. Legacy token URLs are gone on local requests -> 404. */
+    /* 1c. Legacy token URLs and any other non-allowlisted route are 404 on the
+     * admin socket. */
+    expect_admin_404(admin_main, "GET", "/T/A3K9M7", NULL);
+    expect_admin_404(admin_main, "GET", "/t/A3K9M7", NULL);
+
+    /* Admin allowlist: allowed local routes work over UDS; viewer/auth routes
+     * and wrong shapes/methods are rejected with 404 before handlers run. */
     snprintf(req, sizeof(req),
-             "GET /T/A3K9M7 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
-             "X-TailRemote-Local: %s\r\nConnection: close\r\n\r\n",
-             (unsigned)main_port, host->local_key);
+             "GET /api/access HTTP/1.1\r\n"
+             "Host: evil.example\r\n"
+             "Origin: http://evil.example\r\n"
+             "X-Forwarded-For: 203.0.113.9\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Connection: close\r\n\r\n");
+    r = send_admin_http(admin_main, req);
+    assert(r.status == 200);
+    assert(strstr(r.body, "\"enabled\":true") != NULL);
+    assert(!r.any_set_cookie && r.cache_no_store);
+
+    snprintf(req, sizeof(req),
+             "POST /api/embedded-cursor HTTP/1.1\r\n"
+             "Host: evil.example\r\nOrigin: http://evil.example\r\n"
+             "Content-Type: application/json\r\nContent-Length: 17\r\n"
+             "Connection: close\r\n\r\n{\"enabled\":false}");
+    r = send_admin_http(admin_main, req);
+    assert(r.status == 200);
+    assert(strstr(r.body, "\"enabled\":false") != NULL);
+    assert(!r.any_set_cookie && r.cache_no_store);
+
+    snprintf(req, sizeof(req),
+             "POST /api/scroll-direction HTTP/1.1\r\n"
+             "Host: evil.example\r\nOrigin: http://evil.example\r\n"
+             "Content-Type: application/json\r\nContent-Length: 27\r\n"
+             "Connection: close\r\n\r\n{\"direction\":\"traditional\"}");
+    r = send_admin_http(admin_main, req);
+    assert(r.status == 200);
+    assert(strstr(r.body, "\"direction\":\"traditional\"") != NULL);
+    assert(!r.any_set_cookie && r.cache_no_store);
+
+    expect_admin_404(admin_main, "GET", "/api/device", NULL);
+    expect_admin_404(admin_main, "GET", "/api/auth-info", NULL);
+    expect_admin_404(admin_main, "GET", "/api/control-state", NULL);
+    expect_admin_404(admin_main, "GET", "/api/sessions/abc", NULL);
+    expect_admin_404(admin_main, "POST", "/api/offer", "{}");
+    expect_admin_404(admin_main, "GET", "/", NULL);
+    expect_admin_404(admin_main, "GET", "/index.html", NULL);
+    expect_admin_404(admin_main, "POST", "/api/status", NULL);
+    expect_admin_404(admin_main, "GET", "/api/access/pending", NULL);
+    expect_admin_404(admin_main, "DELETE", "/api/access", NULL);
+    expect_admin_404(admin_main, "GET", "/api/access/devices/abc", NULL);
+    expect_admin_404(admin_main, "POST", "/api/access/pending/id/approve/extra", "{}");
+    expect_admin_404(admin_main, "GET", "/api/displays/id/modes/extra", NULL);
+    expect_admin_404(admin_main, "DELETE", "/api/displays/id/extra", NULL);
+    expect_admin_404(admin_main, "POST", "/api/direct/credentials", "{}");
+    expect_admin_404(admin_main, "GET", "/api/direct/credentials/id/extra", NULL);
+    expect_admin_404(admin_main, "GET", "/api/access/../status", NULL);
+
+    /* Old loopback+key TCP requests grant nothing: admin-only routes 404 and
+     * dual-use routes still need Serve auth. */
+    snprintf(req, sizeof(req),
+             "GET /api/access HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Connection: close\r\n\r\n", (unsigned)main_port);
     assert(send_http(main_port, req).status == 404);
     snprintf(req, sizeof(req),
-             "GET /t/A3K9M7 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
-             "X-TailRemote-Local: %s\r\nConnection: close\r\n\r\n",
-             (unsigned)main_port, host->local_key);
+             "POST /api/direct HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "Origin: http://127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+             (unsigned)main_port, (unsigned)main_port);
     assert(send_http(main_port, req).status == 404);
+    snprintf(req, sizeof(req),
+             "POST /api/embedded-cursor HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\nOrigin: http://127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Content-Length: 16\r\nConnection: close\r\n\r\n{\"enabled\":true}",
+             (unsigned)main_port, (unsigned)main_port);
+    assert(send_http(main_port, req).status == 404);
+    snprintf(req, sizeof(req),
+             "GET /api/peers HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Connection: close\r\n\r\n", (unsigned)main_port);
+    assert(send_http(main_port, req).status == 403);
+    snprintf(req, sizeof(req),
+             "GET /api/status HTTP/1.1\r\n"
+             "Host: 127.0.0.1:%u\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
+             "Connection: close\r\n\r\n", (unsigned)main_port);
+    assert(send_http(main_port, req).status == 403);
 
     /* 2. Serve transport now requires authentication: no cookie -> 401. */
     snprintf(req, sizeof(req),
@@ -407,22 +614,7 @@ int main(void) {
     assert(strstr(r.body, "\"authRequired\":true") != NULL);
     assert(strstr(r.body, "\"approvalRequired\":true") != NULL);
 
-    /* 2b. A provisioned secure Serve device cookie authenticates peers and
-     * gates local-only admin routes. */
-    char serve_cookie[65];
-    memset(serve_cookie, 'a', 64);
-    serve_cookie[64] = '\0';
-    tr_auth_device_t sdev;
-    memset(&sdev, 0, sizeof(sdev));
-    snprintf(sdev.id, sizeof(sdev.id), "22222222222222222222222222222222");
-    snprintf(sdev.name, sizeof(sdev.name), "Phone");
-    snprintf(sdev.platform, sizeof(sdev.platform), "iOS");
-    snprintf(sdev.transport, sizeof(sdev.transport), "serve");
-    sdev.secure = true;
-    sdev.created_at = 1700000000;
-    sdev.last_seen = sdev.created_at;
-    assert(tr_auth_sha256_hex(serve_cookie, sdev.cookie));
-    assert(tr_credential_store_device(&sdev));
+    /* 2b. The provisioned secure Serve device cookie authenticates peers. */
 
     snprintf(req, sizeof(req),
              "GET /api/peers HTTP/1.1\r\n"
@@ -443,7 +635,10 @@ int main(void) {
              "Connection: close\r\n\r\n", serve_cookie);
     assert(send_http(main_port, req).status == 403);
 
-    /* Local-only admin route requires a same-origin signal and local access. */
+    /* Admin-only routes are not registered on TCP: authenticated Serve
+     * requests, Origin, and cookies cannot reach them. */
+    const char *cursor_body = "{\"enabled\":false}";
+    const char *scroll_body = "{\"direction\":\"natural\"}";
     snprintf(req, sizeof(req),
              "POST /api/access HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
@@ -452,8 +647,7 @@ int main(void) {
              "Content-Length: 2\r\nConnection: close\r\n\r\n{}",
              serve_cookie);
     r = send_http(main_port, req);
-    assert(r.status == 403);
-    assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
+    assert(r.status == 404);
 
     snprintf(req, sizeof(req),
              "GET /api/access HTTP/1.1\r\n"
@@ -461,9 +655,7 @@ int main(void) {
              "X-Forwarded-For: 100.64.0.99\r\n"
              "Cookie: tr_sess=%s\r\n"
              "Connection: close\r\n\r\n", serve_cookie);
-    r = send_http(main_port, req);
-    assert(r.status == 403);
-    assert(strstr(r.body, "Local access required.") != NULL);
+    assert(send_http(main_port, req).status == 404);
 
     snprintf(req, sizeof(req),
              "POST /api/direct HTTP/1.1\r\n"
@@ -475,32 +667,75 @@ int main(void) {
              "Content-Length: 17\r\n"
              "Connection: close\r\n\r\n"
              "{\"enabled\":false}", serve_cookie);
+    assert(send_http(main_port, req).status == 404);
+
+    snprintf(req, sizeof(req),
+             "POST /api/embedded-cursor HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Origin: https://linux.ts.net:7443\r\n"
+             "Cookie: tr_sess=%s\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             serve_cookie, strlen(cursor_body), cursor_body);
+    assert(send_http(main_port, req).status == 404);
+
+    snprintf(req, sizeof(req),
+             "POST /api/scroll-direction HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Origin: https://linux.ts.net:7443\r\n"
+             "Cookie: tr_sess=%s\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             serve_cookie, strlen(scroll_body), scroll_body);
+    assert(send_http(main_port, req).status == 404);
+
+    /* A remaining state-changing dual-use TCP route still enforces Origin. */
+    snprintf(req, sizeof(req),
+             "POST /api/update/install HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Origin: http://evil.example\r\n"
+             "Cookie: tr_sess=%s\r\n"
+             "Content-Length: 0\r\nConnection: close\r\n\r\n", serve_cookie);
     r = send_http(main_port, req);
     assert(r.status == 403);
-    assert(strstr(r.body, "Local access required.") != NULL);
+    assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
 
-    /* 3. Direct listener is HTTPS-only and rejects plaintext requests. */
+    snprintf(req, sizeof(req),
+             "POST /api/update/install HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Origin: https://linux.ts.net:7443\r\n"
+             "Cookie: tr_sess=%s\r\n"
+             "Content-Length: 0\r\nConnection: close\r\n\r\n", serve_cookie);
+    r = send_http(main_port, req);
+    assert(r.status == 409);
+
+    /* 3. Direct listener is TLS-only; plaintext gets EOF before any HTTP. */
     snprintf(req, sizeof(req),
              "GET /api/status HTTP/1.1\r\n"
              "Host: 127.0.0.1:%u\r\n"
-             "%s: %s\r\n"
+             "X-TailRemote-Local: deadbeef\r\n"
              "Connection: close\r\n\r\n",
-             (unsigned)direct_port, TR_LOCAL_KEY_HEADER, host->local_key);
+             (unsigned)direct_port);
     r = send_http(direct_port, req);
-    assert(r.status == 403);
-    assert(strstr(r.body, "HTTPS required.") != NULL);
+    assert(r.status == 0 && r.body[0] == '\0');
 
     snprintf(req, sizeof(req),
              "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
              (unsigned)direct_port);
     r = send_http(direct_port, req);
-    assert(r.status == 403);
-    assert(strstr(r.body, "HTTPS required.") != NULL);
+    assert(r.status == 0 && r.body[0] == '\0');
 
     snprintf(req, sizeof(req),
              "GET /api/peers HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
              (unsigned)direct_port);
-    assert(send_http(direct_port, req).status == 403);
+    r = send_http(direct_port, req);
+    assert(r.status == 0 && r.body[0] == '\0');
 
     /* 4. Unauthenticated / untrusted remote requests on main listener -> 403 */
     snprintf(req, sizeof(req),
@@ -540,8 +775,8 @@ int main(void) {
     assert(send_http(main_port, req).status == 403);
     g_trusted_proxy = true;
 
-    /* 5. Standalone Direct mode: the main listener is TLS; loopback local-key
-     * admin requests still work, everything else is gated. */
+    /* 5. Standalone Direct mode: the public listener is TLS-only and admin is
+     * available exclusively through the AF_UNIX socket. */
     {
         tr_host_t *dh = (tr_host_t *)calloc(1, sizeof(*dh));
         assert(dh != NULL);
@@ -551,20 +786,28 @@ int main(void) {
         pthread_cond_init(&dh->reaper_cv, NULL);
         dh->cfg.direct_mode = true;
         snprintf(dh->hostname, sizeof(dh->hostname), "Direct-Test");
-        snprintf(dh->local_key, sizeof(dh->local_key), "%s", host->local_key);
         dh->update.available = true;
         snprintf(dh->update.latest, sizeof(dh->update.latest), "9.9.9");
         assert(tr_host_start_http(dh) == 0);
         uint16_t dp = tailhttp_port(dh->http);
+        assert(setenv("TAILREMOTE_ADMIN_SOCKET", admin_direct, 1) == 0);
+        assert(tr_host_start_admin(dh) == 0);
+        assert(dh->admin_http != NULL && dh->admin_socket.active);
+        assert(strcmp(dh->admin_socket.socket_path, admin_direct) == 0);
 
         snprintf(req, sizeof(req),
                  "GET /api/status HTTP/1.1\r\n"
-                 "Host: 127.0.0.1:%u\r\n"
-                 "%s: %s\r\n"
+                 "Host: evil.example:%u\r\n"
+                 "Origin: http://evil.example\r\n"
+                 "X-Forwarded-For: 203.0.113.9\r\n"
+                 "X-Real-IP: 203.0.113.9\r\n"
+                 "Forwarded: for=203.0.113.9\r\n"
+                 "X-TailRemote-Local: deadbeef\r\n"
                  "Connection: close\r\n\r\n",
-                 (unsigned)dp, TR_LOCAL_KEY_HEADER, dh->local_key);
-        http_reply_t dr = send_http(dp, req);
+                 (unsigned)dp);
+        http_reply_t dr = send_admin_http(admin_direct, req);
         assert(dr.status == 200);
+        assert(!dr.any_set_cookie && dr.cache_no_store);
         tr_jv_t *st = tr_json_parse(dr.body, strlen(dr.body));
         assert(tr_jv_is_obj(st));
         assert(!strcmp(tr_jv_str(tr_jv_get(st, "deviceId"), ""), dh->device_id));
@@ -578,73 +821,92 @@ int main(void) {
         assert(tr_jv_get(dir_obj, "token") == NULL);
         assert(tr_jv_is_bool(tr_jv_get(st, "embeddedCursor")));
         assert(tr_jv_is_str(tr_jv_get(st, "scrollDirection")));
-        const tr_jv_t *access = tr_jv_get(st, "access");
-        assert(tr_jv_is_obj(access));
-        assert(tr_jv_get(access, "pendingCount") != NULL);
-        assert(tr_jv_get(access, "deviceCount") != NULL);
+        const tr_jv_t *access_obj = tr_jv_get(st, "access");
+        assert(tr_jv_is_obj(access_obj));
+        assert(tr_jv_get(access_obj, "pendingCount") != NULL);
+        assert(tr_jv_get(access_obj, "deviceCount") != NULL);
         tr_json_free(st);
 
-        /* Plaintext non-local-key requests are refused with HTTPS required. */
+        /* Direct-mode policy: /api/direct remains denied even on the admin
+         * socket, while the other admin routes work. */
         snprintf(req, sizeof(req),
-                 "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp);
-        dr = send_http(dp, req);
-        assert(dr.status == 403 && strstr(dr.body, "HTTPS required.") != NULL);
-        snprintf(req, sizeof(req),
-                 "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp, TR_LOCAL_KEY_HEADER,
-                 "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-        assert(send_http(dp, req).status == 403);
-        snprintf(req, sizeof(req),
-                 "GET /api/status HTTP/1.1\r\nHost: evil.example:%u\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp, TR_LOCAL_KEY_HEADER, dh->local_key);
-        dr = send_http(dp, req);
-        assert(dr.status == 403 && strstr(dr.body, "HTTPS required.") != NULL);
-        snprintf(req, sizeof(req),
-                 "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nHost: 127.0.0.1:%u\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp, (unsigned)dp, TR_LOCAL_KEY_HEADER, dh->local_key);
-        dr = send_http(dp, req);
-        assert(dr.status == 400 || dr.status == 403);
-        const char *fwd_hdrs[] = {"X-Forwarded-For: 192.168.1.50", "Forwarded: for=192.168.1.50", "X-Real-IP: 192.168.1.50"};
-        for (size_t i = 0; i < 3; ++i) {
-            snprintf(req, sizeof(req),
-                     "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                     (unsigned)dp, fwd_hdrs[i], TR_LOCAL_KEY_HEADER, dh->local_key);
-            assert(send_http(dp, req).status == 403);
-        }
+                 "POST /api/direct HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "Origin: http://evil.example\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: 17\r\n"
+                 "Connection: close\r\n\r\n{\"enabled\":false}");
+        dr = send_admin_http(admin_direct, req);
+        assert(dr.status == 403);
+        assert(strstr(dr.body, "Local access required.") != NULL);
 
-        tailhttp_req_t syn;
-        memset(&syn, 0, sizeof(syn));
-        snprintf(syn.peer_ip, sizeof(syn.peer_ip), "192.168.1.50");
-        char hval[64];
-        snprintf(hval, sizeof(hval), "127.0.0.1:%u", (unsigned)dp);
-        syn.headers[0].name = "Host";
-        syn.headers[0].value = hval;
-        syn.headers[1].name = (char *)TR_LOCAL_KEY_HEADER;
-        syn.headers[1].value = dh->local_key;
-        syn.header_count = 2;
-        assert(!tr_host_is_local_request(dh, &syn, true));
-
-        /* Local-key Direct requests still enforce Direct transport rules. */
         snprintf(req, sizeof(req),
-                 "GET /api/peers HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp, TR_LOCAL_KEY_HEADER, dh->local_key);
-        dr = send_http(dp, req);
-        assert(dr.status == 403 && strstr(dr.body, "Tailnet access required.") != NULL);
-        snprintf(req, sizeof(req),
-                 "GET /api/access HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp, TR_LOCAL_KEY_HEADER, dh->local_key);
-        dr = send_http(dp, req);
+                 "GET /api/access HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        dr = send_admin_http(admin_direct, req);
         assert(dr.status == 200);
         tr_jv_t *acc = tr_json_parse(dr.body, strlen(dr.body));
         assert(tr_jv_is_obj(acc));
         assert(tr_jv_bool(tr_jv_get(acc, "enabled"), false));
+        assert(tr_jv_is_arr(tr_jv_get(acc, "pending")));
+        assert(tr_jv_is_arr(tr_jv_get(acc, "devices")));
         tr_json_free(acc);
-        snprintf(req, sizeof(req),
-                 "GET /T/A3K9M7 HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%s: %s\r\nConnection: close\r\n\r\n",
-                 (unsigned)dp, TR_LOCAL_KEY_HEADER, dh->local_key);
-        assert(send_http(dp, req).status == 404);
 
+        snprintf(req, sizeof(req),
+                 "GET /api/peers HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        dr = send_admin_http(admin_direct, req);
+        assert(dr.status == 200);
+        assert(strcmp(dr.body, "[]") == 0);
+
+        expect_admin_404(admin_direct, "GET", "/T/A3K9M7", NULL);
+        expect_admin_404(admin_direct, "GET", "/api/device", NULL);
+        expect_admin_404(admin_direct, "GET", "/api/auth-info", NULL);
+        expect_admin_404(admin_direct, "POST", "/api/offer", "{}");
+
+        /* Plaintext TCP requests to the Direct TLS listener get no HTTP
+         * response at all, with or without the old local key/Host forms. */
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: 127.0.0.1:%u\r\n"
+                 "X-TailRemote-Local: deadbeef\r\n"
+                 "Connection: close\r\n\r\n", (unsigned)dp);
+        dr = send_http(dp, req);
+        assert(dr.status == 0 && dr.body[0] == '\0');
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                 (unsigned)dp);
+        dr = send_http(dp, req);
+        assert(dr.status == 0 && dr.body[0] == '\0');
+        snprintf(req, sizeof(req),
+                 "GET /api/status HTTP/1.1\r\n"
+                 "Host: evil.example:%u\r\n"
+                 "X-TailRemote-Local: deadbeef\r\n"
+                 "Connection: close\r\n\r\n", (unsigned)dp);
+        dr = send_http(dp, req);
+        assert(dr.status == 0 && dr.body[0] == '\0');
+
+        /* Channel-based identity: only admin_socket + non-direct is local;
+         * TCP + loopback + Host + old key header never is. */
+        tailhttp_req_t syn;
+        memset(&syn, 0, sizeof(syn));
+        syn.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+        snprintf(syn.peer_ip, sizeof(syn.peer_ip), "192.168.1.50");
+        assert(tr_host_is_local_request(dh, &syn, false));
+        assert(!tr_host_is_local_request(dh, &syn, true));
+        memset(&syn, 0, sizeof(syn));
+        syn.channel = TAILHTTP_CHANNEL_TCP;
+        snprintf(syn.peer_ip, sizeof(syn.peer_ip), "127.0.0.1");
+        char hval[64];
+        snprintf(hval, sizeof(hval), "127.0.0.1:%u", (unsigned)dp);
+        syn.headers[0].name = "Host";
+        syn.headers[0].value = hval;
+        syn.headers[1].name = "X-TailRemote-Local";
+        syn.headers[1].value = "deadbeef";
+        syn.header_count = 2;
+        assert(!tr_host_is_local_request(dh, &syn, false));
+        assert(!tr_host_is_local_request(dh, &syn, true));
+
+        tr_host_stop_admin(dh);
+        assert(access(admin_direct, F_OK) != 0);
         tailhttp_stop(dh->http);
         tailhttp_destroy(dh->http);
         pthread_cond_destroy(&dh->reaper_cv);
@@ -664,13 +926,14 @@ int main(void) {
         snprintf(peer->dns, sizeof(peer->dns), "127.0.0.1");
     }
     double large_start = precise_ms();
-    r = send_http(main_port, manual);
+    r = send_admin_http(admin_main, admin_manual);
     double large_ms = precise_ms() - large_start;
     assert(r.status == 200);
     assert_peer_row_json(r.body);
     assert(r.discovery_complete == 0);
     assert(large_ms < 1000);
-    peer_call_t pending = {main_port, manual, "second"};
+    peer_call_t pending = { .sock_path = admin_main, .request = admin_manual,
+                            .last_seen = "second" };
     pthread_t pending_thread;
     assert(pthread_create(&pending_thread, NULL, concurrent_peers, &pending) == 0);
     usleep(20000);
@@ -679,6 +942,7 @@ int main(void) {
     host->stopping = true;
     pthread_mutex_unlock(&host->mu);
     tr_host_peers_cancel(host);
+    tr_host_stop_admin(host);
     tailhttp_stop(host->direct_http);
     tailhttp_destroy(host->direct_http);
     tailhttp_stop(host->http);
@@ -704,7 +968,11 @@ int main(void) {
     const char *files[] = { "wol-cache.json", "wol-cache.json.lock", "settings.json",
                             "settings.json.lock", "direct.pem", "direct.pem.lock",
                             "local.key", "local.key.lock", "local-admin.port",
-                            "local-admin.port.lock" };
+                            "local-admin.port.lock", "admin-main.sock",
+                            "admin-main.sock.lock", "admin-direct.sock",
+                            "admin-direct.sock.lock",
+                            "trusted-22222222222222222222222222222222",
+                            "trusted-22222222222222222222222222222222.lock" };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         snprintf(wol_path, sizeof(wol_path), "%s/%s", dir, files[i]);
         (void)unlink(wol_path);
@@ -712,6 +980,7 @@ int main(void) {
     (void)rmdir(dir);
     unsetenv("TAILREMOTE_SETTINGS_PATH");
     unsetenv("TAILREMOTE_WOL_CACHE_PATH");
+    unsetenv("TAILREMOTE_ADMIN_SOCKET");
 
     printf("test_peers_auth: PASS\n");
     return 0;

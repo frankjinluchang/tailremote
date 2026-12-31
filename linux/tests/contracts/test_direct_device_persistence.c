@@ -55,10 +55,22 @@ int tr_capture_ensure_headless(int w, int h, int fps, float sc, char *n, size_t 
 int tr_capture_remove_headless(const char *name) { (void)name; return 0; }
 
 static int g_start_http_rc = -1;
+static int g_start_admin_rc = 0;
+static int g_admin_start_calls = 0;
+static int g_admin_stop_calls = 0;
 void tr_host_lock_start(tr_host_t *host) { (void)host; }
 void tr_host_lock_stop(tr_host_t *host) { (void)host; }
 int tr_host_start_http(tr_host_t *host) {
     return tr_direct_tls_init(host) ? g_start_http_rc : -1;
+}
+int tr_host_start_admin(tr_host_t *host) {
+    (void)host;
+    g_admin_start_calls++;
+    return g_start_admin_rc;
+}
+void tr_host_stop_admin(tr_host_t *host) {
+    (void)host;
+    g_admin_stop_calls++;
 }
 tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port) {
     (void)host; (void)port; return NULL;
@@ -89,6 +101,10 @@ static void cleanup_settings_dir(const char *dir, const char *cfg_dir, const cha
     snprintf(p, sizeof(p), "%s/local.key", cfg_dir);
     (void)unlink(p);
     snprintf(p, sizeof(p), "%s/local.key.lock", cfg_dir);
+    (void)unlink(p);
+    snprintf(p, sizeof(p), "%s/local-admin.port", cfg_dir);
+    (void)unlink(p);
+    snprintf(p, sizeof(p), "%s/local-admin.port.lock", cfg_dir);
     (void)unlink(p);
     snprintf(p, sizeof(p), "%s/direct.pem", cfg_dir);
     (void)unlink(p);
@@ -235,7 +251,7 @@ static void test_device_store_v2_and_no_legacy_migration(void) {
     cleanup_settings_dir(dir, cfg_dir, settings_path);
 }
 
-static void test_direct_mode_local_key_lifecycle(void) {
+static void test_direct_mode_admin_lifecycle(void) {
     char tmpl[] = "/tmp/tr-direct-lkey-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
@@ -243,9 +259,11 @@ static void test_direct_mode_local_key_lifecycle(void) {
     char cfg_dir[PATH_MAX];
     char settings_path[PATH_MAX];
     char key_path[PATH_MAX];
+    char port_path[PATH_MAX];
     snprintf(cfg_dir, sizeof(cfg_dir), "%s/cfg", dir);
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", cfg_dir);
     snprintf(key_path, sizeof(key_path), "%s/local.key", cfg_dir);
+    snprintf(port_path, sizeof(port_path), "%s/local-admin.port", cfg_dir);
     assert(setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1) == 0);
 
     tr_host_config_t cfg;
@@ -255,30 +273,54 @@ static void test_direct_mode_local_key_lifecycle(void) {
     cfg.direct_mode = true;
 
     g_start_http_rc = -1;
+    g_start_admin_rc = 0;
+    g_admin_start_calls = 0;
+    g_admin_stop_calls = 0;
     tr_host_t *h1 = tr_host_create(&cfg);
     assert(h1 != NULL);
     assert(tr_host_start(h1) == -1);
+    assert(g_admin_start_calls == 0);
     struct stat st;
     assert(lstat(key_path, &st) != 0);
+    assert(lstat(port_path, &st) != 0);
     assert(lstat(settings_path, &st) == 0);
     char device[64], key[44];
     strcpy(device, h1->device_id);
     strcpy(key, h1->host_key);
     tr_host_destroy(h1);
+    g_admin_start_calls = 0;
+    g_admin_stop_calls = 0;
 
+    /* Admin-socket startup failure must tear startup back down without
+     * emitting key or port files. */
     g_start_http_rc = 0;
+    g_start_admin_rc = -1;
     tr_host_t *h2 = tr_host_create(&cfg);
     assert(h2 != NULL);
-    assert(tr_host_start(h2) == 0);
-    assert(lstat(key_path, &st) == 0);
-    assert((st.st_mode & 0777) == 0600);
-    assert(!strcmp(device, h2->device_id) && !strcmp(key, h2->host_key));
-    char disk_key[TR_LOCAL_KEY_HEX_LEN + 1] = {0};
-    assert(tr_settings_read_local_key(disk_key, sizeof(disk_key)));
-    assert(strcmp(disk_key, h2->local_key) == 0);
-    tr_host_stop(h2);
+    assert(tr_host_start(h2) == -1);
+    assert(g_admin_start_calls == 1);
+    assert(g_admin_stop_calls == 1);
     assert(lstat(key_path, &st) != 0);
+    assert(lstat(port_path, &st) != 0);
+    assert(lstat(settings_path, &st) == 0);
     tr_host_destroy(h2);
+    g_admin_start_calls = 0;
+    g_admin_stop_calls = 0;
+
+    /* Successful startup uses the admin socket only: no local.key is written,
+     * and the persistent device identity survives a stop/start cycle. */
+    g_start_admin_rc = 0;
+    tr_host_t *h3 = tr_host_create(&cfg);
+    assert(h3 != NULL);
+    assert(tr_host_start(h3) == 0);
+    assert(g_admin_start_calls == 1 && g_admin_stop_calls == 0);
+    assert(!strcmp(device, h3->device_id) && !strcmp(key, h3->host_key));
+    assert(lstat(key_path, &st) != 0);
+    tr_host_stop(h3);
+    assert(g_admin_stop_calls == 1);
+    assert(lstat(key_path, &st) != 0);
+    assert(lstat(port_path, &st) != 0);
+    tr_host_destroy(h3);
     g_start_http_rc = -1;
 
     unsetenv("TAILREMOTE_SETTINGS_PATH");
@@ -288,7 +330,7 @@ static void test_direct_mode_local_key_lifecycle(void) {
 int main(void) {
     test_fresh_host_has_no_direct_token();
     test_device_store_v2_and_no_legacy_migration();
-    test_direct_mode_local_key_lifecycle();
+    test_direct_mode_admin_lifecycle();
     printf("test_direct_device_persistence: PASS\n");
     return 0;
 }

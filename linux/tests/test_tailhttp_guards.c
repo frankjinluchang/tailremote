@@ -9,11 +9,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <openssl/ssl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -393,11 +397,266 @@ static void test_pipelined_head_and_get(void) {
     unlink(tmpl);
 }
 
+static void test_admin_response_header_filter(void) {
+    tailhttp_server_t fake;
+    memset(&fake, 0, sizeof(fake));
+    atomic_init(&fake.running, true);
+    fake.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    tailhttp_conn_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.fd = sv[0];
+    conn.srv = &fake;
+    conn.keep_alive = true;
+    conn.body_complete = true;
+    CHECK(tailhttp_send_json(&conn, 200, "{\"ok\":true}", 11,
+                             "Set-Cookie: tr_sess=abc; Path=/\r\nX-Extra: 1\r\n") == 0);
+    close(sv[0]);
+    char wire[4096];
+    size_t got = read_until_eof(sv[1], wire, sizeof(wire) - 1);
+    wire[got] = '\0';
+    close(sv[1]);
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK\r\n", 17) == 0);
+    CHECK(strstr(wire, "Set-Cookie:") == NULL);
+    CHECK(strstr(wire, "Cache-Control: no-store\r\n") != NULL);
+    CHECK(strstr(wire, "X-Extra: 1\r\n") != NULL);
+    CHECK(strstr(wire, "\r\n\r\n{\"ok\":true}") != NULL);
+
+    /* Plain send_bytes (no Cache-Control supplied) gets no-store added too. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    memset(&conn, 0, sizeof(conn));
+    conn.fd = sv[0];
+    conn.srv = &fake;
+    conn.keep_alive = true;
+    conn.body_complete = true;
+    CHECK(tailhttp_send_bytes(&conn, 200, "text/plain", "hi", 2,
+                              "Set-Cookie: tr_sess=xyz\r\n") == 0);
+    close(sv[0]);
+    got = read_until_eof(sv[1], wire, sizeof(wire) - 1);
+    wire[got] = '\0';
+    close(sv[1]);
+    CHECK(strstr(wire, "Set-Cookie:") == NULL);
+    CHECK(strstr(wire, "Cache-Control: no-store\r\n") != NULL);
+
+    /* TCP responses keep cookie-setting behavior for approval/session routes. */
+    fake.channel = TAILHTTP_CHANNEL_TCP;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    memset(&conn, 0, sizeof(conn));
+    conn.fd = sv[0];
+    conn.srv = &fake;
+    conn.keep_alive = true;
+    conn.body_complete = true;
+    CHECK(tailhttp_send_json(&conn, 200, "{}", 2,
+                             "Set-Cookie: tr_sess=abc; Path=/\r\n") == 0);
+    close(sv[0]);
+    got = read_until_eof(sv[1], wire, sizeof(wire) - 1);
+    wire[got] = '\0';
+    close(sv[1]);
+    CHECK(strstr(wire, "Set-Cookie: tr_sess=abc; Path=/\r\n") != NULL);
+}
+
+typedef struct {
+    tailhttp_channel_t channel;
+    uid_t peer_uid;
+    char peer_ip[32];
+    uint16_t peer_port;
+    bool is_tls;
+    int calls;
+} uds_ctx_t;
+
+static void uds_handler(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata) {
+    uds_ctx_t *ctx = (uds_ctx_t *)userdata;
+    ctx->calls++;
+    ctx->channel = req->channel;
+    ctx->peer_uid = req->peer_uid;
+    snprintf(ctx->peer_ip, sizeof(ctx->peer_ip), "%s", req->peer_ip);
+    ctx->peer_port = req->peer_port;
+    ctx->is_tls = req->is_tls;
+    tailhttp_send_json(conn, 200, "{\"ok\":true}", 11,
+                       "Set-Cookie: tr_sess=must-not-leak\r\n");
+}
+
+static int connect_unix_socket(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    CHECK(strlen(path) < sizeof(addr.sun_path));
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    CHECK(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    return fd;
+}
+
+static void test_unix_transport_and_peer_identity(void) {
+    char path[] = "/tmp/tailhttp-uds-XXXXXX";
+    int tfd = mkstemp(path);
+    CHECK(tfd >= 0);
+    close(tfd);
+    CHECK(unlink(path) == 0);
+
+    uds_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    tailhttp_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.unix_socket_path = path;
+    cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+    cfg.on_request = uds_handler;
+    cfg.userdata = &ctx;
+    tailhttp_server_t *srv = tailhttp_create(&cfg);
+    CHECK(srv != NULL);
+    CHECK(tailhttp_start(srv) == 0);
+    CHECK(srv->unix_mode);
+    CHECK(srv->channel == TAILHTTP_CHANNEL_ADMIN_UNIX);
+    CHECK(strcmp(srv->unix_path, path) == 0);
+
+    struct stat st;
+    CHECK(lstat(path, &st) == 0);
+    CHECK(S_ISSOCK(st.st_mode));
+    CHECK(st.st_uid == geteuid());
+    CHECK((st.st_mode & 0777) == 0600);
+
+    int fd = connect_unix_socket(path);
+    const char req[] =
+        "GET /api/status HTTP/1.1\r\n"
+        "Host: evil.example\r\n"
+        "Origin: http://evil.example\r\n"
+        "X-Forwarded-For: 203.0.113.9\r\n"
+        "Connection: close\r\n\r\n";
+    CHECK(send(fd, req, sizeof(req) - 1, 0) == (ssize_t)(sizeof(req) - 1));
+    char wire[4096];
+    size_t got = read_until_eof(fd, wire, sizeof(wire) - 1);
+    wire[got] = '\0';
+    close(fd);
+    CHECK(strncmp(wire, "HTTP/1.1 200 OK\r\n", 17) == 0);
+    CHECK(strstr(wire, "Set-Cookie:") == NULL);
+    CHECK(strstr(wire, "Cache-Control: no-store\r\n") != NULL);
+    CHECK(ctx.calls == 1);
+    CHECK(ctx.channel == TAILHTTP_CHANNEL_ADMIN_UNIX);
+    CHECK(ctx.peer_uid == geteuid());
+    CHECK(strcmp(ctx.peer_ip, "unix") == 0);
+    CHECK(ctx.peer_port == 0);
+    CHECK(!ctx.is_tls);
+
+    tailhttp_stop(srv);
+    CHECK(lstat(path, &st) != 0 && errno == ENOENT);
+    tailhttp_destroy(srv);
+}
+
+static void test_unix_cleanup_respects_identity(void) {
+    char path[] = "/tmp/tailhttp-id-XXXXXX";
+    int tfd = mkstemp(path);
+    CHECK(tfd >= 0);
+    close(tfd);
+    CHECK(unlink(path) == 0);
+
+    uds_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    tailhttp_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.unix_socket_path = path;
+    cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+    cfg.on_request = uds_handler;
+    cfg.userdata = &ctx;
+    tailhttp_server_t *srv = tailhttp_create(&cfg);
+    CHECK(srv != NULL);
+    CHECK(tailhttp_start(srv) == 0);
+
+    /* Same-user replacement: stop must only unlink the inode it created. */
+    CHECK(unlink(path) == 0);
+    int rfd = open(path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(rfd >= 0);
+    CHECK(write(rfd, "replacement", 11) == 11);
+    close(rfd);
+
+    tailhttp_stop(srv);
+    tailhttp_destroy(srv);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode));
+    char buf[16] = {0};
+    rfd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(rfd >= 0);
+    CHECK(read(rfd, buf, 11) == 11);
+    close(rfd);
+    CHECK(strcmp(buf, "replacement") == 0);
+    CHECK(unlink(path) == 0);
+}
+
+static void expect_unix_start_fails(tailhttp_config_t *cfg) {
+    tailhttp_server_t *srv = tailhttp_create(cfg);
+    CHECK(srv != NULL);
+    CHECK(tailhttp_start(srv) != 0);
+    tailhttp_destroy(srv);
+}
+
+static void test_unix_rejects_invalid_configs(void) {
+    char path[] = "/tmp/tailhttp-bad-XXXXXX";
+    int tfd = mkstemp(path);
+    CHECK(tfd >= 0);
+    close(tfd);
+    CHECK(unlink(path) == 0);
+
+    tailhttp_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.on_request = uds_handler;
+
+    /* Relative and overlong socket paths fail closed. */
+    cfg.unix_socket_path = "relative.sock";
+    cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+    expect_unix_start_fails(&cfg);
+
+    char long_path[256];
+    memset(long_path, 'a', sizeof(long_path));
+    long_path[0] = '/';
+    long_path[sizeof(long_path) - 1] = '\0';
+    cfg.unix_socket_path = long_path;
+    expect_unix_start_fails(&cfg);
+
+    /* A Unix path without the admin channel, and an admin channel without a
+     * Unix path, are both rejected (no TCP admin channel can exist). */
+    cfg.unix_socket_path = path;
+    cfg.channel = TAILHTTP_CHANNEL_TCP;
+    expect_unix_start_fails(&cfg);
+    CHECK(access(path, F_OK) != 0);
+
+    cfg.unix_socket_path = NULL;
+    cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+    expect_unix_start_fails(&cfg);
+
+    /* TLS is never accepted on the admin socket. */
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    CHECK(ctx != NULL);
+    cfg.unix_socket_path = path;
+    cfg.channel = TAILHTTP_CHANNEL_ADMIN_UNIX;
+    cfg.tls = ctx;
+    expect_unix_start_fails(&cfg);
+    cfg.tls = NULL;
+    SSL_CTX_free(ctx);
+
+    /* An existing non-socket path is left untouched by TailHTTP's bind path. */
+    int rfd = open(path, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(rfd >= 0);
+    CHECK(write(rfd, "keep", 4) == 4);
+    close(rfd);
+    expect_unix_start_fails(&cfg);
+    struct stat st;
+    CHECK(lstat(path, &st) == 0 && S_ISREG(st.st_mode));
+    CHECK(unlink(path) == 0);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_suppressed_second_response_after_bytes();
     test_suppressed_second_response_after_send_failed();
     test_final_slice_pacing_accounting();
     test_pipelined_head_and_get();
+    test_admin_response_header_filter();
+    test_unix_transport_and_peer_identity();
+    test_unix_cleanup_respects_identity();
+    test_unix_rejects_invalid_configs();
     return 0;
 }

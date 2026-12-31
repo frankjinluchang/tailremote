@@ -5,12 +5,18 @@
 #include <openssl/types.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define TAILHTTP_MAX_HEADERS 64
+
+typedef enum {
+    TAILHTTP_CHANNEL_TCP = 0,
+    TAILHTTP_CHANNEL_ADMIN_UNIX = 1,
+} tailhttp_channel_t;
 
 typedef struct {
     char *name;
@@ -29,6 +35,8 @@ typedef struct {
     int64_t content_length;
     bool chunked;
     bool is_tls;
+    tailhttp_channel_t channel;
+    uid_t peer_uid;
     char auth_id[33];
     char *body;
     size_t body_len;
@@ -48,6 +56,10 @@ typedef struct {
     tailhttp_is_streaming_cb is_streaming;
     void *userdata;
     SSL_CTX *tls;
+    /* When set, bind an AF_UNIX stream listener instead of TCP. The path must
+     * fit sockaddr_un.sun_path and the server rejects TLS on this transport. */
+    const char *unix_socket_path;
+    tailhttp_channel_t channel;
 } tailhttp_config_t;
 
 tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg);

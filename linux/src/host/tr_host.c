@@ -376,11 +376,6 @@ int tr_host_start(tr_host_t *host) {
     host->stopping = false;
     pthread_mutex_unlock(&host->mu);
 
-    if (!tr_host_generate_random_hex(host->local_key, TR_LOCAL_KEY_BYTES)) {
-        host->local_key[0] = '\0';
-        return -1;
-    }
-
     if (host->cfg.headless) {
         tr_display_t d[4];
         if (tr_capture_list_displays(d, 4) <= 0) {
@@ -398,14 +393,26 @@ int tr_host_start(tr_host_t *host) {
         snprintf(host->hostname, sizeof(host->hostname), "%s", host->ts.hostname);
     }
 
+    host->startup_error[0] = '\0';
     tr_host_lock_start(host);
-    if (tr_host_start_http(host) != 0 || !tr_settings_write_local_key(host->local_key)) {
+    if (tr_host_start_http(host) != 0) {
         tailhttp_destroy(host->http);
         host->http = NULL;
+        snprintf(host->startup_error, sizeof(host->startup_error),
+                 "could not start the HTTP server on port %u", (unsigned)host->cfg.port);
         tr_host_lock_stop(host);
         return -1;
     }
-    host->local_key_written = true;
+    if (tr_host_start_admin(host) != 0) {
+        tr_host_stop_admin(host);
+        if (host->http) {
+            tailhttp_stop(host->http);
+            tailhttp_destroy(host->http);
+            host->http = NULL;
+        }
+        tr_host_lock_stop(host);
+        return -1;
+    }
 
     uint16_t bound_port = tailhttp_port(host->http);
     (void)tr_settings_write_local_admin_port(bound_port);
@@ -491,16 +498,13 @@ void tr_host_stop(tr_host_t *host) {
         host->reaper_started = false;
     }
     /* Stop main control server before direct_http */
+    tr_host_stop_admin(host);
     if (host->http) {
         tailhttp_stop(host->http);
         tailhttp_destroy(host->http);
         host->http = NULL;
     }
     if (main_port) tr_settings_remove_local_admin_port(main_port);
-    if (host->local_key_written) {
-        tr_settings_remove_local_key(host->local_key);
-        host->local_key_written = false;
-    }
     tr_host_sync_direct_mdns(host);
     if (host->direct_http) {
         tailhttp_stop(host->direct_http);
@@ -561,6 +565,10 @@ uint16_t tr_host_http_port(const tr_host_t *host) {
 
 const char *tr_host_url(const tr_host_t *host) {
     return host ? host->url : "";
+}
+
+const char *tr_host_startup_error(const tr_host_t *host) {
+    return (host && host->startup_error[0]) ? host->startup_error : "";
 }
 
 static void pick_primary_lan_ip(char *out, size_t cap) {

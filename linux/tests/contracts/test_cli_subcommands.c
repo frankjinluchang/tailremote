@@ -2,6 +2,7 @@
 #include "tr_settings.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -115,6 +116,19 @@ static void cleanup_all(void) {
             snprintf(p, sizeof(p), "%s/%s", g_clean.tmpdir, k_dirs[i]);
             (void)rmdir(p);
         }
+        char admin_dir[384];
+        snprintf(admin_dir, sizeof(admin_dir), "%s/tailremote", g_clean.tmpdir);
+        DIR *ad = opendir(admin_dir);
+        if (ad) {
+            struct dirent *de;
+            while ((de = readdir(ad)) != NULL) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                snprintf(p, sizeof(p), "%s/%s", admin_dir, de->d_name);
+                (void)unlink(p);
+            }
+            closedir(ad);
+        }
+        (void)rmdir(admin_dir);
         (void)rmdir(g_clean.tmpdir);
         g_clean.tmpdir[0] = '\0';
     }
@@ -813,6 +827,8 @@ int main(int argc, char **argv) {
     CHECK(mkdtemp(tmpl) != NULL);
     snprintf(g_clean.tmpdir, sizeof(g_clean.tmpdir), "%s", tmpl);
     atexit(cleanup_all);
+    CHECK(setenv("XDG_CONFIG_HOME", g_clean.tmpdir, 1) == 0);
+    unsetenv("TAILREMOTE_ADMIN_SOCKET");
 
     char cfg_dir[300], settings_path[320], web_dir[300], idx_path[320];
     char bin_dir[300], bin_nosd[300], curl_link1[320], curl_link2[320];

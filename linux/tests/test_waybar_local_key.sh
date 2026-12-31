@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Verify the Waybar module uses the verified CLI status path and never exposes
-# the local key through curl config/argv or an unverified 7443 query.
+# Verify the Waybar module uses the CLI status path and never implements its own
+# admin-socket/HTTP transport or exposes legacy local-key credentials.
 set -euo pipefail
 
 waybar="${1:?usage: $0 <waybar-tailremote.sh>}"
@@ -29,22 +29,20 @@ fi
 printf '{"connections":2,"url":"https://host.tailnet.ts.net:7443","name":"Host"}'
 EOF
 chmod +x "$tmp/bin/tailremote"
-printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' \
-    > "$tmp/cfg/tailremote/local.key"
 
 export PATH="$tmp/bin:$PATH"
 export XDG_CONFIG_HOME="$tmp/cfg"
 export FAKE_ARGV_LOG="$tmp/argv.log"
 export FAKE_ENV_LOG="$tmp/env.log"
-unset TAILREMOTE_CLI TAILREMOTE_API_URL || true
+unset TAILREMOTE_CLI TAILREMOTE_API_URL TAILREMOTE_ADMIN_SOCKET || true
 
 out="$(bash "$waybar")"
 [[ "$out" == *'"class":"connected"'* ]] || fail "waybar did not report connected output: $out"
 [[ "$out" == *'TailRemote (Host)'* ]] || fail "waybar did not use CLI status JSON: $out"
 [[ "$(cat "$FAKE_ARGV_LOG")" == "status --json" ]] || fail "unexpected CLI argv: $(cat "$FAKE_ARGV_LOG")"
-if grep -q '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' \
+if grep -Eq 'X-TailRemote-Local|local\.key|TAILREMOTE_API_URL' \
         "$FAKE_ARGV_LOG" "$FAKE_ENV_LOG"; then
-    fail "local key leaked through CLI argv/env"
+    fail "legacy local-key/HTTP transport leaked through CLI argv/env"
 fi
 
 : > "$FAKE_ARGV_LOG"

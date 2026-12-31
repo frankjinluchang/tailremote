@@ -157,6 +157,7 @@ set(TR_LINUX_SOURCES
   src/util/tr_diag.c
   src/util/tr_hypr.c
   src/tr_settings.c
+  src/tr_uds_http.c
   src/tr_tailscale.c
   src/transfer/tr_transfer.c
   src/transfer/tr_transfer_clipboard.c
@@ -167,6 +168,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_lock.c
   src/host/tr_host_tailscale.c
   src/host/tr_host_http.c
+  src/host/tr_admin_socket.c
   src/host/tr_tailscale_proxy_peer.c
   src/host/tr_host_status.c
   src/host/tr_host_display.c
@@ -640,6 +642,7 @@ if(BUILD_TESTING)
     tests/test_peers_auth.c
     ${TR_DIRECT_SOURCES}
     src/host/tr_host_http.c
+    src/host/tr_admin_socket.c
     src/host/tr_host_peers.c
     src/host/tr_host_status.c
     src/mdns/tr_mdns.c
