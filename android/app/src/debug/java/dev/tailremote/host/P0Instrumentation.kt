@@ -169,8 +169,13 @@ class P0Instrumentation : Instrumentation() {
             Log.e(TAG, "P0_STAGE results_write_failed ${t.javaClass.simpleName}: ${t.message}")
         }
         Log.i(TAG, "P0_RESULT_READY ok=$ok")
+        // Keep the app (and its HTTPS server) alive long enough for the headless-Chrome E2E
+        // driver to poll /p0/debug, capture round 2 and write viewer-result.json. The flow
+        // can reach 2 streaming sessions before the viewer has finished decoding round 2;
+        // 15 s was too tight once the runner-side polling/retry ran. The runner waits up to
+        // 90 s for the instrumentation to finish after results are written.
         try {
-            Thread.sleep(15000)
+            Thread.sleep(45000)
         } catch (_: InterruptedException) {
         }
         Log.i(TAG, "P0_STAGE instrumentation_done")

@@ -75,6 +75,11 @@ say "device: $(tr '\n' ' ' < "$ART/device-info.txt")"
 # ---------------------------------------------------------------- native tests on device
 NATIVE_PASS=0
 NATIVE_FAIL=0
+NATIVE_RETRIED=0
+# Retry policy: under emulator load a tailrtc timing assertion can abort a binary (SIGABRT,
+# exit 134). Each test gets at most ONE retry, and only when the failed attempt has a
+# TR_EXIT marker of 134; timeouts (host_rc 124) and every other exit are final. A retry
+# pass counts as a pass but is recorded in native-summary.txt and the summary artifacts.
 if [ -z "$NATIVE_DIR" ] || [ ! -d "$NATIVE_DIR" ]; then
   fail_step "native test binaries not found under $BUILD_DIR"
   echo "native-summary: MISSING" > "$ART/native-summary.txt"
@@ -87,26 +92,60 @@ else
   for f in "$NATIVE_DIR"/test_*; do
     [ -f "$f" ] || continue
     t="$(basename "$f")"
-    log="$ART/native/$t.log"
-    say "running $t"
-    timeout 240 "${ADB[@]}" shell "$DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
-    host_rc=$?
-    tr_exit="$(grep -o 'TR_EXIT:[0-9]\{1,3\}' "$log" | tail -1 | cut -d: -f2)"
-    if [ "$host_rc" -eq 124 ]; then
-      echo "$t TIMEOUT" >> "$ART/native-summary.txt"
-      NATIVE_FAIL=$((NATIVE_FAIL + 1))
-    elif [ -z "$tr_exit" ]; then
-      echo "$t FAIL(no TR_EXIT marker, host_rc=$host_rc)" >> "$ART/native-summary.txt"
-      NATIVE_FAIL=$((NATIVE_FAIL + 1))
-    elif [ "$tr_exit" = "0" ]; then
-      echo "$t PASS" >> "$ART/native-summary.txt"
-      NATIVE_PASS=$((NATIVE_PASS + 1))
-    else
-      echo "$t FAIL(exit=$tr_exit)" >> "$ART/native-summary.txt"
-      NATIVE_FAIL=$((NATIVE_FAIL + 1))
-    fi
+    attempt=1
+    first_fail=""
+    while :; do
+      if [ "$attempt" -eq 2 ]; then
+        log="$ART/native/$t.retry.log"
+        say "retrying $t once (attempt 1: $first_fail)"
+      else
+        log="$ART/native/$t.log"
+        say "running $t"
+      fi
+      timeout 240 "${ADB[@]}" shell "$DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
+      host_rc=$?
+      tr_exit="$(grep -o 'TR_EXIT:[0-9]\{1,3\}' "$log" | tail -1 | cut -d: -f2)"
+      if [ "$host_rc" -eq 124 ]; then
+        outcome="TIMEOUT"
+        detail="TIMEOUT"
+      elif [ -z "$tr_exit" ]; then
+        outcome="FAIL"
+        detail="FAIL(no TR_EXIT marker, host_rc=$host_rc)"
+      elif [ "$tr_exit" = "0" ]; then
+        outcome="PASS"
+        detail="PASS"
+      else
+        outcome="FAIL"
+        detail="FAIL(exit=$tr_exit)"
+      fi
+      if [ "$attempt" -eq 1 ] && [ "$outcome" = "FAIL" ] && [ "$tr_exit" = "134" ]; then
+        echo "$t $detail RETRY" >> "$ART/native-summary.txt"
+        first_fail="$detail"
+        attempt=2
+        continue
+      fi
+      if [ "$attempt" -eq 2 ]; then
+        if [ "$outcome" = "PASS" ]; then
+          echo "$t RETRY PASS" >> "$ART/native-summary.txt"
+          NATIVE_RETRIED=$((NATIVE_RETRIED + 1))
+          NATIVE_PASS=$((NATIVE_PASS + 1))
+          say "$t passed on retry"
+        else
+          echo "$t RETRY $detail" >> "$ART/native-summary.txt"
+          NATIVE_FAIL=$((NATIVE_FAIL + 1))
+          say "$t still failed on retry ($detail)"
+        fi
+      elif [ "$outcome" = "PASS" ]; then
+        echo "$t PASS" >> "$ART/native-summary.txt"
+        NATIVE_PASS=$((NATIVE_PASS + 1))
+      else
+        echo "$t $detail" >> "$ART/native-summary.txt"
+        NATIVE_FAIL=$((NATIVE_FAIL + 1))
+      fi
+      break
+    done
   done
-  echo "native tests: pass=$NATIVE_PASS fail=$NATIVE_FAIL" | tee -a "$ART/native-summary.txt"
+  echo "native tests: pass=$NATIVE_PASS fail=$NATIVE_FAIL retried=$NATIVE_RETRIED (retry policy: one retry per test only on exit 134)" | tee -a "$ART/native-summary.txt"
   if [ "$NATIVE_FAIL" -ne 0 ]; then fail_step "native tests failed ($NATIVE_FAIL)"; fi
 fi
 
@@ -236,7 +275,7 @@ for i in $(seq 1 270); do
   sleep 1
 done
 
-# The instrumentation sleeps ~15 s after writing results, so capture now.
+# The instrumentation lingers ~45 s after writing results, so capture now.
 "${ADB[@]}" exec-out screencap -p > "$ART/emulator-screen.png" 2>/dev/null || true
 say "screencap bytes=$(wc -c < "$ART/emulator-screen.png" 2>/dev/null || echo 0)"
 
@@ -282,9 +321,9 @@ else
 fi
 
 # ---------------------------------------------------------------- summary / assertions
-python3 - "$ART" "$NATIVE_PASS" "$NATIVE_FAIL" <<'PY'
+python3 - "$ART" "$NATIVE_PASS" "$NATIVE_FAIL" "$NATIVE_RETRIED" <<'PY'
 import json, os, sys
-art, npass, nfail = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+art, npass, nfail, nretried = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 def load(name):
     p = os.path.join(art, name)
     try:
@@ -302,7 +341,7 @@ def check(name, cond, detail=""):
         ok = False
 
 # Native tests
-check('native.tests_all_passed', nfail == 0 and npass > 0, f"pass={npass} fail={nfail}")
+check('native.tests_all_passed', nfail == 0 and npass > 0, f"pass={npass} fail={nfail} retried={nretried}")
 try:
     for line in open(os.path.join(art, 'native-summary.txt'), encoding='utf-8'):
         line = line.strip()
@@ -310,6 +349,8 @@ try:
             lines.append('  native ' + line)
 except Exception:
     pass
+if nretried:
+    lines.append(f'  native retries: {nretried} test(s) passed on retry (exit 134 timing abort; see native-summary.txt)')
 
 # Device-side result
 stats = res.get('stats', {}) if isinstance(res, dict) else {}

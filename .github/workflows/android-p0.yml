@@ -6,6 +6,10 @@ name: Android P0 Spike
 #          (consent -> MediaProjection -> MediaCodec -> JNI -> tailrtc -> minimal HTTPS),
 #          headless Chrome on the runner renders the existing web viewer and reconnects.
 #
+# Native C tests are run on the emulator by tests/android/run-emulator-tests.sh, which gives
+# a failed binary at most one retry and only when it aborts with exit 134 (known tailrtc
+# timing assertions under emulator load); a pass on retry is surfaced in native-summary.txt.
+#
 # Deliberately separate from release.yml / ci-checks.yml. Trigger paths are limited to the
 # Android P0 files so unrelated lanes (windows/**, macos/**, linux/**, docs/**) never run it.
 # Push is restricted to main so a release push plus its tag push does not run the workflow

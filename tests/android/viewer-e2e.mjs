@@ -14,6 +14,12 @@ import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import process from 'node:process';
+import {
+  buildViewerAssertions,
+  debugStats,
+  isTestBlue,
+  streamingSessionCount,
+} from './viewer-result.mjs';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i++) {
@@ -126,9 +132,9 @@ async function findPageTarget() {
   throw new Error('no CDP page target: ' + (lastError?.message || 'none'));
 }
 
-function fetchJson(url) {
+function fetchJson(url, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { rejectUnauthorized: false, timeout: 10000 }, (res) => {
+    const req = https.get(url, { rejectUnauthorized: false, timeout: timeoutMs }, (res) => {
       let data = '';
       res.on('data', (chunk) => {
         data += chunk;
@@ -144,6 +150,21 @@ function fetchJson(url) {
     req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', reject);
   });
+}
+
+// A single transient failure (e.g. the app process briefly restarting / a dropped
+// connection) must not abort the run; retry the request before giving up.
+async function fetchJsonRetry(url, attempts = 2, timeoutMs = 10000) {
+  let lastError = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fetchJson(url, timeoutMs);
+    } catch (e) {
+      lastError = e;
+      if (i + 1 < attempts) await sleep(400);
+    }
+  }
+  throw lastError;
 }
 
 const SNAP_EXPR = `(() => {
@@ -183,12 +204,6 @@ const SNAP_EXPR = `(() => {
   }
   return out;
 })()`;
-
-// The P0 host paints #1060A0 = rgb(16, 96, 160).
-function isTestBlue(rgb) {
-  if (!Array.isArray(rgb) || rgb.length < 3) return false;
-  return Math.abs(rgb[0] - 16) <= 45 && Math.abs(rgb[1] - 96) <= 45 && Math.abs(rgb[2] - 160) <= 45;
-}
 
 async function waitForVideo(cdp, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -234,6 +249,7 @@ const result = {
   codecs: null,
   rounds: {},
   assertions: {},
+  warnings: [],
   errors: [],
 };
 
@@ -288,48 +304,42 @@ try {
   await sleep(1500);
   const round1 = await waitForVideo(cdp, 150000);
   await sleep(3000);
-  const debug1 = await fetchJson(debugUrl);
+  const debug1 = await fetchJsonRetry(debugUrl);
   const shot1 = await screenshot(cdp, 'viewer-round1.png');
   result.rounds.round1 = { snapshot: round1, debug: debug1, screenshot: shot1 };
-  log(`round1 ready: video=${round1.video?.width}x${round1.video?.height} bg=${JSON.stringify(round1.bg)} offers=${debug1.stats?.offerCount} streaming=${debug1.stats?.streamingSessionIds?.length}`);
+  log(`round1 ready: video=${round1.video?.width}x${round1.video?.height} bg=${JSON.stringify(round1.bg)} offers=${debugStats(debug1).offerCount} streaming=${streamingSessionCount(debug1)}`);
 
   // Round 2: reload, expect a fresh session without a new consent request.
   await cdp.send('Page.reload', { ignoreCache: true });
   await sleep(1500);
   const round2 = await waitForVideo(cdp, 150000);
-  // Give the host a moment to see the second session's first keyframe.
-  let debug2 = await fetchJson(debugUrl);
-  for (let i = 0; i < 20 && (debug2.stats?.streamingSessionIds?.length ?? 0) < 2; i++) {
+  // /p0/debug returns P0Stats flat (no `stats` wrapper): poll until the host records the
+  // second streaming session. The instrumentation lingers after writing results so this
+  // poll + screenshot finish before the app process tears down. Each request retries
+  // once; recovered transient errors are surfaced as warnings instead of aborting.
+  const pollDeadline = Date.now() + 25000;
+  let debug2 = null;
+  while (Date.now() < pollDeadline) {
+    try {
+      debug2 = await fetchJsonRetry(debugUrl, 2, 4000);
+      if (streamingSessionCount(debug2) >= 2) break;
+    } catch (e) {
+      result.warnings.push(`round2 debug poll: ${String(e?.message || e)}`);
+    }
     await sleep(1000);
-    debug2 = await fetchJson(debugUrl);
   }
+  if (!debug2) debug2 = await fetchJsonRetry(debugUrl, 3, 4000);
   const shot2 = await screenshot(cdp, 'viewer-round2.png');
   result.rounds.round2 = { snapshot: round2, debug: debug2, screenshot: shot2 };
-  log(`round2 ready: video=${round2.video?.width}x${round2.video?.height} bg=${JSON.stringify(round2.bg)} offers=${debug2.stats?.offerCount} streaming=${debug2.stats?.streamingSessionIds?.length}`);
+  log(`round2 ready: video=${round2.video?.width}x${round2.video?.height} bg=${JSON.stringify(round2.bg)} offers=${debugStats(debug2).offerCount} streaming=${streamingSessionCount(debug2)}`);
 
-  const d1 = debug1.stats || {};
-  const d2 = debug2.stats || {};
-  const streaming1 = Array.isArray(d1.streamingSessionIds) ? d1.streamingSessionIds : [];
-  const streaming2 = Array.isArray(d2.streamingSessionIds) ? d2.streamingSessionIds : [];
-  const rtc2 = debug2.rtcStats || '';
-  result.assertions = {
-    h264ReceiverSupported: result.codecs?.h264 === true,
-    round1VideoRendered: !!(round1.video && round1.video.width > 0 && isTestBlue(round1.bg)),
-    round2VideoRendered: !!(round2.video && round2.video.width > 0 && isTestBlue(round2.bg)),
-    round1SessionStreaming: streaming1.length >= 1,
-    round2SessionsAtLeast2: streaming2.length >= 2,
-    round2OffersAtLeast2: (d2.offerCount ?? 0) >= 2,
-    distinctSessionIds: new Set(streaming2).size >= 2,
-    consentRequestsOnce: (d2.consentRequests ?? 0) === 1,
-    projectionStartsOnce: (d2.projectionStarts ?? 0) === 1,
-    noUnexpectedProjectionStop: (d2.projectionStops ?? 0) === 0,
-    captureStillActive: d2.captureActive === true,
-    framesSent: (d2.framesSent ?? 0) > 0,
-    rtcConnected: /(?:^|;)connected=1(?:;|$)/.test(rtc2),
-    rtcDtlsConnected: /(?:^|;)dtls=1(?:;|$)/.test(rtc2),
-    rtcSctpConnected: /(?:^|;)sctp=1(?:;|$)/.test(rtc2),
-    rtcFramesSent: /frames=[1-9][0-9]*(?:;|$)/.test(rtc2),
-  };
+  result.assertions = buildViewerAssertions({
+    codecs: result.codecs,
+    round1,
+    round2,
+    debug1,
+    debug2,
+  });
   result.ok = Object.values(result.assertions).every(Boolean);
   log('assertions: ' + JSON.stringify(result.assertions));
 } catch (e) {
