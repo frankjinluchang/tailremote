@@ -808,6 +808,7 @@ final class HostHTTPServerTests: XCTestCase {
 
     func testTwentyConcurrentMixedRequests() async throws {
         let base = baseURL
+        let origin = self.origin
         let directory = uploads!
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 20
@@ -866,11 +867,11 @@ final class HostHTTPServerTests: XCTestCase {
         // Verify HTTP fallback serves /icon-180.png with image/png + Cache-Control when absent on disk.
         try await withServer(appleTouchIconProvider: { rendered }) { iconServer, iconPort in
             let serve = try await installServeAuth(on: iconServer, port: iconPort)
-            let response = try request("/icon-180.png", on: iconPort, headers: [
+            let response = try request("/icon-180.png", headers: [
                 "Host": serve.host,
                 "X-Forwarded-For": "100.64.0.9",
                 "Cookie": serve.cookie
-            ])
+            ], on: iconPort)
             XCTAssertEqual(response.status, 200)
             XCTAssertEqual(response.headers["content-type"], "image/png")
             XCTAssertEqual(response.headers["cache-control"], "public, max-age=86400")
