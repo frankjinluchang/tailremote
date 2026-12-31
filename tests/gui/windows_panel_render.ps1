@@ -48,7 +48,13 @@ public static class PanelPixels {
 '@
 
 New-Item -ItemType Directory -Force $CaptureDirectory | Out-Null
-$server = [MockHostServer]::new()
+$panelSocketDir = New-PrivateSocketDir
+try {
+    $server = [MockHostServer]::new($panelSocketDir)
+} catch {
+    Remove-Item -LiteralPath $panelSocketDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw
+}
 $activeSession = $null
 try {
     $activeSession = Start-IsolatedPanel -Port $server.Port

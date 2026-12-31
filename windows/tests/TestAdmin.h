@@ -65,6 +65,15 @@ inline bool applyTestSddl(const std::wstring& target, const wchar_t* sddl) {
     return ok;
 }
 
+inline std::wstring sidString(const std::vector<unsigned char>& sid) {
+    if (sid.empty()) return {};
+    LPWSTR text = nullptr;
+    if (!ConvertSidToStringSidW(const_cast<BYTE*>(sid.data()), &text) || !text) return {};
+    std::wstring out(text);
+    LocalFree(text);
+    return out;
+}
+
 inline HttpReply rawAdminRequest(const std::wstring& socketPath, const std::string& method,
                                  const std::string& path,
                                  const std::vector<std::pair<std::string, std::string>>& extraHeaders = {},

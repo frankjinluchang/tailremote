@@ -8,6 +8,7 @@
 #include <wtsapi32.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <vector>
 
@@ -88,6 +89,31 @@ std::wstring sidToString(PSID sid) {
     std::wstring out(sidStr);
     LocalFree(sidStr);
     return out;
+}
+
+std::string sidToUtf8(PSID sid) {
+    const std::wstring wide = sidToString(sid);
+    if (wide.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(size_t(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), out.data(), n, nullptr, nullptr) <= 0) {
+        return {};
+    }
+    return out;
+}
+
+std::string sidLabel(PSID sid) {
+    if (!sid) return "<null>";
+    if (!IsValidSid(sid)) return "<invalid>";
+    std::string value = sidToUtf8(sid);
+    return value.empty() ? "<unreadable>" : value;
+}
+
+std::string formatHex(DWORD value) {
+    char buffer[16]{};
+    std::snprintf(buffer, sizeof(buffer), "0x%08lx", static_cast<unsigned long>(value));
+    return buffer;
 }
 
 constexpr wchar_t kServiceUserKey[] = L"SOFTWARE\\TailRemote\\ServiceUser";
@@ -180,32 +206,43 @@ bool isTrustedSid(PSID sid, const std::vector<BYTE>& authorizedUserSid) {
 }
 
 bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUserSid, bool checkRead = false,
-                          bool requireProtected = true) {
-    if (authorizedUserSid.empty()) return false;
+                          bool requireProtected = true, std::string* err = nullptr) {
+    if (err) err->clear();
+    auto fail = [&](const std::string& message) {
+        if (err) *err = message;
+        return false;
+    };
+    if (authorizedUserSid.empty()) return fail("authorized user SID is unavailable");
     PSID ownerSid = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                        &ownerSid, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS || !sd) {
-        return false;
+    const DWORD securityError = GetSecurityInfo(
+        handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &ownerSid, nullptr, &dacl, nullptr, &sd);
+    if (securityError != ERROR_SUCCESS) {
+        return fail("GetSecurityInfo failed (Win32 error " + std::to_string(securityError) + ")");
     }
+    if (!sd) return fail("GetSecurityInfo returned no security descriptor");
     struct SdGuard { PSECURITY_DESCRIPTOR p; ~SdGuard() { if (p) LocalFree(p); } } guard{sd};
 
     if (!isTrustedSid(ownerSid, authorizedUserSid)) {
-        return false;
+        return fail("untrusted owner SID " + sidLabel(ownerSid));
     }
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
-    if (!GetSecurityDescriptorControl(sd, &control, &revision) ||
-        (requireProtected && (control & SE_DACL_PROTECTED) == 0)) {
-        return false;
+    if (!GetSecurityDescriptorControl(sd, &control, &revision)) {
+        return fail("GetSecurityDescriptorControl failed (Win32 error " +
+                    std::to_string(GetLastError()) + ")");
+    }
+    if (requireProtected && (control & SE_DACL_PROTECTED) == 0) {
+        return fail("DACL is not protected (control " + formatHex(control) + ")");
     }
     if (!dacl) {
-        return false;
+        return fail("path has no DACL");
     }
     ACL_SIZE_INFORMATION aclInfo{};
     if (!GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
-        return false;
+        return fail("GetAclInformation failed (Win32 error " + std::to_string(GetLastError()) + ")");
     }
     constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
                                  FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE |
@@ -215,14 +252,18 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
     const DWORD checkedMask = checkRead ? (kWriteMask | kReadMask) : kWriteMask;
     for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
         LPVOID acePtr = nullptr;
-        if (!GetAce(dacl, i, &acePtr) || !acePtr) return false;
+        if (!GetAce(dacl, i, &acePtr) || !acePtr) {
+            return fail("GetAce failed at index " + std::to_string(i) + " (Win32 error " +
+                        std::to_string(GetLastError()) + ")");
+        }
         const auto* hdr = static_cast<const ACE_HEADER*>(acePtr);
         if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
             const auto* allow = static_cast<const ACCESS_ALLOWED_ACE*>(acePtr);
             if ((allow->Mask & checkedMask) != 0) {
                 PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allow->SidStart));
                 if (!isTrustedSid(aceSid, authorizedUserSid)) {
-                    return false;
+                    return fail("untrusted ACE SID " + sidLabel(aceSid) + " mask " +
+                                formatHex(allow->Mask) + " at index " + std::to_string(i));
                 }
             }
         }
@@ -654,35 +695,52 @@ bool validateAdminSocketOverrideParent(const std::wstring& socketPath,
     return verifyOverrideAncestors(parent, userSidBytes, err);
 }
 
-bool removeLegacyLocalKey() {
+bool removeLegacyLocalKey(std::string* err) {
+    if (err) err->clear();
+    auto fail = [&](const std::string& message) {
+        if (err) *err = message;
+        return false;
+    };
     std::lock_guard lock(gSettingsMutex);
     const auto dir = resolveDataDirectory();
-    if (dir.empty()) return false;
+    if (dir.empty()) return fail("data directory is unavailable");
     const std::wstring path = fs::join(dir, L"local.key");
     const auto sid = authorizedUserSidBytes();
-    if (sid.empty()) return false;
+    if (sid.empty()) return fail("authorized user SID is unavailable");
     HANDLE h = CreateFileW(path.c_str(), DELETE | READ_CONTROL,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
-        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;
+        return fail("CreateFileW failed (Win32 error " + std::to_string(e) + ")");
     }
     struct HandleGuard {
         HANDLE h;
         ~HandleGuard() { CloseHandle(h); }
     } guard{h};
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-        return false;
+    if (!GetFileInformationByHandle(h, &info)) {
+        return fail("GetFileInformationByHandle failed (Win32 error " +
+                    std::to_string(GetLastError()) + ")");
     }
-    if (!verifyHandleSecurity(h, sid, true, false)) return false;
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return fail("legacy key is a directory or reparse point (attributes " +
+                    formatHex(info.dwFileAttributes) + ")");
+    }
+    std::string aclErr;
+    if (!verifyHandleSecurity(h, sid, true, false, &aclErr)) {
+        return fail("legacy key ACL check failed: " + aclErr);
+    }
     // Delete through the verified handle so the object cannot be swapped after
     // the ownership/ACL checks.
     FILE_DISPOSITION_INFO disp{};
     disp.DeleteFile = TRUE;
-    return SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp)) != FALSE;
+    if (!SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp))) {
+        return fail("SetFileInformationByHandle failed (Win32 error " +
+                    std::to_string(GetLastError()) + ")");
+    }
+    return true;
 }
 
 bool preserveServiceUser() {

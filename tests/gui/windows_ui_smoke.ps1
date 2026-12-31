@@ -14,6 +14,54 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 
+function New-PrivateSocketDir {
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("tr-gui-smoke-" + $PID + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+    try {
+        # Match the host's canonical protected private directory DACL. Hosted
+        # %TEMP% can copy its Authenticated Users grant onto new directories as
+        # an explicit ACE, which icacls /inheritance:r leaves in place.
+        $sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        $acl = Get-Acl -LiteralPath $dir
+        $ownerSid = $acl.Owner.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        $groupSid = $acl.Group.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        $sddl = "O:$ownerSid" + "G:$groupSid" + $sddl
+        $expected = @{ 'S-1-5-18' = 0x1f01ff; 'S-1-5-32-544' = 0x1f01ff }
+        if ($sid -ne 'S-1-5-18') {
+            $sddl += "(A;OICI;0x1301bf;;;$sid)"
+            $expected[$sid] = 0x1301bf
+        }
+        $acl.SetSecurityDescriptorSddlForm($sddl)
+        Set-Acl -LiteralPath $dir -AclObject $acl
+        $check = Get-Acl -LiteralPath $dir
+        if (-not $check.AreAccessRulesProtected) {
+            throw "GUI smoke admin socket directory DACL is not protected"
+        }
+        $ownerSid = $check.Owner.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        if ($ownerSid -notin $expected.Keys) {
+            throw "GUI smoke admin socket directory has untrusted owner $ownerSid"
+        }
+        $rules = @($check.Access)
+        if ($rules.Count -ne $expected.Count) {
+            throw "GUI smoke admin socket directory has unexpected ACE count $($rules.Count)"
+        }
+        foreach ($expectedSid in $expected.Keys) {
+            $matching = @($rules | Where-Object {
+                $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $expectedSid
+            })
+            if ($matching.Count -ne 1 -or
+                (([int]$matching[0].FileSystemRights) -band $expected[$expectedSid]) -ne $expected[$expectedSid]) {
+                throw "GUI smoke admin socket directory has unexpected ACE for $expectedSid"
+            }
+        }
+        return $dir
+    } catch {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
 $csharp = @'
 using System;
 using System.Collections.Generic;
@@ -426,38 +474,6 @@ public sealed class MockHostServer : IDisposable {
     public bool FailPeers { get; set; }
     public int PeerCount { get; set; }
 
-    // windows_panel_render.ps1 constructs the mock without a directory; give it
-    // a protected temp directory and publish the socket path to child panels.
-    private static string CreatePrivateSocketDir() {
-        string dir = Path.Combine(Path.GetTempPath(),
-            "tr-gui-smoke-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
-        Directory.CreateDirectory(dir);
-        string user = Environment.UserDomainName + "\\" + Environment.UserName;
-        ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"));
-        psi.UseShellExecute = false;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
-        psi.CreateNoWindow = true;
-        psi.ArgumentList.Add(dir);
-        psi.ArgumentList.Add("/inheritance:r");
-        psi.ArgumentList.Add("/grant:r");
-        psi.ArgumentList.Add("*S-1-5-18:(OI)(CI)F");
-        psi.ArgumentList.Add("*S-1-5-32-544:(OI)(CI)F");
-        psi.ArgumentList.Add(user + ":(OI)(CI)F");
-        using (Process p = Process.Start(psi)) {
-            p.StandardOutput.ReadToEnd();
-            p.StandardError.ReadToEnd();
-            p.WaitForExit();
-            if (p.ExitCode != 0) {
-                try { Directory.Delete(dir, true); } catch { }
-                throw new InvalidOperationException("icacls failed to protect GUI smoke admin socket directory (exit " + p.ExitCode + ")");
-            }
-        }
-        return dir;
-    }
-
-    public MockHostServer() : this(CreatePrivateSocketDir()) { }
-
     public MockHostServer(string socketDir) {
         LaunchAtLogin = false;
         DirectEnabled = false;
@@ -749,19 +765,7 @@ function Close-IsolatedPanel {
 $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 # The panel validates TAILREMOTE_ADMIN_SOCKET's parent as a private directory;
 # create a protected mock socket directory before binding the mock listener.
-$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$socketDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tr-gui-smoke-" + $PID + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-[System.IO.Directory]::CreateDirectory($socketDir) | Out-Null
-& icacls.exe $socketDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${userSid}:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Remove-Item -LiteralPath $socketDir -Recurse -Force -ErrorAction SilentlyContinue
-    throw "Failed to protect GUI smoke admin socket directory (icacls exit $LASTEXITCODE)"
-}
-$acl = Get-Acl -LiteralPath $socketDir
-if (-not $acl.AreAccessRulesProtected) {
-    $acl.SetAccessRuleProtection($true, $false)
-    Set-Acl -LiteralPath $socketDir -AclObject $acl
-}
+$socketDir = New-PrivateSocketDir
 try {
     $server = [MockHostServer]::new($socketDir)
 } catch {

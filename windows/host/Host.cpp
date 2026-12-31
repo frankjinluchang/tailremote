@@ -612,8 +612,10 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     }
     adminListener.socket = INVALID_SOCKET; // owned by adminServer from here
     adminThread = std::thread([&] { adminServer.listen_after_bind(); });
-    if (!settings::removeLegacyLocalKey()) {
-        testTrace(test, "serve: legacy local key left in place");
+    std::string keyErr;
+    if (!settings::removeLegacyLocalKey(&keyErr)) {
+        testTrace(test, "serve: legacy local key left in place%s%s",
+                  keyErr.empty() ? "" : ": ", keyErr.c_str());
     }
     testTrace(test, "serve: admin socket live port=%d", state.port);
     if (!test && directCfg.enabled) {

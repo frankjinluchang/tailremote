@@ -167,6 +167,37 @@ int testDataDirectoryAndLegacyKey() {
     CHECK(settings::removeLegacyLocalKey());
     CHECK(GetFileAttributesW(keyPath.c_str()) == INVALID_FILE_ATTRIBUTES);
 
+    // A key granted FullControl to the authorized user (the mask icacls /grant F
+    // produces) is still a private key for a trusted SID and must be removed.
+    const std::wstring userSid = sidString(sid);
+    CHECK(!userSid.empty());
+    const std::wstring fullControlKey =
+        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSid + L")";
+    makeRegularFile(keyPath, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    CHECK(applyTestSddl(keyPath, fullControlKey.c_str()));
+    CHECK(settings::removeLegacyLocalKey());
+    CHECK(GetFileAttributesW(keyPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    // A key with both a trusted-user grant and an untrusted Users ACE is
+    // refused, and the diagnostic names the offending SID/mask.
+    const std::wstring permissiveWithUser =
+        L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)(A;;FA;;;" + userSid + L")";
+    makeRegularFile(keyPath, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    CHECK(applyTestSddl(keyPath, permissiveWithUser.c_str()));
+    std::string keyErr;
+    CHECK(!settings::removeLegacyLocalKey(&keyErr));
+    CHECK(keyErr.find("untrusted ACE") != std::string::npos);
+    CHECK(keyErr.find("S-1-5-32-545") != std::string::npos);
+    CHECK(DeleteFileW(keyPath.c_str()) != FALSE);
+
+    // A key created inside a private data directory inherits that directory's
+    // DACL. It is private even without SE_DACL_PROTECTED on the file itself.
+    CHECK(applyTestSddl(dir, settings::buildPrivateSddl(true, sid).c_str()));
+    makeRegularFile(keyPath, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n");
+    CHECK(GetFileAttributesW(keyPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    CHECK(settings::removeLegacyLocalKey());
+    CHECK(GetFileAttributesW(keyPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+
     // A directory named local.key is not a legacy key file and must be left alone.
     CHECK(CreateDirectoryW(keyPath.c_str(), nullptr));
     CHECK(!settings::removeLegacyLocalKey());

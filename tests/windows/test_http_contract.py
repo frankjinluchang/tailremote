@@ -80,6 +80,18 @@ def unused_port():
         s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
 
 INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+SE_FILE_OBJECT = 1
+OWNER_SECURITY_INFORMATION = 0x00000001
+DACL_SECURITY_INFORMATION = 0x00000004
+PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+SE_DACL_PROTECTED = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_USER_CLASS = 1
+ACL_SIZE_INFORMATION_CLASS = 2
+ACCESS_ALLOWED_ACE_TYPE = 0
 
 def file_attributes(path):
     """GetFileAttributesW: reliably observes AF_UNIX socket reparse points."""
@@ -88,14 +100,207 @@ def file_attributes(path):
     kernel32.GetFileAttributesW.restype = ctypes.c_uint32
     return kernel32.GetFileAttributesW(str(path))
 
+class _AclSizeInformation(ctypes.Structure):
+    _fields_ = [('AceCount', ctypes.c_uint32),
+                ('AclBytesInUse', ctypes.c_uint32),
+                ('AclBytesFree', ctypes.c_uint32)]
+
+class _AceHeader(ctypes.Structure):
+    _fields_ = [('AceType', ctypes.c_ubyte),
+                ('AceFlags', ctypes.c_ubyte),
+                ('AceSize', ctypes.c_uint16)]
+
+class _AccessAllowedAce(ctypes.Structure):
+    _fields_ = [('Header', _AceHeader),
+                ('Mask', ctypes.c_uint32),
+                ('SidStart', ctypes.c_uint32)]
+
+def sid_to_string(sid_ptr):
+    """Convert a binary SID pointer to its S-1-... string form."""
+    if not sid_ptr:
+        raise OSError('null SID pointer')
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    out = ctypes.c_void_p()
+    if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(out)) or not out.value:
+        raise OSError('ConvertSidToStringSidW failed')
+    try:
+        return ctypes.wstring_at(out.value)
+    finally:
+        kernel32.LocalFree(out)
+
+def current_user_sid():
+    """Return the SID string of the current process token user."""
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    advapi32.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                          ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.OpenProcessToken.restype = ctypes.c_int
+    advapi32.GetTokenInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                             ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+    advapi32.GetTokenInformation.restype = ctypes.c_int
+    token = ctypes.c_void_p()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY,
+                                     ctypes.byref(token)) or not token.value:
+        raise OSError('OpenProcessToken failed')
+    try:
+        size = ctypes.c_uint32(0)
+        advapi32.GetTokenInformation(token, TOKEN_USER_CLASS, None, 0, ctypes.byref(size))
+        if size.value == 0:
+            raise OSError('GetTokenInformation size query failed')
+        buf = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, TOKEN_USER_CLASS,
+                                            ctypes.cast(buf, ctypes.c_void_p),
+                                            size.value, ctypes.byref(size)):
+            raise OSError('GetTokenInformation failed')
+        sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        return sid_to_string(sid_ptr)
+    finally:
+        kernel32.CloseHandle(token)
+
+def apply_private_file_acl(path, sid):
+    """Apply the product's canonical protected private DACL to a fixture file."""
+    sddl = 'D:P(A;;FA;;;SY)(A;;FA;;;BA)'
+    if sid != 'S-1-5-18':
+        sddl += f'(A;;0x1301bf;;;{sid})'
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32)]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int)]
+    advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_int
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(sd), None) or not sd.value:
+        raise OSError('ConvertStringSecurityDescriptorToSecurityDescriptorW failed')
+    try:
+        present = ctypes.c_int()
+        dacl = ctypes.c_void_p()
+        defaulted = ctypes.c_int()
+        if not advapi32.GetSecurityDescriptorDacl(
+                sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)) or \
+                not present.value or not dacl.value:
+            raise OSError('GetSecurityDescriptorDacl failed')
+        rc = advapi32.SetNamedSecurityInfoW(
+            str(path), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, dacl, None)
+        if rc != 0:
+            raise OSError(rc, f'SetNamedSecurityInfoW failed for {path}')
+    finally:
+        kernel32.LocalFree(sd)
+
+def verify_private_file_acl(path, sid):
+    """Assert the fixture file has the protected private legacy-key ACL."""
+    attrs = file_attributes(path)
+    if attrs == INVALID_FILE_ATTRIBUTES:
+        raise AssertionError(f'{path} does not exist')
+    if attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT):
+        raise AssertionError(f'{path} is not a regular file (attributes {attrs:#x})')
+    advapi32 = ctypes.windll.advapi32
+    kernel32 = ctypes.windll.kernel32
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_int, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype = ctypes.c_uint32
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint32)]
+    advapi32.GetSecurityDescriptorControl.restype = ctypes.c_int
+    advapi32.GetAclInformation.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+    advapi32.GetAclInformation.restype = ctypes.c_int
+    advapi32.GetAce.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    sd = ctypes.c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        str(path), SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(sd))
+    if rc != 0:
+        raise OSError(rc, f'GetNamedSecurityInfoW failed for {path}')
+    try:
+        if not owner.value:
+            raise AssertionError(f'{path} has no owner SID')
+        owner_sid = sid_to_string(owner.value)
+        trusted = {'S-1-5-18', 'S-1-5-32-544'}
+        if sid != 'S-1-5-18':
+            trusted.add(sid)
+        if owner_sid not in trusted:
+            raise AssertionError(f'{path} owner {owner_sid} is not trusted')
+        control = ctypes.c_uint16()
+        revision = ctypes.c_uint32()
+        if not advapi32.GetSecurityDescriptorControl(
+                sd, ctypes.byref(control), ctypes.byref(revision)):
+            raise OSError('GetSecurityDescriptorControl failed')
+        if not (control.value & SE_DACL_PROTECTED):
+            raise AssertionError(f'{path} DACL is not protected (control {control.value:#x})')
+        if not dacl.value:
+            raise AssertionError(f'{path} has no DACL')
+        info = _AclSizeInformation()
+        if not advapi32.GetAclInformation(
+                dacl, ctypes.byref(info), ctypes.sizeof(info), ACL_SIZE_INFORMATION_CLASS):
+            raise OSError('GetAclInformation failed')
+        allow_sids = []
+        user_mask = None
+        for index in range(info.AceCount):
+            ace_ptr = ctypes.c_void_p()
+            if not advapi32.GetAce(dacl, index, ctypes.byref(ace_ptr)) or not ace_ptr.value:
+                raise OSError(f'GetAce failed at index {index}')
+            ace = ctypes.cast(ace_ptr, ctypes.POINTER(_AccessAllowedAce)).contents
+            if int(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE:
+                continue
+            mask = int(ace.Mask)
+            sid_ptr = ctypes.addressof(ace) + _AccessAllowedAce.SidStart.offset
+            ace_sid = sid_to_string(sid_ptr)
+            if ace_sid not in trusted:
+                raise AssertionError(
+                    f'{path} has untrusted ACE for {ace_sid} (mask {mask:#x})')
+            allow_sids.append(ace_sid)
+            if ace_sid == sid:
+                user_mask = mask
+        if len(allow_sids) != len(trusted) or set(allow_sids) != trusted:
+            raise AssertionError(
+                f'{path} allow ACEs {allow_sids!r} do not match {sorted(trusted)!r}')
+        if sid != 'S-1-5-18' and (user_mask is None or (user_mask & 0x1301bf) != 0x1301bf):
+            raise AssertionError(f'{path} user ACE mask {user_mask!r} lacks read/write access')
+    finally:
+        kernel32.LocalFree(sd)
+
 def protect_private_file(path):
-    """Give a fixture file the private legacy-key ACL the host requires."""
-    system32 = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
-    user_info = subprocess.check_output([str(system32 / 'whoami.exe'), '/user', '/fo', 'csv', '/nh'])
-    user_sid = user_info.rsplit(b'","', 1)[1].rstrip(b'"\r\n').decode('ascii')
-    subprocess.run([str(system32 / 'icacls.exe'), str(path), '/inheritance:r', '/grant:r',
-                    '*S-1-5-18:F', '*S-1-5-32-544:F', f'*{user_sid}:F'],
-                   check=True, capture_output=True)
+    """Give a fixture file the private legacy-key ACL the host requires.
+
+    The hosted runner's %TEMP% can copy its Authenticated Users grant onto new
+    entries as an explicit ACE, which icacls /inheritance:r leaves in place.
+    Replace the whole DACL instead, then verify what was written.
+    """
+    sid = current_user_sid()
+    apply_private_file_acl(path, sid)
+    verify_private_file_acl(path, sid)
 
 class HTTPContract(unittest.TestCase):
     def setUp(self):

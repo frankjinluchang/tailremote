@@ -66,7 +66,8 @@ bool validateAdminSocketOverrideParent(const std::wstring& socketPath,
 // socket is live. Only removes an owned private regular file; refuses
 // directories, reparse points, untrusted owners, and non-private ACLs.
 // Returns true when no legacy key exists or it was removed, false when an
-// existing entry was left in place.
-bool removeLegacyLocalKey();
+// existing entry was left in place. On failure, `err` (when supplied) receives
+// a concise diagnostic naming the failing check.
+bool removeLegacyLocalKey(std::string* err = nullptr);
 
 } // namespace tv::settings
