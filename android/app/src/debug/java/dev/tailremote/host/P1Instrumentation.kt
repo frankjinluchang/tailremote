@@ -227,6 +227,24 @@ class P1Instrumentation : Instrumentation() {
         return out
     }
 
+    /**
+     * Poll the accessibility tree until a node text satisfies [pred], or [timeoutMs]
+     * elapses. Returns the last observed texts in both cases so a timeout failure can show
+     * what was actually on screen (activity transitions can leave the root briefly empty).
+     */
+    private fun waitForNodeTexts(
+        automation: UiAutomation,
+        timeoutMs: Long,
+        pred: (String) -> Boolean
+    ): List<String> {
+        var last: List<String> = emptyList()
+        waitUntil(timeoutMs) {
+            last = nodeTexts(automation)
+            last.any { pred(it.trim()) }
+        }
+        return last
+    }
+
     private fun tapNode(automation: UiAutomation, node: AccessibilityNodeInfo) {
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -310,6 +328,41 @@ class P1Instrumentation : Instrumentation() {
         if (v is ViewGroup) {
             for (i in 0 until v.childCount) collectViewTexts(v.getChildAt(i), out)
         }
+    }
+
+    private data class AdminViewSnapshot(val flags: Int, val filterCount: Int, val texts: List<String>)
+
+    /** Snapshot an admin activity's window flags and view texts on the main thread. */
+    private fun snapshotAdminView(act: Activity): AdminViewSnapshot {
+        var flags = 0
+        var filterCount = 0
+        val texts = ArrayList<String>()
+        runOnMainSync {
+            flags = act.window.attributes.flags
+            val decor = act.window.decorView
+            filterCount = findFilterViewCount(decor)
+            collectViewTexts(decor, texts)
+        }
+        return AdminViewSnapshot(flags, filterCount, texts)
+    }
+
+    /**
+     * Poll an admin activity's view tree until [ready] holds, or [timeoutMs] elapses. The
+     * returned snapshot is the last one observed, so if the expected content never appears
+     * the caller still reports the real (false) fields instead of racing a one-shot dump.
+     */
+    private fun pollAdminView(
+        act: Activity,
+        timeoutMs: Long,
+        ready: (AdminViewSnapshot) -> Boolean
+    ): AdminViewSnapshot {
+        val end = System.currentTimeMillis() + timeoutMs
+        var snap = snapshotAdminView(act)
+        while (!ready(snap) && System.currentTimeMillis() < end) {
+            sleep(125)
+            snap = snapshotAdminView(act)
+        }
+        return snap
     }
 
     // ---- system dialogs (capture consent, notification permission) ----
@@ -423,15 +476,13 @@ class P1Instrumentation : Instrumentation() {
         val act = HostRuntime.approvalActivity as? Activity
             ?: return JSONObject().put("error", "approval activity missing")
         waitUntil(3000) { HostRuntime.adminUiResumed }
-        var flags = 0
-        var filterCount = 0
-        val texts = ArrayList<String>()
-        runOnMainSync {
-            flags = act.window.attributes.flags
-            val decor = act.window.decorView
-            filterCount = findFilterViewCount(decor)
-            collectViewTexts(decor, texts)
-        }
+        // The pairing code row is populated on the main thread when ApprovalActivity's first
+        // refresh runs; adminUiResumed can be visible before that happens. Poll briefly for
+        // the code and keep the last snapshot for the evidence/assertions.
+        val snap = pollAdminView(act, 6000) { s -> s.texts.any { it.trim() == p.code } }
+        val flags = snap.flags
+        val filterCount = snap.filterCount
+        val texts = snap.texts
         val codeShown = texts.any { it.trim() == p.code }
         val o = JSONObject()
         o.put("secureFlag", (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
@@ -453,21 +504,25 @@ class P1Instrumentation : Instrumentation() {
     private fun inspectDevicesUi(automation: UiAutomation): JSONObject {
         val act = HostRuntime.devicesActivity as? Activity
             ?: return JSONObject().put("error", "devices activity missing")
-        var flags = 0
-        var filterCount = 0
-        val texts = ArrayList<String>()
-        runOnMainSync {
-            flags = act.window.attributes.flags
-            val decor = act.window.decorView
-            filterCount = findFilterViewCount(decor)
-            collectViewTexts(decor, texts)
-        }
         val views = try {
             HostRuntime.service?.deviceViews() ?: emptyList()
         } catch (_: Throwable) {
             emptyList()
         }
         val first = views.firstOrNull()
+        // The trusted-device rows are rebuilt by the activity's main-thread tick after
+        // creation. Wait briefly for the device name/platform to render; the returned
+        // snapshot is final evidence rather than a sample taken mid-transition.
+        val snap = if (first == null) {
+            snapshotAdminView(act)
+        } else {
+            pollAdminView(act, 6000) { s ->
+                s.texts.any { it.contains(first.name) } && s.texts.any { it.contains(first.platform) }
+            }
+        }
+        val flags = snap.flags
+        val filterCount = snap.filterCount
+        val texts = snap.texts
         val o = JSONObject()
         o.put("secureFlag", (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
         o.put("statsSecure", HostStats.devicesUiSecure)
@@ -483,15 +538,17 @@ class P1Instrumentation : Instrumentation() {
     private fun inspectSettingsUi(): JSONObject {
         val act = HostRuntime.settingsActivity as? Activity
             ?: return JSONObject().put("error", "settings activity missing")
-        var flags = 0
-        var filterCount = 0
-        val texts = ArrayList<String>()
-        runOnMainSync {
-            flags = act.window.attributes.flags
-            val decor = act.window.decorView
-            filterCount = findFilterViewCount(decor)
-            collectViewTexts(decor, texts)
+        // SettingsActivity populates its fields during onCreate; wait for the rendered form
+        // (bounded) instead of sampling the view tree on the first resume/field observation.
+        val snap = pollAdminView(act, 5000) { s ->
+            val t = s.texts
+            t.any { it.trim().equals("Settings", ignoreCase = true) } &&
+                t.any { it.trim().equals("Save", ignoreCase = true) } &&
+                t.any { it.contains("HTTPS port") }
         }
+        val flags = snap.flags
+        val filterCount = snap.filterCount
+        val texts = snap.texts
         return JSONObject()
             .put("secureFlag", (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0)
             .put("statsSecure", HostStats.settingsUiSecure)
@@ -568,11 +625,19 @@ class P1Instrumentation : Instrumentation() {
                 null
             }
             val automation = ui ?: throw IllegalStateException("UiAutomation unavailable")
-            // Product home must be shown (not the P0 test pattern).
-            val homeTexts = nodeTexts(automation)
-            if (homeTexts.none { it.trim().equals("Start sharing", ignoreCase = true) }) {
-                throw IllegalStateException("product home not shown; texts=${homeTexts.take(20)}")
+            // Product home must be shown (not the P0 test pattern). Activity/resume can be
+            // observed before the first frame is displayed and the accessibility root is
+            // populated (cold-start race), so poll for the product's unique button rather
+            // than asserting on a single node dump.
+            val homeTexts = waitForNodeTexts(automation, 10000) {
+                it.equals("Start sharing", ignoreCase = true)
             }
+            if (homeTexts.none { it.trim().equals("Start sharing", ignoreCase = true) }) {
+                throw IllegalStateException(
+                    "product home not shown within 10s (resumed=${HostRuntime.activityResumed}); texts=${homeTexts.take(20)}"
+                )
+            }
+            Log.i(TAG, "STAGE p1_home_ready texts=${homeTexts.size}")
             evidence.put("launch", JSONObject().put("productHome", true).put("homeTexts", JSONArray(homeTexts.take(24))))
 
             // ---- start sharing through the product UI + system consent ----
@@ -783,8 +848,13 @@ class P1Instrumentation : Instrumentation() {
             if (!clickText(automation, "Revoke row", 8000) { it.trim().equals("Revoke", ignoreCase = true) }) {
                 throw IllegalStateException("Revoke button not found")
             }
-            sleep(700)
-            // The confirmation AlertDialog is its own window: click its positive "Revoke".
+            // The confirmation AlertDialog is its own window. Wait (bounded) for the dialog's
+            // Cancel button before clicking its positive "Revoke": a fixed sleep can still
+            // land on the row's Revoke button and reopen the dialog instead of confirming.
+            val confirmTexts = waitForNodeTexts(automation, 8000) { it.equals("Cancel", ignoreCase = true) }
+            if (confirmTexts.none { it.trim().equals("Cancel", ignoreCase = true) }) {
+                throw IllegalStateException("Revoke confirmation dialog not shown; texts=${confirmTexts.take(20)}")
+            }
             if (!clickText(automation, "Revoke confirm", 8000, last = true) { it.trim().equals("Revoke", ignoreCase = true) }) {
                 throw IllegalStateException("Revoke confirmation button not found")
             }
