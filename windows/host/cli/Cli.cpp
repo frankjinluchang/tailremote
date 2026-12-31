@@ -1,5 +1,7 @@
+#include <winsock2.h>
 #include "Cli.h"
 #include "CliInternal.h"
+#include "AfUnixHttp.h"
 #include "DirectNetwork.h"
 #include "HttpClient.h"
 #include "I18n.h"
@@ -8,7 +10,6 @@
 #include "WakeOnLAN.h"
 #include <windows.h>
 #include <shellapi.h>
-#include <winhttp.h>
 #include <atomic>
 #include <charconv>
 #include <cstdio>
@@ -28,8 +29,9 @@ int localAdminPort() {
 std::string utf8(const std::wstring& w) {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
     std::string out(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), n, nullptr, nullptr);
+    if (WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), out.data(), n, nullptr, nullptr) <= 0) return {};
     return out;
 }
 
@@ -58,32 +60,34 @@ struct HttpResult {
 };
 
 bool isHostNotRunningError(DWORD err) {
-    return err == ERROR_WINHTTP_CANNOT_CONNECT;
+    // WSAENOENT (10002) when the admin socket path is absent, WSAECONNREFUSED
+    // for a stale socket left by an exited host.
+    return err == 10002 || err == WSAECONNREFUSED;
+}
+
+std::string localApiErrorText(DWORD err, const char* timeoutMessage) {
+    if (isHostNotRunningError(err)) {
+        return "TailRemote is not running. Run `tailremote start` first.";
+    }
+    if (err == WSAEACCES) {
+        return "Access denied connecting to the TailRemote admin socket. Run this command as the authorized Windows user.";
+    }
+    if (err == WSAETIMEDOUT) return timeoutMessage;
+    return "Could not communicate with TailRemote host (admin socket error " + std::to_string(err) + ").";
 }
 
 HttpResult localApi(const wchar_t* method, const wchar_t* path, const std::string& body = {}, int receiveTimeoutMs = 3000) {
     const int port = localAdminPort();
-    std::wstring headers = body.empty()
-        ? L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n"
-        : L"Origin: http://127.0.0.1:" + std::to_wstring(port) +
-              L"\r\nContent-Type: application/json\r\n";
-    if (const std::string localKey = settings::readLocalKey(); !localKey.empty()) {
-        headers += settings::kLocalKeyHeaderW;
-        headers += L": ";
-        headers += i18n::toWide(localKey);
-        headers += L"\r\n";
-    }
     tv::http::RequestOptions opts;
     opts.method = method;
     opts.path = path;
-    opts.headers = headers.c_str();
     opts.body = body;
     opts.maxBytes = 1024 * 1024;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", static_cast<uint16_t>(port), opts, 1500, 1500, 2000,
+    auto resp = tv::http::afUnixRequest(settings::resolveAdminSocketPath(port), opts, 1500, 1500,
                                         receiveTimeoutMs);
     HttpResult res;
     res.status = resp.status;
-    res.winHttpError = resp.winHttpError;
+    res.winHttpError = static_cast<DWORD>(resp.winError);
     res.body = std::move(resp.body);
     return res;
 }
@@ -142,13 +146,8 @@ int runUrl() {
 int runUpdate() {
     auto checkRes = localApi(L"POST", L"/api/update/check", R"({"manual":true})", 15000);
     if (checkRes.status == 0) {
-        if (isHostNotRunningError(checkRes.winHttpError)) {
-            return fail("TailRemote is not running. Run `tailremote start` first.");
-        }
-        return fail(checkRes.winHttpError == ERROR_WINHTTP_TIMEOUT
-                        ? "Timed out waiting for TailRemote host to check for updates."
-                        : ("Could not communicate with TailRemote host (WinHTTP error " +
-                           std::to_string(checkRes.winHttpError) + ")."));
+        return fail(localApiErrorText(checkRes.winHttpError,
+                                      "Timed out waiting for TailRemote host to check for updates."));
     }
     auto checkDoc = JsonDoc::parse(checkRes.body);
     if (checkRes.status != 200 || !checkDoc.isObject()) {
@@ -177,13 +176,8 @@ int runUpdate() {
 
     auto installRes = localApi(L"POST", L"/api/update/install", {}, 15000);
     if (installRes.status == 0) {
-        if (isHostNotRunningError(installRes.winHttpError)) {
-            return fail("TailRemote is not running. Run `tailremote start` first.");
-        }
-        return fail(installRes.winHttpError == ERROR_WINHTTP_TIMEOUT
-                        ? "Timed out waiting for TailRemote host to start update."
-                        : ("Could not communicate with TailRemote host (WinHTTP error " +
-                           std::to_string(installRes.winHttpError) + ")."));
+        return fail(localApiErrorText(installRes.winHttpError,
+                                      "Timed out waiting for TailRemote host to start update."));
     }
     auto installDoc = JsonDoc::parse(installRes.body);
     if (installRes.status != 200) {
@@ -227,6 +221,10 @@ int runDirect(const std::vector<std::string>& args) {
         std::wstring path = L"/api/direct/credentials";
         if (remove) path += L"/" + i18n::toWide(args[3]);
         auto result = localApi(remove ? L"DELETE" : L"GET", path.c_str());
+        if (result.status == 0) {
+            return fail(localApiErrorText(result.winHttpError,
+                                          "Timed out waiting for TailRemote host."));
+        }
         if (result.status != 200) return fail("Could not access trusted device.");
         if (!remove) std::puts(result.body.c_str());
         return 0;
@@ -248,10 +246,9 @@ int runDirect(const std::vector<std::string>& args) {
     auto res = localApi(L"POST", L"/api/direct", payloadDoc.dump(), 10000);
     if (res.status == 0) {
         if (!isHostNotRunningError(res.winHttpError)) {
-            return fail(res.winHttpError == ERROR_WINHTTP_TIMEOUT
-                            ? "Timed out waiting for TailRemote host to update Direct Network settings."
-                            : ("Could not communicate with TailRemote host (WinHTTP error " +
-                               std::to_string(res.winHttpError) + ")."));
+            return fail(localApiErrorText(
+                res.winHttpError,
+                "Timed out waiting for TailRemote host to update Direct Network settings."));
         }
         DirectConfig cfg = loadDirectConfig();
         if (setEnabled) cfg.enabled = *setEnabled;
@@ -306,7 +303,8 @@ int runDisplay(const std::vector<std::string>& args) {
     if (action == "remove") {
         auto res = localApi(L"DELETE", L"/api/displays/virtual", {}, 15000);
         if (res.status == 0) {
-            return fail("TailRemote is not running. Run `tailremote start` first.");
+            return fail(localApiErrorText(res.winHttpError,
+                                          "Timed out waiting for TailRemote host to remove the virtual display."));
         }
         auto parsed = JsonDoc::parse(res.body);
         if (res.status != 200) {
@@ -341,7 +339,8 @@ int runDisplay(const std::vector<std::string>& args) {
     payloadDoc.root().set("width", width).set("height", height).set("hiDPI", hiDPI);
     auto res = localApi(L"POST", L"/api/displays", payloadDoc.dump(), 15000);
     if (res.status == 0) {
-        return fail("TailRemote is not running. Run `tailremote start` first.");
+        return fail(localApiErrorText(res.winHttpError,
+                                      "Timed out waiting for TailRemote host to create the virtual display."));
     }
     auto parsed = JsonDoc::parse(res.body);
     if (res.status != 200 || !parsed.isObject()) {

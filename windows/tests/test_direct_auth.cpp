@@ -1,4 +1,5 @@
 #include "TestHttp.h"
+#include "TestAdmin.h"
 #include "HostInternal.h"
 #include "SettingsStore.h"
 #include "WinFs.h"
@@ -166,9 +167,8 @@ int main() {
     } cleanup{dir};
 
     HostState state;
-    PlainListener local;
     TlsListener lan;
-    CHECK(local.port > 0 && lan.port > 0);
+    CHECK(lan.port > 0);
     state.test = true;
     state.net.authority = "host.ts.net:7443";
     state.net.selfIps = {"100.64.0.10"};
@@ -179,10 +179,7 @@ int main() {
     viewer.ips = {"100.64.0.11"};
     state.net.peers.push_back(viewer);
     state.tailscaleProxyVerifier = [](int, int) { return true; };
-    state.localHost = local.host;
-    state.local = [&](const Req& r) {
-        return r.get_header_value("Host") == local.host && !r.has_header("X-Forwarded-For");
-    };
+    state.local = [](const Req& r) { return r.channel == http::Channel::AdminSocket; };
     state.directCfg.enabled = true;
     state.directCfg.deviceId = "0123456789abcdef0123456789abcdef";
     state.available = [] {
@@ -198,7 +195,11 @@ int main() {
     state.directCfg.hostKey = state.auth.tls.load(fs::join(dir, L"direct.key"), names);
     CHECK(state.directCfg.hostKey.size() == 43);
 
-    registerApprovalRoutes(local.server, state);
+    AdminServerFixture localAdminFixture(L"directauth", [&](http::Server& srv) {
+        registerAccessRoutes(srv, state);
+        registerPairPromptRoute(srv, state);
+    });
+    CHECK(localAdminFixture.started);
     registerAuthRoutes(lan.server, state, AuthTransport::Direct);
     registerSessionRoutes(lan.server, true, state);
     lan.server.Get("/api/probe", [](const Req&, Res& res) {
@@ -219,29 +220,31 @@ int main() {
     const std::wstring serveDir = fs::join(dir, L"serve");
     CHECK(fs::createDirectories(serveDir));
     (void)serveState.auth.load(serveDir);
-    serveState.localHost = serve.host;
-    serveState.local = [&](const Req& r) {
-        return r.get_header_value("Host") == serve.host && !r.has_header("X-Forwarded-For");
-    };
+    serveState.local = [](const Req& r) { return r.channel == http::Channel::AdminSocket; };
     registerAuthRoutes(serve.server, serveState, AuthTransport::Serve);
-    registerApprovalRoutes(serve.server, serveState);
     registerSessionRoutes(serve.server, false, serveState);
+    AdminServerFixture serveAdminFixture(L"serveauth", [&](http::Server& srv) {
+        registerAccessRoutes(srv, serveState);
+    });
+    CHECK(serveAdminFixture.started);
     serve.server.set_pre_routing_handler([&](Req& r, Res& res) {
         using enum http::Server::HandlerResponse;
         if (serveState.local(r)) return Unhandled;
         if (authGateRequest(serveState, r, res, AuthTransport::Serve)) return Handled;
         return Unhandled;
     });
-    local.start();
     lan.start();
     serve.start();
 
     auto localAdmin = [&](const std::string& method, const std::string& path,
-                          const std::string& body = {}, bool origin = true) {
-        std::vector<std::pair<std::string, std::string>> headers;
-        if (origin) addHeader(headers, "Origin", "http://" + local.host);
-        if (!body.empty()) addHeader(headers, "Content-Type", "application/json");
-        return rawRequest(local.port, method, path, local.host, headers, body);
+                          const std::string& body = {}, bool = true) {
+        std::vector<std::pair<std::string, std::string>> headers{
+            {"Host", "evil.example"},
+            {"Origin", "https://evil.example"},
+            {"X-TailRemote-Local", "deadbeef"},
+            {"Content-Type", "application/json"},
+        };
+        return localAdminFixture.request(method, path, headers, body);
     };
     auto serveSend = [&](const std::string& method, const std::string& path,
                          const std::string& body = {}, const std::string& cookie = {},
@@ -255,10 +258,13 @@ int main() {
     };
     auto serveAdmin = [&](const std::string& method, const std::string& path,
                           const std::string& body = {}) {
-        std::vector<std::pair<std::string, std::string>> headers;
-        addHeader(headers, "Origin", "http://" + serve.host);
-        if (!body.empty()) addHeader(headers, "Content-Type", "application/json");
-        return rawRequest(serve.port, method, path, serve.host, headers, body);
+        std::vector<std::pair<std::string, std::string>> headers{
+            {"Host", "evil.example"},
+            {"Origin", "https://evil.example"},
+            {"X-TailRemote-Local", "deadbeef"},
+            {"Content-Type", "application/json"},
+        };
+        return serveAdminFixture.request(method, path, headers, body);
     };
 
     // 1. Direct is HTTPS-only, advertises approval + credential (never code), and pins hostKey.

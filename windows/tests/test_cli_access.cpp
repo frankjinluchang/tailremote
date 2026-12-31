@@ -1,7 +1,7 @@
-// Tests for `tailremote access` against an isolated loopback admin endpoint.
-// The fake endpoint ignores the local key; the test drives the real CLI
-// argument parsing, local code resolution, private cookie pre-create, file
-// payload, stdout/stderr handling, and rollback paths.
+// Tests for `tailremote access` against an isolated AF_UNIX admin endpoint.
+// TAILREMOTE_ADMIN_SOCKET points the CLI at a fake socket; the test drives the
+// real CLI argument parsing, local code resolution, private cookie pre-create,
+// file payload, stdout/stderr handling, and rollback paths.
 #include <winsock2.h>
 #include <windows.h>
 #include <io.h>
@@ -14,6 +14,7 @@
 
 #include "I18n.h"
 #include "SettingsStore.h"
+#include "TestAdmin.h"
 #include "TailHTTP.h"
 #include "WinFs.h"
 #include "cli/CliInternal.h"
@@ -165,11 +166,6 @@ int main() {
         ~Cleanup() { (void)fs::removeAll(dir); }
     } cleanup{testDir};
 
-    http::Server srv;
-    CHECK(srv.wsaOk());
-    const int port = srv.bind_to_any_port("127.0.0.1");
-    CHECK(port > 0);
-
     FakeState state;
     auto probe = [&] {
         if (state.probePath.empty()) return;
@@ -187,42 +183,36 @@ int main() {
             }
         }
     };
-    srv.Get("/api/access", [&](const http::Request&, http::Response& res) {
-        ++state.listRequests;
-        res.set_content(state.accessBody, "application/json");
+    AdminServerFixture adminFixture(L"cliaccess", [&](http::Server& srv) {
+        srv.Get("/api/access", [&](const http::Request&, http::Response& res) {
+            ++state.listRequests;
+            res.set_content(state.accessBody, "application/json");
+        });
+        srv.Post("/api/access/devices", [&](const http::Request& r, http::Response& res) {
+            ++state.deviceRequests;
+            state.lastDevicePath = r.path;
+            state.lastDeviceBody = r.body;
+            state.lastDeviceOrigin = r.get_header_value("Origin");
+            state.lastDeviceContentType = r.get_header_value("Content-Type");
+            probe();
+            res.status = state.deviceStatus;
+            res.set_content(state.deviceBody, "application/json");
+        });
+        auto action = [&](const http::Request& r, http::Response& res) {
+            ++state.actionRequests;
+            state.lastActionPath = r.path;
+            state.lastActionBody = r.body;
+            state.lastActionOrigin = r.get_header_value("Origin");
+            res.status = state.actionStatus;
+            res.set_content(state.actionBody, "application/json");
+        };
+        srv.Post("/api/access/pending/{id}/approve", action);
+        srv.Post("/api/access/pending/{id}/deny", action);
+        srv.Post("/api/access/devices/{id}/revoke", action);
     });
-    srv.Post("/api/access/devices", [&](const http::Request& r, http::Response& res) {
-        ++state.deviceRequests;
-        state.lastDevicePath = r.path;
-        state.lastDeviceBody = r.body;
-        state.lastDeviceOrigin = r.get_header_value("Origin");
-        state.lastDeviceContentType = r.get_header_value("Content-Type");
-        probe();
-        res.status = state.deviceStatus;
-        res.set_content(state.deviceBody, "application/json");
-    });
-    auto action = [&](const http::Request& r, http::Response& res) {
-        ++state.actionRequests;
-        state.lastActionPath = r.path;
-        state.lastActionBody = r.body;
-        state.lastActionOrigin = r.get_header_value("Origin");
-        res.status = state.actionStatus;
-        res.set_content(state.actionBody, "application/json");
-    };
-    srv.Post("/api/access/pending/{id}/approve", action);
-    srv.Post("/api/access/pending/{id}/deny", action);
-    srv.Post("/api/access/devices/{id}/revoke", action);
-
-    std::thread serverThread([&] { srv.listen_after_bind(); });
-    struct ServerStop {
-        http::Server& s;
-        std::thread& t;
-        ServerStop(http::Server& server, std::thread& thread) : s(server), t(thread) {}
-        ~ServerStop() {
-            s.stop();
-            if (t.joinable()) t.join();
-        }
-    } serverStop{srv, serverThread};
+    CHECK(adminFixture.started);
+    CHECK(SetEnvironmentVariableW(L"TAILREMOTE_ADMIN_SOCKET", adminFixture.socketPath.c_str()));
+    const int port = 17581;
 
     const std::wstring outPath = fs::join(testDir, L"stdout.txt");
     const std::wstring errPath = fs::join(testDir, L"stderr.txt");
@@ -261,13 +251,14 @@ int main() {
         CHECK(code == 0);
         CHECK(state.deviceRequests == 1);
         CHECK(state.lastDeviceBody == "{\"label\":\"Automation\",\"unattended\":true,\"secure\":true}");
-        CHECK(state.lastDeviceOrigin == "http://127.0.0.1:" + std::to_string(port));
+        CHECK(state.lastDeviceOrigin.empty());
         CHECK(state.lastDeviceContentType == "application/json");
         CHECK(state.probeExistsAtRequest);
         CHECK(state.probeSizeAtRequest == 0);
         CHECK(fileExists(cookiePath));
         CHECK(readFileRaw(cookiePath) == "tr_sess=" + kToken + "\n");
-        CHECK(settings::verifyLocalKeyAcl(cookiePath, true));
+        CHECK(settings::verifyPathAcl(cookiePath, false, settings::authorizedUserSidBytes(), false,
+                                      true));
         CHECK(out.find(kToken) == std::string::npos);
         CHECK(err.find(kToken) == std::string::npos);
         CHECK(out.find("Device created.") != std::string::npos);
@@ -441,7 +432,7 @@ int main() {
         CHECK(state.actionRequests == 1);
         CHECK(state.lastActionPath == "/api/access/pending/" + kDeviceId + "/approve");
         CHECK(state.lastActionBody == "{\"scope\":\"once\"}");
-        CHECK(state.lastActionOrigin == "http://127.0.0.1:" + std::to_string(port));
+        CHECK(state.lastActionOrigin.empty());
         JsonDoc doc = JsonDoc::parse(out);
         CHECK(doc.isObject() && doc.root().str("scope") == "once");
         CHECK(out.find("ABCXYZ") == std::string::npos);

@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include "Host.h"
 #include "HostInternal.h"
+#include "AdminSocket.h"
 #include "mdns/DirectMdns.h"
 #include "DisplayModes.h"
 #include "Firewall.h"
@@ -143,30 +144,17 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     HostState state(options ? options->transferDirectory : std::wstring{});
     state.test = test;
     state.physicalModes = !test || testOutput;
+    state.testServeProxy = test && options && options->serveProxy;
+    if (test && options && !options->dataDirectory.empty()) {
+        settings::setDataDirectoryForTest(options->dataDirectory);
+    }
     state.port = options ? options->port : (test ? 17582 : 17581);
     state.localHost = "127.0.0.1:" + std::to_string(state.port);
-    state.localKey = settings::generateLocalKey();
-    if (state.localKey.empty()) {
-        if (errOut) *errOut = "Could not generate local management key";
-        return false;
-    }
-    const std::wstring localKeyOverride = options ? options->localKeyPath : std::wstring{};
-    const bool persistLocalKey = !test || !localKeyOverride.empty();
-    if (persistLocalKey && !settings::writeLocalKey(state.localKey, localKeyOverride, errOut)) {
-        return false;
-    }
-    struct LocalKeyCleanup {
-        bool active = false;
-        std::string key;
-        std::wstring pathOverride;
-        ~LocalKeyCleanup() {
-            if (active) settings::removeLocalKey(key, pathOverride);
-        }
-    } localKeyCleanup{persistLocalKey, state.localKey, localKeyOverride};
     state.web = std::move(web);
     state.directCfg = test ? DirectConfig{} : loadDirectConfig();
+    const std::wstring dataDir = settings::resolveDataDirectory();
     if (!test || options) {
-        auto dir = fs::parentPath(test ? localKeyOverride : settings::defaultLocalKeyPath());
+        const std::wstring& dir = dataDir;
         if (!dir.empty()) {
             (void)state.auth.load(dir);
             auto names = collectDirectTlsNames(state.net, !test && state.directCfg.enabled);
@@ -182,6 +170,12 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         if (errOut) *errOut = "Winsock initialization failed";
         return false;
     }
+    http::Server adminServer;
+    if (!adminServer.wsaOk()) {
+        if (errOut) *errOut = "Winsock initialization failed";
+        return false;
+    }
+    adminServer.set_channel(http::Channel::AdminSocket);
     std::mutex directServerMutex;
     uint16_t boundDirectPort = 0;
     std::atomic_bool directBindPending{false};
@@ -316,15 +310,15 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         return complete;
     };
     using Clock = std::chrono::steady_clock;
-    state.local = [&state](const Req& r){
-        return r.get_header_value("Host") == state.localHost &&
-               !r.has_header("X-Forwarded-For") &&
-               !state.localKey.empty() &&
-               constantTimeEqual(r.get_header_value(settings::kLocalKeyHeader), state.localKey);
-    };
+    // Local privilege is a property of the AF_UNIX admin channel only. Host,
+    // Origin, proxy headers, and the retired local key never grant it.
+    state.local = [](const Req& r) { return r.channel == http::Channel::AdminSocket; };
     registerTailnetAuth(server, state);
     registerAuthRoutes(server, state, AuthTransport::Serve);
-    registerApprovalRoutes(server, state);
+    registerCommonRoutes(server, false, state, RouteSet::TcpServe);
+    registerPeersRoute(server, state, [&] {
+        if (!test) updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
+    });
     updaterMgr.setOnStateChanged([&](const updater::RemoteSnapshot& snap) {
         if (quitting) return;
         uint8_t stateCode = 0;
@@ -474,7 +468,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             return false;
         }
         registerAuthRoutes(*srv, state, AuthTransport::Direct);
-        registerCommonRoutes(*srv, true, state);
+        registerCommonRoutes(*srv, true, state, RouteSet::TcpDirect);
 
         if (!srv->bind_to_port(options ? "127.0.0.1" : "0.0.0.0", next.port)) {
             std::string err = "Could not bind Direct Network port " + std::to_string(next.port);
@@ -516,12 +510,13 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         return true;
     };
 
-    registerCommonRoutes(server, false, state);
-    registerPeersRoute(server, state, [&] {
+    installAdminGuard(adminServer);
+    registerCommonRoutes(adminServer, false, state, RouteSet::Admin);
+    registerPeersRoute(adminServer, state, [&] {
         if (!test) updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
     });
-    server.Post("/api/settings", [&](const Req& r,Res& res){
-        if (!state.local(r) || test) return replyError(res, "Local settings required", 403);
+    adminServer.Post("/api/settings", [&](const Req& r,Res& res){
+        if (!state.local(r)) return replyError(res, "Local settings required", 403);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
         auto body = bodyDoc.root();
@@ -533,7 +528,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         outDoc.root().set("ok", true);
         reply(res, outDoc);
     });
-    server.Post("/api/direct", [&](const Req& r, Res& res){
+    adminServer.Post("/api/direct", [&](const Req& r, Res& res){
         if (!state.local(r) || (test && !options)) return replyError(res, "Local access required.", 403);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
@@ -585,6 +580,8 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         // Release revoked Direct sessions after both locks.
     });
+    registerAccessRoutes(adminServer, state);
+    registerPairPromptRoute(adminServer, state);
     if (state.port == 0) state.port = server.bind_to_any_port("127.0.0.1");
     else if (!server.bind_to_port("127.0.0.1", state.port)) state.port = -1;
     if (state.port <= 0) {
@@ -592,6 +589,33 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         return false;
     }
     state.localHost = "127.0.0.1:" + std::to_string(state.port);
+    admin_socket::Listener adminListener;
+    std::thread adminThread;
+    std::string adminErr;
+    const std::wstring adminPath = admin_socket::defaultPath(state.port);
+    const auto adminSid = settings::authorizedUserSidBytes();
+    if (adminSid.empty()) {
+        if (errOut) *errOut = "Could not start admin socket: authorized user SID is unavailable";
+        server.stop();
+        return false;
+    }
+    if (!admin_socket::create(adminPath, adminSid, &adminListener, &adminErr)) {
+        if (errOut) *errOut = "Could not start admin socket: " + adminErr;
+        server.stop();
+        return false;
+    }
+    if (!adminServer.adopt_listener(adminListener.socket)) {
+        admin_socket::destroy(adminListener);
+        if (errOut) *errOut = "Could not adopt admin socket listener";
+        server.stop();
+        return false;
+    }
+    adminListener.socket = INVALID_SOCKET; // owned by adminServer from here
+    adminThread = std::thread([&] { adminServer.listen_after_bind(); });
+    if (!settings::removeLegacyLocalKey()) {
+        testTrace(test, "serve: legacy local key left in place");
+    }
+    testTrace(test, "serve: admin socket live port=%d", state.port);
     if (!test && directCfg.enabled) {
         std::lock_guard dlock(directServerMutex);
         if (!applyDirectConfigLocked(directCfg, false)) {
@@ -689,9 +713,6 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                     directBindPending.store(false, std::memory_order_release);
                 }
             }
-            if (!test && ticks % 25 == 0) {
-                settings::refreshLocalKeyAcl({}, true);
-            }
             if (!test && ticks == 75 && !rtc.hevcSupported()) {
                 HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                 rtc.ensureHevcSupported();
@@ -721,12 +742,17 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         testTrace(test, "maintenance: loop exit ticks=%u quitting=%d", ticks, quitting.load() ? 1 : 0);
         if (powerActive) SetThreadExecutionState(ES_CONTINUOUS);
         server.stop();
+        adminServer.stop();
         testTrace(test, "maintenance: server.stop returned");
     });
     if (options && options->listening) options->listening(state.port);
     testTrace(test, "serve: listening port=%d", state.port);
     server.listen_after_bind();
     testTrace(test, "serve: main listener stopped");
+    adminServer.stop();
+    if (adminThread.joinable()) adminThread.join();
+    admin_socket::destroy(adminListener);
+    testTrace(test, "serve: admin socket stopped");
     stopDirectServer();
     testTrace(test, "serve: direct server stopped");
     maintenance.request_stop();

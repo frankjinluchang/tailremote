@@ -166,7 +166,8 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s) {
     }
 }
 
-void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
+void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, RouteSet set) {
+    const bool admin = set == RouteSet::Admin;
     auto& test = state.test;
     auto& physicalModes = state.physicalModes;
     auto& web = state.web;
@@ -196,28 +197,30 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("subnet", iface.subnet);
         }
     };
-    srv.Get("/api/device", [&, ownerOf, isDirect, writeLanList](const Req& r, Res& res){
-        const std::string caller = ownerOf(r);
-        bool viewing = false;
-        std::string devId;
-        {
-            std::lock_guard lock(mutex);
-            devId = directCfg.deviceId;
-            for (const auto& [sid, active] : sessions) {
-                if (!caller.empty() && active.owner == caller) { viewing = true; break; }
+    if (!admin) {
+        srv.Get("/api/device", [&, ownerOf, isDirect, writeLanList](const Req& r, Res& res){
+            const std::string caller = ownerOf(r);
+            bool viewing = false;
+            std::string devId;
+            {
+                std::lock_guard lock(mutex);
+                devId = directCfg.deviceId;
+                for (const auto& [sid, active] : sessions) {
+                    if (!caller.empty() && active.owner == caller) { viewing = true; break; }
+                }
             }
-        }
-        auto doc = MutJsonDoc::object();
-        doc.root().set("service", "tailremote");
-        if (!devId.empty()) doc.root().set("deviceId", devId);
-        doc.root().set("name", deviceName())
-                  .set("deviceType", deviceType())
-                  .set("viewing", viewing);
-        if (!isDirect) {
-            writeLanList(doc.root().addArr("lan"), wol::activeLanInterfaces());
-        }
-        reply(res, doc);
-    });
+            auto doc = MutJsonDoc::object();
+            doc.root().set("service", "tailremote");
+            if (!devId.empty()) doc.root().set("deviceId", devId);
+            doc.root().set("name", deviceName())
+                      .set("deviceType", deviceType())
+                      .set("viewing", viewing);
+            if (!isDirect) {
+                writeLanList(doc.root().addArr("lan"), wol::activeLanInterfaces());
+            }
+            reply(res, doc);
+        });
+    }
     // Stored route lambdas outlive this registration call; capture the local
     // helpers (and the isDirect parameter) by value, never through `[&]`.
     auto buildStatusDoc = [&, isDirect, ownerOf, writeLanList](const Req& r) {
@@ -479,22 +482,24 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         out.root().set("ok", true).set("mac", *mac).set("via", deviceName()).set("relayed", false);
         reply(res, out);
     });
-    srv.Post("/api/update/check", [&, isDirect](const Req& r, Res& res) {
-        if (isDirect || !local(r)) return replyError(res, "Local access required.", 403);
-        bool manual = true;
-        if (!r.body.empty()) {
-            auto bodyDoc = JsonDoc::parse(r.body);
-            if (bodyDoc.root().isObject()) manual = bodyDoc.root().boolean("manual", true);
-        }
-        auto check = updaterMgr.checkNow(resolvedLanguage(), manual, skippedUpdateVersion());
-        auto doc = MutJsonDoc::object();
-        doc.root().set("ok", check.ok)
-                  .set("updateAvailable", check.updateAvailable)
-                  .set("currentVersion", check.currentVersion)
-                  .set("error", check.error);
-        writeUpdateStatus(doc.root().addObj("update"), updaterMgr.snapshot());
-        reply(res, doc);
-    });
+    if (admin) {
+        srv.Post("/api/update/check", [&, isDirect](const Req& r, Res& res) {
+            if (isDirect || !local(r)) return replyError(res, "Local access required.", 403);
+            bool manual = true;
+            if (!r.body.empty()) {
+                auto bodyDoc = JsonDoc::parse(r.body);
+                if (bodyDoc.root().isObject()) manual = bodyDoc.root().boolean("manual", true);
+            }
+            auto check = updaterMgr.checkNow(resolvedLanguage(), manual, skippedUpdateVersion());
+            auto doc = MutJsonDoc::object();
+            doc.root().set("ok", check.ok)
+                      .set("updateAvailable", check.updateAvailable)
+                      .set("currentVersion", check.currentVersion)
+                      .set("error", check.error);
+            writeUpdateStatus(doc.root().addObj("update"), updaterMgr.snapshot());
+            reply(res, doc);
+        });
+    }
     srv.Post("/api/update/install", [&, isDirect](const Req& r, Res& res) {
         const bool hostLocal = !isDirect && local(r);
         bool relaunchPanel = false;
@@ -726,34 +731,80 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
     });
     srv.Get("/api/displays/{id}/modes",displayModeRoute);
     srv.Post("/api/displays/{id}/mode",displayModeRoute);
-    registerSessionRoutes(srv, isDirect, state);
-    srv.Get("/icon-180.png", [web](const Req&, Res& res){
-        if (res.file(fs::join(web, L"icon-180.png"), "image/png")) return;
-        auto png = cachedAppleTouchIconPng();
-        if (png.empty()) { res.status = 404; return; }
-        res.set_content(std::move(png), "image/png");
-        res.set_header("Cache-Control", "public, max-age=86400");
-    });
-    auto serveIndexHtml = [&, web, isDirect, buildStatusDoc](const Req& r, Res& res) {
-        const bool allowInline = (!isDirect && local(r)) || !r.authorizationId.empty();
-        if (allowInline && r.method == "GET") {
-            if (!test) updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
-            std::string html = readSmallFile(fs::join(web, L"index.html"));
-            auto pos = html.find("<script");
-            if (!html.empty() && pos != std::string::npos) {
-                auto statusDoc = buildStatusDoc(r);
-                std::string safeJson = escapeInlineJson(statusDoc.dump());
-                html.insert(pos, "<script>window.__trInitialStatus=" + safeJson + ";</script>");
-                res.set_header("Cache-Control", "no-store");
-                res.set_content(std::move(html), "text/html; charset=utf-8");
-                return;
+    if (!admin) {
+        registerSessionRoutes(srv, isDirect, state);
+        srv.Get("/icon-180.png", [web](const Req&, Res& res){
+            if (res.file(fs::join(web, L"icon-180.png"), "image/png")) return;
+            auto png = cachedAppleTouchIconPng();
+            if (png.empty()) { res.status = 404; return; }
+            res.set_content(std::move(png), "image/png");
+            res.set_header("Cache-Control", "public, max-age=86400");
+        });
+        auto serveIndexHtml = [&, web, isDirect, buildStatusDoc](const Req& r, Res& res) {
+            const bool allowInline = (!isDirect && local(r)) || !r.authorizationId.empty();
+            if (allowInline && r.method == "GET") {
+                if (!test) updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
+                std::string html = readSmallFile(fs::join(web, L"index.html"));
+                auto pos = html.find("<script");
+                if (!html.empty() && pos != std::string::npos) {
+                    auto statusDoc = buildStatusDoc(r);
+                    std::string safeJson = escapeInlineJson(statusDoc.dump());
+                    html.insert(pos, "<script>window.__trInitialStatus=" + safeJson + ";</script>");
+                    res.set_header("Cache-Control", "no-store");
+                    res.set_content(std::move(html), "text/html; charset=utf-8");
+                    return;
+                }
             }
-        }
-        if (!res.file(fs::join(web, L"index.html"), "text/html; charset=utf-8")) res.status = 404;
+            if (!res.file(fs::join(web, L"index.html"), "text/html; charset=utf-8")) res.status = 404;
+        };
+        srv.Get("/", serveIndexHtml);
+        srv.Get("/index.html", serveIndexHtml);
+        srv.Get("/display/{id}", serveIndexHtml);
+        srv.mount(web);
+    }
+}
+
+bool isAdminRouteAllowed(const Req& r) {
+    const std::string& p = r.path;
+    auto exact = [&](const char* method, const char* path) {
+        return r.method == method && p == path;
     };
-    srv.Get("/", serveIndexHtml);
-    srv.Get("/index.html", serveIndexHtml);
-    srv.Get("/display/{id}", serveIndexHtml);
-    srv.mount(web);
+    if (exact("GET", "/api/status") || exact("GET", "/api/peers") ||
+        exact("GET", "/api/access") || exact("GET", "/api/direct/credentials") ||
+        exact("POST", "/api/wake") || exact("POST", "/api/update/check") ||
+        exact("POST", "/api/update/install") || exact("POST", "/api/settings") ||
+        exact("POST", "/api/direct") || exact("POST", "/api/access/devices") ||
+        exact("POST", "/api/pair-prompt") || exact("POST", "/api/displays")) {
+        return true;
+    }
+    // Single-segment patterns: the placeholder must be exactly one non-empty
+    // path segment, with no prefix matching or embedded slashes.
+    auto one = [&](const char* method, std::string_view prefix, std::string_view suffix) {
+        if (r.method != method || !p.starts_with(prefix) || !p.ends_with(suffix)) return false;
+        if (p.size() < prefix.size() + suffix.size()) return false;
+        const std::string_view segment(p.data() + prefix.size(),
+                                       p.size() - prefix.size() - suffix.size());
+        return !segment.empty() && segment != "." && segment != ".." &&
+               segment.find('/') == std::string_view::npos;
+    };
+    return one("GET", "/api/displays/", "/modes") ||
+           one("POST", "/api/displays/", "/mode") ||
+           one("DELETE", "/api/displays/", "") ||
+           one("POST", "/api/access/pending/", "/approve") ||
+           one("POST", "/api/access/pending/", "/deny") ||
+           one("POST", "/api/access/devices/", "/revoke") ||
+           one("DELETE", "/api/access/devices/", "") ||
+           one("DELETE", "/api/direct/credentials/", "");
+}
+
+void installAdminGuard(http::Server& srv) {
+    srv.set_pre_routing_handler([](Req& r, Res& res) {
+        if (!isAdminRouteAllowed(r)) {
+            replyError(res, "Not found.", 404);
+            return http::Server::HandlerResponse::Handled;
+        }
+        if (!checkBodyLimit(r, res)) return http::Server::HandlerResponse::Handled;
+        return http::Server::HandlerResponse::Unhandled;
+    });
 }
 } // namespace tv::host_detail

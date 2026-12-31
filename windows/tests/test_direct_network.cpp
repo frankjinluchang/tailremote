@@ -1,4 +1,5 @@
 #include "cli/CliInternal.h"
+#include "AdminSocket.h"
 #include "DirectNetwork.h"
 #include "mdns/DirectMdns.h"
 #include "SettingsStore.h"
@@ -68,23 +69,19 @@ int main() {
     CHECK(resolveDirectHostIP("192.168.1.20:7444", "192.168.1.55", active, linkLocal) == "192.168.1.20");
     CHECK(resolveDirectHostIP("host.local:7444", "192.168.1.55", emptyActive, linkLocal).empty());
 
-    // 3. Per-boot local management key persistence & safe removal
+    // 3. Private admin directory and AF_UNIX socket ACL lifecycle
     {
         wchar_t tempRoot[MAX_PATH]{};
         DWORD n = GetTempPathW(ARRAYSIZE(tempRoot), tempRoot);
         CHECK(n > 0 && n < ARRAYSIZE(tempRoot));
-        const std::wstring dir = fs::join(tempRoot, L"tr-local-key-test-" + std::to_wstring(GetCurrentProcessId()));
-        const std::wstring keyPath = fs::join(dir, L"local.key");
-        const std::string keyA = settings::generateLocalKey();
-        const std::string keyB = settings::generateLocalKey();
-        CHECK(settings::isValidLocalKey(keyA));
-        CHECK(settings::isValidLocalKey(keyB));
-        CHECK(keyA != keyB);
-        CHECK(!settings::isValidLocalKey("short"));
-        CHECK(settings::writeLocalKey(keyA, keyPath));
-        CHECK(settings::readLocalKey(keyPath) == keyA);
-        CHECK(settings::writeLocalKey(keyB, keyPath));
-        CHECK(settings::readLocalKey(keyPath) == keyB);
+        const std::wstring dir = fs::join(tempRoot, L"tr-admin-acl-test-" + std::to_wstring(GetCurrentProcessId()));
+        const std::wstring socketPath = fs::join(dir, L"admin.sock");
+        (void)fs::removeAll(dir);
+        const auto sid = settings::authorizedUserSidBytes();
+        CHECK(!sid.empty());
+        std::string err;
+        CHECK(settings::ensurePrivateDirectory(dir, sid, &err));
+        CHECK(settings::verifyPathAcl(dir, true, sid, true, false, &err));
 
         auto applyTestSddl = [](const std::wstring& target, const wchar_t* sddl) -> bool {
             PSECURITY_DESCRIPTOR sd = nullptr;
@@ -101,26 +98,19 @@ int main() {
             return ok;
         };
 
-        // Pre-login SYSTEM/Admins-only ACL followed by post-login refresh grants active user access.
-        CHECK(applyTestSddl(dir, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"));
-        CHECK(applyTestSddl(keyPath, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)"));
-        CHECK(settings::refreshLocalKeyAcl(keyPath));
-        CHECK(settings::verifyLocalKeyAcl(dir, true));
-        CHECK(settings::verifyLocalKeyAcl(keyPath, true));
-        CHECK(settings::readLocalKey(keyPath) == keyB);
+        // An untrusted write ACE on the directory is rejected; restoring the
+        // protected SDDL makes verification pass again.
+        CHECK(applyTestSddl(dir, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)"));
+        CHECK(!settings::verifyPathAcl(dir, true, sid, true, false, &err));
+        CHECK(applyTestSddl(dir, settings::buildPrivateSddl(true, sid).c_str()));
+        CHECK(settings::verifyPathAcl(dir, true, sid, true, false, &err));
 
-        // Unauthorized Users read ACE is rejected by read+write ACL verification and repaired on refresh.
-        CHECK(applyTestSddl(keyPath, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"));
-        CHECK(settings::verifyLocalKeyAcl(keyPath, false));
-        CHECK(!settings::verifyLocalKeyAcl(keyPath, true));
-        CHECK(settings::refreshLocalKeyAcl(keyPath));
-        CHECK(settings::verifyLocalKeyAcl(keyPath, true));
-
-        settings::removeLocalKey(keyA, keyPath);
-        CHECK(settings::readLocalKey(keyPath) == keyB);
-        settings::removeLocalKey(keyB, keyPath);
-        CHECK(settings::readLocalKey(keyPath).empty());
-        RemoveDirectoryW(dir.c_str());
+        admin_socket::Listener listener;
+        CHECK(admin_socket::create(socketPath, sid, &listener, &err));
+        CHECK(settings::verifyPathAcl(socketPath, false, sid, false, false, &err));
+        admin_socket::destroy(listener);
+        CHECK(!admin_socket::isAfunixSocketPath(socketPath));
+        (void)fs::removeAll(dir);
     }
 
     // 4. Direct Network mDNS TXT contract and live Windows DNS-SD publish/resolve/withdraw

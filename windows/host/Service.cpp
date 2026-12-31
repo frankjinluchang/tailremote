@@ -254,7 +254,8 @@ VOID WINAPI serviceMain(DWORD, LPWSTR*) {
         DWORD result = WaitForMultipleObjects(count, waits, FALSE, child ? 5000 : 1000);
         if (result == WAIT_OBJECT_0 + stopIdx) break;
         if (result == WAIT_OBJECT_0 + sessIdx) {
-            settings::refreshLocalKeyAcl();
+            // The active-console-change path below relaunches the host, which
+            // rebuilds the admin socket ACL for the new authorized user.
         }
         if (sasIdx != 0xFFFFFFFF && result == WAIT_OBJECT_0 + sasIdx) {
             const ULONGLONG now = GetTickCount64();

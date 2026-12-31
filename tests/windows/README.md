@@ -3,7 +3,10 @@
 This suite drives the real `tv::serve(test=true)` host and production routes through
 Python's TCP sockets. Neither the Python suite nor the C++ launcher imports an HTTP
 library. Each test owns a fresh process, OS-assigned loopback port, web fixtures,
-transfer directory, in-memory Direct settings, and auth-rate-limit state. Direct fixture listeners
+transfer directory, data directory, in-memory Direct settings, and auth-rate-limit state.
+The launcher starts a test-only loopback TCP-to-AF_UNIX proxy in front of the host's
+`admin-<port>.sock` so the Python suite can exercise the admin channel without
+AF_UNIX support in Python. Direct fixture listeners
 are also bound to loopback. Occupied-port reservations use Windows
 `SO_EXCLUSIVEADDRUSE` to forbid wildcard/specific-address sharing. The
 launcher stops cooperatively over stdin. Only its own process may be killed on a
@@ -32,8 +35,9 @@ progress and file release; static MIME types, HEAD lengths and traversal; Host,
 Origin, forwarding and Funnel checks; HTTPS-only Direct bootstrap (plaintext
 rejection and TLS pinning), approval via pair-request/pair-result with persistent
 and one-time cookies, denial, credential login, cookie attributes, unattended
-device provisioning, the local-admin-only `/api/access` API, rate limiting,
-configuration hot swap, rollback and disable; API size boundaries and malformed
+device provisioning, the AF_UNIX admin-channel-only `/api/access` API and TCP route
+separation, rate limiting, configuration hot swap, rollback and disable; API size
+boundaries and malformed
 JSON/framing; coalesced requests; and 20 concurrent mixed requests. Upload
 collision and filename sanitization behavior is also checked. The retired six-letter
 code login, `/T/` and `/t/` links, shared Direct token and `rotateToken` behavior are
@@ -52,7 +56,13 @@ imported, v2 store, TLS SAN/reissue and certificate content/expiry-triggered
 renewal, local admin contract and limits, pending TTL/reap and undelivered-device
 rollback), `test_cli_access`
 (`tailremote access` argument parsing, code resolution, private cookie file,
-exclusive create, rollback and no-secret JSON), `test_peers_auth` (Serve approval
+exclusive create, rollback and no-secret JSON), `test_admin_socket` (AF_UNIX
+listener lifecycle, private directory/socket ACL, override parent validation,
+lock, stale recovery and identity-checked unlink, legacy key ownership/private
+checks) and `test_afunix_http` (raw Winsock HTTP-over-AF_UNIX round trips,
+UTF-8 conversion, header filtering, forced no-store, wildcard dot rejection,
+override parent client validation and error mapping),
+`test_peers_auth` (Serve approval
 including a browser on the host itself, and TLS-only Direct) and
 `test_direct_network` (HTTPS origin-only Direct URLs and mDNS `scheme=https`).
 
@@ -63,9 +73,11 @@ native panel UI is covered by `tests/gui/windows_ui_smoke.ps1`.
 
 ## Fixture hooks
 
-`HostTestOptions` is ignored outside test mode. It overrides the local port and
-web directory, reports the bound ephemeral port, isolates Transfer, and permits
+`HostTestOptions` is ignored outside test mode. It overrides the local port,
+web directory and data directory (`dataDirectory`), reports the bound ephemeral
+port, isolates Transfer, and permits
 in-memory `/api/direct` changes (normal test mode still forbids them). Transfer's
 optional fixture directory bypasses Known Folders and stale production clipboard
 file cleanup, and seeds the `known` token for a file named `文件 café.png` within
-that directory. Normal construction preserves the existing behavior.
+that directory. `serveProxy` enables the launcher's test-only loopback Serve
+fixture. Normal construction preserves the existing behavior.

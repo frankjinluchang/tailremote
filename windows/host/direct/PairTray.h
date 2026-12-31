@@ -6,6 +6,6 @@
 
 namespace tv {
 bool canPrompt(uint32_t pid);
-void runPairTray(const std::atomic_bool& quitting, uint16_t port, const std::wstring& keyPath = {},
+void runPairTray(const std::atomic_bool& quitting, uint16_t port,
                  std::string_view language = "system");
 }

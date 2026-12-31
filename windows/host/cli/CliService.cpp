@@ -142,7 +142,7 @@ int runStart() {
         Sleep(250);
     }
     if (lastStatus) return emitStatus(*lastStatus, false);
-    return fail("Timed out waiting for TailRemote host on 127.0.0.1:17581.");
+    return fail("Timed out waiting for TailRemote host admin socket (port 17581).");
 }
 
 int runStop() {

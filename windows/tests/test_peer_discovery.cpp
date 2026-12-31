@@ -1,6 +1,8 @@
 #include "HostInternal.h"
 #include "HttpClient.h"
+#include "I18n.h"
 #include "SettingsStore.h"
+#include "TestAdmin.h"
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -21,16 +23,12 @@ TailnetPeer node() {
     out.os = "windows";
     return out;
 }
-http::ClientResponse request(int port, const std::string& key, const wchar_t* path,
-                             bool wake = false) {
-    http::RequestOptions opts;
-    opts.path = path;
-    opts.method = wake ? L"POST" : L"GET";
-    opts.body = wake ? R"({"peer":"peer-discovery-target"})" : "";
-    auto headers = L"X-TailRemote-Local: " + std::wstring(key.begin(), key.end()) +
-                   L"\r\nOrigin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
-    opts.headers = headers.c_str();
-    return http::requestDirect(L"127.0.0.1", static_cast<uint16_t>(port), opts);
+HttpReply request(const std::wstring& socketPath, const wchar_t* path, bool wake = false) {
+    const std::string method = wake ? "POST" : "GET";
+    const std::string body = wake ? R"({"peer":"peer-discovery-target"})" : "";
+    const std::string utf8Path = i18n::toUtf8(path);
+    return rawAdminRequest(socketPath, method, utf8Path,
+                           {{"Content-Type", "application/json"}}, body);
 }
 }
 namespace tv {
@@ -54,21 +52,17 @@ int main(int argc, char** argv) {
     fixturePort = static_cast<uint16_t>(std::atoi(argv[1]));
     HostState state;
     state.test = true;
-    state.localKey = settings::generateLocalKey();
     state.net.authority = "fixture.ts.net:7443";
     state.net.peers = {node()};
-    http::Server server;
-    state.port = server.bind_to_any_port("127.0.0.1");
-    if (state.port <= 0) return 1;
-    state.localHost = "127.0.0.1:" + std::to_string(state.port);
-    state.local = [&](const Req& req) {
-        return req.get_header_value("Host") == state.localHost &&
-               req.get_header_value("X-TailRemote-Local") == state.localKey;
-    };
-    registerTailnetAuth(server, state);
-    registerPeersRoute(server, state);
-    registerCommonRoutes(server, false, state);
-    std::thread worker([&] { server.listen_after_bind(); });
+    state.local = [](const Req& req) { return req.channel == http::Channel::AdminSocket; };
+    AdminServerFixture adminFixture(L"discovery", [&](http::Server& srv) {
+        registerPeersRoute(srv, state);
+        registerCommonRoutes(srv, false, state, RouteSet::Admin);
+    });
+    if (!adminFixture.started) {
+        std::fprintf(stderr, "FAIL: admin fixture: %s\n", adminFixture.error.c_str());
+        return 1;
+    }
     int failures = 0;
     auto check = [&](bool ok, const char* label) {
         if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); ++failures; }
@@ -79,7 +73,7 @@ int main(int argc, char** argv) {
     target.dns = "sleeping.invalid";
     target.lan = {{"", "02:11:22:33:44:55", "192.0.2.10", "192.0.2.255", "192.0.2.0/24"}};
     wol::cacheOnlinePeers({target});
-    auto cold = request(state.port, state.localKey, L"/api/peers");
+    auto cold = request(adminFixture.socketPath, L"/api/peers");
     check(cold.status == 200 && cold.body.find(R"("available":true)") == std::string::npos,
           "initial sweep has no usable relay");
     bool sawLegacyTargetWithoutDeviceId = false;
@@ -90,10 +84,10 @@ int main(int argc, char** argv) {
     });
     check(sawLegacyTargetWithoutDeviceId, "legacy peer without deviceId omits field");
     check(fixture(L"/fixture/hold").status == 200, "hold fresh device probe");
-    request(state.port, state.localKey, L"/api/peers?refresh=1");
+    request(adminFixture.socketPath, L"/api/peers?refresh=1");
     check(fixture(L"/fixture/entered").status == 200, "background probe started");
     auto wake = std::async(std::launch::async, [&] {
-        return request(state.port, state.localKey, L"/api/wake", true);
+        return request(adminFixture.socketPath, L"/api/wake", true);
     });
     check(wake.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
           "wake waits for the pending sweep");
@@ -101,7 +95,7 @@ int main(int argc, char** argv) {
     auto result = wake.get();
     check(result.status == 200 && result.body.find(R"("relayed":true)") != std::string::npos,
           "wake selects the newly discovered relay");
-    auto peers = request(state.port, state.localKey, L"/api/peers");
+    auto peers = request(adminFixture.socketPath, L"/api/peers");
     check(peers.body.find(R"("networkPath":"direct")") != std::string::npos,
           "completed sweep publishes the post-probe direct path");
     bool sawProbedFixtureDeviceId = false;
@@ -113,14 +107,12 @@ int main(int argc, char** argv) {
     });
     check(sawProbedFixtureDeviceId, "completed sweep publishes probed peer deviceId");
     check(fixture(L"/fixture/count").body == "2", "wake shares the background sweep");
-    auto forcedWake = request(state.port, state.localKey, L"/api/wake", true);
+    auto forcedWake = request(adminFixture.socketPath, L"/api/wake", true);
     check(forcedWake.status == 200, "wake starts a fresh sweep from a warm cache");
     check(fixture(L"/fixture/count").body == "3", "warm-cache wake completes a new probe");
-    peers = request(state.port, state.localKey, L"/api/peers");
+    peers = request(adminFixture.socketPath, L"/api/peers");
     check(peers.body.find(R"("networkPath":"relay:nyc")") != std::string::npos,
           "completed sweep publishes the post-probe relay path");
-    server.stop();
-    worker.join();
     settings::update([](MutJsonVal root) {
         auto map = root.ensureObj("wolPeers");
         map.erase("peer-discovery-target");

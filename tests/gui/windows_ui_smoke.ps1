@@ -408,12 +408,16 @@ public sealed class UiaBridge : IDisposable {
 }
 
 public sealed class MockHostServer : IDisposable {
-    private readonly TcpListener _listener;
+    private readonly Socket _listener;
     private readonly CancellationTokenSource _cts = new CancellationTokenSource();
     private readonly Thread _acceptThread;
     private readonly object _lock = new object();
+    private readonly string _socketDir;
+    private readonly string _socketPath;
+    private readonly string _previousAdminSocket;
 
     public int Port { get; private set; }
+    public string SocketPath { get { return _socketPath; } }
     public bool LaunchAtLogin { get; set; }
     public bool DirectEnabled { get; set; }
     public int DirectPort { get; set; }
@@ -422,7 +426,39 @@ public sealed class MockHostServer : IDisposable {
     public bool FailPeers { get; set; }
     public int PeerCount { get; set; }
 
-    public MockHostServer() {
+    // windows_panel_render.ps1 constructs the mock without a directory; give it
+    // a protected temp directory and publish the socket path to child panels.
+    private static string CreatePrivateSocketDir() {
+        string dir = Path.Combine(Path.GetTempPath(),
+            "tr-gui-smoke-" + Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(dir);
+        string user = Environment.UserDomainName + "\\" + Environment.UserName;
+        ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "icacls.exe"));
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.CreateNoWindow = true;
+        psi.ArgumentList.Add(dir);
+        psi.ArgumentList.Add("/inheritance:r");
+        psi.ArgumentList.Add("/grant:r");
+        psi.ArgumentList.Add("*S-1-5-18:(OI)(CI)F");
+        psi.ArgumentList.Add("*S-1-5-32-544:(OI)(CI)F");
+        psi.ArgumentList.Add(user + ":(OI)(CI)F");
+        using (Process p = Process.Start(psi)) {
+            p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            if (p.ExitCode != 0) {
+                try { Directory.Delete(dir, true); } catch { }
+                throw new InvalidOperationException("icacls failed to protect GUI smoke admin socket directory (exit " + p.ExitCode + ")");
+            }
+        }
+        return dir;
+    }
+
+    public MockHostServer() : this(CreatePrivateSocketDir()) { }
+
+    public MockHostServer(string socketDir) {
         LaunchAtLogin = false;
         DirectEnabled = false;
         DirectPort = 7444;
@@ -430,9 +466,21 @@ public sealed class MockHostServer : IDisposable {
         FailPeers = false;
         PeerCount = 2;
 
-        _listener = new TcpListener(IPAddress.Loopback, 0);
-        _listener.Start();
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        // The panel reaches the host only through the private AF_UNIX admin
+        // socket. The mock binds one and exposes its path so the panel inherits
+        // TAILREMOTE_ADMIN_SOCKET; Port is just the isolation port used for the
+        // panel's single-instance mutex.
+        TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        Port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        _socketDir = socketDir;
+        _socketPath = Path.Combine(_socketDir, "admin.sock");
+        _listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        _listener.Bind(new UnixDomainSocketEndPoint(_socketPath));
+        _listener.Listen(64);
+        _previousAdminSocket = Environment.GetEnvironmentVariable("TAILREMOTE_ADMIN_SOCKET", EnvironmentVariableTarget.Process);
+        Environment.SetEnvironmentVariable("TAILREMOTE_ADMIN_SOCKET", _socketPath, EnvironmentVariableTarget.Process);
         _acceptThread = new Thread(AcceptLoop) { IsBackground = true };
         _acceptThread.Start();
     }
@@ -440,7 +488,7 @@ public sealed class MockHostServer : IDisposable {
     private void AcceptLoop() {
         while (!_cts.IsCancellationRequested) {
             try {
-                TcpClient client = _listener.AcceptTcpClient();
+                Socket client = _listener.Accept();
                 ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
             } catch {
                 if (_cts.IsCancellationRequested) break;
@@ -448,12 +496,12 @@ public sealed class MockHostServer : IDisposable {
         }
     }
 
-    private void HandleClient(TcpClient client) {
+    private void HandleClient(Socket client) {
         using (client) {
             try {
-                client.ReceiveTimeout = 2000;
-                client.SendTimeout = 2000;
-                NetworkStream ns = client.GetStream();
+                NetworkStream ns = new NetworkStream(client, false);
+                ns.ReadTimeout = 2000;
+                ns.WriteTimeout = 2000;
                 byte[] buf = new byte[16384];
                 int total = 0;
                 int headerEnd = -1;
@@ -475,6 +523,7 @@ public sealed class MockHostServer : IDisposable {
                 string path = parts[1];
                 int contentLength = 0;
                 string origin = string.Empty;
+                string localKey = string.Empty;
                 for (int i = 1; i < lines.Length; i++) {
                     int colon = lines[i].IndexOf(':');
                     if (colon <= 0) continue;
@@ -484,6 +533,8 @@ public sealed class MockHostServer : IDisposable {
                         int.TryParse(v, out contentLength);
                     else if (k.Equals("Origin", StringComparison.OrdinalIgnoreCase))
                         origin = v;
+                    else if (k.Equals("X-TailRemote-Local", StringComparison.OrdinalIgnoreCase))
+                        localKey = v;
                 }
 
                 int bodyStart = headerEnd + 4;
@@ -500,9 +551,13 @@ public sealed class MockHostServer : IDisposable {
                 int code = 200;
                 string extraHeaders = string.Empty;
                 string json = "{}";
-                string expectedOrigin = "http://127.0.0.1:" + Port;
 
-                lock (_lock) {
+                // The admin transport strips browser authority headers. A
+                // regression that starts sending them again fails the smoke.
+                if (origin.Length != 0 || localKey.Length != 0) {
+                    code = 403;
+                    json = "{\"error\":\"browser authority headers are not allowed on the admin socket\"}";
+                } else lock (_lock) {
                     RequestCount++;
                     if (method == "GET" && path == "/api/access") {
                         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -552,10 +607,7 @@ public sealed class MockHostServer : IDisposable {
                             json = sb.ToString();
                         }
                     } else if (method == "POST") {
-                        if (origin != expectedOrigin) {
-                            code = 403;
-                            json = "{\"error\":\"forbidden\"}";
-                        } else if (path == "/api/settings") {
+                        if (path == "/api/settings") {
                             if (body.Contains("\"launchAtLogin\":true")) LaunchAtLogin = true;
                             else if (body.Contains("\"launchAtLogin\":false")) LaunchAtLogin = false;
                             json = "{}";
@@ -611,8 +663,16 @@ public sealed class MockHostServer : IDisposable {
 
     public void Dispose() {
         _cts.Cancel();
-        try { _listener.Stop(); } catch { }
+        try { _listener.Close(); } catch { }
+        try { _acceptThread.Join(1000); } catch { }
         _cts.Dispose();
+        try { File.Delete(_socketPath); } catch { }
+        try { Directory.Delete(_socketDir, true); } catch { }
+        try {
+            if (Environment.GetEnvironmentVariable("TAILREMOTE_ADMIN_SOCKET", EnvironmentVariableTarget.Process) == _socketPath) {
+                Environment.SetEnvironmentVariable("TAILREMOTE_ADMIN_SOCKET", _previousAdminSocket, EnvironmentVariableTarget.Process);
+            }
+        } catch { }
     }
 }
 '@
@@ -687,12 +747,33 @@ function Close-IsolatedPanel {
 }
 
 $totalTimer = [System.Diagnostics.Stopwatch]::StartNew()
-$server = [MockHostServer]::new()
+# The panel validates TAILREMOTE_ADMIN_SOCKET's parent as a private directory;
+# create a protected mock socket directory before binding the mock listener.
+$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$socketDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tr-gui-smoke-" + $PID + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+[System.IO.Directory]::CreateDirectory($socketDir) | Out-Null
+& icacls.exe $socketDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*${userSid}:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item -LiteralPath $socketDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw "Failed to protect GUI smoke admin socket directory (icacls exit $LASTEXITCODE)"
+}
+$acl = Get-Acl -LiteralPath $socketDir
+if (-not $acl.AreAccessRulesProtected) {
+    $acl.SetAccessRuleProtection($true, $false)
+    Set-Acl -LiteralPath $socketDir -AclObject $acl
+}
+try {
+    $server = [MockHostServer]::new($socketDir)
+} catch {
+    Remove-Item -LiteralPath $socketDir -Recurse -Force -ErrorAction SilentlyContinue
+    throw
+}
+$env:TAILREMOTE_ADMIN_SOCKET = $server.SocketPath
 $uia = [UiaBridge]::new()
 $activeSession = $null
 
 try {
-    Write-Host "[L1] Starting Windows Release GUI Smoke against $ExePath (isolated port $($server.Port))"
+    Write-Host "[L1] Starting Windows Release GUI Smoke against $ExePath (isolated port $($server.Port), admin socket $($server.SocketPath))"
 
     $activeSession = Start-IsolatedPanel -Port $server.Port
     $proc = $activeSession.Proc
@@ -1040,4 +1121,5 @@ try {
     }
     if ($uia) { $uia.Dispose() }
     if ($server) { $server.Dispose() }
+    Remove-Item Env:TAILREMOTE_ADMIN_SOCKET -ErrorAction SilentlyContinue
 }

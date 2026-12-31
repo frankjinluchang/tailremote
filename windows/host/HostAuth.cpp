@@ -134,9 +134,15 @@ bool checkBodyLimit(const Req& r, Res& res) {
 
 void registerTailnetAuth(http::Server& server, HostState& state) {
     server.set_pre_routing_handler([&state](Req& r, Res& res) {
-        bool hostLocal = state.local(r);
         auto host = r.get_header_value("Host");
-        bool allowed = hostLocal;
+        bool allowed = false;
+        bool testServe = false;
+        if (state.test && state.testServeProxy && r.channel == http::Channel::Tcp &&
+            !r.has_header("X-Forwarded-For") && !r.has_header("Tailscale-Funnel-Request") &&
+            !host.empty() && host == state.localHost) {
+            allowed = true;
+            testServe = true;
+        }
         if (!allowed && !state.test && !r.has_header("Tailscale-Funnel-Request")) {
             const bool proxyOk = state.tailscaleProxyVerifier
                 ? state.tailscaleProxyVerifier(r.remote_port, state.port)
@@ -157,14 +163,15 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
             }
         }
         if (!allowed || r.has_header("Tailscale-Funnel-Request") ||
-            (r.method != "GET" && r.method != "HEAD" && r.get_header_value("Origin") != (hostLocal ? "http://" : "https://") + host)) {
+            (r.method != "GET" && r.method != "HEAD" &&
+             r.get_header_value("Origin") != "https://" + host)) {
             replyError(res, "Private same-origin connection required", 403);
             return http::Server::HandlerResponse::Handled;
         }
         if (!checkBodyLimit(r, res)) {
             return http::Server::HandlerResponse::Handled;
         }
-        if (!hostLocal && authGateRequest(state, r, res, AuthTransport::Serve)) {
+        if (!testServe && authGateRequest(state, r, res, AuthTransport::Serve)) {
             return http::Server::HandlerResponse::Handled;
         }
         return http::Server::HandlerResponse::Unhandled;

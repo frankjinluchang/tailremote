@@ -1,4 +1,5 @@
 #pragma once
+#include "AfUnixHttp.h"
 #include "HttpClient.h"
 #include "I18n.h"
 #include "SettingsStore.h"
@@ -84,19 +85,6 @@ inline uint16_t apiPort() {
 inline bool isIsolated() {
     return apiPort() != 17581;
 }
-inline std::wstring originHeader() {
-    std::wstring hdr = L"Origin: http://127.0.0.1:" + std::to_wstring(apiPort()) + L"\r\n";
-    if (const std::string localKey = tv::settings::readLocalKey(); !localKey.empty()) {
-        hdr += tv::settings::kLocalKeyHeaderW;
-        hdr += L": ";
-        hdr += tv::i18n::toWide(localKey);
-        hdr += L"\r\n";
-    }
-    return hdr;
-}
-inline std::wstring jsonHeaders() {
-    return originHeader() + L"Content-Type: application/json\r\n";
-}
 inline bool serviceInstalled() {
     if (isIsolated())
         return false;
@@ -118,20 +106,23 @@ inline bool serviceInstalled() {
 inline std::wstring wide(const std::string &str) {
     return tv::i18n::toWide(str);
 }
-inline tv::JsonDoc request(const tv::http::Connection &connection, const wchar_t *path,
-                           std::string body = {}, std::string *errOut = nullptr) {
-    auto fail = [&](const char *msg) -> tv::JsonDoc {
+inline std::optional<tv::JsonDoc> adminJson(const wchar_t *method, const wchar_t *path,
+                                            const std::string &body = {},
+                                            std::string *errOut = nullptr,
+                                            size_t maxBytes = 2 * 1024 * 1024,
+                                            int receiveTimeoutMs = 4000,
+                                            int sendTimeoutMs = 2000) {
+    auto fail = [&](const char *msg) -> std::optional<tv::JsonDoc> {
         if (errOut) *errOut = msg;
-        return {};
+        return std::nullopt;
     };
-    const std::wstring headers = jsonHeaders();
     tv::http::RequestOptions opts;
-    opts.method = body.empty() ? L"GET" : L"POST";
+    opts.method = method;
     opts.path = path;
-    opts.headers = headers.c_str();
     opts.body = body;
-    opts.maxBytes = 2 * 1024 * 1024;
-    auto resp = connection.send(opts);
+    opts.maxBytes = maxBytes;
+    auto resp = tv::http::afUnixRequest(tv::settings::resolveAdminSocketPath(apiPort()), opts,
+                                        2000, sendTimeoutMs, receiveTimeoutMs);
     if (!resp.transportOk) return fail("host unavailable");
     if (resp.status != 200) return fail("host request failed");
     if (resp.truncated) return fail("invalid response");
@@ -143,19 +134,16 @@ inline Snapshot fetch(std::optional<bool> setting) {
     Snapshot s;
     s.writeFailed = setting.has_value();
     s.remoteUnlock = serviceInstalled();
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 2000, 4000);
-    if (!conn)
-        return s;
     if (setting) {
         auto body = tv::MutJsonDoc::object();
         body.root().set("launchAtLogin", *setting);
-        if (request(conn, L"/api/settings", body.dump()))
+        if (adminJson(L"POST", L"/api/settings", body.dump()))
             s.writeFailed = false;
     }
-    auto statusDoc = request(conn, L"/api/status");
+    auto statusDoc = adminJson(L"GET", L"/api/status");
     if (!statusDoc)
         return s;
-    auto status = statusDoc.root();
+    auto status = statusDoc->root();
     s.skippedUpdateVersion = status.str("skippedUpdateVersion");
     s.name = wide(status.str("name"));
     if (auto dt = status.str("deviceType"); !dt.empty()) s.deviceType = std::move(dt);
@@ -210,14 +198,11 @@ inline AccessSnapshot fetchAccess(std::string *errOut = nullptr) {
         out.error = msg ? msg : "";
         return out;
     };
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 2000, 4000);
-    if (!conn)
-        return fail("host unavailable");
     std::string err;
-    auto doc = request(conn, L"/api/access", {}, &err);
+    auto doc = adminJson(L"GET", L"/api/access", {}, &err, 2 * 1024 * 1024, 4000);
     if (!doc)
         return fail(err.empty() ? "host request failed" : err.c_str());
-    auto root = doc.root();
+    auto root = doc->root();
     out.enabled = root.boolean("enabled", false);
     if (auto limits = root["limits"]; limits.isObject()) {
         const int maxDevices = limits.i32("maxDevices", 64);
@@ -261,22 +246,21 @@ inline AccessSnapshot fetchAccess(std::string *errOut = nullptr) {
     out.loaded = true;
     return out;
 }
-// POSTs an approval action with a JSON body. The shared request() helper selects
-// GET for empty bodies, so always pass at least "{}".
+// POSTs an approval action with a JSON body to the AF_UNIX admin channel. Always
+// pass at least "{}" so the server sees a complete JSON object.
 inline bool accessAction(const std::wstring &path, const std::string &body = "{}",
                          std::string *errOut = nullptr) {
     auto fail = [&](const std::string &msg) {
         if (errOut) *errOut = msg;
         return false;
     };
-    const std::wstring headers = jsonHeaders();
     tv::http::RequestOptions opts;
     opts.method = L"POST";
     opts.path = path.c_str();
-    opts.headers = headers.c_str();
     opts.body = body.empty() ? "{}" : body;
     opts.maxBytes = 32768;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 4000);
+    auto resp = tv::http::afUnixRequest(tv::settings::resolveAdminSocketPath(apiPort()), opts,
+                                        2000, 2000, 4000);
     if (!resp.transportOk)
         return fail("host unavailable");
     auto doc = tv::JsonDoc::parse(resp.body);
@@ -290,32 +274,28 @@ inline bool accessAction(const std::wstring &path, const std::string &body = "{}
     return fail(err.empty() ? "host request failed" : err);
 }
 inline bool postSettings(const std::string &payload) {
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 2000, 4000);
-    return conn && static_cast<bool>(request(conn, L"/api/settings", payload));
+    return static_cast<bool>(adminJson(L"POST", L"/api/settings", payload));
 }
 inline std::optional<std::wstring> updateDirect(const std::string &payload) {
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 2000, 4000);
-    if (!conn) return L"Host unavailable";
     std::string err;
-    if (!request(conn, L"/api/direct", payload, &err))
+    if (!adminJson(L"POST", L"/api/direct", payload, &err)) {
+        if (err == "host unavailable") return std::wstring(L"Host unavailable");
         return wide(err.empty() ? "host request failed" : err);
+    }
     return std::nullopt;
 }
 inline std::optional<tv::JsonDoc> fetchHostUpdateState() {
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 1500, 1500, 1500, 3000);
-    if (!conn) return std::nullopt;
-    auto doc = request(conn, L"/api/status");
+    auto doc = adminJson(L"GET", L"/api/status", {}, nullptr, 2 * 1024 * 1024, 3000);
     if (!doc) return std::nullopt;
     return doc;
 }
 inline std::optional<tv::JsonDoc> requestHostUpdateCheck(bool manual, bool &hostReachable) {
     hostReachable = false;
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 5000, 20000);
-    if (!conn) return std::nullopt;
     auto body = tv::MutJsonDoc::object();
     body.root().set("manual", manual);
     std::string err;
-    auto doc = request(conn, L"/api/update/check", body.dump(), &err);
+    auto doc = adminJson(L"POST", L"/api/update/check", body.dump(), &err,
+                         2 * 1024 * 1024, 20000, 5000);
     if (!doc) {
         if (err != "host unavailable") hostReachable = true;
         return std::nullopt;
@@ -325,15 +305,14 @@ inline std::optional<tv::JsonDoc> requestHostUpdateCheck(bool manual, bool &host
 }
 inline std::optional<tv::JsonDoc> startHostUpdateInstall(bool relaunchPanel, DWORD panelPid, bool &hostReachable) {
     hostReachable = false;
-    auto conn = tv::http::connectDirect(L"127.0.0.1", apiPort(), 2000, 2000, 5000, 20000);
-    if (!conn) return std::nullopt;
     auto body = tv::MutJsonDoc::object();
     body.root()
         .set("manual", true)
         .set("relaunchPanel", relaunchPanel)
         .set("panelPid", static_cast<uint64_t>(panelPid));
     std::string err;
-    auto doc = request(conn, L"/api/update/install", body.dump(), &err);
+    auto doc = adminJson(L"POST", L"/api/update/install", body.dump(), &err,
+                         2 * 1024 * 1024, 20000, 5000);
     if (!doc) {
         if (err != "host unavailable") hostReachable = true;
         return std::nullopt;
@@ -343,13 +322,12 @@ inline std::optional<tv::JsonDoc> startHostUpdateInstall(bool relaunchPanel, DWO
 }
 inline std::optional<std::vector<Peer>> discover(bool refresh = false) {
     const wchar_t *path = refresh ? L"/api/peers?refresh=1" : L"/api/peers";
-    const std::wstring headers = originHeader();
     tv::http::RequestOptions opts;
     opts.method = L"GET";
     opts.path = path;
-    opts.headers = headers.c_str();
     opts.maxBytes = 2 * 1024 * 1024;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 30000);
+    auto resp = tv::http::afUnixRequest(tv::settings::resolveAdminSocketPath(apiPort()), opts,
+                                        2000, 2000, 30000);
     if (!resp.transportOk || resp.truncated || resp.status != 200)
         return {};
     auto peersDoc = tv::JsonDoc::parse(resp.body);
@@ -390,14 +368,13 @@ inline WakeCallResult wakePeer(const std::string &peerKey) {
     auto bodyDoc = tv::MutJsonDoc::object();
     bodyDoc.root().set("peer", peerKey);
     std::string body = bodyDoc.dump();
-    const std::wstring headers = jsonHeaders();
     tv::http::RequestOptions opts;
     opts.method = L"POST";
     opts.path = L"/api/wake";
-    opts.headers = headers.c_str();
     opts.body = body;
     opts.maxBytes = 32768;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 3000, 12000);
+    auto resp = tv::http::afUnixRequest(tv::settings::resolveAdminSocketPath(apiPort()), opts,
+                                        2000, 3000, 12000);
     if (!resp.transportOk) {
         res.error = "TailRemote host did not respond.";
         return res;

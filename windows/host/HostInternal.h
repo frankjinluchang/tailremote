@@ -38,9 +38,12 @@ struct AuthFailures {
 struct HostState {
     bool test = false;
     bool physicalModes = false;
+    // Test-only fixture used by tests/windows/http-test-host.cpp and the HTTP
+    // contract harness: permits Serve requests on loopback when the exact
+    // localHost is sent without proxy/Funnel headers.
+    bool testServeProxy = false;
     int port = 0;
     std::string localHost;
-    std::string localKey;
     std::wstring web;
     std::mutex mutex;
     std::mutex displayModeMutex;
@@ -109,13 +112,17 @@ JsonDoc parseBody(const std::string& text);
 std::string peerIP(const Req& req);
 std::string directPeerIP(const Req& req);
 bool authorizedLocked(const HostState& state, const Req& req);
-void registerApprovalRoutes(http::Server& server, HostState& state);
 bool checkBodyLimit(const Req& r, Res& res);
 void registerTailnetAuth(http::Server& server, HostState& state);
 bool authGateRequest(HostState& state, Req& r, Res& res, AuthTransport transport);
 void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport transport);
 void expireAuthFailures(HostState& state);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
-void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state);
+enum class RouteSet { TcpServe, TcpDirect, Admin };
+void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, RouteSet set);
+bool isAdminRouteAllowed(const Req& r);
+void installAdminGuard(http::Server& srv);
+void registerAccessRoutes(http::Server& srv, HostState& state);
+void registerPairPromptRoute(http::Server& srv, HostState& state);
 void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest = {});
 } // namespace tv::host_detail

@@ -1,6 +1,7 @@
 #include "HostInternal.h"
 #include "AccessLimits.h"
 #include "SettingsStore.h"
+#include "TestAdmin.h"
 #include "TestHttp.h"
 #include "WinFs.h"
 #include "direct/DirectAuth.h"
@@ -303,8 +304,6 @@ int testAdminContract() {
 
     HostState state;
     state.test = true;
-    state.localKey = settings::generateLocalKey();
-    CHECK(settings::isValidLocalKey(state.localKey));
     (void)state.auth.load(dir);
 
     http::Server server;
@@ -313,12 +312,8 @@ int testAdminContract() {
     CHECK(port > 0);
     state.port = port;
     state.localHost = "127.0.0.1:" + std::to_string(port);
-    state.local = [&](const Req& r) {
-        return r.get_header_value("Host") == state.localHost && !r.has_header("X-Forwarded-For") &&
-               constantTimeEqual(r.get_header_value(settings::kLocalKeyHeader), state.localKey);
-    };
+    state.local = [](const Req& r) { return r.channel == http::Channel::AdminSocket; };
     registerAuthRoutes(server, state, AuthTransport::Serve);
-    registerApprovalRoutes(server, state);
     std::thread worker([&] { server.listen_after_bind(); });
     struct Stop {
         http::Server& s;
@@ -329,20 +324,32 @@ int testAdminContract() {
         }
     } stop{server, worker};
 
+    AdminServerFixture adminFixture(L"hostaccess", [&](http::Server& srv) {
+        registerAccessRoutes(srv, state);
+        registerPairPromptRoute(srv, state);
+    });
+    CHECK(adminFixture.started);
+
     auto admin = [&](const std::string& method, const std::string& path, const std::string& body = {},
-                     bool origin = true, bool key = true) {
-        std::vector<std::pair<std::string, std::string>> headers;
-        if (key) headers.emplace_back("X-TailRemote-Local", state.localKey);
-        if (origin) headers.emplace_back("Origin", "http://" + state.localHost);
-        if (!body.empty()) headers.emplace_back("Content-Type", "application/json");
-        return rawRequest(port, method, path, state.localHost, headers, body);
+                     bool = true, bool = true) {
+        // Host, Origin, proxy headers and the retired local key must all be
+        // ignored on the admin socket.
+        std::vector<std::pair<std::string, std::string>> headers{
+            {"Host", "evil.example"},
+            {"Origin", "https://evil.example"},
+            {"X-TailRemote-Local", "deadbeef"},
+            {"X-Forwarded-For", "203.0.113.9"},
+            {"Content-Type", "application/json"},
+        };
+        return adminFixture.request(method, path, headers, body);
     };
     auto unauthenticatedPost = [&](const std::string& path, const std::string& body) {
         return rawRequest(port, "POST", path, state.localHost,
                           {{"Content-Type", "application/json"}}, body);
     };
 
-    // 1. Pending list exposes id/platform; admin actions need local key + Origin.
+    // 1. Pending list exposes id/platform; admin actions are authorized only by
+    // the AF_UNIX admin channel, never by Host/Origin or the retired key header.
     const std::string p1 = settings::generateLocalKey();
     CHECK(settings::isValidLocalKey(p1));
     state.auth.pending.push_back(makePending(p1, "ABCXYZ", "Phone", "web"));
@@ -363,9 +370,16 @@ int testAdminContract() {
     });
     CHECK(sawPending && pendingOk);
     const std::string approvePath = "/api/access/pending/" + p1 + "/approve";
-    CHECK(admin("POST", approvePath, "{\"scope\":\"once\"}", false, true).status == 403);
-    CHECK(admin("POST", approvePath, "{\"scope\":\"once\"}", true, false).status == 403);
-    CHECK(unauthenticatedPost(approvePath, "{\"scope\":\"once\"}").status == 403);
+    // Admin routes do not exist on the TCP Serve listener, even with a
+    // same-origin request or the retired key header.
+    auto tcpApprove = unauthenticatedPost(approvePath, "{\"scope\":\"once\"}");
+    CHECK(tcpApprove.status == 404 || tcpApprove.status == 403);
+    auto tcpApproveKey = rawRequest(port, "POST", approvePath, state.localHost,
+                                    {{"Content-Type", "application/json"},
+                                     {"Origin", "http://" + state.localHost},
+                                     {"X-TailRemote-Local", "deadbeef"}},
+                                    "{\"scope\":\"once\"}");
+    CHECK(tcpApproveKey.status == 404 || tcpApproveKey.status == 403);
     auto onceApproved = admin("POST", approvePath, "{\"scope\":\"once\"}");
     CHECK(onceApproved.status == 200);
     auto onceDoc = JsonDoc::parse(onceApproved.body);
@@ -478,7 +492,7 @@ int testAdminContract() {
     CHECK(deniedAgainDoc && deniedAgainDoc.root().boolean("denied", false));
 
     // 6. The local admin list is local-only and pending/device rows use the new schema.
-    CHECK(rawRequest(port, "GET", "/api/access", state.localHost).status == 403);
+    CHECK(rawRequest(port, "GET", "/api/access", state.localHost).status == 404);
     auto listDevices = admin("GET", "/api/access");
     CHECK(listDevices.status == 200);
     auto devicesDoc = JsonDoc::parse(listDevices.body);
@@ -502,7 +516,7 @@ int testAdminContract() {
     CHECK(state.auth.trusted.size() == size_t(kAuthMaxDevices - 1));
     CHECK(admin("POST", "/api/access/devices/" + deviceId + "/revoke", "{}").status == 404);
     CHECK(rawRequest(port, "POST", "/api/access/devices/" + hex64('0') + "/revoke", state.localHost,
-                     {{"Content-Type", "application/json"}}, "{}").status == 403);
+                     {{"Content-Type", "application/json"}}, "{}").status == 404);
 
     // 8. Pending TTL/reap and undelivered persistent-device rollback.
     {

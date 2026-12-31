@@ -1,6 +1,7 @@
 """Raw TCP tests of production Windows routes; no HTTP client/server library.
 """
 import base64
+import ctypes
 import ssl
 import concurrent.futures
 import hashlib
@@ -78,6 +79,24 @@ def unused_port():
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
 
+INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
+
+def file_attributes(path):
+    """GetFileAttributesW: reliably observes AF_UNIX socket reparse points."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetFileAttributesW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetFileAttributesW.restype = ctypes.c_uint32
+    return kernel32.GetFileAttributesW(str(path))
+
+def protect_private_file(path):
+    """Give a fixture file the private legacy-key ACL the host requires."""
+    system32 = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+    user_info = subprocess.check_output([str(system32 / 'whoami.exe'), '/user', '/fo', 'csv', '/nh'])
+    user_sid = user_info.rsplit(b'","', 1)[1].rstrip(b'"\r\n').decode('ascii')
+    subprocess.run([str(system32 / 'icacls.exe'), str(path), '/inheritance:r', '/grant:r',
+                    '*S-1-5-18:F', '*S-1-5-32-544:F', f'*{user_sid}:F'],
+                   check=True, capture_output=True)
+
 class HTTPContract(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='tailremote-http-')
@@ -93,18 +112,38 @@ class HTTPContract(unittest.TestCase):
     def start_host(self):
         self.log = open(self.root / 'host.log', 'w')
         self.key_path = self.root / 'local.key'
-        self.proc = subprocess.Popen([str(EXE), str(self.web), str(self.files), str(self.key_path)],
+        self.admin_socket = None
+        self.admin_port = None
+        # Write a retired per-boot local key: the host must delete it once the
+        # AF_UNIX admin channel is live, and must never authenticate with it.
+        self.key_path.write_text('0' * 64, encoding='utf-8')
+        protect_private_file(self.key_path)
+        env = os.environ.copy()
+        env.pop('TAILREMOTE_ADMIN_SOCKET', None)
+        self.proc = subprocess.Popen([str(EXE), str(self.web), str(self.files), str(self.root)],
                                      stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.log, text=True)
+                                     stdout=subprocess.PIPE, stderr=self.log, text=True, env=env)
         self.addCleanup(self.stop_host)
         try:
             ready = queue.Queue()
-            threading.Thread(target=lambda: ready.put(self.proc.stdout.readline()), daemon=True).start()
+            def read_lines():
+                for _ in range(2):
+                    ready.put(self.proc.stdout.readline())
+            threading.Thread(target=read_lines, daemon=True).start()
             self.port = int(ready.get(timeout=15).strip())
-            self.local_key = self.key_path.read_text(encoding='utf-8').strip()
-            self.assertEqual(len(self.local_key), 64)
-            self.origin = f'http://127.0.0.1:{self.port}'
+            # The fixture prints a test-only TCP<->AF_UNIX proxy port after the
+            # real Serve port. Admin-channel requests in this harness target
+            # that proxy so the production AF_UNIX listener is exercised.
+            self.admin_port = int(ready.get(timeout=15).strip())
+            self.assertEqual(self.admin_port > 0, True)
+            self.admin_socket = self.root / f'admin-{self.port}.sock'
+            self.origin = f'https://127.0.0.1:{self.port}'
             self.wait(lambda: self.request()[0] == 200)
+            self.wait(lambda: self.admin('/api/status')[0] == 200)
+            self.assertEqual(file_attributes(self.key_path), INVALID_FILE_ATTRIBUTES,
+                             'legacy local key was not removed')
+            self.assertNotEqual(file_attributes(self.admin_socket), INVALID_FILE_ATTRIBUTES,
+                                'admin socket was not created')
         except Exception:
             self.dump_diagnostics('fixture start failed')
             raise
@@ -117,7 +156,11 @@ class HTTPContract(unittest.TestCase):
         except Exception as exc:
             lines.append(f'process: unavailable ({exc!r})')
         try:
-            lines.append(f'local key exists: {self.key_path.exists()}')
+            lines.append(f'legacy local key attributes: {file_attributes(self.key_path):#x}')
+            try:
+                lines.append(f'admin socket attributes: {file_attributes(self.admin_socket):#x}')
+            except Exception:
+                pass
         except Exception:
             pass
         text = ''
@@ -177,7 +220,11 @@ class HTTPContract(unittest.TestCase):
                 except OSError: pass
         if timed_out:
             self.fail('isolated fixture did not stop\n' + diag)
-        self.assertFalse(self.key_path.exists(), 'local key was not removed on exit\n' + diag)
+        self.assertEqual(file_attributes(self.key_path), INVALID_FILE_ATTRIBUTES,
+                         'legacy local key was not removed on exit\n' + diag)
+        if self.admin_socket is not None:
+            self.assertEqual(file_attributes(self.admin_socket), INVALID_FILE_ATTRIBUTES,
+                             'admin socket was not removed on exit\n' + diag)
         self.assertEqual(self.proc.returncode, 0, 'isolated fixture exited abnormally\n' + diag)
     def wait(self, predicate):
         deadline = time.monotonic() + 5
@@ -185,25 +232,30 @@ class HTTPContract(unittest.TestCase):
             if predicate(): return
             time.sleep(.01)
         self.fail('condition did not become true within 5 seconds')
-    def header(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True):
+    def header(self, path='/', method='GET', headers=None, body=b'', port=None):
         p = port or self.port
         h = {'Host': f'127.0.0.1:{p}'}
-        if include_local_key and p == self.port:
-            h['X-TailRemote-Local'] = self.local_key
         h.update(headers or {})
         lower = {k.lower() for k in h}
         if 'content-length' not in lower and 'transfer-encoding' not in lower: h['Content-Length'] = str(len(body))
         return (f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in h.items()) + '\r\n').encode()
-    def request(self, path='/', method='GET', headers=None, body=b'', port=None, include_local_key=True, tls=False):
+    def request(self, path='/', method='GET', headers=None, body=b'', port=None, tls=False):
         try:
             with Wire(port or self.port, tls) as c:
-                c.send(self.header(path, method, headers, body, port, include_local_key=include_local_key)); c.send(body)
+                c.send(self.header(path, method, headers, body, port)); c.send(body)
                 return c.response(head=method == 'HEAD')
         except Exception as exc:
             if self.proc.poll() is not None or isinstance(exc, (EOFError, TimeoutError, ssl.SSLError)):
                 self.dump_diagnostics(f'request {method} {path} failed: {exc!r}')
             raise
+    def admin(self, path='/', method='GET', headers=None, body=b''):
+        """Request the AF_UNIX admin channel through the fixture's test proxy."""
+        return self.request(path, method, headers, body, port=self.admin_port)
     def post(self, path, body=b'{}', **kw):
+        # Management POSTs target the admin channel unless a test explicitly
+        # selects the TCP Serve or Direct listener.
+        if 'port' not in kw and 'tls' not in kw:
+            kw['port'] = self.admin_port
         h = {'Origin': self.origin}; h.update(kw.pop('headers', {}))
         return self.request(path, 'POST', h, body, **kw)
     def direct(self, port=None, **fields):
@@ -333,7 +385,7 @@ class HTTPContract(unittest.TestCase):
         for h in [{'Tailscale-Funnel-Request':'true'}, {'Host':'unknown.test'}, {'X-Forwarded-For':'100.64.0.9'}, {'Host':'unknown.test','X-Forwarded-For':'100.64.0.9'}]:
             self.assertEqual(self.request(headers=h)[0], 403)
         for path in ['/api/offer', '/api/files/upload']:
-            for h in [{}, {'Origin':'http://attacker.test'}, {'Origin':self.origin.upper()}]:
+            for h in [{}, {'Origin':'https://attacker.test'}, {'Origin':self.origin.upper()}]:
                 self.assertEqual(self.request(path, 'POST', h)[0], 403)
         with Wire(self.port) as c:
             c.send('GET / HTTP/1.1\r\n\r\n'); self.assertEqual(c.response()[0], 403)
@@ -407,7 +459,7 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(info['methods'], ['approval', 'credential'])
         self.assertEqual(json.loads(self.request('/api/device')[2])['deviceId'], info['deviceId'])
         self.assertRegex(info['hostKey'], r'^[A-Za-z0-9_-]{43}$')
-        direct = json.loads(self.request('/api/status')[2])['direct']
+        direct = json.loads(self.admin('/api/status')[2])['direct']
         self.assertTrue(direct['enabled'])
         self.assertNotIn('token', direct)
         for row in direct['addresses']:
@@ -463,7 +515,7 @@ class HTTPContract(unittest.TestCase):
         self.stop_host()
         self.start_host()
         p, _ = self.enable()
-        creds = json.loads(self.request('/api/direct/credentials')[2])
+        creds = json.loads(self.admin('/api/direct/credentials')[2])
         self.assertEqual(len(creds), 2)
         self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
         new = self.session(self.api(p, 'auth', auth, True), persistent=True)
@@ -518,7 +570,7 @@ class HTTPContract(unittest.TestCase):
         b = self.session(self.api(port, 'auth', auth, True), persistent=True)
         self.assertNotEqual(a, b)
         def status():
-            return json.loads(self.request('/api/status')[2])
+            return json.loads(self.admin('/api/status')[2])
         def sessions():
             return [row['id'] for row in status()['sessions']]
         display = status()['displays'][0]['id']
@@ -552,7 +604,7 @@ class HTTPContract(unittest.TestCase):
         info = json.loads(self.request('/api/auth-info', port=p, tls=True)[2])
         self.assertEqual(info['methods'], ['approval', 'credential'])
         self.assertNotIn('code', info['methods'])
-        access = json.loads(self.request('/api/access')[2])
+        access = json.loads(self.admin('/api/access')[2])
         self.assertEqual(access['pending'], [])
         self.assertEqual(access['limits']['maxDevices'], 64)
         self.assertEqual(access['limits']['pendingTtlSec'], 600)
@@ -657,27 +709,30 @@ class HTTPContract(unittest.TestCase):
             self.assertEqual(r[0], 500)
             expected = f'Could not bind Direct Network port {occupied}'
             self.assertEqual(json.loads(r[2]).get('error'), expected)
-            st = self.request('/api/status')
+            st = self.admin('/api/status')
             self.assertEqual(st[0], 200)
             direct = json.loads(st[2])['direct']
             self.assertFalse(direct['enabled'])
             self.assertEqual(direct.get('error'), expected)
             self.direct(enabled=False)
-            direct = json.loads(self.request('/api/status')[2])['direct']
+            direct = json.loads(self.admin('/api/status')[2])['direct']
             self.assertNotIn('error', direct)
             r = self.post('/api/direct', json.dumps({'enabled': True, 'port': occupied}).encode())
             self.assertEqual(r[0], 500)
             free_port = unused_port()
             self.direct(free_port)
-            direct = json.loads(self.request('/api/status')[2])['direct']
+            direct = json.loads(self.admin('/api/status')[2])['direct']
             self.assertTrue(direct['enabled'])
             self.assertEqual(direct['port'], free_port)
             self.assertNotIn('error', direct)
         self.direct(enabled=False)
     def test_api_body_limits(self):
-        # /api/settings is forbidden in test mode after body parsing; no settings are written.
-        for path,limit,accepted in [('/api/settings',512*1024,403),('/api/clipboard',4*1024*1024,400)]:
-            r=self.post(path,b' '*limit); self.assertEqual(r[0],accepted)
+        # /api/settings lives on the admin channel; an exactly-at-limit body
+        # reaches the handler and fails JSON parsing (400). /api/clipboard is a
+        # TCP Serve route with a 4 MiB limit.
+        for path,limit,accepted,port in [('/api/settings',512*1024,400,self.admin_port),
+                                         ('/api/clipboard',4*1024*1024,400,self.port)]:
+            r=self.post(path,b' '*limit,port=port); self.assertEqual(r[0],accepted)
             with Wire(self.port) as c:
                 c.send(self.header(path,'POST',{'Origin':self.origin,'Content-Length':str(limit+1)}))
                 self.assertEqual(c.response()[0],413)
@@ -782,27 +837,76 @@ class HTTPContract(unittest.TestCase):
             else:
                 b=payload(128*1024+i); self.upload(f'concurrent-{i}.bin',b); self.assertEqual((self.files/f'concurrent-{i}.bin').read_bytes(),b)
         with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool: list(pool.map(run,range(20)))
-    def test_loopback_management_requires_local_key(self):
-        wrong = '0' * 64
-        for path, method, extra in [
-            ('/', 'GET', {}),
-            ('/api/status', 'GET', {}),
-            ('/api/peers', 'GET', {}),
-            ('/api/direct', 'POST', {'Origin': self.origin}),
-            ('/api/settings', 'POST', {'Origin': self.origin}),
-        ]:
-            body = b'{}' if method == 'POST' else b''
-            self.assertEqual(self.request(path, method, extra, body, include_local_key=False)[0], 403)
-            self.assertEqual(self.request(path, method, dict(extra, **{'X-TailRemote-Local': wrong}), body, include_local_key=False)[0], 403)
-        st_resp = self.request('/api/status')
+    def test_admin_channel_and_tcp_route_separation(self):
+        # The admin channel's authority is the private AF_UNIX socket; browser
+        # Host/Origin headers and the retired key header carry no authority.
+        hostile = {'Host': 'evil.example', 'Origin': 'https://evil.example',
+                   'X-TailRemote-Local': 'deadbeef', 'X-Forwarded-For': '203.0.113.9'}
+        st_resp = self.admin('/api/status', headers=hostile)
         self.assertEqual(st_resp[0], 200)
+        self.assertNotIn('set-cookie', st_resp[1])
+        self.assertEqual(st_resp[1].get('cache-control'), 'no-store')
         st_json = json.loads(st_resp[2])
+        self.assertTrue(st_json.get('localSettings'))
+        self.assertTrue(isinstance(st_json.get('deviceId'), str) and len(st_json['deviceId']) >= 16)
         dev_resp = self.request('/api/device')
         self.assertEqual(dev_resp[0], 200)
         dev_json = json.loads(dev_resp[2])
-        self.assertTrue(isinstance(st_json.get('deviceId'), str) and len(st_json['deviceId']) >= 16)
         self.assertEqual(st_json['deviceId'], dev_json.get('deviceId'))
-        self.assertEqual(self.request('/api/direct', 'POST', {}, b'{}')[0], 403)
-        self.assertEqual(self.post('/api/direct', b'{}')[0], 200)
+
+        # Admin-only management routes do not exist on the TCP Serve listener,
+        # even with a same-origin request or the retired local-key header.
+        for method, path, body in [
+            ('GET', '/api/access', b''),
+            ('GET', '/api/direct/credentials', b''),
+            ('POST', '/api/settings', b'{}'),
+            ('POST', '/api/direct', b'{}'),
+            ('POST', '/api/update/check', b'{}'),
+            ('POST', '/api/pair-prompt', b'{}'),
+            ('POST', '/api/access/devices', b'{}'),
+            ('POST', '/api/access/pending/' + '0' * 64 + '/approve', b'{}'),
+        ]:
+            with self.subTest(tcp_absent=path):
+                self.assertEqual(self.request(path, method, {'Origin': self.origin}, body)[0], 404)
+                self.assertEqual(self.request(path, method,
+                                              {'Origin': self.origin,
+                                               'X-TailRemote-Local': 'deadbeef'}, body)[0], 404)
+
+        # TCP status remains readable for tailnet viewers without granting
+        # local management privileges.
+        tcp_status = self.request('/api/status')
+        self.assertEqual(tcp_status[0], 200)
+        self.assertFalse(json.loads(tcp_status[2])['localSettings'])
+
+        # The admin channel exposes only the explicit management allowlist.
+        for method, path, body in [
+            ('GET', '/api/status', b''),
+            ('GET', '/api/peers', b''),
+            ('GET', '/api/access', b''),
+            ('GET', '/api/direct/credentials', b''),
+            ('POST', '/api/settings', b'{}'),
+            ('POST', '/api/direct', b'{}'),
+            ('POST', '/api/pair-prompt', b'{"pid":1}'),
+        ]:
+            with self.subTest(admin_allowed=path):
+                r = self.admin(path, method, hostile, body)
+                self.assertEqual(r[0], 200, r)
+                self.assertNotIn('set-cookie', r[1])
+                self.assertEqual(r[1].get('cache-control'), 'no-store')
+        for method, path, body in [
+            ('GET', '/', b''),
+            ('GET', '/api/device', b''),
+            ('GET', '/api/auth-info', b''),
+            ('POST', '/api/pair-request', b'{}'),
+            ('POST', '/api/offer', b'{}'),
+            ('GET', '/api/sessions/x', b''),
+            ('GET', '/api/control-state', b''),
+            ('POST', '/api/clipboard', b'{}'),
+            ('GET', '/api/accessevil', b''),
+            ('POST', '/api/access/devices/', b'{}'),
+            ('POST', '/api/access/devices/a/b/revoke', b'{}'),
+        ]:
+            with self.subTest(admin_denied=path):
+                self.assertEqual(self.admin(path, method, hostile, body)[0], 404)
 
 if __name__ == '__main__': unittest.main(verbosity=2)

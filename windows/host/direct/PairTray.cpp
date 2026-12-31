@@ -1,5 +1,5 @@
 #include "PairTray.h"
-#include "HttpClient.h"
+#include "AfUnixHttp.h"
 #include "SettingsStore.h"
 #include "I18n.h"
 #include <windows.h>
@@ -21,18 +21,12 @@ std::wstring label(const std::string& s) {
 struct Tray {
     const std::atomic_bool& quitting;
     uint16_t port;
-    const std::wstring& keyPath;
     std::string_view language;
-    http::Connection conn;
-    std::string key, request;
+    std::string request;
     ULONGLONG nextCheck = 0;
     bool autoClosed = false;
 
     JsonDoc exchange(const char* decision = "") {
-        if (key.empty()) key = settings::readLocalKey(keyPath);
-        if (key.empty()) return {};
-        std::wstring headers = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n" +
-                               settings::kLocalKeyHeaderW + L": " + i18n::toWide(key) + L"\r\n";
         auto doc = MutJsonDoc::object();
         doc.root().set("pid", int(GetCurrentProcessId()));
         if (*decision) doc.root().set("request", request).set("decision", decision);
@@ -40,13 +34,11 @@ struct Tray {
         http::RequestOptions opts;
         opts.method = L"POST";
         opts.path = L"/api/pair-prompt";
-        opts.headers = headers.c_str();
         opts.body = body;
-        if (!conn) conn = http::connectDirect(L"127.0.0.1", port, 500, 500, 500, 1000);
-        auto response = conn.send(opts);
-        if (!response.transportOk) conn = {};
+        opts.maxBytes = 64 * 1024;
+        auto response = http::afUnixRequest(settings::resolveAdminSocketPath(port), opts,
+                                            500, 500, 1000);
         if (!response.transportOk || response.status != 200) {
-            key.clear();
             return {};
         }
         return JsonDoc::parse(response.body);
@@ -109,11 +101,10 @@ struct Tray {
 };
 }
 
-void runPairTray(const std::atomic_bool& quitting, uint16_t port, const std::wstring& keyPath, std::string_view language) {
-    Tray tray{quitting, port, keyPath, language};
+void runPairTray(const std::atomic_bool& quitting, uint16_t port, std::string_view language) {
+    Tray tray{quitting, port, language};
     while (!quitting) {
         if (canPrompt(GetCurrentProcessId())) tray.show(tray.exchange().root());
-        else tray.conn = {};
         for (int i = 0; i < 10 && !quitting; ++i) Sleep(100);
     }
 }

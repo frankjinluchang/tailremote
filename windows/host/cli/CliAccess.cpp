@@ -1,10 +1,11 @@
+#include <winsock2.h>
 #include "CliInternal.h"
+#include "AfUnixHttp.h"
 #include "HttpClient.h"
 #include "I18n.h"
 #include "SettingsStore.h"
 #include "WinFs.h"
 #include <windows.h>
-#include <winhttp.h>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -44,66 +45,61 @@ void accessUsage(FILE* stream) {
 
 struct CliHttpResponse {
     unsigned long status = 0;
-    unsigned long winHttpError = 0;
+    unsigned long transportError = 0;
     bool transportOk = false;
     std::string body;
 };
 
-std::string winHttpMessage(unsigned long err, int port) {
-    if (err == ERROR_WINHTTP_CANNOT_CONNECT) {
-        return "TailRemote host is not running or the local admin endpoint is unreachable on "
-               "127.0.0.1:" + std::to_string(port) + ".";
+std::string adminTransportMessage(unsigned long err, const std::wstring& socketPath, int port) {
+    const std::string path = i18n::toUtf8(socketPath);
+    if (err == 10002 || err == WSAECONNREFUSED) {
+        return "TailRemote host is not running or its admin socket (" + path +
+               ") is stale for port " + std::to_string(port) + ".";
     }
-    if (err == ERROR_WINHTTP_TIMEOUT) {
-        return "Timed out querying 127.0.0.1:" + std::to_string(port) + ".";
+    if (err == WSAEACCES) {
+        return "Access denied connecting to the TailRemote admin socket (" + path +
+               "). Run this command as the authorized Windows user.";
     }
-    return "Local admin request to 127.0.0.1:" + std::to_string(port) + " failed.";
+    if (err == WSAETIMEDOUT) {
+        return "Timed out querying the TailRemote admin socket (" + path + ").";
+    }
+    return "Local admin request to the TailRemote admin socket (" + path +
+           ") failed (Winsock error " + std::to_string(err) + ").";
 }
 
-int reportApiFailure(const CliHttpResponse& resp, int port) {
-    if (!resp.transportOk) return fail(winHttpMessage(resp.winHttpError, port));
+int reportApiFailure(const CliHttpResponse& resp, const std::wstring& socketPath, int port) {
+    if (!resp.transportOk) return fail(adminTransportMessage(resp.transportError, socketPath, port));
     std::string msg;
     auto doc = JsonDoc::parse(resp.body);
     if (doc.isObject()) msg = doc.root().str("error");
     if (msg.empty()) msg = "Request failed (HTTP " + std::to_string(resp.status) + ").";
     if (resp.status == 403) {
-        msg += " Run this command as the host user or an elevated administrator.";
+        msg += " Run this command as the authorized Windows user or an administrator.";
     }
     return fail(msg);
 }
 
 bool apiCall(int port, const char* method, const std::string& path, const std::string& body,
              CliHttpResponse& out, int receiveTimeoutMs = 5000) {
-    std::wstring headers = L"Origin: http://127.0.0.1:";
-    headers += std::to_wstring(port);
-    headers += L"\r\n";
-    if (!body.empty()) headers += L"Content-Type: application/json\r\n";
-    if (const std::string localKey = settings::readLocalKey(); !localKey.empty()) {
-        headers += settings::kLocalKeyHeaderW;
-        headers += L": ";
-        headers += i18n::toWide(localKey);
-        headers += L"\r\n";
-    }
+    const std::wstring socketPath = settings::resolveAdminSocketPath(port);
     tv::http::RequestOptions opts;
     const std::wstring wideMethod = i18n::toWide(method);
     const std::wstring widePath = i18n::toWide(path);
     opts.method = wideMethod.c_str();
     opts.path = widePath.c_str();
-    opts.headers = headers.c_str();
     opts.body = body;
     opts.maxBytes = 1024 * 1024;
-    auto resp = tv::http::requestDirect(L"127.0.0.1", static_cast<uint16_t>(port), opts, 1500,
-                                        1500, 2000, receiveTimeoutMs);
+    auto resp = tv::http::afUnixRequest(socketPath, opts, 1500, 1500, receiveTimeoutMs);
     out.transportOk = resp.transportOk;
     out.status = resp.status;
-    out.winHttpError = resp.winHttpError;
+    out.transportError = static_cast<unsigned long>(resp.winError);
     out.body = std::move(resp.body);
     if (!out.transportOk) {
-        reportApiFailure(out, port);
+        reportApiFailure(out, socketPath, port);
         return false;
     }
     if (out.status < 200 || out.status >= 300) {
-        reportApiFailure(out, port);
+        reportApiFailure(out, socketPath, port);
         return false;
     }
     return true;

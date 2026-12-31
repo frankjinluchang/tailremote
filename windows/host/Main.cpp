@@ -1,5 +1,6 @@
 #include "media/TimerResolution.h"
 #include "media/WgcTrayBridge.h"
+#include "AfUnixHttp.h"
 #include "cli/Cli.h"
 #include "Firewall.h"
 #include "Host.h"
@@ -81,20 +82,13 @@ uint16_t trayApiPort() {
 
 bool fetchTrayUpdateState(TrayUpdateState& out) {
     const uint16_t port = trayApiPort();
-    std::wstring headers = L"Origin: http://127.0.0.1:" + std::to_wstring(port) + L"\r\n";
-    if (const std::string localKey = tv::settings::readLocalKey(); !localKey.empty()) {
-        headers += tv::settings::kLocalKeyHeaderW;
-        headers += L": ";
-        headers += tv::i18n::toWide(localKey);
-        headers += L"\r\n";
-    }
     tv::http::RequestOptions opts;
     opts.method = L"GET";
     opts.path = L"/api/status";
-    opts.headers = headers.c_str();
     opts.maxBytes = 256 * 1024;
     opts.shouldCancel = [] { return quitting.load(); };
-    auto resp = tv::http::requestDirect(L"127.0.0.1", port, opts, 500, 500, 500, 1000);
+    auto resp = tv::http::afUnixRequest(tv::settings::resolveAdminSocketPath(port), opts,
+                                        500, 500, 1000);
     if (!resp.transportOk || resp.truncated || resp.status != 200) return false;
     auto doc = tv::JsonDoc::parse(resp.body);
     if (!doc) return false;

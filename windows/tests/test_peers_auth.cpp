@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include "HostInternal.h"
+#include "TestAdmin.h"
 #include "TestHttp.h"
 #include "SettingsStore.h"
 #include "WinFs.h"
@@ -66,7 +67,6 @@ int main() {
     HostState state;
     state.test = false;
     state.peerCache.setTtl(std::chrono::milliseconds(100));
-    state.localKey = settings::generateLocalKey();
     state.net.authority = "win.ts.net:7443";
     state.net.selfIps = {"100.64.0.10"};
     TailnetPeer viewerPeer;
@@ -90,10 +90,7 @@ int main() {
     CHECK(mainPort > 0);
     state.port = mainPort;
     state.localHost = "127.0.0.1:" + std::to_string(mainPort);
-    state.local = [&](const Req& r) {
-        if (r.get_header_value("Host") != state.localHost || r.has_header("X-Forwarded-For")) return false;
-        return constantTimeEqual(r.get_header_value("X-TailRemote-Local"), state.localKey);
-    };
+    state.local = [](const Req& r) { return r.channel == http::Channel::AdminSocket; };
 
     wchar_t temp[MAX_PATH]{};
     CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0);
@@ -113,14 +110,19 @@ int main() {
 
     registerTailnetAuth(mainSrv, state);
     registerAuthRoutes(mainSrv, state, AuthTransport::Serve);
-    registerApprovalRoutes(mainSrv, state);
     registerPeersRoute(mainSrv, state);
-    mainSrv.Post("/api/settings", [&](const Req& r, Res& res) {
-        if (!state.local(r)) return replyError(res, "Local settings required", 403);
-        auto doc = MutJsonDoc::object();
-        doc.root().set("ok", true);
-        reply(res, doc);
+
+    AdminServerFixture adminFixture(L"peers", [&](http::Server& srv) {
+        registerPeersRoute(srv, state);
+        srv.Post("/api/settings", [&](const Req& r, Res& res) {
+            if (!state.local(r)) return replyError(res, "Local settings required", 403);
+            auto doc = MutJsonDoc::object();
+            doc.root().set("ok", true);
+            reply(res, doc);
+        });
+        registerAccessRoutes(srv, state);
     });
+    CHECK(adminFixture.started);
 
     http::Server directSrv;
     CHECK(directSrv.wsaOk());
@@ -155,8 +157,7 @@ int main() {
         std::atomic<int> successes{0};
         std::vector<std::thread> callers;
         for (int i = 0; i < 8; ++i) callers.emplace_back([&] {
-            auto response = rawRequest(mainPort, "GET", "/api/peers", state.localHost,
-                                       {{"X-TailRemote-Local", state.localKey}});
+            auto response = adminFixture.request("GET", "/api/peers");
             if (response.status == 200) ++successes;
         });
         for (auto& caller : callers) caller.join();
@@ -165,8 +166,7 @@ int main() {
             rc = 1; break;
         }
         // 1. Local panel request -> 200
-        auto rLocal = rawRequest(mainPort, "GET", "/api/peers", state.localHost,
-                                 {{"X-TailRemote-Local", state.localKey}});
+        auto rLocal = adminFixture.request("GET", "/api/peers");
         auto localJson = JsonDoc::parse(rLocal.body);
         if (rLocal.status != 200 || !localJson || !localJson.root().isArray()) {
             std::fprintf(stderr, "FAIL: local /api/peers status=%d body=%s\n", rLocal.status, rLocal.body.c_str());
@@ -178,15 +178,13 @@ int main() {
             std::fprintf(stderr, "FAIL: warm probes=%d expected=%d\n", slow.probes.load(), probesPerSweep);
             rc = 1; break;
         }
-        auto manual = rawRequest(mainPort, "GET", "/api/peers?refresh=1", state.localHost,
-                                  {{"X-TailRemote-Local", state.localKey}});
+        auto manual = adminFixture.request("GET", "/api/peers?refresh=1");
         if (manual.status != 200) {
             std::fprintf(stderr, "FAIL: manual refresh status=%d\n", manual.status);
             rc = 1; break;
         }
         for (int i = 0; i < 8; ++i)
-            rawRequest(mainPort, "GET", "/api/peers?refresh=1", state.localHost,
-                       {{"X-TailRemote-Local", state.localKey}});
+            adminFixture.request("GET", "/api/peers?refresh=1");
         for (int i = 0; i < 500 && slow.probes < 2 * probesPerSweep; ++i) Sleep(10);
         Sleep(400);
         if (slow.probes != 2 * probesPerSweep) {
@@ -194,8 +192,7 @@ int main() {
             rc = 1; break;
         }
         Sleep(150);
-        auto stale = rawRequest(mainPort, "GET", "/api/peers", state.localHost,
-                                 {{"X-TailRemote-Local", state.localKey}});
+        auto stale = adminFixture.request("GET", "/api/peers");
         if (stale.status != 200) {
             std::fprintf(stderr, "FAIL: stale refresh status=%d\n", stale.status);
             rc = 1; break;
@@ -231,13 +228,9 @@ int main() {
             rc = 1;
             break;
         }
-        auto rApprove = rawRequest(mainPort, "POST",
-                                   "/api/access/pending/" + pairDoc.root().str("request") + "/approve",
-                                   state.localHost,
-                                   {{"X-TailRemote-Local", state.localKey},
-                                    {"Origin", "http://" + state.localHost},
-                                    {"Content-Type", "application/json"}},
-                                   R"({"scope":"persistent"})");
+        auto rApprove = adminFixture.request(
+            "POST", "/api/access/pending/" + pairDoc.root().str("request") + "/approve",
+            {{"Content-Type", "application/json"}}, R"({"scope":"persistent"})");
         if (rApprove.status != 200) {
             std::fprintf(stderr, "FAIL: approve status=%d body=%s\n", rApprove.status, rApprove.body.c_str());
             rc = 1;
@@ -289,13 +282,9 @@ int main() {
             rc = 1;
             break;
         }
-        auto rSelfApprove = rawRequest(mainPort, "POST",
-                                       "/api/access/pending/" + selfPairDoc.root().str("request") + "/approve",
-                                       state.localHost,
-                                       {{"X-TailRemote-Local", state.localKey},
-                                        {"Origin", "http://" + state.localHost},
-                                        {"Content-Type", "application/json"}},
-                                       R"({"scope":"once"})");
+        auto rSelfApprove = adminFixture.request(
+            "POST", "/api/access/pending/" + selfPairDoc.root().str("request") + "/approve",
+            {{"Content-Type", "application/json"}}, R"({"scope":"once"})");
         if (rSelfApprove.status != 200) {
             std::fprintf(stderr, "FAIL: host-own Serve approve status=%d body=%s\n",
                          rSelfApprove.status, rSelfApprove.body.c_str());
@@ -358,8 +347,9 @@ int main() {
             break;
         }
 
-        // 5. Local-only admin route remains 403 for an authenticated Tailscale viewer and
-        // 401 when unauthenticated.
+        // 5. Admin routes are absent from the TCP Serve listener (404 for an
+        // authenticated Tailscale viewer, 401 when unauthenticated). The same
+        // route works on the AF_UNIX admin channel even with hostile headers.
         auto rRemoteSettings = rawRequest(mainPort, "POST", "/api/settings", "win.ts.net:7443",
                                           {{"X-Forwarded-For", "100.64.0.99"},
                                            {"Origin", "https://win.ts.net:7443"},
@@ -371,7 +361,14 @@ int main() {
                                                  {"Origin", "https://win.ts.net:7443"},
                                                  {"Content-Type", "application/json"}},
                                                 "{}");
-        if (rRemoteSettings.status != 403 || rRemoteSettingsUnauth.status != 401) {
+        auto rAdminSettings = adminFixture.request(
+            "POST", "/api/settings",
+            {{"Host", "evil.example"}, {"Origin", "https://evil.example"},
+             {"X-TailRemote-Local", "deadbeef"}, {"X-Forwarded-For", "203.0.113.9"},
+             {"Content-Type", "application/json"}},
+            "{}");
+        if (rRemoteSettings.status != 404 || rRemoteSettingsUnauth.status != 401 ||
+            rAdminSettings.status != 200) {
             std::fprintf(stderr, "FAIL: remote /api/settings auth=%d unauth=%d\n",
                          rRemoteSettings.status, rRemoteSettingsUnauth.status);
             rc = 1;

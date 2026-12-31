@@ -15,6 +15,8 @@ namespace tv::settings {
 namespace {
 
 std::mutex gSettingsMutex;
+std::mutex gDataDirMutex;
+std::wstring gDataDirectoryOverride;
 
 bool isRunningAsSystem() {
     SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
@@ -150,37 +152,6 @@ std::vector<BYTE> interactiveUserSid() {
     return sid;
 }
 
-std::vector<BYTE> authorizedUserSidBytes() {
-    if (!isRunningAsSystem()) {
-        HANDLE token = nullptr;
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
-        auto sid = tokenUserSidBytes(token);
-        CloseHandle(token);
-        return sid;
-    }
-    HANDLE userToken = nullptr;
-    DWORD sessionId = WTSGetActiveConsoleSessionId();
-    if (sessionId != 0xFFFFFFFF && WTSQueryUserToken(sessionId, &userToken)) {
-        auto sid = tokenUserSidBytes(userToken);
-        CloseHandle(userToken);
-        return sid;
-    }
-    return savedServiceUserSid();
-}
-
-std::wstring buildPrivateSddl(bool isDirectory, const std::vector<BYTE>& userSidBytes = authorizedUserSidBytes()) {
-    std::wstring sddl = isDirectory
-        ? L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-        : L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
-    const std::wstring userSid = userSidBytes.empty() ? L"" : sidToString(const_cast<BYTE*>(userSidBytes.data()));
-    if (!userSid.empty() && userSid != L"S-1-5-18") {
-        sddl += isDirectory
-            ? (L"(A;OICI;0x1301bf;;;" + userSid + L")")
-            : (L"(A;;0x1301bf;;;" + userSid + L")");
-    }
-    return sddl;
-}
-
 bool isPathReparsePoint(const std::wstring& path) {
     const DWORD attrs = GetFileAttributesW(path.c_str());
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
@@ -208,7 +179,9 @@ bool isTrustedSid(PSID sid, const std::vector<BYTE>& authorizedUserSid) {
     return false;
 }
 
-bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUserSid, bool checkRead = false) {
+bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUserSid, bool checkRead = false,
+                          bool requireProtected = true) {
+    if (authorizedUserSid.empty()) return false;
     PSID ownerSid = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -223,7 +196,8 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
     }
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
-    if (!GetSecurityDescriptorControl(sd, &control, &revision) || (control & SE_DACL_PROTECTED) == 0) {
+    if (!GetSecurityDescriptorControl(sd, &control, &revision) ||
+        (requireProtected && (control & SE_DACL_PROTECTED) == 0)) {
         return false;
     }
     if (!dacl) {
@@ -234,7 +208,8 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
         return false;
     }
     constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
-                                 WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE | GENERIC_ALL;
+                                 FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE |
+                                 GENERIC_ALL;
     constexpr DWORD kReadMask = FILE_READ_DATA | FILE_LIST_DIRECTORY | FILE_READ_EA | FILE_READ_ATTRIBUTES |
                                 READ_CONTROL | GENERIC_READ | GENERIC_ALL;
     const DWORD checkedMask = checkRead ? (kWriteMask | kReadMask) : kWriteMask;
@@ -318,9 +293,9 @@ bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead
     return verifyHandleSecurity(h, userSidBytes, checkRead);
 }
 
-bool createPrivateDirectory(const std::wstring& dir) {
+bool createPrivateDirectory(const std::wstring& dir, const std::vector<BYTE>& userSidBytes) {
     if (dir.empty()) return false;
-    const std::wstring sddl = buildPrivateSddl(true);
+    const std::wstring sddl = buildPrivateSddl(true, userSidBytes);
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
         return false;
@@ -355,6 +330,12 @@ bool ensurePrivateMachineDirAcl(const std::wstring& dir, const std::wstring& fil
 }
 
 std::wstring resolveSettingsPath() {
+    {
+        std::lock_guard lock(gDataDirMutex);
+        if (!gDataDirectoryOverride.empty()) {
+            return fs::join(gDataDirectoryOverride, L"settings.json");
+        }
+    }
     return knownFolderPath(FOLDERID_ProgramData, nullptr);
 }
 
@@ -397,6 +378,313 @@ std::string readSettingsBytes(const std::wstring& primary) {
 
 } // namespace
 
+std::vector<BYTE> authorizedUserSidBytes() {
+    if (!isRunningAsSystem()) {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
+        auto sid = tokenUserSidBytes(token);
+        CloseHandle(token);
+        return sid;
+    }
+    HANDLE userToken = nullptr;
+    DWORD sessionId = WTSGetActiveConsoleSessionId();
+    if (sessionId != 0xFFFFFFFF && WTSQueryUserToken(sessionId, &userToken)) {
+        auto sid = tokenUserSidBytes(userToken);
+        CloseHandle(userToken);
+        return sid;
+    }
+    return savedServiceUserSid();
+}
+
+std::wstring buildPrivateSddl(bool isDirectory, const std::vector<BYTE>& userSidBytes) {
+    std::wstring sddl = isDirectory
+        ? L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        : L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    const std::wstring userSid = userSidBytes.empty() ? L"" : sidToString(const_cast<BYTE*>(userSidBytes.data()));
+    if (!userSid.empty() && userSid != L"S-1-5-18") {
+        sddl += isDirectory
+            ? (L"(A;OICI;0x1301bf;;;" + userSid + L")")
+            : (L"(A;;0x1301bf;;;" + userSid + L")");
+    }
+    return sddl;
+}
+
+void setDataDirectoryForTest(const std::wstring& dir) {
+    std::lock_guard lock(gDataDirMutex);
+    gDataDirectoryOverride = dir;
+}
+
+std::wstring resolveDataDirectory() {
+    std::lock_guard lock(gDataDirMutex);
+    if (!gDataDirectoryOverride.empty()) return gDataDirectoryOverride;
+    const auto settingsPath = knownFolderPath(FOLDERID_ProgramData, nullptr);
+    return settingsPath.empty() ? std::wstring{} : fs::parentPath(settingsPath);
+}
+
+std::wstring resolveAdminSocketPath(int port) {
+    wchar_t overridePath[32768]{};
+    const DWORD n = GetEnvironmentVariableW(L"TAILREMOTE_ADMIN_SOCKET", overridePath,
+                                            ARRAYSIZE(overridePath));
+    if (n > 0 && n < ARRAYSIZE(overridePath)) return std::wstring(overridePath, n);
+    const auto dir = resolveDataDirectory();
+    if (dir.empty() || port <= 0) return {};
+    return fs::join(dir, L"admin-" + std::to_wstring(port) + L".sock");
+}
+
+bool ensurePrivateDirectory(const std::wstring& dir, const std::vector<BYTE>& userSidBytes,
+                            std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (dir.empty()) return fail("empty private directory path");
+    if (isPathOrAncestorReparsePoint(dir)) return fail("private directory path traverses a reparse point");
+    if (!createPrivateDirectory(dir, userSidBytes)) return fail("could not create private directory");
+    if (!securePathHandle(dir, true, false, &userSidBytes)) {
+        return fail("could not secure private directory");
+    }
+    return verifyPathAcl(dir, true, userSidBytes, true, false, err);
+}
+
+bool verifyPathAcl(const std::wstring& path, bool isDirectory,
+                   const std::vector<BYTE>& userSidBytes, bool requireProtected,
+                   bool checkRead, std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (path.empty()) return fail("empty ACL path");
+    if (userSidBytes.empty()) return fail("authorized user SID is unavailable");
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return fail("path does not exist");
+    const bool actualDirectory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (actualDirectory != isDirectory) {
+        return fail(isDirectory ? "path is not a directory" : "path is a directory");
+    }
+    if (isDirectory && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return fail("path is a reparse point");
+    }
+    // The socket itself is an AF_UNIX reparse point; only ancestors must be
+    // ordinary directories.
+    for (std::wstring cur = fs::parentPath(path); !cur.empty();) {
+        if (isPathReparsePoint(cur)) return fail("ACL path traverses a reparse point");
+        const auto parent = fs::parentPath(cur);
+        if (parent.empty() || parent == cur) break;
+        cur = parent;
+    }
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                              OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                              &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS || !sd) {
+        return fail("could not query path security");
+    }
+    struct SdGuard { PSECURITY_DESCRIPTOR p; ~SdGuard() { if (p) LocalFree(p); } } guard{sd};
+    if (!isTrustedSid(owner, userSidBytes)) return fail("untrusted path owner");
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (!GetSecurityDescriptorControl(sd, &control, &revision)) return fail("could not query DACL control");
+    if (requireProtected && (control & SE_DACL_PROTECTED) == 0) {
+        return fail("DACL is not protected");
+    }
+    if (!dacl) return fail("path has no DACL");
+    ACL_SIZE_INFORMATION aclInfo{};
+    if (!GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
+        return fail("could not read DACL");
+    }
+    constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                                 FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER |
+                                 DELETE | GENERIC_WRITE | GENERIC_ALL;
+    constexpr DWORD kReadMask = FILE_READ_DATA | FILE_LIST_DIRECTORY | FILE_READ_EA |
+                                FILE_READ_ATTRIBUTES | READ_CONTROL | GENERIC_READ | GENERIC_ALL;
+    const DWORD checkedMask = checkRead ? (kWriteMask | kReadMask) : kWriteMask;
+    bool userCanWrite = false;
+    bool userCanRead = !checkRead;
+    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+        LPVOID acePtr = nullptr;
+        if (!GetAce(dacl, i, &acePtr) || !acePtr) return fail("could not read DACL ACE");
+        const auto* hdr = static_cast<const ACE_HEADER*>(acePtr);
+        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
+        const auto* allow = static_cast<const ACCESS_ALLOWED_ACE*>(acePtr);
+        PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allow->SidStart));
+        if ((allow->Mask & checkedMask) != 0 && !isTrustedSid(aceSid, userSidBytes)) {
+            return fail("untrusted write ACE on path");
+        }
+        if (EqualSid(aceSid, const_cast<BYTE*>(userSidBytes.data())) &&
+            (hdr->AceFlags & INHERIT_ONLY_ACE) == 0) {
+            if ((allow->Mask & kWriteMask) != 0) userCanWrite = true;
+            if ((allow->Mask & kReadMask) != 0) userCanRead = true;
+        }
+    }
+    if (!userCanWrite) return fail("authorized user lacks write access");
+    if (!userCanRead) return fail("authorized user lacks read access");
+    return true;
+}
+
+namespace {
+
+bool isAbsoluteWindowsPath(const std::wstring& path) {
+    if (path.size() >= 3 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) {
+        const wchar_t c = path[0];
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    }
+    return path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\';
+}
+
+bool hasRelativePathSegment(const std::wstring& path) {
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t end = path.find_first_of(L"\\/", start);
+        if (end == std::wstring::npos) end = path.size();
+        const size_t len = end - start;
+        if ((len == 1 && path[start] == L'.') ||
+            (len == 2 && path[start] == L'.' && path[start + 1] == L'.')) {
+            return true;
+        }
+        if (end == path.size()) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+bool isTrustedAncestorSid(PSID sid, const std::vector<BYTE>& userSidBytes) {
+    if (isTrustedSid(sid, userSidBytes)) return true;
+    if (!sid || !IsValidSid(sid)) return false;
+    // System directories such as C:\ may be owned by NT SERVICE\TrustedInstaller;
+    // that identity is not a standard user and cannot be assumed by one.
+    return sidToString(sid) ==
+           L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+}
+
+// Ancestors of an override parent must not be writable or replaceable by
+// another local user. The volume root is special-cased because Windows grants
+// Authenticated Users append-data (create directory) there by default; that
+// does not allow replacing an existing child component.
+bool verifyOverrideAncestors(const std::wstring& parent, const std::vector<BYTE>& userSidBytes,
+                             std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    constexpr DWORD kAncestorReplaceMask = GENERIC_ALL | GENERIC_WRITE | DELETE | WRITE_DAC |
+                                           WRITE_OWNER | FILE_DELETE_CHILD;
+    constexpr DWORD kAncestorWriteMask = kAncestorReplaceMask | FILE_WRITE_DATA | FILE_APPEND_DATA |
+                                         FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+    for (std::wstring cur = fs::parentPath(parent); !cur.empty();) {
+        const std::wstring up = fs::parentPath(cur);
+        const bool atRoot = up.empty() || up == cur;
+        const DWORD checkedMask = atRoot ? kAncestorReplaceMask : kAncestorWriteMask;
+        const DWORD attrs = GetFileAttributesW(cur.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return fail("override ancestor does not exist");
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return fail("override ancestor is not a directory");
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return fail("override ancestor is a reparse point");
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetNamedSecurityInfoW(cur.c_str(), SE_FILE_OBJECT,
+                                  OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                  &owner, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS || !sd) {
+            return fail("could not query override ancestor security");
+        }
+        struct SdGuard {
+            PSECURITY_DESCRIPTOR p;
+            ~SdGuard() {
+                if (p) LocalFree(p);
+            }
+        } guard{sd};
+        if (!isTrustedAncestorSid(owner, userSidBytes)) {
+            return fail("override ancestor has an untrusted owner");
+        }
+        if (!dacl) return fail("override ancestor has no DACL");
+        ACL_SIZE_INFORMATION aclInfo{};
+        if (!GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
+            return fail("could not read override ancestor DACL");
+        }
+        for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+            LPVOID acePtr = nullptr;
+            if (!GetAce(dacl, i, &acePtr) || !acePtr) return fail("could not read override ancestor ACE");
+            const auto* hdr = static_cast<const ACE_HEADER*>(acePtr);
+            if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE || (hdr->AceFlags & INHERIT_ONLY_ACE) != 0) continue;
+            const auto* allow = static_cast<const ACCESS_ALLOWED_ACE*>(acePtr);
+            if ((allow->Mask & checkedMask) == 0) continue;
+            PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allow->SidStart));
+            if (!isTrustedAncestorSid(aceSid, userSidBytes)) {
+                return fail("override ancestor is writable by an untrusted user");
+            }
+        }
+        if (up.empty() || up == cur) break;
+        cur = up;
+    }
+    return true;
+}
+
+} // namespace
+
+bool isAdminSocketOverridePath(const std::wstring& path) {
+    wchar_t overridePath[32768]{};
+    const DWORD n = GetEnvironmentVariableW(L"TAILREMOTE_ADMIN_SOCKET", overridePath,
+                                            ARRAYSIZE(overridePath));
+    if (n == 0 || n >= ARRAYSIZE(overridePath)) return false;
+    return CompareStringOrdinal(path.c_str(), int(path.size()), overridePath, int(n), TRUE) == CSTR_EQUAL;
+}
+
+bool validateAdminSocketOverrideParent(const std::wstring& socketPath,
+                                       const std::vector<BYTE>& userSidBytes,
+                                       std::string* err) {
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!isAdminSocketOverridePath(socketPath)) return true;
+    if (userSidBytes.empty()) return fail("authorized user SID is unavailable");
+    if (socketPath.empty() || !isAbsoluteWindowsPath(socketPath)) return fail("override path is not absolute");
+    if (hasRelativePathSegment(socketPath)) return fail("override path contains a relative segment");
+    const std::wstring parent = fs::parentPath(socketPath);
+    if (parent.empty() || parent == socketPath) return fail("invalid override parent directory");
+    if (fs::parentPath(parent) == parent) return fail("override parent cannot be a filesystem root");
+    const DWORD attrs = GetFileAttributesW(parent.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return fail("override parent directory does not exist");
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return fail("override parent is not a directory");
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return fail("override parent is a reparse point");
+    std::string aclErr;
+    if (!verifyPathAcl(parent, true, userSidBytes, true, true, &aclErr)) {
+        return fail("override parent is not private: " + aclErr);
+    }
+    return verifyOverrideAncestors(parent, userSidBytes, err);
+}
+
+bool removeLegacyLocalKey() {
+    std::lock_guard lock(gSettingsMutex);
+    const auto dir = resolveDataDirectory();
+    if (dir.empty()) return false;
+    const std::wstring path = fs::join(dir, L"local.key");
+    const auto sid = authorizedUserSidBytes();
+    if (sid.empty()) return false;
+    HANDLE h = CreateFileW(path.c_str(), DELETE | READ_CONTROL,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+    }
+    struct HandleGuard {
+        HANDLE h;
+        ~HandleGuard() { CloseHandle(h); }
+    } guard{h};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return false;
+    }
+    if (!verifyHandleSecurity(h, sid, true, false)) return false;
+    // Delete through the verified handle so the object cannot be swapped after
+    // the ownership/ACL checks.
+    FILE_DISPOSITION_INFO disp{};
+    disp.DeleteFile = TRUE;
+    return SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp)) != FALSE;
+}
+
 bool preserveServiceUser() {
     std::lock_guard lock(gSettingsMutex);
     const auto path = resolveSettingsPath();
@@ -430,7 +718,7 @@ bool restoreServiceUserAccess() {
     if (dir.empty()) return false;
     if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
         if (!securePathHandle(dir, true, true, &sid)) return false;
-        for (const auto& file : {path, fs::join(dir, L"local.key"), fs::join(dir, L"direct.key"), fs::join(dir, L"trusted.json")}) {
+        for (const auto& file : {path, fs::join(dir, L"direct.key"), fs::join(dir, L"trusted.json")}) {
             if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES &&
                 !securePathHandle(file, false, true, &sid)) return false;
         }
@@ -536,7 +824,7 @@ bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
         if (err) *err = "Invalid settings path";
         return false;
     }
-    if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path)) {
+    if (!createPrivateDirectory(parent, authorizedUserSidBytes()) || !ensurePrivateMachineDirAcl(parent, path)) {
         if (err) *err = "Could not secure settings directory";
         return false;
     }
@@ -584,7 +872,7 @@ bool createPrivateExclusiveFile(const std::wstring& path, std::string* err) {
         !fs::isDirectory(parent) || isPathOrAncestorReparsePoint(parent))
         return fail("Cookie output directory is unavailable or untrusted");
 
-    const std::wstring sddl = buildPrivateSddl(false);
+    const std::wstring sddl = buildPrivateSddl(false, authorizedUserSidBytes());
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
                                                               nullptr) ||
@@ -678,135 +966,6 @@ bool isValidLocalKey(std::string_view key) {
         if (!ok) return false;
     }
     return true;
-}
-
-std::wstring defaultLocalKeyPath() {
-    auto settingsPath = resolveSettingsPath();
-    if (settingsPath.empty()) return {};
-    return fs::join(fs::parentPath(settingsPath), L"local.key");
-}
-
-bool writeLocalKey(std::string_view key, const std::wstring& pathOverride, std::string* err) {
-    if (!isValidLocalKey(key)) {
-        if (err) *err = "Invalid local key";
-        return false;
-    }
-    std::lock_guard lock(gSettingsMutex);
-    const bool useDefaultDir = pathOverride.empty();
-    const std::wstring path = useDefaultDir ? defaultLocalKeyPath() : pathOverride;
-    if (path.empty()) {
-        if (err) *err = "Could not resolve local key path";
-        return false;
-    }
-    const std::wstring parent = fs::parentPath(path);
-    if (parent.empty() || isPathReparsePoint(parent) || isPathReparsePoint(path)) {
-        if (err) *err = "Invalid local key path";
-        return false;
-    }
-    if (useDefaultDir) {
-        if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path, true)) {
-            if (err) *err = "Could not secure local key directory";
-            return false;
-        }
-    } else {
-        bool created = false;
-        fs::createDirectories(parent, &created);
-        if (isPathReparsePoint(parent)) {
-            if (err) *err = "Invalid local key directory";
-            return false;
-        }
-    }
-
-    std::string payload(key);
-    payload.push_back('\n');
-    if (!writeAtomicNoReparse(path, payload, "local key file", err)) {
-        return false;
-    }
-    if (useDefaultDir && !securePathHandle(path, false, true)) {
-        if (err) *err = "Could not secure local key file";
-        return false;
-    }
-    return true;
-}
-
-std::string readLocalKey(const std::wstring& pathOverride) {
-    std::lock_guard lock(gSettingsMutex);
-    const bool useDefaultDir = pathOverride.empty();
-    const std::wstring path = useDefaultDir ? defaultLocalKeyPath() : pathOverride;
-    if (path.empty()) return {};
-    const std::wstring parent = fs::parentPath(path);
-    if (parent.empty() || isPathReparsePoint(parent) || isPathReparsePoint(path)) {
-        return {};
-    }
-    if (useDefaultDir && GetFileAttributesW(parent.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (!ensurePrivateMachineDirAcl(parent, path, true)) {
-            return {};
-        }
-    }
-    std::string raw = readFileBytes(path);
-    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' ||
-                            raw.back() == ' ' || raw.back() == '\t')) {
-        raw.pop_back();
-    }
-    return isValidLocalKey(raw) ? raw : std::string{};
-}
-
-void removeLocalKey(std::string_view expectedKey, const std::wstring& pathOverride) {
-    const std::wstring path = pathOverride.empty() ? defaultLocalKeyPath() : pathOverride;
-    if (path.empty() || isPathReparsePoint(path)) return;
-    if (!expectedKey.empty()) {
-        const std::string current = readLocalKey(pathOverride);
-        if (current.size() != expectedKey.size()) return;
-        unsigned char diff = 0;
-        for (size_t i = 0; i < current.size(); ++i) {
-            diff |= static_cast<unsigned char>(current[i]) ^ static_cast<unsigned char>(expectedKey[i]);
-        }
-        if (diff != 0) return;
-    }
-    DeleteFileW(path.c_str());
-}
-
-bool refreshLocalKeyAcl(const std::wstring& pathOverride, bool onlyIfUserChanged) {
-    std::lock_guard lock(gSettingsMutex);
-    static std::vector<BYTE> lastRefreshedSid;
-    static bool hasRefreshedSid = false;
-    const auto curSid = authorizedUserSidBytes();
-    if (onlyIfUserChanged && pathOverride.empty()) {
-        if (!isRunningAsSystem()) return true;
-        if (hasRefreshedSid && curSid == lastRefreshedSid) return true;
-    }
-    const std::wstring path = pathOverride.empty() ? defaultLocalKeyPath() : pathOverride;
-    if (path.empty()) return false;
-    const std::wstring parent = fs::parentPath(path);
-    if (parent.empty() || isPathReparsePoint(parent) || isPathReparsePoint(path)) {
-        return false;
-    }
-    if (GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return false;
-    }
-    const bool ok = ensurePrivateMachineDirAcl(parent, path, true);
-    if (ok && pathOverride.empty()) {
-        lastRefreshedSid = curSid;
-        hasRefreshedSid = true;
-    }
-    return ok;
-}
-
-bool verifyLocalKeyAcl(const std::wstring& path, bool checkRead) {
-    if (path.empty() || isPathReparsePoint(path)) return false;
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
-    const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (isDir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL);
-    HANDLE h = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, flags, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{h};
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        return false;
-    }
-    return verifyHandleSecurity(h, authorizedUserSidBytes(), checkRead);
 }
 
 bool isValidDeviceId(std::string_view id) {

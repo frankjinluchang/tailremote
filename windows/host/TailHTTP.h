@@ -33,10 +33,12 @@ private:
 TransferPacer& globalTransferPacer();
 
 using Fields = tv::FlatMap<std::string, std::string>;
+enum class Channel { Tcp, AdminSocket };
 struct Request {
     std::string method, path, segment, body, remote_addr;
     int remote_port{};
     bool isTls = false;
+    Channel channel = Channel::Tcp;
     std::string authorizationId;
     uint64_t contentLength{};
     Fields headers, params;
@@ -75,6 +77,10 @@ public:
     void Post(std::string path, StreamHandler h) { routes.push_back({"POST", std::move(path), {}, std::move(h)}); }
     void set_pre_routing_handler(PreRoute h) { pre = std::move(h); }
     void enableDirectTls(DirectTls& tls) { directTls = &tls; }
+    void set_channel(Channel channel) { channel_ = channel; }
+    // Takes ownership of an already-bound, listening socket (the AF_UNIX admin
+    // listener). The caller must not close it after a successful adopt.
+    bool adopt_listener(SOCKET socket);
     void mount(const std::wstring& path);
     int bind_to_any_port(const char* address) { return bind(address, 0); }
     bool bind_to_port(const char* address, int port) { return bind(address, port) > 0; }
@@ -89,6 +95,7 @@ private:
     std::vector<Route> routes;
     PreRoute pre;
     DirectTls* directTls = nullptr;
+    Channel channel_ = Channel::Tcp;
     bool wsaOk_ = false;
     SOCKET listener = INVALID_SOCKET;
     std::atomic<bool> stopping_{false};

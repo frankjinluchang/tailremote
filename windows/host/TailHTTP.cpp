@@ -385,7 +385,7 @@ bool isLoopbackAddress(std::string_view address) {
 
 void Server::serve(SOCKET s, std::string peer, int port) {
     ServerStream conn{s};
-    if (directTls) {
+    if (directTls && channel_ == Channel::Tcp) {
         char b;
         if (recv(s, &b, 1, MSG_PEEK) != 1) return;
         if (b == 0x16) {
@@ -403,6 +403,7 @@ void Server::serve(SOCKET s, std::string peer, int port) {
         req.remote_addr = peer;
         req.isTls = conn.secure();
         req.remote_port = port;
+        req.channel = channel_;
         Response res;
         res.stopFlag = &stopping_;
         int status = headers(input, req);
@@ -441,9 +442,23 @@ void Server::serve(SOCKET s, std::string peer, int port) {
                 else res.status = 400;
             }
         }
+        if (channel_ == Channel::AdminSocket) {
+            for (auto it = res.headers.begin(); it != res.headers.end();) {
+                const auto name = lower(it->first);
+                if (name == "set-cookie" || name == "cache-control") it = res.headers.erase(it);
+                else ++it;
+            }
+            // Admin responses must never be cached; override any handler value.
+            res.set_header("Cache-Control", "no-store");
+        }
         close |= !consumed;
         if (!respond(conn, res, req.method == "HEAD", close)) break;
-        if (close) { conn.closeNotify(); lingerClose(s); break; }
+        if (close) {
+            if (channel_ == Channel::AdminSocket) break;
+            conn.closeNotify();
+            lingerClose(s);
+            break;
+        }
     }
 }
 Server::Server() {
@@ -499,8 +514,11 @@ void Server::listen_after_bind() {
             break;
         }
         if (listener == INVALID_SOCKET || workers.size() >= 64) { closesocket(s); continue; }
-        BOOL nodelay = TRUE;
-        (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        const bool admin = channel_ == Channel::AdminSocket;
+        if (!admin) {
+            BOOL nodelay = TRUE;
+            (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        }
         DWORD ms = 30000;
         if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&ms), sizeof(ms)) ||
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&ms), sizeof(ms))) {
@@ -508,11 +526,15 @@ void Server::listen_after_bind() {
             continue;
         }
         insertUnique(workers, s);
-        std::thread([this, s, addr, len]{
-            char host[NI_MAXHOST], port[NI_MAXSERV];
-            if (!getnameinfo(reinterpret_cast<const sockaddr*>(&addr), len, host, sizeof(host),
-                             port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
-                serve(s, host, std::atoi(port));
+        std::thread([this, s, addr, len, admin]{
+            if (admin) {
+                serve(s, {}, 0);
+            } else {
+                char host[NI_MAXHOST], port[NI_MAXSERV];
+                if (!getnameinfo(reinterpret_cast<const sockaddr*>(&addr), len, host, sizeof(host),
+                                 port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
+                    serve(s, host, std::atoi(port));
+            }
             std::lock_guard finished(mutex);
             closesocket(s);
             std::erase(workers, s);
@@ -520,6 +542,14 @@ void Server::listen_after_bind() {
         }).detach();
     }
     done.wait(lock, [&]{ return workers.empty(); });
+}
+bool Server::adopt_listener(SOCKET socket) {
+    if (socket == INVALID_SOCKET) return false;
+    std::lock_guard lock(mutex);
+    if (listener != INVALID_SOCKET) return false;
+    listener = socket;
+    stopping_.store(false, std::memory_order_release);
+    return true;
 }
 void Server::stop() {
     std::lock_guard lock(mutex);

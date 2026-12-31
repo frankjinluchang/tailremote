@@ -358,7 +358,8 @@ bool isAuthRoute(const Req& r) {
 bool isDirectAdminPath(std::string_view path) {
     return path == "/api/settings" || path == "/api/peers" || path == "/api/direct" ||
            path.starts_with("/api/direct/") || path == "/api/pair-prompt" ||
-           path == "/api/access" || path.starts_with("/api/access/");
+           path == "/api/update/check" || path == "/api/access" ||
+           path.starts_with("/api/access/");
 }
 
 void sendNoStoreJson(Res& res, const MutJsonDoc& doc, int status) {
@@ -538,15 +539,12 @@ int revokeDeviceLocked(HostState& state, const std::string& id, size_t& sessions
 }
 
 bool localAdminAllowed(HostState& state, const Req& r, Res& res) {
-    if (!state.local || !state.local(r)) {
+    (void)state;
+    // The admin listener is the only authority. Host, Origin, proxy headers,
+    // and the retired local key are deliberately ignored here.
+    if (r.channel != http::Channel::AdminSocket) {
         replyError(res, "Local access required.", 403);
         return false;
-    }
-    if (r.method != "GET" && r.method != "HEAD") {
-        if (!originMatches(r.get_header_value("Origin"), "http://" + state.localHost)) {
-            replyError(res, "Open this action from TailRemote.", 403);
-            return false;
-        }
     }
     return true;
 }
@@ -963,7 +961,7 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
     });
 }
 
-void registerApprovalRoutes(http::Server& srv, HostState& state) {
+void registerPairPromptRoute(http::Server& srv, HostState& state) {
     srv.Post("/api/pair-prompt", [&state](const Req& r, Res& res) {
         if (!localAdminAllowed(state, r, res)) return;
         if (!adminBodyAllowed(r, res)) return;
@@ -1018,7 +1016,9 @@ void registerApprovalRoutes(http::Server& srv, HostState& state) {
         }
         return replyError(res, "Invalid decision.", 400);
     });
+}
 
+void registerAccessRoutes(http::Server& srv, HostState& state) {
     srv.Get("/api/access", [&state](const Req& r, Res& res) {
         if (!localAdminAllowed(state, r, res)) return;
         std::lock_guard lock(state.mutex);
