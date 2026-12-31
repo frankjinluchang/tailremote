@@ -226,10 +226,12 @@ int main() {
 
     const std::wstring outPath = fs::join(testDir, L"stdout.txt");
     const std::wstring errPath = fs::join(testDir, L"stderr.txt");
+    // The CLI prints device IDs, so tokens must be distinct values or the
+    // "raw token is never printed" checks would fail for correct output.
     const std::string kToken =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const std::string kSecondToken =
-        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const std::string kDeviceId =
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const std::string kSecondDeviceId =

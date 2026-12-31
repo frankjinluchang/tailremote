@@ -99,7 +99,8 @@ final class UnifiedAuthTests: XCTestCase {
     func call(_ path: String, _ json: [String: Any]? = nil, tls: Bool = false, cookie: String? = nil,
               delete: Bool = false, tailnet: Bool = false, local: Bool = false) async throws -> WireResponse {
         let base = (tls ? "https" : "http") + "://127.0.0.1:\(tailnet || local ? localPort : port)"
-        var req = URLRequest(url: URL(string: base + "/api/" + path)!)
+        let fullPath = path.hasPrefix("/") ? path : "/api/" + path
+        var req = URLRequest(url: URL(string: base + fullPath)!)
         req.httpMethod = delete ? "DELETE" : json == nil ? "GET" : "POST"
         req.setValue(tailnet ? "https://mac.ts.net:7443" : base, forHTTPHeaderField: "Origin")
         req.setValue(cookie, forHTTPHeaderField: "Cookie")
@@ -213,9 +214,9 @@ final class UnifiedAuthTests: XCTestCase {
         XCTAssertNil(result.json["credential"])
         let cookie = try result.sessionCookie()
         XCTAssertEqual(result.headers["set-cookie"], cookie + "; Path=/; HttpOnly; SameSite=Strict; Secure")
-        let gone = try await call("T/A3K9M7", tls: true)
+        let gone = try await call("/T/A3K9M7", tls: true)
         XCTAssertEqual(gone.status, 404)
-        let lower = try await call("t/A3K9M7", tls: true)
+        let lower = try await call("/t/A3K9M7", tls: true)
         XCTAssertEqual(lower.status, 404)
         let authenticated = try await call("device", tls: true, cookie: cookie)
         XCTAssertEqual(authenticated.status, 200)
@@ -267,7 +268,7 @@ final class UnifiedAuthTests: XCTestCase {
         let list = try await call("access", local: true)
         XCTAssertEqual(list.status, 200)
         XCTAssertFalse(String(decoding: list.body, as: UTF8.self).contains(unattended.cookieValue))
-        let revoke = try await call("access/devices/\(unattended.device.id)/revoke", local: true)
+        let revoke = try await call("access/devices/\(unattended.device.id)/revoke", [String: Any](), local: true)
         XCTAssertEqual(revoke.status, 200)
         let after = try await call("device", tls: true, cookie: cookie)
         XCTAssertEqual(after.status, 401)

@@ -428,6 +428,10 @@ int main() {
     auto deniedAgain = startPair(lan, "Blocked", "web");
     CHECK(deniedAgain.reply.status == 403);
     CHECK(lan.send("GET", "/api/control-state", {}, cookiePersist).status == 200);
+    auto deniedApi = lan.send("GET", "/api/control-state");
+    CHECK(deniedApi.status == 403);
+    auto deniedApiDoc = JsonDoc::parse(deniedApi.body);
+    CHECK(deniedApiDoc && deniedApiDoc.root().boolean("denied", false));
 
     // 7. Unattended provisioning is TLS-only, exclusive and never exposes plaintext opt-out.
     auto badSecure = localAdmin("POST", "/api/access/devices",
@@ -457,6 +461,18 @@ int main() {
                    "{\"method\":\"credential\",\"id\":\"" + autoId + "\",\"credential\":\"" + autoToken + "\"}")
               .status == 200);
     CHECK(lan.send("GET", "/api/access").status == 403);
+
+    // A deny tombstone is per (transport, peer IP) and the gate answers denied
+    // addresses with 403 before it would report a revoked cookie as 401. The
+    // deny behavior above is asserted; clear the Direct tombstone so the
+    // revocation checks below exercise 401 on the same loopback peer.
+    {
+        std::lock_guard lock(state.mutex);
+        std::erase_if(state.auth.denied, [](const AuthDenied& entry) {
+            return entry.transport == AuthTransport::Direct;
+        });
+    }
+    CHECK(lan.send("GET", "/api/control-state").status == 401);
 
     // 8. Revocation removes the device, invalidates its cookie, and closes its sessions.
     auto revokePersist = localAdmin("POST", "/api/access/devices/" + deviceId + "/revoke", "{}");

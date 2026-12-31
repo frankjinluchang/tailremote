@@ -680,13 +680,22 @@ struct DirectAuth {
         }
     }
 
+    // Counts resident non-deny queue records for one transport/IP, including
+    // decided-but-undelivered and expired-but-unreaped records. Every request
+    // path reaps before enforcing the per-IP cap, so expired records cannot
+    // consume a slot in practice; counting them here keeps the cap tied to the
+    // queue's resident state until reap(now:) releases it. `now` stays in the
+    // signature for symmetry with the other queue queries.
     func pendingCount(transport: AuthTransport, ip: String, now: Date = Date()) -> Int {
         pending.values.filter {
             ($0.decision == .pending || $0.decision == .once || $0.decision == .persistent)
-                && $0.expiresAt > now && $0.transport == transport && $0.ip == ip
+                && $0.transport == transport && $0.ip == ip
         }.count
     }
 
+    // Counts live (unexpired) non-deny queue records across all transports and
+    // source IPs for the global cap. Expired records are reaped by request
+    // paths before this is checked.
     func activePendingCount(now: Date = Date()) -> Int {
         pending.values.filter {
             ($0.decision == .pending || $0.decision == .once || $0.decision == .persistent) && $0.expiresAt > now
