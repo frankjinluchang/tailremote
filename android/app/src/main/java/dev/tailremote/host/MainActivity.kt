@@ -1,137 +1,270 @@
 package dev.tailremote.host
 
+import android.Manifest
 import android.annotation.TargetApi
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * P0 host screen: a full-screen, easily identifiable blue test pattern so the viewer's
- * rendered video can be checked pixel-for-pixel in the emulator proof. On Android 14+
- * the consent intent requests whole-display sharing; the MediaProjection token is
- * single-use, so consent is requested exactly once and reused for all reconnects.
+ * Product host screen: start/stop screen sharing, see status, viewer URLs and the host key.
+ * Screen-capture consent is requested once per sharing start; the MediaProjection token is
+ * single-use and handed to the foreground service (Android 14/16 ordering: consent result
+ * -> startForegroundService -> service startForeground -> getMediaProjection ->
+ * createVirtualDisplay).
  */
 @Suppress("DEPRECATION")
 class MainActivity : Activity() {
     companion object {
-        private const val TAG = "TailRemoteP0"
+        /** Kept for the P0 harness: auto-start sharing shortly after launch. */
         const val EXTRA_AUTOSTART = "p0_autostart"
+
+        /** Debug-harness mode: show the P0 blue test pattern instead of the product home. */
+        const val EXTRA_TEST_PATTERN = "p0_test_pattern"
         private const val REQ_CONSENT = 1001
-        private const val BG_COLOR = 0xFF1060A0.toInt()
-        private const val SUB_COLOR = 0xFFD0E8FF.toInt()
+        private const val REQ_NOTIF = 1002
+        private const val BG = 0xFF0E1620.toInt()
+        private const val TEXT = 0xFFEAF2F8.toInt()
+        private const val MUTED = 0xFF9FB6C9.toInt()
+        private const val ACCENT = 0xFF2B8CBE.toInt()
+        private const val STOP_COLOR = 0xFFB23A3A.toInt()
+        private const val ERROR_COLOR = 0xFFFF8A8A.toInt()
     }
 
     private lateinit var mpm: MediaProjectionManager
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var clockView: TextView
     private lateinit var statusView: TextView
+    private lateinit var detailView: TextView
+    private lateinit var urlView: TextView
+    private lateinit var keyView: TextView
+    private lateinit var errorView: TextView
+    private lateinit var startButton: Button
+    private lateinit var stopButton: Button
+    private var clockView: TextView? = null
+    private var testPattern = false
     private var ticks = 0
     private var consentRequested = false
+    private var consentUiOpen = false
+    private var pendingStartAfterPermission = false
+    private var wasSharing = false
 
-    private val tickRunnable = object : Runnable {
+    private val tick = object : Runnable {
         override fun run() {
-            ticks++
-            clockView.text = "Time " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) + "\nTick " + ticks
-            statusView.text = statusLine()
-            handler.postDelayed(this, 1000)
+            refreshUi()
+            if (testPattern) {
+                ticks++
+                clockView?.text = "Time " + java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + "\nTick " + ticks
+            }
+            handler.postDelayed(this, 500)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         mpm = getSystemService(MediaProjectionManager::class.java)
-        P0Runtime.activity = this
+        HostRuntime.activity = this
+        testPattern = BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_TEST_PATTERN, false) == true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-        val root = LinearLayout(this)
-        root.orientation = LinearLayout.VERTICAL
-        root.gravity = Gravity.CENTER
-        root.setBackgroundColor(BG_COLOR)
-        root.setPadding(48, 48, 48, 48)
-
-        val title = TextView(this).apply {
-            text = "TailRemote P0"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 42f)
-            gravity = Gravity.CENTER
-        }
-        val sub = TextView(this).apply {
-            text = "Android host spike"
-            setTextColor(SUB_COLOR)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-            gravity = Gravity.CENTER
-        }
-        clockView = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
-            gravity = Gravity.CENTER
-        }
-        statusView = TextView(this).apply {
-            setTextColor(SUB_COLOR)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            gravity = Gravity.CENTER
-            text = statusLine()
-        }
-        root.addView(title)
-        root.addView(sub)
-        root.addView(clockView)
-        root.addView(statusView)
-        setContentView(root)
-        handler.post(tickRunnable)
-
-        if (intent?.getBooleanExtra(EXTRA_AUTOSTART, false) == true) {
-            handler.postDelayed({ beginSharing() }, 400)
+        setContentView(if (testPattern) buildTestPattern() else buildRoot())
+        handler.post(tick)
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_AUTOSTART, false) == true) {
+            handler.postDelayed({ if (testPattern) beginSharing() else onStartClicked() }, 400)
         }
     }
 
     override fun onResume() {
         super.onResume()
-        P0Runtime.activityResumed = true
-        if (::statusView.isInitialized) statusView.text = statusLine()
+        HostRuntime.activityResumed = true
+        refreshUi()
     }
 
     override fun onPause() {
-        P0Runtime.activityResumed = false
+        HostRuntime.activityResumed = false
         super.onPause()
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(tickRunnable)
-        if (P0Runtime.activity === this) {
-            P0Runtime.activity = null
-            P0Runtime.activityResumed = false
+        handler.removeCallbacks(tick)
+        if (HostRuntime.activity === this) {
+            HostRuntime.activity = null
+            HostRuntime.activityResumed = false
         }
         super.onDestroy()
     }
 
-    /** Request screen-capture consent exactly once per app process. */
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun label(text: String, sizeSp: Float, color: Int): TextView = TextView(this).apply {
+        this.text = text
+        setTextColor(color)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+    }
+
+    private fun buildRoot(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(BG)
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        root.addView(label("TailRemote", 30f, TEXT).apply { setTypeface(typeface, Typeface.BOLD) })
+        root.addView(label("Share this phone's screen with a browser", 15f, MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+
+        statusView = label("Not sharing", 22f, TEXT).apply {
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(24), 0, 0)
+        }
+        root.addView(statusView)
+        detailView = label("", 14f, MUTED).apply { setPadding(0, dp(4), 0, 0) }
+        root.addView(detailView)
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(16), 0, 0)
+        }
+        startButton = Button(this).apply {
+            text = "Start sharing"
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(ACCENT)
+            setOnClickListener { onStartClicked() }
+        }
+        stopButton = Button(this).apply {
+            text = "Stop"
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(STOP_COLOR)
+            setOnClickListener { onStopClicked() }
+        }
+        buttons.addView(startButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        })
+        buttons.addView(stopButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(8)
+        })
+        root.addView(buttons)
+
+        root.addView(label("OPEN IN A BROWSER", 12f, MUTED).apply { setPadding(0, dp(24), 0, dp(4)) })
+        urlView = label("—", 15f, ACCENT).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+        }
+        root.addView(urlView)
+
+        root.addView(label("HOST KEY (COMPARE OUT OF BAND)", 12f, MUTED).apply { setPadding(0, dp(20), 0, dp(4)) })
+        keyView = label("—", 12f, TEXT).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+        }
+        root.addView(keyView)
+
+        errorView = label("", 13f, ERROR_COLOR).apply {
+            setPadding(0, dp(16), 0, 0)
+            visibility = View.GONE
+        }
+        root.addView(errorView)
+
+        root.addView(label("Version ${BuildConfig.VERSION_NAME}", 12f, MUTED).apply {
+            setPadding(0, dp(24), 0, 0)
+        })
+
+        scroll.addView(root)
+        return scroll
+    }
+
+    /**
+     * P0 harness view: the full-screen blue test pattern the existing viewer e2e checks
+     * pixel-for-pixel. Only used when the debug harness passes EXTRA_TEST_PATTERN; the
+     * product home is always shown for normal launches.
+     */
+    private fun buildTestPattern(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xFF1060A0.toInt())
+            setPadding(48, 48, 48, 48)
+        }
+        root.addView(label("TailRemote", 42f, Color.WHITE).apply { gravity = Gravity.CENTER })
+        root.addView(label("Screen sharing test pattern", 22f, 0xFFD0E8FF.toInt()).apply {
+            gravity = Gravity.CENTER
+        })
+        clockView = label("", 28f, Color.WHITE).apply { gravity = Gravity.CENTER }
+        root.addView(clockView)
+        statusView = label("Idle", 16f, 0xFFD0E8FF.toInt()).apply { gravity = Gravity.CENTER }
+        root.addView(statusView)
+        return root
+    }
+
+    private fun onStartClicked() {
+        if (HostRuntime.sharing || HostRuntime.serviceForeground || consentRequested) return
+        if (!HostConfig.harnessActive) {
+            HostConfig.applySettings(HostSettings.load(this))
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingStartAfterPermission = true
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            return
+        }
+        beginSharing()
+    }
+
+    private fun onStopClicked() {
+        val svc = HostRuntime.service
+        if (svc != null) {
+            svc.stopFromUi()
+        } else {
+            consentRequested = false
+            consentUiOpen = false
+        }
+        refreshUi()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIF) {
+            val start = pendingStartAfterPermission
+            pendingStartAfterPermission = false
+            if (start) beginSharing()
+        }
+    }
+
+    /** Request screen-capture consent exactly once per sharing start. */
     fun beginSharing() {
         if (consentRequested) return
         consentRequested = true
-        P0Stats.consentRequests = P0Stats.consentRequests + 1
+        consentUiOpen = true
+        HostStats.consentRequests = HostStats.consentRequests + 1
         try {
             val intent = buildConsentIntent()
-            Log.i(TAG, "P0_STAGE consent_launch count=${P0Stats.consentRequests}")
+            HostLog.stage("consent_launch count=${HostStats.consentRequests}")
             startActivityForResult(intent, REQ_CONSENT)
         } catch (t: Throwable) {
             consentRequested = false
-            Log.e(TAG, "P0_STAGE consent_launch_failed ${t.javaClass.simpleName}: ${t.message}")
-            P0Stats.lastError = "consent launch failed: ${t.message}"
+            consentUiOpen = false
+            HostLog.error("STAGE consent_launch_failed ${t.javaClass.simpleName}: ${t.message}", t)
+            HostStats.lastError = "consent launch failed: ${t.message}"
+            refreshUi()
         }
     }
 
@@ -145,13 +278,15 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CONSENT) return
+        consentUiOpen = false
         if (resultCode != RESULT_OK || data == null) {
-            Log.e(TAG, "P0_STAGE consent_denied resultCode=$resultCode")
-            P0Stats.lastError = "consent denied resultCode=$resultCode"
+            HostLog.stage("consent_denied resultCode=$resultCode")
+            HostStats.lastError = "consent denied resultCode=$resultCode"
             consentRequested = false
+            refreshUi()
             return
         }
-        Log.i(TAG, "P0_STAGE consent_result_ok")
+        HostLog.stage("consent_result_ok")
         val svc = Intent(this, HostService::class.java).setAction(HostService.ACTION_START)
         startForegroundService(svc)
         // Give the foreground service a moment to start before consuming the one-time token.
@@ -159,23 +294,54 @@ class MainActivity : Activity() {
             try {
                 val projection = mpm.getMediaProjection(resultCode, data)
                 if (projection == null) {
-                    Log.e(TAG, "P0_STAGE get_media_projection_null")
-                    P0Stats.lastError = "getMediaProjection returned null"
+                    HostLog.error("STAGE get_media_projection_null")
+                    HostStats.lastError = "getMediaProjection returned null"
                 } else {
-                    Log.i(TAG, "P0_STAGE media_projection_obtained")
-                    P0Runtime.attachProjection(projection)
+                    HostLog.stage("media_projection_obtained")
+                    HostRuntime.attachProjection(projection)
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "P0_STAGE get_media_projection_failed ${t.javaClass.simpleName}: ${t.message}")
-                P0Stats.lastError = "getMediaProjection failed: ${t.message}"
+                HostLog.error("STAGE get_media_projection_failed ${t.javaClass.simpleName}: ${t.message}", t)
+                HostStats.lastError = "getMediaProjection failed: ${t.message}"
             }
+            refreshUi()
         }, 300)
     }
 
-    private fun statusLine(): String = when {
-        P0Stats.captureActive && P0Runtime.httpReady -> "SHARING on https://<device-ip>:${P0Config.httpPort}/"
-        P0Stats.captureActive -> "SHARING (starting HTTPS...)"
-        P0Stats.consentRequests > 0 -> "Waiting for screen-capture consent..."
-        else -> "Idle"
+    private fun refreshUi() {
+        if (!::statusView.isInitialized) return
+        val sharing = HostRuntime.sharing
+        val ready = HostRuntime.httpReady
+        val svc = HostRuntime.service
+        if (wasSharing && !sharing) {
+            consentRequested = false
+        }
+        wasSharing = sharing
+        if (!sharing && consentRequested && !consentUiOpen && HostRuntime.serviceStopped &&
+            svc == null && !HostRuntime.serviceForeground
+        ) {
+            consentRequested = false
+        }
+        statusView.text = when {
+            sharing && ready -> "Sharing"
+            sharing -> "Sharing — starting server…"
+            HostRuntime.serviceForeground -> "Starting…"
+            consentRequested -> "Waiting for screen-capture consent…"
+            else -> "Not sharing"
+        }
+        if (testPattern) return
+        val viewers = HostStats.activeSessionCount
+        detailView.text = "Viewers: $viewers  ·  Port: ${HostConfig.httpPort}  ·  ${HostConfig.fps} fps  ·  long edge ${HostConfig.captureMaxEdge}px" +
+            (if (HostConfig.tailnetOnly) "  ·  tailnet only" else "")
+        urlView.text = if (sharing && ready) {
+            HostService.hostUrls(HostConfig.httpPort).joinToString("\n")
+        } else {
+            "—"
+        }
+        keyView.text = HostStats.hostKey.ifEmpty { "—" }
+        errorView.text = HostStats.lastError
+        errorView.visibility = if (HostStats.lastError.isEmpty()) View.GONE else View.VISIBLE
+        startButton.isEnabled = !sharing && !HostRuntime.serviceForeground && !consentRequested
+        stopButton.isEnabled = sharing || HostRuntime.serviceForeground || consentRequested
     }
 }

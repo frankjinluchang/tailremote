@@ -36,4 +36,5 @@ object RtcNative {
         pps: ByteArray?
     ): Int
     external fun nativeStats(handle: Long): String
+    external fun nativeSendDataChannel(handle: Long, text: String): Int
 }

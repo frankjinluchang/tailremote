@@ -17,7 +17,7 @@
 
 #include "tailrtc.h"
 
-#define TAG "TailRemoteP0"
+#define TAG "TailRemote"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
@@ -464,4 +464,24 @@ Java_dev_tailremote_host_rtc_RtcNative_nativeStats(JNIEnv *env, jobject thiz, jl
         p0_clear_exc(env);
     }
     return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_tailremote_host_rtc_RtcNative_nativeSendDataChannel(JNIEnv *env, jobject thiz, jlong handle,
+                                                             jstring text)
+{
+    (void)thiz;
+    p0_rtc_t *p = p0_from_handle(handle);
+    if (!p || !p->rtc || !text) {
+        return -1;
+    }
+    const char *s = (*env)->GetStringUTFChars(env, text, NULL);
+    if (!s) {
+        p0_clear_exc(env);
+        return -1;
+    }
+    jsize len = (*env)->GetStringUTFLength(env, text);
+    int rc = tailrtc_send_datachannel(p->rtc, s, (size_t)len);
+    (*env)->ReleaseStringUTFChars(env, text, s);
+    return (jint)rc;
 }

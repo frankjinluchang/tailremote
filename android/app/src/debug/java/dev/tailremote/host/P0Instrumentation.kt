@@ -26,7 +26,7 @@ import java.io.FileOutputStream
  */
 class P0Instrumentation : Instrumentation() {
     companion object {
-        private const val TAG = "TailRemoteP0"
+        private const val TAG = HostLog.TAG
         private const val RESULT_FILE = "p0-results.json"
         private const val CONSENT_DUMP_FILE = "p0-consent-failure.txt"
     }
@@ -37,18 +37,20 @@ class P0Instrumentation : Instrumentation() {
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         val args = arguments ?: Bundle()
-        P0Config.autoApprove = argBool(args, "p0AutoApprove", true)
-        P0Config.relayGuestPort = argInt(args, "p0RelayGuest", 0)
-        P0Config.relayBrowserPort = argInt(args, "p0RelayBrowser", 0)
-        P0Config.httpPort = argInt(args, "p0Port", 7444)
-        P0Config.expectSessions = argInt(args, "p0ExpectSessions", 2)
-        P0Config.timeoutSec = argInt(args, "p0TimeoutSec", 180)
-        P0Config.captureMaxEdge = argInt(args, "p0MaxEdge", 1280)
-        P0Config.fps = argInt(args, "p0Fps", 30)
-        P0Config.maxBitrate = argInt(args, "p0Bitrate", 4_000_000)
+        HostConfig.autoApprove = argBool(args, "p0AutoApprove", true)
+        HostConfig.relayGuestPort = argInt(args, "p0RelayGuest", 0)
+        HostConfig.relayBrowserPort = argInt(args, "p0RelayBrowser", 0)
+        HostConfig.httpPort = argInt(args, "p0Port", 7444)
+        HostConfig.expectSessions = argInt(args, "p0ExpectSessions", 2)
+        HostConfig.timeoutSec = argInt(args, "p0TimeoutSec", 180)
+        HostConfig.captureMaxEdge = argInt(args, "p0MaxEdge", 1280)
+        HostConfig.fps = argInt(args, "p0Fps", 30)
+        HostConfig.maxBitrate = argInt(args, "p0Bitrate", 4_000_000)
+        HostConfig.relaySlots = argInt(args, "p0RelaySlots", 1)
+        HostConfig.harnessActive = true
         Log.i(
             TAG,
-            "P0_STAGE instrumentation_create autoApprove=${P0Config.autoApprove} relay=${P0Config.relayMode} guest=${P0Config.relayGuestPort} browser=${P0Config.relayBrowserPort} port=${P0Config.httpPort} expectSessions=${P0Config.expectSessions} timeout=${P0Config.timeoutSec} maxEdge=${P0Config.captureMaxEdge}"
+            "STAGE instrumentation_create autoApprove=${HostConfig.autoApprove} relay=${HostConfig.relayMode} guest=${HostConfig.relayGuestPort} browser=${HostConfig.relayBrowserPort} port=${HostConfig.httpPort} expectSessions=${HostConfig.expectSessions} timeout=${HostConfig.timeoutSec} maxEdge=${HostConfig.captureMaxEdge} relaySlots=${HostConfig.relaySlots}"
         )
         // Instrumentation.onCreate runs on the main thread and nothing calls onStart() for us.
         // start() spawns the instrumentation thread, which invokes onStart() -> runFlow().
@@ -97,76 +99,77 @@ class P0Instrumentation : Instrumentation() {
         var failure: String? = null
         var consentClicked = false
         try {
-            Log.i(TAG, "P0_STAGE instrumentation_start")
+            Log.i(TAG, "STAGE instrumentation_start")
             val intent = Intent(targetContext, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(MainActivity.EXTRA_AUTOSTART, false)
+                .putExtra(MainActivity.EXTRA_TEST_PATTERN, true)
             val started = startActivitySync(intent)
-            waitUntil(5000) { P0Runtime.activity != null && P0Runtime.activityResumed }
-            val activity = P0Runtime.activity
+            waitUntil(5000) { HostRuntime.activity != null && HostRuntime.activityResumed }
+            val activity = HostRuntime.activity
             if (activity == null) throw IllegalStateException("MainActivity did not start")
-            Log.i(TAG, "P0_STAGE activity_started class=${started?.javaClass?.name} resumed=${P0Runtime.activityResumed}")
+            Log.i(TAG, "STAGE activity_started class=${started?.javaClass?.name} resumed=${HostRuntime.activityResumed}")
 
             ui = try {
                 uiAutomation
             } catch (t: Throwable) {
-                Log.w(TAG, "P0_STAGE ui_automation_error ${t.javaClass.simpleName}: ${t.message}")
+                Log.w(TAG, "STAGE ui_automation_error ${t.javaClass.simpleName}: ${t.message}")
                 null
             }
-            runOnMainSync { P0Runtime.activity?.beginSharing() }
-            Log.i(TAG, "P0_STAGE consent_triggered")
+            runOnMainSync { HostRuntime.activity?.beginSharing() }
+            Log.i(TAG, "STAGE consent_triggered")
 
             if (ui != null) {
                 consentClicked = clickConsentDialog(ui!!, 25000)
-                Log.i(TAG, "P0_STAGE consent_click_result clicked=$consentClicked")
+                Log.i(TAG, "STAGE consent_click_result clicked=$consentClicked")
             } else {
-                Log.w(TAG, "P0_STAGE ui_automation_unavailable")
+                Log.w(TAG, "STAGE ui_automation_unavailable")
             }
 
-            waitUntil(45000) { P0Stats.captureActive && P0Runtime.httpReady }
-            if (!P0Stats.captureActive) {
-                throw IllegalStateException("capture did not start (consentClicked=$consentClicked lastError=${P0Stats.lastError})")
+            waitUntil(45000) { HostStats.captureActive && HostRuntime.httpReady }
+            if (!HostStats.captureActive) {
+                throw IllegalStateException("capture did not start (consentClicked=$consentClicked lastError=${HostStats.lastError})")
             }
-            if (!P0Runtime.httpReady) {
-                throw IllegalStateException("HTTPS server did not become ready (lastError=${P0Stats.lastError})")
+            if (!HostRuntime.httpReady) {
+                throw IllegalStateException("HTTPS server did not become ready (lastError=${HostStats.lastError})")
             }
-            Log.i(TAG, "P0_STAGE capture_and_http_ready capture=${P0Stats.captureWidth}x${P0Stats.captureHeight}")
+            Log.i(TAG, "STAGE capture_and_http_ready capture=${HostStats.captureWidth}x${HostStats.captureHeight}")
 
-            val deadline = System.currentTimeMillis() + P0Config.timeoutSec * 1000L
+            val deadline = System.currentTimeMillis() + HostConfig.timeoutSec * 1000L
             var lastLog = 0L
             while (System.currentTimeMillis() < deadline) {
-                if (P0Stats.streamingCount() >= P0Config.expectSessions) break
+                if (HostStats.streamingCount() >= HostConfig.expectSessions) break
                 if (System.currentTimeMillis() - lastLog > 5000) {
                     lastLog = System.currentTimeMillis()
                     Log.i(
                         TAG,
-                        "P0_STAGE waiting offers=${P0Stats.offerCount} streaming=${P0Stats.streamingCount()} frames=${P0Stats.framesSent} keyframes=${P0Stats.keyframesSent} stage=${P0Stats.stage} lastError=${P0Stats.lastError}"
+                        "STAGE waiting offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} frames=${HostStats.framesSent} keyframes=${HostStats.keyframesSent} stage=${HostStats.stage} lastError=${HostStats.lastError}"
                     )
                 }
                 Thread.sleep(250)
             }
-            if (P0Stats.streamingCount() < P0Config.expectSessions) {
+            if (HostStats.streamingCount() < HostConfig.expectSessions) {
                 throw IllegalStateException(
-                    "expected ${P0Config.expectSessions} streaming sessions, got ${P0Stats.streamingCount()} (offers=${P0Stats.offerCount}, lastError=${P0Stats.lastError})"
+                    "expected ${HostConfig.expectSessions} streaming sessions, got ${HostStats.streamingCount()} (offers=${HostStats.offerCount}, lastError=${HostStats.lastError})"
                 )
             }
             Log.i(
                 TAG,
-                "P0_STAGE target_sessions_reached streaming=${P0Stats.streamingCount()} offers=${P0Stats.offerCount} frames=${P0Stats.framesSent} keyframes=${P0Stats.keyframesSent}"
+                "STAGE target_sessions_reached streaming=${HostStats.streamingCount()} offers=${HostStats.offerCount} frames=${HostStats.framesSent} keyframes=${HostStats.keyframesSent}"
             )
         } catch (t: Throwable) {
             failure = t.javaClass.simpleName + ": " + t.message
-            Log.e(TAG, "P0_STAGE flow_failed $failure")
+            Log.e(TAG, "STAGE flow_failed $failure")
         }
 
         val ok = failure == null
-        P0Stats.resultsOk = ok
-        P0Stats.stage = if (ok) "done" else "failed"
-        P0Stats.resultsWritten = true
+        HostStats.resultsOk = ok
+        HostStats.stage = if (ok) "done" else "failed"
+        HostStats.resultsWritten = true
         try {
             writeResults(ok, failure, consentClicked)
         } catch (t: Throwable) {
-            Log.e(TAG, "P0_STAGE results_write_failed ${t.javaClass.simpleName}: ${t.message}")
+            Log.e(TAG, "STAGE results_write_failed ${t.javaClass.simpleName}: ${t.message}")
         }
         Log.i(TAG, "P0_RESULT_READY ok=$ok")
         // Keep the app (and its HTTPS server) alive long enough for the headless-Chrome E2E
@@ -178,13 +181,13 @@ class P0Instrumentation : Instrumentation() {
             Thread.sleep(45000)
         } catch (_: InterruptedException) {
         }
-        Log.i(TAG, "P0_STAGE instrumentation_done")
+        Log.i(TAG, "STAGE instrumentation_done")
         try {
             runOnMainSync {
                 finish(if (ok) Activity.RESULT_OK else Activity.RESULT_CANCELED, Bundle())
             }
         } catch (t: Throwable) {
-            Log.e(TAG, "P0_STAGE finish_failed ${t.javaClass.simpleName}: ${t.message}")
+            Log.e(TAG, "STAGE finish_failed ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
@@ -193,32 +196,32 @@ class P0Instrumentation : Instrumentation() {
         root.put("instrument", "p0")
         root.put("ok", ok)
         root.put("success", ok)
-        root.put("phase", P0Stats.stage)
+        root.put("phase", HostStats.stage)
         root.put("failure", failure ?: JSONObject.NULL)
         root.put("consentClicked", consentClicked)
-        root.put("expectSessions", P0Config.expectSessions)
-        root.put("relayMode", P0Config.relayMode)
-        root.put("httpPort", P0Config.httpPort)
-        root.put("stats", P0Stats.toJson())
-        root.put("rtcStats", P0Runtime.service?.debugRtcStats() ?: "")
-        root.put("session", P0Runtime.service?.debugSessionInfo() ?: JSONObject())
+        root.put("expectSessions", HostConfig.expectSessions)
+        root.put("relayMode", HostConfig.relayMode)
+        root.put("httpPort", HostConfig.httpPort)
+        root.put("stats", HostStats.toJson())
+        root.put("rtcStats", HostRuntime.service?.debugRtcStats() ?: "")
+        root.put("session", HostRuntime.service?.debugSessionInfo() ?: JSONObject())
         val ids = JSONObject()
-        val sessionIds = P0Stats.snapshotSessionIds()
-        val streamingIds = P0Stats.snapshotStreamingIds()
+        val sessionIds = HostStats.snapshotSessionIds()
+        val streamingIds = HostStats.snapshotStreamingIds()
         ids.put("offers", JSONArray(sessionIds))
         ids.put("streaming", JSONArray(streamingIds))
         ids.put("distinctStreaming", streamingIds.toSet().size)
         root.put("ids", ids)
         val assertions = JSONObject()
-        assertions.put("consentOnce", P0Stats.consentRequests == 1)
-        assertions.put("projectionStarted", P0Stats.projectionStarts >= 1)
-        assertions.put("noUnexpectedProjectionStop", P0Stats.projectionStops == 0)
-        assertions.put("offersAtLeastExpected", P0Stats.offerCount >= P0Config.expectSessions)
-        assertions.put("streamingAtLeastExpected", P0Stats.streamingCount() >= P0Config.expectSessions)
-        assertions.put("distinctSessionIds", sessionIds.toSet().size >= P0Config.expectSessions)
-        assertions.put("captureStillActive", P0Stats.captureActive)
-        assertions.put("framesSent", P0Stats.framesSent > 0)
-        assertions.put("keyframesSent", P0Stats.keyframesSent > 0)
+        assertions.put("consentOnce", HostStats.consentRequests == 1)
+        assertions.put("projectionStarted", HostStats.projectionStarts >= 1)
+        assertions.put("noUnexpectedProjectionStop", HostStats.projectionStops == 0)
+        assertions.put("offersAtLeastExpected", HostStats.offerCount >= HostConfig.expectSessions)
+        assertions.put("streamingAtLeastExpected", HostStats.streamingCount() >= HostConfig.expectSessions)
+        assertions.put("distinctSessionIds", sessionIds.toSet().size >= HostConfig.expectSessions)
+        assertions.put("captureStillActive", HostStats.captureActive)
+        assertions.put("framesSent", HostStats.framesSent > 0)
+        assertions.put("keyframesSent", HostStats.keyframesSent > 0)
         root.put("assertions", assertions)
         val text = root.toString()
         Log.i(TAG, "P0_RESULT_JSON $text")
@@ -236,14 +239,14 @@ class P0Instrumentation : Instrumentation() {
                     out.flush()
                 }
                 if (!tmp.renameTo(f)) {
-                    Log.w(TAG, "P0_STAGE results_rename_failed path=${f.absolutePath}")
+                    Log.w(TAG, "STAGE results_rename_failed path=${f.absolutePath}")
                     FileOutputStream(f).use { out ->
                         out.write(text.toByteArray(Charsets.UTF_8))
                         out.flush()
                     }
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "P0_STAGE results_write_error path=${f.absolutePath} ${t.message}")
+                Log.w(TAG, "STAGE results_write_error path=${f.absolutePath} ${t.message}")
             }
         }
     }
@@ -271,7 +274,7 @@ class P0Instrumentation : Instrumentation() {
         while (SystemClock.uptimeMillis() - start < timeoutMs) {
             // Consent may have been granted without our click, or just after a click whose
             // 800 ms check ran too early; report whether we actually clicked.
-            if (P0Stats.captureActive) return attempts > 0
+            if (HostStats.captureActive) return attempts > 0
             val root = try {
                 automation.rootInActiveWindow
             } catch (_: Throwable) {
@@ -286,7 +289,7 @@ class P0Instrumentation : Instrumentation() {
                 lastDump = describeNodes(nodes)
                 if (!loggedDump) {
                     loggedDump = true
-                    Log.i(TAG, "P0_STAGE ui_dump $lastDump")
+                    Log.i(TAG, "STAGE ui_dump $lastDump")
                 }
                 var target: AccessibilityNodeInfo? = null
                 for (n in nodes) {
@@ -318,7 +321,7 @@ class P0Instrumentation : Instrumentation() {
                     attempts++
                     Log.i(
                         TAG,
-                        "P0_STAGE consent_click_try attempt=$attempts id=${target.viewIdResourceName} text=${target.text} clickable=${target.isClickable}"
+                        "STAGE consent_click_try attempt=$attempts id=${target.viewIdResourceName} text=${target.text} clickable=${target.isClickable}"
                     )
                     var clicked = false
                     try {
@@ -333,7 +336,7 @@ class P0Instrumentation : Instrumentation() {
                         Thread.sleep(800)
                     } catch (_: InterruptedException) {
                     }
-                    if (P0Stats.captureActive) return true
+                    if (HostStats.captureActive) return true
                     if (attempts >= 4) {
                         break
                     }
@@ -348,7 +351,7 @@ class P0Instrumentation : Instrumentation() {
         try {
             val f = File(targetContext.filesDir, CONSENT_DUMP_FILE)
             FileOutputStream(f).use { out -> out.write(lastDump.toByteArray(Charsets.UTF_8)) }
-            Log.i(TAG, "P0_STAGE consent_dump_written path=${f.absolutePath}")
+            Log.i(TAG, "STAGE consent_dump_written path=${f.absolutePath}")
         } catch (_: Throwable) {
         }
         return false
@@ -414,9 +417,9 @@ class P0Instrumentation : Instrumentation() {
         try {
             automation.injectInputEvent(down, true)
             automation.injectInputEvent(up, true)
-            Log.i(TAG, "P0_STAGE consent_tap x=$x y=$y")
+            Log.i(TAG, "STAGE consent_tap x=$x y=$y")
         } catch (t: Throwable) {
-            Log.w(TAG, "P0_STAGE consent_tap_failed ${t.javaClass.simpleName}: ${t.message}")
+            Log.w(TAG, "STAGE consent_tap_failed ${t.javaClass.simpleName}: ${t.message}")
         } finally {
             down.recycle()
             up.recycle()

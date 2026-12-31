@@ -34,4 +34,19 @@ object LocalNet {
         }
         return out.toList()
     }
+
+    /** 100.64.0.0/10 is the Tailscale/CGNAT range used for tailnet addresses. */
+    fun isTailnetIp(ip: String): Boolean {
+        val parts = ip.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
+    }
+
+    fun tailnetIpv4s(): List<String> = localIpv4s().filter { isTailnetIp(it) }
+
+    /** Addresses the host advertises to viewers (tailnet-only mode hides LAN addresses). */
+    fun advertisedIpv4s(tailnetOnly: Boolean): List<String> =
+        if (tailnetOnly) tailnetIpv4s() else localIpv4s()
 }

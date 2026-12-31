@@ -4,10 +4,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Debug-only counters and evidence for the P0 spike. Written into p0-results.json and
- * exposed (debug builds only) at GET /p0/debug.
+ * Counters and evidence for the host. Written into p0-results.json (P0 harness) /
+ * p1-results.json (P1 harness) and exposed only in debug builds at GET /p0/debug.
+ * Field names are kept stable because the CI harness and report tooling read them.
  */
-object P0Stats {
+object HostStats {
     @Volatile var stage: String = "init"
     @Volatile var consentRequests: Int = 0
     @Volatile var projectionStarts: Int = 0
@@ -37,6 +38,10 @@ object P0Stats {
     @Volatile var lastError: String = ""
     @Volatile var resultsOk: Boolean = false
     @Volatile var resultsWritten: Boolean = false
+    @Volatile var activeSessionCount: Int = 0
+    @Volatile var pendingApprovalCount: Int = 0
+    @Volatile var trustedDeviceCount: Int = 0
+    @Volatile var hostKey: String = ""
 
     private val sessionIds = ArrayList<String>()
     private val streamingIds = ArrayList<String>()
@@ -88,10 +93,14 @@ object P0Stats {
         o.put("sessionsStreaming", streamingCount())
         o.put("sessionIds", JSONArray(snapshotSessionIds()))
         o.put("streamingSessionIds", JSONArray(snapshotStreamingIds()))
-        o.put("relayMode", P0Config.relayMode)
-        o.put("relayGuestPort", P0Config.relayGuestPort)
-        o.put("relayBrowserPort", P0Config.relayBrowserPort)
-        o.put("httpPort", P0Config.httpPort)
+        o.put("activeSessionCount", activeSessionCount)
+        o.put("pendingApprovalCount", pendingApprovalCount)
+        o.put("trustedDeviceCount", trustedDeviceCount)
+        o.put("hostKey", hostKey)
+        o.put("relayMode", HostConfig.relayMode)
+        o.put("relayGuestPort", HostConfig.relayGuestPort)
+        o.put("relayBrowserPort", HostConfig.relayBrowserPort)
+        o.put("httpPort", HostConfig.httpPort)
         o.put("lastError", lastError)
         o.put("resultsOk", resultsOk)
         o.put("resultsWritten", resultsWritten)

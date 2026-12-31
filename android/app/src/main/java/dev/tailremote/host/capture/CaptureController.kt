@@ -9,9 +9,9 @@ import android.media.projection.MediaProjection
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
+import dev.tailremote.host.HostLog
 import android.view.Surface
-import dev.tailremote.host.P0Stats
+import dev.tailremote.host.HostStats
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,7 +37,7 @@ class CaptureController(
     private val onStopped: () -> Unit
 ) {
     companion object {
-        private const val TAG = "TailRemoteP0"
+        private const val TAG = HostLog.TAG
         private const val HEX = "0123456789abcdef"
     }
 
@@ -60,8 +60,8 @@ class CaptureController(
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            Log.i(TAG, "P0_STAGE projection_on_stop")
-            P0Stats.projectionStops = P0Stats.projectionStops + 1
+            HostLog.stage("projection_on_stop")
+            HostStats.projectionStops = HostStats.projectionStops + 1
             val first = stopInternal(fromProjection = true)
             if (first) {
                 onStopped()
@@ -86,10 +86,10 @@ class CaptureController(
         codec = c
         try {
             val info = c.codecInfo
-            P0Stats.encoderName = info.name
+            HostStats.encoderName = info.name
             val caps = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val profiles = caps.profileLevels
-            P0Stats.encoderProfiles = profiles.joinToString(";") {
+            HostStats.encoderProfiles = profiles.joinToString(";") {
                 "${profileName(it.profile)}(${it.profile})/level(${it.level})"
             }
             var chosenProfile: Int? = null
@@ -107,8 +107,8 @@ class CaptureController(
             }
             val profileToUse: Int? = chosenProfile
             val levelToUse: Int? = chosenLevel
-            P0Stats.chosenProfile = chosenProfile?.let { profileName(it) } ?: "none"
-            P0Stats.chosenLevel = chosenLevel?.let { "0x" + Integer.toHexString(it) } ?: "none"
+            HostStats.chosenProfile = chosenProfile?.let { profileName(it) } ?: "none"
+            HostStats.chosenLevel = chosenLevel?.let { "0x" + Integer.toHexString(it) } ?: "none"
 
             fun buildFormat(withProfile: Boolean): MediaFormat {
                 val f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
@@ -128,7 +128,7 @@ class CaptureController(
                 c.configure(buildFormat(true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 configured = true
             } catch (t: Throwable) {
-                Log.w(TAG, "P0_STAGE encoder_profile_configure_failed ${t.javaClass.simpleName}: ${t.message}")
+                HostLog.warn("STAGE encoder_profile_configure_failed ${t.javaClass.simpleName}: ${t.message}")
             }
             if (!configured) {
                 try {
@@ -137,18 +137,18 @@ class CaptureController(
                 }
                 try {
                     c.configure(buildFormat(false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    P0Stats.chosenProfile = "default"
-                    P0Stats.chosenLevel = "default"
+                    HostStats.chosenProfile = "default"
+                    HostStats.chosenLevel = "default"
                     configured = true
                 } catch (t: Throwable) {
-                    Log.e(TAG, "P0_STAGE encoder_configure_failed ${t.javaClass.simpleName}: ${t.message}")
+                    HostLog.error("STAGE encoder_configure_failed ${t.javaClass.simpleName}: ${t.message}")
                     throw IllegalStateException("MediaCodec configure failed: ${t.message}", t)
                 }
             }
             val surface: Surface = c.createInputSurface()
             c.start()
             val vd = projection.createVirtualDisplay(
-                "TailRemoteP0",
+                "TailRemote",
                 width,
                 height,
                 densityDpi,
@@ -162,12 +162,10 @@ class CaptureController(
             val t = Thread({ drainLoop(c) }, "p0-encoder-drain")
             drainThread = t
             t.start()
-            Log.i(
-                TAG,
-                "P0_STAGE capture_started encoder=${info.name} size=${width}x${height} density=$densityDpi fps=$fps bitrate=$bitrate profile=${P0Stats.chosenProfile} level=${P0Stats.chosenLevel} profiles=${P0Stats.encoderProfiles}"
+            HostLog.stage("capture_started encoder=${info.name} size=${width}x${height} density=$densityDpi fps=$fps bitrate=$bitrate profile=${HostStats.chosenProfile} level=${HostStats.chosenLevel} profiles=${HostStats.encoderProfiles}"
             )
         } catch (t: Throwable) {
-            Log.e(TAG, "P0_STAGE capture_start_error ${t.javaClass.simpleName}: ${t.message}")
+            HostLog.error("STAGE capture_start_error ${t.javaClass.simpleName}: ${t.message}")
             try {
                 projection.unregisterCallback(projectionCallback)
             } catch (_: Throwable) {
@@ -210,7 +208,7 @@ class CaptureController(
             stopped = true
         }
         running = false
-        Log.i(TAG, "P0_STAGE capture_stopping fromProjection=$fromProjection")
+        HostLog.stage("capture_stopping fromProjection=$fromProjection")
         val c = codec
         val vd = virtualDisplay
         val p = projection
@@ -253,8 +251,8 @@ class CaptureController(
                 }
             }
         }
-        P0Stats.captureActive = false
-        Log.i(TAG, "P0_STAGE capture_stopped")
+        HostStats.captureActive = false
+        HostLog.stage("capture_stopped")
         return true
     }
 
@@ -267,7 +265,7 @@ class CaptureController(
                         p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
                         c.setParameters(p)
                     } catch (t: Throwable) {
-                        Log.w(TAG, "P0_STAGE sync_frame_param_error ${t.message}")
+                        HostLog.warn("STAGE sync_frame_param_error ${t.message}")
                     }
                 }
                 val br = pendingBitrate.getAndSet(0)
@@ -277,7 +275,7 @@ class CaptureController(
                         p.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, br.coerceIn(300_000, 8_000_000))
                         c.setParameters(p)
                     } catch (t: Throwable) {
-                        Log.w(TAG, "P0_STAGE bitrate_param_error ${t.message}")
+                        HostLog.warn("STAGE bitrate_param_error ${t.message}")
                     }
                 }
                 val idx = c.dequeueOutputBuffer(bufferInfo, 8_000L)
@@ -285,15 +283,15 @@ class CaptureController(
                     idx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val f = c.outputFormat
-                        P0Stats.csdSummary = P0Stats.csdSummary + "format:" + describeFormat(f) + "|"
-                        Log.i(TAG, "P0_STAGE encoder_format ${describeFormat(f)}")
+                        HostStats.csdSummary = HostStats.csdSummary + "format:" + describeFormat(f) + "|"
+                        HostLog.stage("encoder_format ${describeFormat(f)}")
                         extractCsdFromFormat(f)
                     }
                     idx >= 0 -> handleOutput(c, idx)
                 }
             } catch (t: Throwable) {
                 if (running) {
-                    Log.e(TAG, "P0_STAGE drain_error ${t.javaClass.simpleName}: ${t.message}")
+                    HostLog.error("STAGE drain_error ${t.javaClass.simpleName}: ${t.message}")
                 }
                 break
             }
@@ -311,7 +309,7 @@ class CaptureController(
                 out.limit(info.offset + info.size)
                 out.get(data, 0, info.size)
             } catch (t: Throwable) {
-                Log.e(TAG, "P0_STAGE output_buffer_error ${t.javaClass.simpleName}: ${t.message}")
+                HostLog.error("STAGE output_buffer_error ${t.javaClass.simpleName}: ${t.message}")
                 return
             }
             if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
@@ -332,9 +330,9 @@ class CaptureController(
                 inBand = types.contains(7) && types.contains(8)
                 if (!keyframePayloadLogged) {
                     keyframePayloadLogged = true
-                    P0Stats.firstKeyframeInBandSpsPps = inBand
-                    P0Stats.firstKeyframeNalTypes = types.joinToString(",")
-                    Log.i(TAG, "P0_STAGE first_keyframe inband_sps_pps=$inBand nalTypes=$types size=${data.size}")
+                    HostStats.firstKeyframeInBandSpsPps = inBand
+                    HostStats.firstKeyframeNalTypes = types.joinToString(",")
+                    HostLog.stage("first_keyframe inband_sps_pps=$inBand nalTypes=$types size=${data.size}")
                 }
             }
             val sps = if (keyframe && !inBand) spsNal else null
@@ -342,19 +340,17 @@ class CaptureController(
             frameCount++
             if (!firstFrameLogged) {
                 firstFrameLogged = true
-                Log.i(TAG, "P0_STAGE first_frame ptsUs=${info.presentationTimeUs} size=${data.size} keyframe=$keyframe")
+                HostLog.stage("first_frame ptsUs=${info.presentationTimeUs} size=${data.size} keyframe=$keyframe")
             }
             val now = System.currentTimeMillis()
             if (now - lastFrameLogMs >= 2000) {
                 lastFrameLogMs = now
-                Log.i(
-                    TAG,
-                    "P0_STAGE encoded count=$frameCount ptsUs=${info.presentationTimeUs} lastSize=${data.size} lastKeyframe=$keyframe spsStored=${spsNal != null} ppsStored=${ppsNal != null}"
+                HostLog.stage("encoded count=$frameCount ptsUs=${info.presentationTimeUs} lastSize=${data.size} lastKeyframe=$keyframe spsStored=${spsNal != null} ppsStored=${ppsNal != null}"
                 )
             }
             onFrame(EncodedFrame(data, info.presentationTimeUs, keyframe, sps, pps))
         } catch (t: Throwable) {
-            Log.e(TAG, "P0_STAGE output_handle_error ${t.javaClass.simpleName}: ${t.message}")
+            HostLog.error("STAGE output_handle_error ${t.javaClass.simpleName}: ${t.message}")
         } finally {
             try {
                 c.releaseOutputBuffer(index, false)
@@ -377,7 +373,7 @@ class CaptureController(
         var found = false
         if (csd0 != null) found = parseParameterSets(copyBytes(csd0), "csd-0") || found
         if (csd1 != null) found = parseParameterSets(copyBytes(csd1), "csd-1") || found
-        if (!found) Log.w(TAG, "P0_STAGE csd_missing")
+        if (!found) HostLog.warn("STAGE csd_missing")
     }
 
     private fun parseParameterSets(data: ByteArray, source: String): Boolean {
@@ -390,9 +386,9 @@ class CaptureController(
             sb.append("type=").append(type).append(",len=").append(nal.size).append(';')
             if (type == 7 && nal.size > 3) {
                 spsNal = nal
-                P0Stats.spsProfileIdc = nal[1].toInt() and 0xff
-                P0Stats.spsConstraint = nal[2].toInt() and 0xff
-                P0Stats.spsLevelIdc = nal[3].toInt() and 0xff
+                HostStats.spsProfileIdc = nal[1].toInt() and 0xff
+                HostStats.spsConstraint = nal[2].toInt() and 0xff
+                HostStats.spsLevelIdc = nal[3].toInt() and 0xff
                 found = true
             } else if (type == 8 && nal.size > 1) {
                 ppsNal = nal
@@ -400,8 +396,8 @@ class CaptureController(
             }
         }
         if (sb.isNotEmpty()) {
-            P0Stats.csdSummary = P0Stats.csdSummary + source + ":" + sb.toString() + "|"
-            Log.i(TAG, "P0_STAGE params_$source $sb")
+            HostStats.csdSummary = HostStats.csdSummary + source + ":" + sb.toString() + "|"
+            HostLog.stage("params_$source $sb")
         }
         return found
     }

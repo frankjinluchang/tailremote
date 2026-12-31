@@ -13,40 +13,51 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
-import android.util.Log
 import android.view.WindowManager
-import dev.tailremote.host.auth.AuthStub
+import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.FileDeviceStore
 import dev.tailremote.host.capture.CaptureController
-import dev.tailremote.host.net.HttpsServer
+import dev.tailremote.host.net.AndroidAssetSource
+import dev.tailremote.host.net.DirectServer
 import dev.tailremote.host.net.Router
 import dev.tailremote.host.net.TlsIdentity
 import dev.tailremote.host.net.TlsIdentityFactory
 import dev.tailremote.host.rtc.SessionManager
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.security.SecureRandom
 
 /**
- * Foreground service (mediaProjection type) that owns the P0 host: capture pipeline,
- * tailrtc engine and the minimal Direct HTTPS server. Started from the Activity only
- * after screen-capture consent is granted; becomes foreground immediately.
+ * Foreground service (mediaProjection type) that owns the host while sharing:
+ * MediaProjection -> VirtualDisplay -> MediaCodec capture, tailrtc viewer session(s), the
+ * Direct HTTPS server and the approval/auth state. Started from the Activity only after
+ * screen-capture consent is granted; becomes foreground immediately.
  */
 class HostService : Service() {
     companion object {
-        private const val TAG = "TailRemoteP0"
         const val ACTION_START = "dev.tailremote.host.action.START"
-        private const val CHANNEL_ID = "p0_host"
-        private const val NOTIF_ID = 42
+        const val ACTION_STOP = "dev.tailremote.host.action.STOP"
+        private const val CHANNEL_SHARING = "host_sharing"
+        private const val NOTIF_SHARING = 1001
+        private const val HEX = "0123456789abcdef"
 
         @Volatile var running: Boolean = false
+
+        /** Viewer URLs for the current settings; localhost fallback when no network address. */
+        fun hostUrls(port: Int): List<String> {
+            val ips = LocalNet.advertisedIpv4s(HostConfig.tailnetOnly)
+            if (ips.isEmpty()) return listOf("https://127.0.0.1:$port/")
+            return ips.map { "https://$it:$port/" }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var capture: CaptureController? = null
-    private var sessions: SessionManager? = null
-    private var server: HttpsServer? = null
-    private var identity: TlsIdentity? = null
-    private var auth: AuthStub? = null
+    @Volatile private var capture: CaptureController? = null
+    @Volatile private var sessions: SessionManager? = null
+    @Volatile private var server: DirectServer? = null
+    @Volatile private var identity: TlsIdentity? = null
+    @Volatile private var auth: AuthState? = null
     private var deviceId: String = ""
     private var captureWidth: Int = 0
     private var captureHeight: Int = 0
@@ -55,34 +66,50 @@ class HostService : Service() {
     private var displayDensity: Int = 0
     private var started = false
     @Volatile private var stopping = false
+    private var lastNotifText = ""
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            try {
+                refreshPeriodicState()
+            } catch (_: Throwable) {
+            }
+            mainHandler.postDelayed(this, 1000)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        P0Runtime.service = this
-        P0Runtime.serviceStopped = false
+        HostRuntime.service = this
+        HostRuntime.serviceStopped = false
         createChannel()
+        mainHandler.post(ticker)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            if (started || running) stopSharing("user_stop") else stopSelf()
+            return START_NOT_STICKY
+        }
         // Android 16 enforces a 5 s deadline: become foreground before any other work.
         try {
             startForeground(
-                NOTIF_ID,
-                buildNotification("Starting..."),
+                NOTIF_SHARING,
+                buildSharingNotification("Starting…"),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             )
         } catch (t: Throwable) {
-            Log.e(TAG, "P0_STAGE fgs_failed ${t.javaClass.simpleName}: ${t.message}")
-            P0Stats.lastError = "startForeground failed: ${t.message}"
+            HostLog.error("STAGE fgs_failed ${t.javaClass.simpleName}: ${t.message}", t)
+            HostStats.lastError = "startForeground failed: ${t.message}"
             stopSelf()
             return START_NOT_STICKY
         }
         running = true
-        P0Runtime.onServiceForeground(this)
+        HostRuntime.onServiceForeground(this)
         if (!started) {
-            val pending = P0Runtime.takePendingProjection()
+            val pending = HostRuntime.takePendingProjection()
             if (pending != null) {
                 beginSharing(pending)
             }
@@ -94,23 +121,23 @@ class HostService : Service() {
     fun beginSharing(projection: MediaProjection) {
         if (started || stopping) return
         started = true
-        deviceId = randomHex(16)
+        deviceId = loadOrCreateDeviceId()
         val (w, h, density) = realDisplaySize()
         displayWidth = w
         displayHeight = h
         displayDensity = density
         val longEdge = maxOf(w, h, 1)
-        val scale = minOf(1.0, P0Config.captureMaxEdge.toDouble() / longEdge.toDouble())
+        val scale = minOf(1.0, HostConfig.captureMaxEdge.toDouble() / longEdge.toDouble())
         captureWidth = maxOf(2, ((w * scale).toInt() / 2) * 2)
         captureHeight = maxOf(2, ((h * scale).toInt() / 2) * 2)
-        Log.i(
-            TAG,
-            "P0_STAGE capture_config display=${w}x${h} density=$density capture=${captureWidth}x${captureHeight} fps=${P0Config.fps} bitrate=${P0Config.maxBitrate}"
+        HostLog.stage(
+            "capture_config display=${w}x${h} density=$density capture=${captureWidth}x${captureHeight} fps=${HostConfig.fps} bitrate=${HostConfig.maxBitrate} tailnetOnly=${HostConfig.tailnetOnly}"
         )
 
         val sessionMgr = SessionManager(
             keyframeRequester = { capture?.requestKeyframe() },
-            bitrateSetter = { bps -> capture?.setBitrate(bps) }
+            bitrateSetter = { bps -> capture?.setBitrate(bps) },
+            onSessionEnded = { gid, sid -> auth?.endSession(gid, sid) }
         )
         sessions = sessionMgr
         val cap = CaptureController(
@@ -119,58 +146,95 @@ class HostService : Service() {
         )
         capture = cap
         try {
-            cap.start(projection, captureWidth, captureHeight, density, P0Config.fps, P0Config.maxBitrate)
+            cap.start(projection, captureWidth, captureHeight, density, HostConfig.fps, HostConfig.maxBitrate)
         } catch (t: Throwable) {
-            Log.e(TAG, "P0_STAGE capture_start_failed ${t.javaClass.simpleName}: ${t.message}")
-            P0Stats.lastError = "capture start failed: ${t.message}"
+            HostLog.error("STAGE capture_start_failed ${t.javaClass.simpleName}: ${t.message}", t)
+            HostStats.lastError = "capture start failed: ${t.message}"
             stopSharing("capture_start_failed")
             return
         }
-        P0Stats.captureActive = true
-        P0Stats.captureWidth = captureWidth
-        P0Stats.captureHeight = captureHeight
-        P0Stats.projectionStarts = P0Stats.projectionStarts + 1
-        P0Stats.stage = "capture_started"
-        updateNotification("Sharing screen on port ${P0Config.httpPort}")
+        HostStats.captureActive = true
+        HostStats.captureWidth = captureWidth
+        HostStats.captureHeight = captureHeight
+        HostStats.projectionStarts = HostStats.projectionStarts + 1
+        HostStats.stage = "capture_started"
+        HostStats.lastError = ""
+        HostRuntime.onSharingStarted()
+        updateSharingNotification(force = true)
 
-        // Self-signed identity generation + HTTPS listener start off the main thread.
+        // Identity generation + HTTPS listener start off the main thread.
         Thread({
             try {
-                val sanIps = (listOf("127.0.0.1") + LocalNet.localIpv4s()).distinct()
+                val sanIps = (listOf("127.0.0.1") + LocalNet.advertisedIpv4s(HostConfig.tailnetOnly)).distinct()
                 val id = TlsIdentityFactory.generate(sanIps)
                 if (stopping) return@Thread
                 identity = id
-                val a = AuthStub(
+                HostStats.hostKey = id.hostKey
+                val a = AuthState(
                     hostKey = id.hostKey,
                     deviceId = deviceId,
-                    autoApprove = P0Config.autoApprove && BuildConfig.DEBUG
+                    store = FileDeviceStore(File(filesDir, "auth/devices.json")),
+                    autoApprove = { HostConfig.autoApprove && BuildConfig.DEBUG },
+                    grantInUse = { gid -> sessionMgr.isOwnerActive(gid) },
+                    log = { msg -> HostLog.stage(msg) }
                 )
                 auth = a
-                val router = Router(assets, a, sessionMgr) { buildStatusJson(id) }
-                val srv = HttpsServer(P0Config.httpPort, router::handle) { msg -> Log.i(TAG, msg) }
+                val router = Router(
+                    assets = AndroidAssetSource(assets),
+                    auth = a,
+                    sessions = sessionMgr,
+                    statusProvider = { buildStatusJson(id) },
+                    debugProvider = { buildDebugJson(id) },
+                    debugEnabled = BuildConfig.DEBUG
+                )
+                val srv = DirectServer(
+                    port = HostConfig.httpPort,
+                    routes = router::handle,
+                    log = { msg -> HostLog.http(msg) }
+                )
                 if (stopping) return@Thread
                 server = srv
-                srv.start(TlsIdentityFactory.buildSslContext(id)) {
-                    P0Runtime.httpReady = true
-                    P0Stats.stage = "http_ready"
+                val started = srv.start(TlsIdentityFactory.buildSslContext(id)) {
+                    if (!stopping) {
+                        HostRuntime.httpReady = true
+                        HostStats.stage = "http_ready"
+                    }
                 }
-                Log.i(TAG, "P0_STAGE host_key ${id.hostKey} san=${id.sanIps}")
+                if (!started || stopping) {
+                    HostLog.stage("server_start_aborted stopping=$stopping started=$started")
+                    srv.stop()
+                    server = null
+                    HostRuntime.httpReady = false
+                    return@Thread
+                }
+                HostLog.stage("host_key ${id.hostKey} san=${id.sanIps}")
+                HostLog.stage("urls ${hostUrls(HostConfig.httpPort).joinToString(" ")}")
+                mainHandler.post { updateSharingNotification(force = true) }
             } catch (t: Throwable) {
-                Log.e(TAG, "P0_STAGE server_start_failed ${t.javaClass.simpleName}: ${t.message}", t)
-                P0Stats.lastError = "server start failed: ${t.message}"
+                HostLog.error("STAGE server_start_failed ${t.javaClass.simpleName}: ${t.message}", t)
+                HostStats.lastError = "server start failed: ${t.message}"
                 mainHandler.post { stopSharing("server_start_failed") }
             }
-        }, "p0-server-start").start()
+        }, "tailremote-server-start").start()
+    }
+
+    /** Product Stop button / notification Stop action. Safe to call on the main thread. */
+    fun stopFromUi() {
+        stopSharing("user_stop")
     }
 
     private fun stopSharing(reason: String) {
         if (stopping) return
         stopping = true
-        Log.i(TAG, "P0_STAGE stop_sharing reason=$reason")
+        HostLog.stage("stop_sharing reason=$reason")
+        if (HostStats.captureActive) {
+            HostStats.projectionStops = HostStats.projectionStops + 1
+        }
         running = false
-        P0Stats.captureActive = false
-        P0Stats.stage = "stopped:$reason"
-        P0Runtime.httpReady = false
+        HostStats.captureActive = false
+        HostStats.activeSessionCount = 0
+        HostStats.stage = "stopped:$reason"
+        HostRuntime.onSharingStopped()
         val srv = server
         server = null
         try {
@@ -190,8 +254,11 @@ class HostService : Service() {
         } catch (_: Throwable) {
         }
         started = false
-        P0Runtime.serviceStopped = true
-        P0Runtime.serviceForeground = false
+        auth = null
+        identity = null
+        HostRuntime.clearPendingProjection()
+        HostRuntime.serviceStopped = true
+        HostRuntime.serviceForeground = false
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } catch (_: Throwable) {
@@ -200,20 +267,21 @@ class HostService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(ticker)
         if (!stopping) {
             stopSharing("service_destroy")
         }
-        if (P0Runtime.service === this) {
-            P0Runtime.service = null
-            P0Runtime.serviceForeground = false
+        if (HostRuntime.service === this) {
+            HostRuntime.service = null
+            HostRuntime.serviceForeground = false
         }
-        P0Stats.captureActive = false
-        P0Runtime.httpReady = false
+        HostStats.captureActive = false
+        HostRuntime.onSharingStopped()
         super.onDestroy()
     }
 
     fun debugRtcStats(): String = try {
-        sessions?.debugStats() ?: ""
+        sessions?.currentStats() ?: ""
     } catch (_: Throwable) {
         ""
     }
@@ -222,6 +290,39 @@ class HostService : Service() {
         sessions?.debugInfo() ?: JSONObject()
     } catch (_: Throwable) {
         JSONObject()
+    }
+
+    private fun refreshPeriodicState() {
+        val s = sessions
+        val a = auth
+        HostStats.activeSessionCount = s?.activeCount() ?: 0
+        HostStats.pendingApprovalCount = a?.pendingCount() ?: 0
+        HostStats.trustedDeviceCount = a?.deviceCount() ?: 0
+        if (HostRuntime.sharing) updateSharingNotification(force = false)
+    }
+
+    private fun loadOrCreateDeviceId(): String {
+        val dir = File(filesDir, "host")
+        val f = File(dir, "device-id")
+        try {
+            if (f.exists()) {
+                val s = f.readText(Charsets.UTF_8).trim()
+                if (s.length == 32 && s.all { it in '0'..'9' || it in 'a'..'f' }) return s
+            }
+        } catch (_: Throwable) {
+        }
+        val id = randomHex(16)
+        try {
+            dir.mkdirs()
+            val tmp = File(dir, "device-id.tmp")
+            tmp.writeText(id, Charsets.UTF_8)
+            if (!tmp.renameTo(f)) {
+                f.delete()
+                if (!tmp.renameTo(f)) return id
+            }
+        } catch (_: Throwable) {
+        }
+        return id
     }
 
     @Suppress("DEPRECATION")
@@ -239,18 +340,31 @@ class HostService : Service() {
     }
 
     private fun buildStatusJson(id: TlsIdentity): JSONObject {
+        val a = auth
+        val s = sessions
+        val debug = s?.debugInfo()
+        val active = s?.activeCount() ?: 0
         val display = JSONObject()
             .put("id", "main")
-            .put("name", "Android screen")
+            .put("name", "Phone screen")
             .put("width", captureWidth)
             .put("height", captureHeight)
             .put("pixelWidth", captureWidth)
             .put("pixelHeight", captureHeight)
-            .put("refreshRate", P0Config.fps)
+            .put("refreshRate", HostConfig.fps)
             .put("primary", true)
             .put("isVirtual", false)
             .put("hdr", false)
             .put("modes", JSONArray())
+        val sessionsArr = JSONArray()
+        val ids = debug?.optJSONArray("activeSessionIds") ?: JSONArray()
+        for (i in 0 until ids.length()) {
+            sessionsArr.put(
+                JSONObject()
+                    .put("id", ids.optString(i))
+                    .put("connected", debug?.optBoolean("connected", false) ?: false)
+            )
+        }
         val root = JSONObject()
         root.put("deviceId", deviceId)
         root.put("hostKey", id.hostKey)
@@ -259,14 +373,14 @@ class HostService : Service() {
         root.put("deviceType", "mobile")
         root.put("language", "en")
         root.put("codecs", JSONArray().put("H264"))
-        root.put("screenRecording", P0Stats.captureActive)
+        root.put("screenRecording", HostStats.captureActive)
         root.put("accessibility", false)
         root.put("stylus", false)
         root.put("supportsQualityMode", false)
         root.put("sameDevice", false)
         root.put("localSettings", JSONObject())
         root.put("displays", JSONArray().put(display))
-        root.put("connections", 0)
+        root.put("connections", active)
         root.put("networkError", false)
         root.put("launchAtLogin", false)
         root.put("remoteUnlock", false)
@@ -277,43 +391,80 @@ class HostService : Service() {
         root.put("virtualDisplayDriverInstalled", false)
         root.put("embeddedCursor", false)
         root.put("scrollDirection", "natural")
-        root.put("access", JSONObject().put("pendingCount", 0).put("deviceCount", 1))
-        root.put("sessions", JSONArray())
-        root.put("update", JSONObject().put("current", "0.0.1-p0"))
-        root.put("lastSessionError", if (P0Stats.lastError.isEmpty()) JSONObject.NULL else P0Stats.lastError)
+        root.put("access", JSONObject().put("pendingCount", a?.pendingCount() ?: 0).put("deviceCount", a?.deviceCount() ?: 0))
+        root.put("sessions", sessionsArr)
+        root.put("update", JSONObject().put("current", BuildConfig.VERSION_NAME))
+        root.put("lastSessionError", if (HostStats.lastError.isEmpty()) JSONObject.NULL else HostStats.lastError)
         return root
+    }
+
+    private fun buildDebugJson(id: TlsIdentity): JSONObject {
+        val o = HostStats.toJson()
+        o.put("rtcStats", debugRtcStats())
+        o.put("session", debugSessionInfo())
+        o.put("authPending", auth?.pendingCount() ?: 0)
+        o.put("authDevices", auth?.deviceCount() ?: 0)
+        o.put("hostKey", id.hostKey)
+        o.put("serverReady", HostRuntime.httpReady)
+        return o
     }
 
     private fun createChannel() {
         val nm = getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-            val ch = NotificationChannel(CHANNEL_ID, "TailRemote P0 screen sharing", NotificationManager.IMPORTANCE_LOW)
-            ch.description = "Ongoing screen sharing notification"
+        if (nm.getNotificationChannel(CHANNEL_SHARING) == null) {
+            val ch = NotificationChannel(CHANNEL_SHARING, "Screen sharing", NotificationManager.IMPORTANCE_LOW)
+            ch.description = "Ongoing notification while the screen is shared"
+            ch.setShowBadge(false)
             nm.createNotificationChannel(ch)
         }
     }
 
-    private fun buildNotification(text: String): Notification {
-        val pi = PendingIntent.getActivity(
+    @Suppress("DEPRECATION")
+    private fun buildSharingNotification(text: String): Notification {
+        val contentIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("TailRemote P0")
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, HostService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopAction = Notification.Action.Builder(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            "Stop",
+            stopIntent
+        ).build()
+        return Notification.Builder(this, CHANNEL_SHARING)
+            .setContentTitle("TailRemote")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setOngoing(true)
-            .setContentIntent(pi)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(contentIntent)
+            .addAction(stopAction)
             .build()
     }
 
-    private fun updateNotification(text: String) {
+    private fun updateSharingNotification(force: Boolean) {
+        val text = if (!HostRuntime.sharing) {
+            "Starting…"
+        } else {
+            val n = sessions?.activeCount() ?: 0
+            "Sharing screen — $n viewer" + (if (n == 1) "" else "s")
+        }
+        if (!force && text == lastNotifText) return
+        lastNotifText = text
         try {
-            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+            getSystemService(NotificationManager::class.java).notify(NOTIF_SHARING, buildSharingNotification(text))
         } catch (t: Throwable) {
-            Log.w(TAG, "P0_STAGE notify_failed ${t.message}")
+            HostLog.warn("STAGE notify_failed ${t.message}")
         }
     }
 
@@ -322,8 +473,8 @@ class HostService : Service() {
         SecureRandom().nextBytes(b)
         val sb = StringBuilder(bytes * 2)
         for (x in b) {
-            sb.append("0123456789abcdef"[(x.toInt() shr 4) and 0x0f])
-            sb.append("0123456789abcdef"[x.toInt() and 0x0f])
+            sb.append(HEX[(x.toInt() shr 4) and 0x0f])
+            sb.append(HEX[x.toInt() and 0x0f])
         }
         return sb.toString()
     }

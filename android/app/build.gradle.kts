@@ -14,8 +14,8 @@ android {
         applicationId = "dev.tailremote.host"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.0.1-p0"
+        versionCode = 2
+        versionName = "0.1.0-p1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -50,6 +50,14 @@ android {
         }
     }
 
+    testOptions {
+        unitTests {
+            // Pure-JVM tests must not need a device; Android framework classes used by
+            // tested modules are avoided (only org.json is supplied by the test dependency).
+            isReturnDefaultValues = true
+        }
+    }
+
     sourceSets {
         getByName("main") {
             // Reuse the existing web viewer verbatim as Android assets (files at
@@ -66,7 +74,9 @@ kotlin {
 }
 
 dependencies {
-    // Self-signed TLS identity generation only (P0 spike). P1 replaces this with
-    // a native/Keystore-backed identity; see tmp/android-p0-report.md.
+    // Self-signed TLS identity generation (P-256 cert + SPKI host key).
     implementation("org.bouncycastle:bcpkix-jdk18on:1.86")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

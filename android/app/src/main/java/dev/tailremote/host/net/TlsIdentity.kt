@@ -35,10 +35,12 @@ data class TlsIdentity(
 )
 
 /**
- * P0 TLS identity: an ephemeral self-signed ECDSA P-256 certificate generated with
- * BouncyCastle (a deliberate P0 deviation from the planned native/Mbed TLS or Android
- * Keystore path; see tmp/android-p0-report.md). The HTTPS server uses the existing
- * platform TLS stack (Conscrypt) via SSLContext.
+ * Self-signed ECDSA P-256 TLS identity generated with BouncyCastle, matching the desktop
+ * Direct TLS identity (linux/src/host/direct/tr_direct_tls.c): CN=TailRemote, 397-day
+ * validity with a 1-hour backdate, critical CA:FALSE + digitalSignature, serverAuth EKU,
+ * SANs (localhost + current IPs), random positive serial, and
+ * hostKey = base64url(SHA-256(SPKI)) without padding. The HTTPS server uses the platform
+ * TLS stack (Conscrypt) via SSLContext.
  */
 object TlsIdentityFactory {
     fun generate(sanIps: List<String>, sanDns: List<String> = listOf("localhost")): TlsIdentity {
@@ -50,7 +52,7 @@ object TlsIdentityFactory {
         random.nextBytes(serialBytes)
         val serial = BigInteger(1, serialBytes).max(BigInteger.ONE)
         val now = System.currentTimeMillis()
-        val notBefore = Date(now - 24L * 3600L * 1000L)
+        val notBefore = Date(now - 3600L * 1000L)
         val notAfter = Date(now + 397L * 24L * 3600L * 1000L)
         val name = X500Name("CN=TailRemote")
         val builder = JcaX509v3CertificateBuilder(name, serial, notBefore, notAfter, name, kp.public)

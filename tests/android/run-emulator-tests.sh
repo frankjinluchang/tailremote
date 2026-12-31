@@ -160,8 +160,8 @@ fi
 "${ADB[@]}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
 "${ADB[@]}" logcat -c >/dev/null 2>&1 || true
 
-# Background logcat capture so P0_STAGE lines survive a buffer wrap.
-"${ADB[@]}" logcat -v threadtime -s TailRemoteP0:* > "$ART/p0-logcat.txt" 2>&1 &
+# Background logcat capture so STAGE lines survive a buffer wrap.
+"${ADB[@]}" logcat -v threadtime -s TailRemote:* > "$ART/p0-logcat.txt" 2>&1 &
 LOG_PID=$!
 
 say "starting UDP relay (guest 19556, browser 19557)"
@@ -174,6 +174,7 @@ timeout 480 "${ADB[@]}" shell am instrument -w -r \
   -e p0AutoApprove true \
   -e p0RelayGuest 19556 \
   -e p0RelayBrowser 19557 \
+  -e p0RelaySlots 2 \
   -e p0Port 7444 \
   -e p0ExpectSessions 2 \
   -e p0TimeoutSec 240 \

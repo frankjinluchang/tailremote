@@ -3,17 +3,23 @@ package dev.tailremote.host
 import android.media.projection.MediaProjection
 
 /**
- * Minimal shared state for the P0 spike. All methods are called on the main thread
- * (Activity lifecycle, Service callbacks), so the handoff between the consent result
- * and the foreground service is deterministic.
+ * Process-wide handoff between the Activity (consent + UI), the foreground service and the
+ * debug harness. Main-thread lifecycle transitions happen on the main thread; the fields
+ * are volatile so the UI polling loop and HTTP threads observe them safely.
  */
-object P0Runtime {
+object HostRuntime {
     @Volatile var activity: MainActivity? = null
     @Volatile var activityResumed: Boolean = false
     @Volatile var service: HostService? = null
     @Volatile var serviceForeground: Boolean = false
     @Volatile var httpReady: Boolean = false
     @Volatile var serviceStopped: Boolean = false
+
+    /** True between a successful capture start and capture teardown (UI-facing sharing state). */
+    @Volatile var sharing: Boolean = false
+
+    /** Set while a privileged in-app approval/revocation UI is resumed (input gate for P2). */
+    @Volatile var adminUiResumed: Boolean = false
 
     private val lock = Any()
     private var pendingProjection: MediaProjection? = null
@@ -35,7 +41,7 @@ object P0Runtime {
         }
     }
 
-    /** HostService.onStartCommand calls this right after startForeground(); returns a queued projection, if any. */
+    /** HostService.onStartCommand calls this right after startForeground(). */
     fun onServiceForeground(svc: HostService) {
         synchronized(lock) {
             service = svc
@@ -50,5 +56,21 @@ object P0Runtime {
             pendingProjection = null
             return p
         }
+    }
+
+    fun clearPendingProjection() {
+        synchronized(lock) {
+            pendingProjection = null
+        }
+    }
+
+    fun onSharingStarted() {
+        sharing = true
+        serviceStopped = false
+    }
+
+    fun onSharingStopped() {
+        sharing = false
+        httpReady = false
     }
 }

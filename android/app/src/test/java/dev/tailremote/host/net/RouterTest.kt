@@ -1,0 +1,685 @@
+package dev.tailremote.host.net
+
+import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.DeviceRecord
+import dev.tailremote.host.auth.DeviceStore
+import dev.tailremote.host.rtc.SessionApi
+import dev.tailremote.host.rtc.SessionBusyException
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RouterTest {
+    private class MemoryStore : DeviceStore {
+        var devices: List<DeviceRecord> = emptyList()
+        override fun load(): List<DeviceRecord> = devices
+        override fun save(devices: List<DeviceRecord>): Boolean {
+            this.devices = devices.toList()
+            return true
+        }
+    }
+
+    private class FakeSessions : SessionApi {
+        val sessions = LinkedHashMap<String, String>()
+        private var next = 1
+        var busy = false
+        var failOffer = false
+        var createCalls = 0
+        /** When true, a new session from the same owner replaces that owner's old one. */
+        var replaceOwned = false
+
+        override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
+            createCalls++
+            if (busy) throw SessionBusyException()
+            if (failOffer) throw IllegalStateException("bad offer")
+            if (replaceOwned) sessions.entries.removeAll { it.value == ownerGrantId }
+            val id = (next++).toString(16).padStart(32, '0')
+            sessions[id] = ownerGrantId
+            return JSONObject().put("sessionID", id).put("sdp", "v=0\r\no=- test\r\n")
+        }
+
+        override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean {
+            if (sessions[sessionId] == ownerGrantId) {
+                sessions.remove(sessionId)
+                return true
+            }
+            return false
+        }
+
+        override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean =
+            sessions[sessionId] == ownerGrantId
+
+        override fun currentSessionIdForOwner(ownerGrantId: String): String? =
+            sessions.entries.firstOrNull { it.value == ownerGrantId }?.key
+
+        override fun endSessionsForOwner(ownerGrantId: String): Int {
+            val ids = sessions.filter { it.value == ownerGrantId }.keys.toList()
+            ids.forEach { sessions.remove(it) }
+            return ids.size
+        }
+
+        override fun statsFor(sessionId: String): String? =
+            if (sessions.containsKey(sessionId)) "connected=1;frames=3" else null
+
+        override fun activeCount(): Int = sessions.size
+
+        override fun currentStats(): String = "connected=1;frames=3"
+
+        override fun debugInfo(): JSONObject =
+            JSONObject().put("activeSessionIds", JSONArray(sessions.keys.toList()))
+    }
+
+    private class Fixture(
+        val store: MemoryStore,
+        val auth: AuthState,
+        val sessions: FakeSessions,
+        val router: Router
+    )
+
+    private val host = "phone.local:7444"
+    private val origin = "https://$host"
+    private val ip = "192.168.1.50"
+    private val ip2 = "192.168.1.51"
+    private val sameOrigin = mapOf("origin" to origin)
+    private val offerBody = JSONObject()
+        .put("sdp", "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDPTLS/RTP/SAVPF 96\r\n")
+        .put("displayID", "main")
+        .put("audio", false)
+
+    private val assets: Map<String, ByteArray> = mapOf(
+        "index.html" to "<!doctype html><title>TailRemote</title>".toByteArray(Charsets.UTF_8),
+        "app.js" to "export const x = 1;".toByteArray(Charsets.UTF_8),
+        "i18n/en.json" to "{}".toByteArray(Charsets.UTF_8)
+    )
+
+    private fun fixture(
+        store: MemoryStore = MemoryStore(),
+        autoApprove: Boolean = false,
+        debug: Boolean = false,
+        debugPayload: JSONObject? = null
+    ): Fixture {
+        val sessions = FakeSessions()
+        val auth = AuthState(
+            hostKey = "host-key",
+            deviceId = "device-id",
+            store = store,
+            autoApprove = { autoApprove },
+            grantInUse = { gid -> sessions.sessions.containsValue(gid) },
+            log = {}
+        )
+        val router = Router(
+            assets = MemoryAssetSource(assets),
+            auth = auth,
+            sessions = sessions,
+            statusProvider = { JSONObject().put("platform", "android").put("name", "Android test") },
+            debugProvider = { debugPayload ?: JSONObject() },
+            debugEnabled = debug
+        )
+        return Fixture(store, auth, sessions, router)
+    }
+
+    private fun req(
+        method: String,
+        path: String,
+        body: String = "",
+        cookie: String? = null,
+        headers: Map<String, String> = emptyMap(),
+        peer: String = ip
+    ): HttpRequest {
+        val h = LinkedHashMap<String, String>()
+        h["host"] = host
+        if (cookie != null) h["cookie"] = cookie
+        h.putAll(headers)
+        return HttpRequest(method, path, "", h, body.toByteArray(Charsets.UTF_8), peer, true)
+    }
+
+    private fun pairRequest(fx: Fixture, peer: String = ip, name: String = "Chrome"): HttpResponse =
+        fx.router.handle(
+            req(
+                "POST",
+                "/api/pair-request",
+                JSONObject().put("name", name).put("platform", "web").toString(),
+                headers = sameOrigin,
+                peer = peer
+            )
+        )
+
+    private fun pairResult(fx: Fixture, request: String, peer: String = ip): HttpResponse =
+        fx.router.handle(
+            req(
+                "POST",
+                "/api/pair-result",
+                JSONObject().put("request", request).toString(),
+                headers = sameOrigin,
+                peer = peer
+            )
+        )
+
+    private fun body(resp: HttpResponse): JSONObject = JSONObject(String(resp.body, Charsets.UTF_8))
+
+    private fun cookieFrom(resp: HttpResponse): String {
+        val sc = resp.headers.first { it.first == "Set-Cookie" }.second
+        return "tr_sess=" + sc.substringAfter("tr_sess=").substringBefore(";")
+    }
+
+    private fun onceCookie(fx: Fixture, peer: String = ip): String {
+        val r = pairRequest(fx, peer)
+        assertEquals(202, r.status)
+        val request = body(r).getString("request")
+        assertTrue(fx.auth.approveOnce(request))
+        val res = pairResult(fx, request, peer)
+        assertEquals(200, res.status)
+        assertEquals("once", body(res).getString("scope"))
+        return cookieFrom(res)
+    }
+
+    private fun trustCookie(fx: Fixture, peer: String = ip, name: String = "Chrome"): String {
+        val r = pairRequest(fx, peer, name)
+        assertEquals(202, r.status)
+        val request = body(r).getString("request")
+        assertTrue(fx.auth.approvePersistent(request).ok)
+        val res = pairResult(fx, request, peer)
+        assertEquals(200, res.status)
+        assertEquals("persistent", body(res).getString("scope"))
+        return cookieFrom(res)
+    }
+
+    private fun offer(
+        fx: Fixture,
+        cookie: String,
+        headers: Map<String, String> = sameOrigin,
+        peer: String = ip,
+        bodyObj: JSONObject = offerBody
+    ): HttpResponse = fx.router.handle(req("POST", "/api/offer", bodyObj.toString(), cookie, headers, peer))
+
+    // ---------------------------------------------------------------- static shell
+
+    @Test
+    fun servesExistingViewerAssetsUnauthenticatedWithSafeHeaders() {
+        val fx = fixture()
+        val index = fx.router.handle(req("GET", "/"))
+        assertEquals(200, index.status)
+        assertEquals("text/html; charset=utf-8", index.contentType)
+        assertTrue(String(index.body).contains("TailRemote"))
+        assertEquals("DENY", index.headers.first { it.first == "X-Frame-Options" }.second)
+        assertEquals("frame-ancestors 'none'", index.headers.first { it.first == "Content-Security-Policy" }.second)
+        assertEquals("no-cache", index.headers.first { it.first == "Cache-Control" }.second)
+
+        for (path in listOf("/index.html", "/display/main", "/display/abc-def_123")) {
+            val r = fx.router.handle(req("GET", path))
+            assertEquals(200, r.status)
+            assertEquals("text/html; charset=utf-8", r.contentType)
+            assertNotNull(r.headers.firstOrNull { it.first == "X-Frame-Options" })
+        }
+        val js = fx.router.handle(req("GET", "/app.js"))
+        assertEquals(200, js.status)
+        assertEquals("text/javascript; charset=utf-8", js.contentType)
+        assertEquals("no-cache", js.headers.first { it.first == "Cache-Control" }.second)
+        assertFalse(js.headers.any { it.first == "X-Frame-Options" })
+
+        val json = fx.router.handle(req("GET", "/i18n/en.json"))
+        assertEquals(200, json.status)
+        assertEquals("application/json; charset=utf-8", json.contentType)
+
+        for (path in listOf("/missing.js", "/../secret", "/..", "/a/../b", "/a//b", "/display/..", "/img/")) {
+            val r = fx.router.handle(req("GET", path))
+            assertEquals("path=$path", 404, r.status)
+            assertEquals("application/json; charset=utf-8", r.contentType)
+            assertEquals("no-store", r.headers.first { it.first == "Cache-Control" }.second)
+        }
+        // A state-changing method on a static path is not served and not authenticated.
+        assertEquals(404, fx.router.handle(req("POST", "/index.html")).status)
+    }
+
+    // ---------------------------------------------------------------- auth gate
+
+    @Test
+    fun authInfoAndUnauthenticatedErrors() {
+        val fx = fixture()
+        val info = fx.router.handle(req("GET", "/api/auth-info"))
+        assertEquals(200, info.status)
+        assertEquals("application/json; charset=utf-8", info.contentType)
+        assertEquals("no-store", info.headers.first { it.first == "Cache-Control" }.second)
+        val infoBody = body(info)
+        assertEquals("device-id", infoBody.getString("deviceId"))
+        assertEquals("host-key", infoBody.getString("hostKey"))
+        assertEquals("approval", infoBody.getJSONArray("methods").getString(0))
+        assertEquals(1, infoBody.getJSONArray("methods").length())
+
+        val unauth = fx.router.handle(req("GET", "/api/status"))
+        assertEquals(401, unauth.status)
+        val ub = body(unauth)
+        assertEquals("Authentication required.", ub.getString("error"))
+        assertEquals("auth_required", ub.getString("code"))
+        assertTrue(ub.getBoolean("authRequired"))
+        assertTrue(ub.getBoolean("approvalRequired"))
+        assertFalse(unauth.headers.any { it.first == "Set-Cookie" })
+
+        val bad = fx.router.handle(req("GET", "/api/status", cookie = "tr_sess=deadbeef"))
+        assertEquals(401, bad.status)
+        val clear = bad.headers.first { it.first == "Set-Cookie" }.second
+        assertTrue(clear.startsWith("tr_sess=;"))
+        assertTrue(clear.contains("Max-Age=0"))
+
+        val unknown = fx.router.handle(req("GET", "/api/status", cookie = "tr_sess=" + "a".repeat(64)))
+        assertEquals(401, unknown.status)
+    }
+
+    // ---------------------------------------------------------------- approval + once
+
+    @Test
+    fun approvalFlowOnceGrantAndSessionLifecycle() {
+        val fx = fixture()
+        val pr = pairRequest(fx, name = "Chrome on Linux")
+        assertEquals(202, pr.status)
+        assertEquals("no-store", pr.headers.first { it.first == "Cache-Control" }.second)
+        val request = body(pr).getString("request")
+
+        val pending = pairResult(fx, request)
+        assertEquals(202, pending.status)
+        assertEquals("pending", body(pending).getString("status"))
+        assertEquals(1, fx.auth.pendingCount())
+
+        assertTrue(fx.auth.approveOnce(request))
+        val approved = pairResult(fx, request)
+        assertEquals(200, approved.status)
+        assertEquals("once", body(approved).getString("scope"))
+        val sc = approved.headers.first { it.first == "Set-Cookie" }.second
+        assertTrue(sc.contains("Path=/"))
+        assertTrue(sc.contains("HttpOnly"))
+        assertTrue(sc.contains("SameSite=Strict"))
+        assertTrue(sc.contains("Secure"))
+        assertFalse(sc.contains("Max-Age"))
+        val cookie = cookieFrom(approved)
+        // Cookie value is a 64-hex random token, never the request handle or a device id.
+        assertTrue(cookie.removePrefix("tr_sess=").matches(Regex("^[0-9a-f]{64}$")))
+        assertEquals(0, fx.auth.pendingCount())
+
+        val status = fx.router.handle(req("GET", "/api/status", cookie = cookie))
+        assertEquals(200, status.status)
+        assertEquals("android", body(status).getString("platform"))
+
+        val first = offer(fx, cookie)
+        assertEquals(200, first.status)
+        val sid = body(first).getString("sessionID")
+        assertTrue(body(first).getString("sdp").startsWith("v=0"))
+        assertEquals(1, fx.sessions.sessions.size)
+        // The session is bound to the internal grant id, not to the raw cookie.
+        val owner = fx.sessions.sessions[sid]!!
+        assertFalse(owner.contains("tr_sess"))
+        assertTrue(owner.matches(Regex("^[0-9a-f]{32}$")))
+
+        // Session routes work for the owner (details covered in sessionRoutesEnforceOwnership).
+        assertEquals(200, fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookie, headers = sameOrigin)).status)
+        assertEquals(400, fx.router.handle(req("POST", "/api/sessions/$sid/audio", cookie = cookie, headers = sameOrigin)).status)
+
+        // Session delete requires an authenticated owner + same-origin signal.
+        assertEquals(401, fx.router.handle(req("DELETE", "/api/sessions/$sid", headers = sameOrigin)).status)
+        assertEquals(
+            403,
+            fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = mapOf("origin" to "https://evil.example"))).status
+        )
+        assertEquals(403, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie)).status)
+        val del = fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = sameOrigin))
+        assertEquals(200, del.status)
+        assertTrue(body(del).getBoolean("ok"))
+        assertTrue(fx.sessions.sessions.isEmpty())
+
+        // Deleting the session ends the single-use grant: the old cookie is dead.
+        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+        assertEquals(401, offer(fx, cookie).status)
+        // A reload therefore needs a fresh (auto-approved only in debug harness) approval.
+        val again = pairRequest(fx)
+        assertEquals(202, again.status)
+        val request2 = body(again).getString("request")
+        assertTrue(fx.auth.approveOnce(request2))
+        val res2 = pairResult(fx, request2)
+        assertEquals(200, res2.status)
+        assertTrue(offer(fx, cookieFrom(res2)).status == 200)
+    }
+
+    @Test
+    fun onceGrantReloadWithoutDeleteReplacesItsOwnSession() {
+        val fx = fixture()
+        fx.sessions.replaceOwned = true
+        val cookie = onceCookie(fx)
+        val first = offer(fx, cookie)
+        assertEquals(200, first.status)
+        val sid1 = body(first).getString("sessionID")
+        // Reload where the old page's DELETE has not reached the host yet: the same
+        // single-use cookie may replace its own session (never a second concurrent one).
+        val second = offer(fx, cookie)
+        assertEquals(200, second.status)
+        val sid2 = body(second).getString("sessionID")
+        assertTrue(sid1 != sid2)
+        assertEquals(1, fx.sessions.sessions.size)
+        assertEquals(sid2, fx.sessions.sessions.keys.single())
+        // A late DELETE for the old session is rejected (404) and must not end the new
+        // session or kill the grant now bound to it.
+        val lateDelete = fx.router.handle(req("DELETE", "/api/sessions/$sid1", cookie = cookie, headers = sameOrigin))
+        assertEquals(404, lateDelete.status)
+        assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+        assertEquals(200, fx.router.handle(req("POST", "/api/sessions/$sid2/stream", cookie = cookie, headers = sameOrigin)).status)
+        // The new session can still be deleted by its owner, which ends the once grant.
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid2", cookie = cookie, headers = sameOrigin)).status)
+        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+    }
+
+    @Test
+    fun persistentDeviceSurvivesRouterRestartAndAllowsMultipleSessions() {
+        val store = MemoryStore()
+        val fx = fixture(store = store)
+        val cookie = trustCookie(fx, name = "Always trust browser")
+        val a = offer(fx, cookie)
+        assertEquals(200, a.status)
+        val b = offer(fx, cookie)
+        assertEquals(200, b.status)
+        val sidA = body(a).getString("sessionID")
+        val sidB = body(b).getString("sessionID")
+        assertTrue(sidA != sidB)
+        assertEquals(2, fx.sessions.sessions.size)
+        assertTrue(fx.sessions.sessions.values.all { it == fx.sessions.sessions.values.first() })
+        // Same persistent grant owns both and may delete both.
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sidA", cookie = cookie, headers = sameOrigin)).status)
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sidB", cookie = cookie, headers = sameOrigin)).status)
+        // Deleting sessions does not remove the persistent grant.
+        assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+
+        // "App restart": new AuthState over the same device store, fresh in-memory grants.
+        val fx2 = fixture(store = store)
+        assertEquals(200, fx2.router.handle(req("GET", "/api/status", cookie = cookie)).status)
+        assertEquals(200, offer(fx2, cookie).status)
+        // The persisted device JSON never contains a raw cookie.
+        val saved = JSONObject().put("devices", JSONArray(store.devices.map {
+            JSONObject().put("cookieSha256", it.cookieSha256).put("id", it.id)
+        }))
+        assertFalse(saved.toString().contains(cookie.removePrefix("tr_sess=")))
+    }
+
+    // ---------------------------------------------------------------- ownership
+
+    @Test
+    fun sessionRoutesEnforceOwnershipAndMethod() {
+        val fx = fixture()
+        val cookieA = trustCookie(fx, peer = ip, name = "A")
+        val cookieB = trustCookie(fx, peer = ip2, name = "B")
+        val offerA = offer(fx, cookieA, peer = ip)
+        assertEquals(200, offerA.status)
+        val sid = body(offerA).getString("sessionID")
+
+        // B cannot see, stream, stop or inspect A's session.
+        for ((method, path, headers) in listOf(
+            Triple("DELETE", "/api/sessions/$sid", sameOrigin),
+            Triple("POST", "/api/sessions/$sid/stream", sameOrigin),
+            Triple("POST", "/api/sessions/$sid/audio", sameOrigin),
+            Triple("GET", "/api/sessions/$sid/stats", emptyMap())
+        )) {
+            val r = fx.router.handle(req(method, path, cookie = cookieB, headers = headers, peer = ip2))
+            assertEquals("$method $path", 404, r.status)
+            assertEquals("Unknown session.", body(r).getString("error"))
+        }
+        // A can use all of them.
+        val stream = fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookieA, headers = sameOrigin))
+        assertEquals(200, stream.status)
+        assertTrue(body(stream).getBoolean("ok"))
+        val audio = fx.router.handle(req("POST", "/api/sessions/$sid/audio", cookie = cookieA, headers = sameOrigin))
+        assertEquals(400, audio.status)
+        assertTrue(body(audio).getString("error").contains("Audio"))
+        val stats = fx.router.handle(req("GET", "/api/sessions/$sid/stats", cookie = cookieA))
+        assertEquals(200, stats.status)
+        assertEquals("connected=1;frames=3", body(stats).getString("stats"))
+        // Wrong methods for owned routes.
+        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid/stream", cookie = cookieA)).status)
+        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid/audio", cookie = cookieA)).status)
+        assertEquals(405, fx.router.handle(req("POST", "/api/sessions/$sid/stats", cookie = cookieA, headers = sameOrigin)).status)
+        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid", cookie = cookieA)).status)
+        // Unknown sub-route and unknown session.
+        assertEquals(404, fx.router.handle(req("GET", "/api/sessions/$sid/bogus", cookie = cookieA)).status)
+        assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/" + "0".repeat(32), cookie = cookieA, headers = sameOrigin)).status)
+        assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/bad%2Fid", cookie = cookieA, headers = sameOrigin)).status)
+        // Owner delete works once, then the session is gone.
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sameOrigin)).status)
+        assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sameOrigin)).status)
+        assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookieA)).status)
+    }
+
+    // ---------------------------------------------------------------- CSRF / origin
+
+    @Test
+    fun originAndFetchMetadataRulesForStateChanges() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+
+        // Auth endpoint: an Origin, when present, must match this host (before any state).
+        val badPair = fx.router.handle(
+            req(
+                "POST",
+                "/api/pair-request",
+                JSONObject().put("name", "Evil").put("platform", "web").toString(),
+                headers = mapOf("origin" to "https://evil.example")
+            )
+        )
+        assertEquals(403, badPair.status)
+        assertEquals("Open this action from TailRemote.", body(badPair).getString("error"))
+        assertEquals(0, fx.auth.pendingCount())
+
+        // Origin without Host cannot be validated.
+        val noHost = fx.router.handle(
+            HttpRequest(
+                "POST", "/api/pair-request",
+                "", mapOf("origin" to origin), JSONObject().put("name", "X").put("platform", "web").toString().toByteArray(),
+                ip, true
+            )
+        )
+        assertEquals(403, noHost.status)
+
+        // Authenticated offer: Origin mismatch rejected, regardless of Sec-Fetch-Site.
+        val wrongOrigin = offer(fx, cookie, headers = mapOf("origin" to "https://evil.example", "sec-fetch-site" to "same-origin"))
+        assertEquals(403, wrongOrigin.status)
+        assertEquals("Open this action from TailRemote.", body(wrongOrigin).getString("error"))
+        // No Origin and no same-origin fetch metadata: rejected.
+        assertEquals(403, offer(fx, cookie, headers = emptyMap()).status)
+        assertEquals(403, offer(fx, cookie, headers = mapOf("sec-fetch-site" to "cross-site")).status)
+        assertEquals(403, offer(fx, cookie, headers = mapOf("sec-fetch-site" to "same-site")).status)
+        // No Origin but Sec-Fetch-Site: same-origin is accepted (desktop parity).
+        assertEquals(200, offer(fx, cookie, headers = mapOf("sec-fetch-site" to "same-origin")).status)
+        // Origin is matched case-insensitively against the Host header.
+        val upperHost = mapOf("origin" to origin.uppercase(), "host" to host.uppercase())
+        val reqUpper = HttpRequest("POST", "/api/offer", "", upperHost, offerBody.toString().toByteArray(), ip, true)
+        val cookieReq = HttpRequest(
+            "POST", "/api/offer", "",
+            mapOf("host" to host.uppercase(), "origin" to origin.uppercase(), "cookie" to cookie),
+            offerBody.toString().toByteArray(), ip, true
+        )
+        assertEquals(200, fx.router.handle(cookieReq).status)
+        assertNotNull(reqUpper)
+
+        // GET requests with a cross-site Origin are not state changes and stay allowed.
+        val getStatus = fx.router.handle(req("GET", "/api/status", cookie = cookie, headers = mapOf("origin" to "https://evil.example")))
+        assertEquals(200, getStatus.status)
+
+        // A failed CSRF check must not consume the single-use offer reservation; this
+        // fixture is persistent, so verify with a fresh single-use grant instead.
+        val fx2 = fixture()
+        val once = onceCookie(fx2)
+        assertEquals(403, offer(fx2, once, headers = mapOf("origin" to "https://evil.example")).status)
+        assertEquals(0, fx2.sessions.createCalls)
+        assertEquals(200, offer(fx2, once).status)
+        assertEquals(1, fx2.sessions.createCalls)
+    }
+
+    // ---------------------------------------------------------------- denial
+
+    @Test
+    fun deniedIpGets403OnAuthAndUnauthenticatedApi() {
+        val fx = fixture()
+        val pr = pairRequest(fx)
+        val request = body(pr).getString("request")
+        assertTrue(fx.auth.deny(request))
+
+        val result = pairResult(fx, request)
+        assertEquals(403, result.status)
+        assertTrue(body(result).getBoolean("denied"))
+        assertTrue(result.headers.first { it.first == "Set-Cookie" }.second.startsWith("tr_sess=;"))
+
+        val info = fx.router.handle(req("GET", "/api/auth-info"))
+        assertEquals(403, info.status)
+        assertTrue(body(info).getBoolean("denied"))
+        assertFalse(info.headers.any { it.first == "Set-Cookie" })
+        assertEquals(403, pairRequest(fx).status)
+
+        // Unauthenticated API access from the denied IP is a denial (not a plain 401).
+        val status = fx.router.handle(req("GET", "/api/status", cookie = "tr_sess=" + "a".repeat(64)))
+        assertEquals(403, status.status)
+        assertTrue(body(status).getBoolean("denied"))
+        // Other IPs still see the normal 401/approval flow.
+        val other = fx.router.handle(req("GET", "/api/status", peer = ip2))
+        assertEquals(401, other.status)
+        assertEquals(202, pairRequest(fx, peer = ip2).status)
+    }
+
+    // ---------------------------------------------------------------- offer validation / errors
+
+    @Test
+    fun offerValidationBusyAndSingleUseRelease() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+        val badBodies = listOf(
+            "not-json",
+            "",
+            "[]",
+            "{}",
+            JSONObject().put("sdp", "").toString(),
+            JSONObject().put("sdp", 5).toString(),
+            JSONObject().put("sdp", "v=0").put("displayID", 7).toString(),
+            JSONObject().put("sdp", "v=0").put("displayID", "display-2").toString(),
+            JSONObject().put("sdp", "v=0").put("audio", "yes").toString(),
+            JSONObject().put("sdp", "x".repeat(Router.MAX_SDP_CHARS + 1)).toString()
+        )
+        for (raw in badBodies) {
+            val r = fx.router.handle(req("POST", "/api/offer", raw, cookie, sameOrigin))
+            assertEquals("body=${raw.take(40)}", 400, r.status)
+            assertTrue(body(r).has("error"))
+        }
+        assertEquals(0, fx.sessions.createCalls)
+
+        // Accepted variations: extra fields are ignored, displayID may be omitted, audio may be true.
+        val ok1 = fx.router.handle(req("POST", "/api/offer", JSONObject().put("sdp", "v=0").toString(), cookie, sameOrigin))
+        assertEquals(200, ok1.status)
+        val ok2 = fx.router.handle(
+            req(
+                "POST", "/api/offer",
+                JSONObject().put("sdp", "v=0").put("displayID", "main").put("audio", true)
+                    .put("fps", 30).put("dataSaver", false).put("maxWidth", 1280).put("preferredCodec", "H264").toString(),
+                cookie, sameOrigin
+            )
+        )
+        assertEquals(200, ok2.status)
+
+        // Busy policy -> 409; bad negotiation -> 400.
+        fx.sessions.busy = true
+        val busy = offer(fx, cookie)
+        assertEquals(409, busy.status)
+        assertEquals("Host is busy.", body(busy).getString("error"))
+        fx.sessions.busy = false
+        fx.sessions.failOffer = true
+        val failed = offer(fx, cookie)
+        assertEquals(400, failed.status)
+        assertEquals("SDP offer negotiation failed.", body(failed).getString("error"))
+        fx.sessions.failOffer = false
+        assertEquals(200, offer(fx, cookie).status)
+
+        // A single-use grant that hits a failed offer is released for a retry (no 403).
+        val fx2 = fixture()
+        val once = onceCookie(fx2)
+        fx2.sessions.failOffer = true
+        assertEquals(400, offer(fx2, once).status)
+        fx2.sessions.failOffer = false
+        assertEquals(200, offer(fx2, once).status)
+        // A later offer from the same single-use cookie replaces its own session rather than
+        // opening a second concurrent one (single-session P1a; AuthState forbids a null replace).
+        assertEquals(200, offer(fx2, once).status)
+
+        val fx3 = fixture()
+        val once3 = onceCookie(fx3)
+        fx3.sessions.busy = true
+        assertEquals(409, offer(fx3, once3).status)
+        fx3.sessions.busy = false
+        assertEquals(200, offer(fx3, once3).status)
+    }
+
+    // ---------------------------------------------------------------- misc / debug
+
+    @Test
+    fun unknownRoutesMethodNotAllowedAndDebugGate() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+        val offerResp = offer(fx, cookie)
+        val sid = body(offerResp).getString("sessionID")
+
+        assertEquals(404, fx.router.handle(req("GET", "/api/nope", cookie = cookie)).status)
+        assertEquals(404, fx.router.handle(req("GET", "/api/auth", cookie = cookie)).status)
+        assertEquals(404, fx.router.handle(req("POST", "/api/auth", cookie = cookie, headers = sameOrigin)).status)
+        assertEquals(401, fx.router.handle(req("GET", "/api/auth")).status)
+        assertEquals(404, fx.router.handle(req("GET", "/api", cookie = cookie)).status)
+        assertEquals(401, fx.router.handle(req("GET", "/api")).status)
+
+        val badStatus = fx.router.handle(req("POST", "/api/status", cookie = cookie, headers = sameOrigin))
+        assertEquals(405, badStatus.status)
+        assertEquals("GET", badStatus.headers.first { it.first == "Allow" }.second)
+        val badOffer = fx.router.handle(req("GET", "/api/offer", cookie = cookie))
+        assertEquals(405, badOffer.status)
+        assertEquals("POST", badOffer.headers.first { it.first == "Allow" }.second)
+        val badInfo = fx.router.handle(req("POST", "/api/auth-info", headers = sameOrigin))
+        assertEquals(405, badInfo.status)
+        assertEquals("GET", badInfo.headers.first { it.first == "Allow" }.second)
+        assertEquals(405, fx.router.handle(req("GET", "/api/pair-request")).status)
+        assertEquals(405, fx.router.handle(req("GET", "/api/pair-result")).status)
+        assertEquals(405, fx.router.handle(req("PUT", "/api/offer", cookie = cookie, headers = sameOrigin)).status)
+        assertNotNull(sid)
+
+        // Debug endpoint: absent (404) unless debugEnabled, and unauthenticated when enabled.
+        val debugOff = fixture(debug = false, debugPayload = JSONObject().put("offerCount", 7))
+        assertEquals(404, debugOff.router.handle(req("GET", "/p0/debug")).status)
+        assertEquals(404, debugOff.router.handle(req("POST", "/p0/debug")).status)
+        assertEquals(404, debugOff.router.handle(req("GET", "/p0/anything")).status)
+
+        val payload = JSONObject().put("offerCount", 7).put("streamingSessionIds", JSONArray().put("s1"))
+        val debugOn = fixture(debug = true, debugPayload = payload)
+        val dbg = debugOn.router.handle(req("GET", "/p0/debug"))
+        assertEquals(200, dbg.status)
+        assertEquals(7, body(dbg).getInt("offerCount"))
+        assertEquals("s1", body(dbg).getJSONArray("streamingSessionIds").getString(0))
+        assertEquals(404, debugOn.router.handle(req("POST", "/p0/debug")).status)
+        assertEquals(404, debugOn.router.handle(req("GET", "/p0/anything")).status)
+    }
+
+    @Test
+    fun authEndpointBodyAndFailureHandling() {
+        val fx = fixture()
+        // Malformed/oversized auth bodies are 400 for pair-request; a missing request handle
+        // on pair-result is treated as unknown (410) and counts as a failure.
+        assertEquals(400, fx.router.handle(req("POST", "/api/pair-request", "not-json", headers = sameOrigin)).status)
+        assertEquals(400, fx.router.handle(req("POST", "/api/pair-request", "[]", headers = sameOrigin)).status)
+        assertEquals(400, fx.router.handle(req("POST", "/api/pair-request", "", headers = sameOrigin)).status)
+        val huge = JSONObject().put("name", "x".repeat(5000)).put("platform", "web").toString()
+        assertTrue(huge.length > Router.AUTH_BODY_MAX)
+        assertEquals(400, fx.router.handle(req("POST", "/api/pair-request", huge, headers = sameOrigin)).status)
+        assertEquals(0, fx.auth.pendingCount())
+
+        val missing = fx.router.handle(req("POST", "/api/pair-result", "not-json", headers = sameOrigin))
+        assertEquals(410, missing.status)
+        assertEquals("Approval request expired.", body(missing).getString("error"))
+        for (i in 0 until 4) {
+            assertEquals(410, pairResult(fx, "unknown").status)
+        }
+        val locked = pairRequest(fx)
+        assertEquals(429, locked.status)
+        assertEquals("Too many requests.", body(locked).getString("error"))
+        assertEquals("60", locked.headers.first { it.first == "Retry-After" }.second)
+    }
+}
