@@ -40,7 +40,7 @@ browser through that socket (path resolved from the local URL port and the
 platform default, or TAILREMOTE_ADMIN_SOCKET). The stdlib client uses
 socket.AF_UNIX on Linux and macOS. Standard Windows CPython does not expose
 socket.AF_UNIX, so the runner tries `curl.exe --unix-socket` on Windows 10
-1803+, Windows 11, or Windows Server 2025 when the installed curl supports the
+1803+, Windows 11, or Windows Server 2019+ when the installed curl supports the
 option. If curl is unavailable or fails, automatic approval is disabled and the
 browser must be approved with TAILREMOTE_SESSION_COOKIE or from the host.
 For a direct-only host, set TAILREMOTE_ADMIN_SOCKET because a local HTTPS
@@ -169,14 +169,14 @@ def _admin_transport_hint() -> str:
             return (
                 "this Python has no socket.AF_UNIX, so the runner tries curl --unix-socket; "
                 "the OS and curl build must support Unix sockets (on Windows: Windows 10 1803+, "
-                "Windows 11, or Windows Server 2025 with curl --unix-socket); check that curl "
+                "Windows 11, or Windows Server 2019+ with curl --unix-socket); check that curl "
                 "can reach the admin socket, set TAILREMOTE_SESSION_COOKIE, or run the smoke "
                 "on Linux or macOS"
             )
         return (
             "this Python has no socket.AF_UNIX and no curl executable was found; install a "
             "curl that supports --unix-socket (on Windows: Windows 10 1803+, Windows 11, or "
-            "Windows Server 2025), set TAILREMOTE_SESSION_COOKIE, or run the smoke on Linux "
+            "Windows Server 2019+), set TAILREMOTE_SESSION_COOKIE, or run the smoke on Linux "
             "or macOS"
         )
     return (
@@ -240,6 +240,8 @@ def _curl_request_args(
     headers, payload = _admin_request_parts(method, path, body)
     args = [
         curl_executable,
+        # -q must come first: it disables ~/.curlrc and _curlrc inheritance.
+        "-q",
         "--silent",
         "--show-error",
         "--include",
@@ -320,7 +322,16 @@ def _decode_chunked(data: bytes) -> bytes:
         pos = chunk_end + 2
 
 
-def _parse_admin_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+def _parse_admin_response(
+    raw: bytes,
+    transport: str = "af_unix",
+) -> tuple[int, dict[str, str], bytes]:
+    """Parse an admin HTTP response from the stdlib or curl transport.
+
+    curl --include decodes a chunked body but still prints the
+    Transfer-Encoding: chunked header. The curl path therefore treats the body
+    as already decoded; the stdlib AF_UNIX path still de-chunks it.
+    """
     head, sep, remainder = raw.partition(b"\r\n\r\n")
     if not sep:
         raise RuntimeError("malformed response from the admin socket")
@@ -338,7 +349,7 @@ def _parse_admin_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
         if not colon:
             continue
         headers[key.strip().decode("latin-1").lower()] = value.strip().decode("latin-1")
-    if headers.get("transfer-encoding", "").lower() == "chunked":
+    if transport != "curl" and headers.get("transfer-encoding", "").lower() == "chunked":
         response_body = _decode_chunked(remainder)
     else:
         content_length = headers.get("content-length")
@@ -377,17 +388,19 @@ def _admin_http(
     """
     if hasattr(socket, "AF_UNIX"):
         raw = _admin_http_unix(socket_path, method, path, body, timeout)
+        transport = "af_unix"
     else:
         curl_executable = _curl_executable()
         if not curl_executable:
             raise RuntimeError(
                 "cannot reach the admin socket: Python has no socket.AF_UNIX and no curl "
                 "executable was found; install a curl that supports --unix-socket (on Windows: "
-                "Windows 10 1803+, Windows 11, or Windows Server 2025), set "
+                "Windows 10 1803+, Windows 11, or Windows Server 2019+), set "
                 "TAILREMOTE_SESSION_COOKIE, or run on Linux or macOS"
             )
         raw = _admin_http_curl(curl_executable, socket_path, method, path, body, timeout)
-    return _parse_admin_response(raw)
+        transport = "curl"
+    return _parse_admin_response(raw, transport)
 
 
 def _admin_json(
@@ -1166,7 +1179,7 @@ def main() -> int:
         epilog=(
             "Automatic browser approval uses the local admin socket: the stdlib socket.AF_UNIX client "
             "on Linux and macOS; standard Windows CPython lacks socket.AF_UNIX and falls back to "
-            "curl.exe --unix-socket on Windows 10 1803+, Windows 11, or Windows Server 2025 when "
+            "curl.exe --unix-socket on Windows 10 1803+, Windows 11, or Windows Server 2019+ when "
             "the installed curl supports it. If neither transport is available or the socket is "
             "unreachable, automatic approval is disabled: set TAILREMOTE_SESSION_COOKIE or run "
             "the smoke on Linux/macOS. For a direct-only host set TAILREMOTE_ADMIN_SOCKET "
