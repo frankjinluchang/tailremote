@@ -14,6 +14,21 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 
+function ConvertTo-SidString {
+    param([Parameter(Mandatory = $true)]$Identity)
+    if ($Identity -is [System.Security.Principal.SecurityIdentifier]) {
+        return $Identity.Value
+    }
+    if ($Identity -is [System.Security.Principal.NTAccount]) {
+        return $Identity.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    }
+    $value = ([string]$Identity).Trim()
+    if ($value.StartsWith('S-1-', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return ([System.Security.Principal.SecurityIdentifier]::new($value)).Value
+    }
+    return ([System.Security.Principal.NTAccount]::new($value)).Translate([System.Security.Principal.SecurityIdentifier]).Value
+}
+
 function New-PrivateSocketDir {
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("tr-gui-smoke-" + $PID + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
@@ -24,8 +39,10 @@ function New-PrivateSocketDir {
         # an explicit ACE, which icacls /inheritance:r leaves in place.
         $sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
         $acl = Get-Acl -LiteralPath $dir
-        $ownerSid = $acl.Owner.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        $groupSid = $acl.Group.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        # Get-Acl's .Owner/.Group can be strings under pwsh 7; ask
+        # ObjectSecurity for the SID form instead of calling .Translate.
+        $ownerSid = ConvertTo-SidString -Identity $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+        $groupSid = ConvertTo-SidString -Identity $acl.GetGroup([System.Security.Principal.SecurityIdentifier])
         $sddl = "O:$ownerSid" + "G:$groupSid" + $sddl
         $expected = @{ 'S-1-5-18' = 0x1f01ff; 'S-1-5-32-544' = 0x1f01ff }
         if ($sid -ne 'S-1-5-18') {
@@ -38,7 +55,7 @@ function New-PrivateSocketDir {
         if (-not $check.AreAccessRulesProtected) {
             throw "GUI smoke admin socket directory DACL is not protected"
         }
-        $ownerSid = $check.Owner.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        $ownerSid = ConvertTo-SidString -Identity $check.GetOwner([System.Security.Principal.SecurityIdentifier])
         if ($ownerSid -notin $expected.Keys) {
             throw "GUI smoke admin socket directory has untrusted owner $ownerSid"
         }
@@ -48,7 +65,7 @@ function New-PrivateSocketDir {
         }
         foreach ($expectedSid in $expected.Keys) {
             $matching = @($rules | Where-Object {
-                $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $expectedSid
+                (ConvertTo-SidString -Identity $_.IdentityReference) -eq $expectedSid
             })
             if ($matching.Count -ne 1 -or
                 (([int]$matching[0].FileSystemRights) -band $expected[$expectedSid]) -ne $expected[$expectedSid]) {
