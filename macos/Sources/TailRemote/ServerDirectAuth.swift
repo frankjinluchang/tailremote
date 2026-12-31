@@ -14,6 +14,9 @@ extension HostHTTPServer {
     // MARK: - Direct listener
 
     func httpResponseDirect(to request: HTTPRequest) async -> HostResponse {
+        if AdminRoutePolicy.isAdminOnly(method: request.method, path: request.path) {
+            return .error("Not found.", status: 404)
+        }
         let ip = DirectNetwork.normalizeMappedIPv4(request.clientIP).lowercased()
         let headers = request.headers
         guard directConfig.enabled else { return .error("Direct access denied.", status: 403) }

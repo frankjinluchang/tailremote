@@ -8,6 +8,7 @@ final class DirectNetworkTests: XCTestCase {
     private var root: URL!
     private var server: HostHTTPServer!
     private var runTask: Task<Void, Error>!
+    private var adminEndpoint: AdminTestSupport.Endpoint!
 
     override func setUp() async throws {
         try await super.setUp()
@@ -15,6 +16,7 @@ final class DirectNetworkTests: XCTestCase {
         let webRoot = root.appendingPathComponent("web")
         try FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
         try Data("<!doctype html><html><body>ok</body></html>".utf8).write(to: webRoot.appendingPathComponent("index.html"))
+        adminEndpoint = try AdminTestSupport.makeEndpoint()
 
         server = HostHTTPServer(
             webRoot: webRoot,
@@ -26,6 +28,7 @@ final class DirectNetworkTests: XCTestCase {
                 throw PlatformError("unused", status: 500)
             },
             downloadLookup: { _ in nil },
+            adminSocketURL: adminEndpoint.url,
             settings: root.appendingPathComponent("settings.json")
         )
         runTask = Task { try await server.run() }
@@ -35,6 +38,8 @@ final class DirectNetworkTests: XCTestCase {
     override func tearDown() async throws {
         if let server { await server.stop() }
         runTask?.cancel()
+        if let adminEndpoint { AdminTestSupport.remove(adminEndpoint) }
+        adminEndpoint = nil
         if let root { try? FileManager.default.removeItem(at: root) }
         try await super.tearDown()
     }
@@ -133,7 +138,7 @@ final class DirectNetworkTests: XCTestCase {
         XCTAssertEqual(unauthenticated.json["authRequired"] as? Bool, true)
         XCTAssertEqual(unauthenticated.json["approvalRequired"] as? Bool, true)
         let admin = try request("/api/access", on: directPort)
-        XCTAssertEqual(admin.status, 401)
+        XCTAssertEqual(admin.status, 404)
         XCTAssertEqual(try request("/api/state", on: directPort, tls: false).status, 403)
     }
 
@@ -152,7 +157,7 @@ final class DirectNetworkTests: XCTestCase {
         let retryAfter = Int(limited.headers["retry-after"] ?? "") ?? 0
         XCTAssertTrue((1...60).contains(retryAfter), "expected Retry-After in 1...60, got \(retryAfter)")
         let admin = try request("/api/access", on: directPort)
-        XCTAssertEqual(admin.status, 429)
+        XCTAssertEqual(admin.status, 404)
     }
 
     func testCookieGuessesTriggerRateLimitAndClearStaleCookie() async throws {

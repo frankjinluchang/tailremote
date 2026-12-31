@@ -163,6 +163,8 @@ final class DirectSameDeviceTests: XCTestCase {
 
     func testTCPDirectServerAllowsLocalForwarderWhileEnforcingAuthAndLocalSelf() async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("TailRemote-same-device-\(UUID())")
+        let adminEndpoint = try AdminTestSupport.makeEndpoint()
+        defer { AdminTestSupport.remove(adminEndpoint) }
         let webRoot = root.appendingPathComponent("web")
         try FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
         try Data("<!doctype html><html><head></head><body><script></script></body></html>".utf8)
@@ -181,6 +183,7 @@ final class DirectSameDeviceTests: XCTestCase {
             handler: { req in await host.handle(req) },
             createUpload: { _, _, _, _, _, _ in throw PlatformError("unused", status: 500) },
             downloadLookup: { _ in nil },
+            adminSocketURL: adminEndpoint.url,
             settings: root.appendingPathComponent("settings.json")
         )
         server = srv
@@ -238,22 +241,31 @@ final class DirectSameDeviceTests: XCTestCase {
             XCTAssertEqual(offerResp.status, 400, "direct offer over loopback must pass 409 guard")
         }
 
-        // Local listener retains sameDevice == true and 409 offer rejection.
-        let localAuth = [LocalKeyStore.headerName: srv.localKey]
-        let localStatus = try request("/api/status", headers: localAuth, on: localPort)
+        // Local admin socket keeps the local view; loopback TCP no longer grants it.
+        let tcpStatus = try request(
+            "/api/status",
+            hostHeader: "127.0.0.1:\(localPort)",
+            on: localPort
+        )
+        XCTAssertTrue(tcpStatus.status == 403 || tcpStatus.status == 404)
+
+        let adminValue = await srv.adminSocketURL
+        let adminURL = try XCTUnwrap(adminValue)
+        let localStatus = try AdminTestSupport.request(
+            socketURL: adminURL,
+            method: "GET",
+            path: "/api/status"
+        )
         XCTAssertEqual(localStatus.status, 200)
         XCTAssertEqual(try parseJSON(localStatus.body)["sameDevice"] as? Bool, true)
 
-        var localOfferHeaders = localAuth
-        localOfferHeaders["Origin"] = "http://127.0.0.1:\(localPort)"
-        let localOffer = try request(
-            "/api/offer",
+        let localOffer = try AdminTestSupport.request(
+            socketURL: adminURL,
             method: "POST",
-            headers: localOfferHeaders,
-            body: Data("{}".utf8),
-            on: localPort
+            path: "/api/offer",
+            body: Data("{}".utf8)
         )
-        XCTAssertEqual(localOffer.status, 409)
+        XCTAssertEqual(localOffer.status, 404)
 
         let sessionCount = await MainActor.run { host.media.sessionCount }
         XCTAssertEqual(sessionCount, 0)

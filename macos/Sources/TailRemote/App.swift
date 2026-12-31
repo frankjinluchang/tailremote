@@ -82,10 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
         let uiTestMode = UITestHarness.isEnabled(CommandLine.arguments)
         let serverPort: UInt16 = uiTestMode ? 0 : TSAccess.localPort
-        let localKeyURL: URL? = uiTestMode ? nil : LocalKeyStore.defaultURL
         #else
         let serverPort: UInt16 = TSAccess.localPort
-        let localKeyURL: URL? = LocalKeyStore.defaultURL
         #endif
         let headlessLaunch = CommandLine.arguments.contains("--headless")
         let loginLaunch = headlessLaunch || NSAppleEventManager.shared().currentAppleEvent?
@@ -121,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
-            localKeyURL: localKeyURL, denied: host.directDenyList,
+            denied: host.directDenyList,
             onDeny: { [host] in host.media.endDirectViewers(from: $0) },
             onRevoke: { [host] in host.media.endDeviceSessions(deviceID: $0) },
             onActiveSessions: { [host] in host.media.activeDeviceSessionCount(deviceID: $0) }
@@ -253,15 +251,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
-        if !UITestHarness.isEnabled(CommandLine.arguments), let server {
-            LocalKeyStore.remove(at: LocalKeyStore.defaultURL, matching: server.localKey)
-        }
-        #else
-        if let server {
-            LocalKeyStore.remove(at: LocalKeyStore.defaultURL, matching: server.localKey)
-        }
-        #endif
         tailnetRecovery.stop()
         menuDiscoveryGen &+= 1
         pathMonitor?.cancel()

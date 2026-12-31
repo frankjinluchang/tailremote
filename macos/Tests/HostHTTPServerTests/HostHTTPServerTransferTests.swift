@@ -13,12 +13,14 @@ extension HostHTTPServerTests {
             return DispatchTime.now().uptimeNanoseconds
         })
         try await withServer(pacer: pacer) { server, port in
+            let serve = try await installServeAuth(on: server, port: port)
+            let authHeaders = "Host: \(serve.host)\r\nX-Forwarded-For: 100.64.0.9\r\nCookie: \(serve.cookie)\r\n"
+            let uploadHeaders = authHeaders + "Origin: \(serve.origin)\r\n"
             let client = try TCPClient(port: port)
             defer { client.close() }
             let name = "reset-between-reads.bin"
             let file = uploads.appendingPathComponent(name)
-            let origin = "http://127.0.0.1:\(port)"
-            try client.write("POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: \(name)\r\nContent-Length: 4194304\r\n\r\n")
+            try client.write("POST /api/files/upload HTTP/1.1\r\n\(uploadHeaders)X-Filename: \(name)\r\nContent-Length: 4194304\r\n\r\n")
             try client.write(payload(128 * 1024))
             for _ in 0..<100 {
                 let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0
@@ -60,12 +62,12 @@ extension HostHTTPServerTests {
                 let completed = try TCPClient(port: port)
                 defer { completed.close() }
                 let name = "after-reset-\(halfClose).bin"
-                try completed.write("POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(origin)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\nX-Filename: \(name)\r\nContent-Length: \(body.count)\r\n\r\n")
+                try completed.write("POST /api/files/upload HTTP/1.1\r\n\(uploadHeaders)X-Filename: \(name)\r\nContent-Length: \(body.count)\r\n\r\n")
                 try completed.write(body)
                 if halfClose { try completed.finishSending() }
                 XCTAssertEqual(try completed.response().status, 200)
                 if !halfClose {
-                    try completed.write("GET / HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\n\(LocalKeyStore.headerName): \(server.localKey)\r\n\r\n")
+                    try completed.write("GET / HTTP/1.1\r\n\(authHeaders)\r\n")
                     XCTAssertEqual(try completed.response().status, 200)
                 }
                 completed.close(reset: true)
@@ -242,11 +244,16 @@ extension HostHTTPServerTests {
             downloadLookup: { token in token == "bench" ? (downloadURL, "bench.bin") : nil },
             pacer: pacer
         ) { benchServer, benchPort in
-            let benchOrigin = "http://127.0.0.1:\(benchPort)"
+            let serve = try await installServeAuth(on: benchServer, port: benchPort)
+            let benchBase = "http://127.0.0.1:\(benchPort)"
+            let benchOrigin = serve.origin
 
             let config = URLSessionConfiguration.ephemeral
             config.httpMaximumConnectionsPerHost = 8
-            config.httpAdditionalHeaders = [LocalKeyStore.headerName: benchServer.localKey]
+            config.httpAdditionalHeaders = [
+                "X-Forwarded-For": "100.64.0.9",
+                "Cookie": serve.cookie
+            ]
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
 
@@ -259,13 +266,13 @@ extension HostHTTPServerTests {
             try baselineData.write(to: uploadSource)
 
             let dlStart = DispatchTime.now().uptimeNanoseconds
-            let (dlFile, dlResp) = try await session.download(from: URL(string: "\(benchOrigin)/api/files/download?token=bench")!)
+            let (dlFile, dlResp) = try await session.download(from: URL(string: "\(benchBase)/api/files/download?token=bench")!)
             defer { try? FileManager.default.removeItem(at: dlFile) }
             let dlSec = Double(DispatchTime.now().uptimeNanoseconds - dlStart) / 1_000_000_000.0
             XCTAssertEqual((dlResp as? HTTPURLResponse)?.statusCode, 200)
             XCTAssertEqual(digest(try Data(contentsOf: dlFile)), baselineDigest)
 
-            var upReq = URLRequest(url: URL(string: "\(benchOrigin)/api/files/upload")!)
+            var upReq = URLRequest(url: URL(string: "\(benchBase)/api/files/upload")!)
             upReq.httpMethod = "POST"
             upReq.setValue(benchOrigin, forHTTPHeaderField: "Origin")
             upReq.setValue("bench-up-32m.bin", forHTTPHeaderField: "X-Filename")
@@ -296,8 +303,8 @@ extension HostHTTPServerTests {
             XCTAssertEqual(pacer.currentCapBytesPerSec, HTTPTransferPacer.initialYieldCapBytesPerSec)
 
             let yieldStart = DispatchTime.now().uptimeNanoseconds
-            async let yieldDownload: (URL, URLResponse) = session.download(from: URL(string: "\(benchOrigin)/api/files/download?token=bench")!)
-            var yieldUpReq = URLRequest(url: URL(string: "\(benchOrigin)/api/files/upload")!)
+            async let yieldDownload: (URL, URLResponse) = session.download(from: URL(string: "\(benchBase)/api/files/download?token=bench")!)
+            var yieldUpReq = URLRequest(url: URL(string: "\(benchBase)/api/files/upload")!)
             yieldUpReq.httpMethod = "POST"
             yieldUpReq.setValue(benchOrigin, forHTTPHeaderField: "Origin")
             yieldUpReq.setValue("bench-up-2m.bin", forHTTPHeaderField: "X-Filename")
@@ -330,7 +337,7 @@ extension HostHTTPServerTests {
             let recoveryData = payload(recoverySize)
             try recoveryData.write(to: downloadURL)
             let recStart = DispatchTime.now().uptimeNanoseconds
-            let (recFile, recResp) = try await session.download(from: URL(string: "\(benchOrigin)/api/files/download?token=bench")!)
+            let (recFile, recResp) = try await session.download(from: URL(string: "\(benchBase)/api/files/download?token=bench")!)
             defer { try? FileManager.default.removeItem(at: recFile) }
             let recSec = Double(DispatchTime.now().uptimeNanoseconds - recStart) / 1_000_000_000.0
             XCTAssertEqual((recResp as? HTTPURLResponse)?.statusCode, 200)
@@ -352,7 +359,9 @@ extension HostHTTPServerTests {
             downloadLookup: { token in token == "stress" ? (downloadURL, "stress.bin") : nil },
             pacer: pacer
         ) { stressServer, stressPort in
-            let stressOrigin = "http://127.0.0.1:\(stressPort)"
+            let serve = try await installServeAuth(on: stressServer, port: stressPort)
+            let stressBase = "http://127.0.0.1:\(stressPort)"
+            let stressOrigin = serve.origin
 
             let chunkSize = 1024 * 1024 // 1 MB per stream (6 MB total across 6 concurrent streams)
             let sharedPayload = payload(chunkSize)
@@ -363,7 +372,10 @@ extension HostHTTPServerTests {
 
             let config = URLSessionConfiguration.ephemeral
             config.httpMaximumConnectionsPerHost = 12
-            config.httpAdditionalHeaders = [LocalKeyStore.headerName: stressServer.localKey]
+            config.httpAdditionalHeaders = [
+                "X-Forwarded-For": "100.64.0.9",
+                "Cookie": serve.cookie
+            ]
             let session = URLSession(configuration: config)
             defer { session.invalidateAndCancel() }
 
@@ -385,7 +397,7 @@ extension HostHTTPServerTests {
                     group.addTask {
                         if isUpload {
                             let name = "stress-up-\(i).bin"
-                            var req = URLRequest(url: URL(string: "\(stressOrigin)/api/files/upload")!)
+                            var req = URLRequest(url: URL(string: "\(stressBase)/api/files/upload")!)
                             req.httpMethod = "POST"
                             req.setValue(stressOrigin, forHTTPHeaderField: "Origin")
                             req.setValue(name, forHTTPHeaderField: "X-Filename")
@@ -396,7 +408,7 @@ extension HostHTTPServerTests {
                             XCTAssertEqual(digest(try Data(contentsOf: directory.appendingPathComponent(name))), expectedDigest)
                             return chunkSize
                         } else {
-                            let (file, resp) = try await session.download(from: URL(string: "\(stressOrigin)/api/files/download?token=stress")!)
+                            let (file, resp) = try await session.download(from: URL(string: "\(stressBase)/api/files/download?token=stress")!)
                             defer { try? FileManager.default.removeItem(at: file) }
                             XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
                             let downloaded = try Data(contentsOf: file)
@@ -443,9 +455,10 @@ extension HostHTTPServerTests {
             downloadLookup: { token in token == "stoptest" ? (downloadURL, "stop-paced.bin") : nil },
             pacer: pacer
         ) { stopServer, stopPort in
+            let serve = try await installServeAuth(on: stopServer, port: stopPort)
             let client = try TCPClient(port: stopPort)
             defer { client.close() }
-            try client.write("GET /api/files/download?token=stoptest HTTP/1.1\r\nHost: 127.0.0.1:\(stopPort)\r\n\(LocalKeyStore.headerName): \(stopServer.localKey)\r\n\r\n")
+            try client.write("GET /api/files/download?token=stoptest HTTP/1.1\r\nHost: \(serve.host)\r\nX-Forwarded-For: 100.64.0.9\r\nCookie: \(serve.cookie)\r\n\r\n")
             XCTAssertTrue(client.readable(milliseconds: 1000))
             XCTAssertEqual(try client.response(head: true).status, 200)
             // Give the server task a moment to enter pacer.pace(bytes:).

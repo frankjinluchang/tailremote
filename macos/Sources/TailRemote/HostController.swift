@@ -323,7 +323,9 @@ final class HostController {
                     response = [[String: Any]]()
                     break
                 }
-                let forceRefresh = req.query["refresh"] == "1"
+                // Refreshing the peer list has a local side effect and is only
+                // honored on the local admin channel; Serve reads stay passive.
+                let forceRefresh = req.local && req.query["refresh"] == "1"
                 if let peersDiscoverer {
                     response = try await peersDiscoverer(access.peers, forceRefresh)
                 } else {

@@ -84,6 +84,71 @@ final class HTTPTransferPacer: @unchecked Sendable {
     }
 }
 
+enum HTTPChannel: Sendable {
+    case tcp
+    case adminSocket
+}
+
+protocol HTTPConnectionBackend: AnyObject, Sendable {
+    var peerHost: String { get }
+    var peerPort: UInt16 { get }
+    var isLoopback: Bool { get }
+    var channel: HTTPChannel { get }
+    var peerUID: uid_t? { get }
+
+    func receive(maxLength: Int, completion: @escaping @Sendable (Data?, Bool, Error?) -> Void)
+    func send(_ data: Data?, finalMessage: Bool, completion: @escaping @Sendable (Error?) -> Void)
+    func cancel()
+    func close()
+}
+
+final class NetworkHTTPBackend: HTTPConnectionBackend, @unchecked Sendable {
+    private let connection: NWConnection
+    let peerHost: String
+    let peerPort: UInt16
+    let isLoopback: Bool
+    let channel: HTTPChannel = .tcp
+    let peerUID: uid_t? = nil
+
+    init(connection: NWConnection) {
+        self.connection = connection
+        if case .hostPort(let host, let port) = connection.endpoint {
+            self.peerHost = "\(host)"
+            self.peerPort = port.rawValue
+        } else {
+            self.peerHost = "unknown"
+            self.peerPort = 0
+        }
+        self.isLoopback = TailHTTPServer.isLoopbackEndpoint(connection.endpoint)
+    }
+
+    func receive(maxLength: Int, completion: @escaping @Sendable (Data?, Bool, Error?) -> Void) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { data, _, complete, error in
+            completion(data, complete, error)
+        }
+    }
+
+    func send(_ data: Data?, finalMessage: Bool, completion: @escaping @Sendable (Error?) -> Void) {
+        if finalMessage {
+            connection.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                completion(error)
+            })
+        } else {
+            connection.send(content: data, completion: .contentProcessed { error in
+                completion(error)
+            })
+        }
+    }
+
+    func cancel() {
+        connection.cancel()
+    }
+
+    func close() {
+        connection.cancel()
+    }
+}
+
 struct HTTPRequest: Sendable {
     let method: String
     let path: String
@@ -93,6 +158,8 @@ struct HTTPRequest: Sendable {
     let clientPort: UInt16
     let isTLS: Bool
     let contentLength: Int?
+    let channel: HTTPChannel
+    let peerUID: uid_t?
     fileprivate let connection: TailHTTPConnection
 
     func nextBodyChunk() async throws -> Data? {
@@ -353,7 +420,7 @@ final class TailHTTPConnection: @unchecked Sendable {
     private static let headerEnd = "\r\n\r\n".data(using: .utf8)!
     private static let continueResponse = "HTTP/1.1 100 Continue\r\n\r\n".data(using: .utf8)!
 
-    private let connection: NWConnection
+    private let backend: HTTPConnectionBackend
     private let identity: DirectIdentity?
     private let timeout: TimeInterval
     private let pacer: HTTPTransferPacer
@@ -370,20 +437,30 @@ final class TailHTTPConnection: @unchecked Sendable {
     private var expectContinue = false
     struct FramingError: Error { let status: Int }
 
-    init(_ connection: NWConnection, queue: DispatchQueue, timeout: TimeInterval, pacer: HTTPTransferPacer = .shared, identity: DirectIdentity? = nil) {
+    convenience init(_ connection: NWConnection, queue: DispatchQueue, timeout: TimeInterval, pacer: HTTPTransferPacer = .shared, identity: DirectIdentity? = nil) {
+        self.init(
+            backend: NetworkHTTPBackend(connection: connection),
+            queue: queue,
+            timeout: timeout,
+            pacer: pacer,
+            identity: identity
+        )
+    }
+
+    init(backend: HTTPConnectionBackend, queue: DispatchQueue, timeout: TimeInterval, pacer: HTTPTransferPacer = .shared, identity: DirectIdentity? = nil) {
         self.identity = identity
-        self.connection = connection
+        self.backend = backend
         self.timeout = timeout
         self.pacer = pacer
         timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.setEventHandler { connection.cancel() }
+        timer.setEventHandler { [backend] in backend.cancel() }
         timer.activate()
     }
     private func receive() async throws {
         guard !eof else { throw FramingError(status: 400) }
         if timeout > 0 { timer.schedule(deadline: .now() + timeout) }
         let (data, complete): (Data?, Bool) = try await withCheckedThrowingContinuation { continuation in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
+            backend.receive(maxLength: 65536) { data, complete, error in
                 self.timer.schedule(deadline: .distantFuture)
                 if let error { continuation.resume(throwing: error) }
                 else { continuation.resume(returning: (data, complete)) }
@@ -393,10 +470,10 @@ final class TailHTTPConnection: @unchecked Sendable {
         if var data, !data.isEmpty {
             if first {
                 first = false
-                let loopback = TailHTTPServer.isLoopbackEndpoint(connection.endpoint)
-                if let identity, data.first == 0x16 {
+                let loopback = backend.isLoopback
+                if let identity, backend.channel == .tcp, data.first == 0x16 {
                     tls = try DirectTLS(identity)
-                } else if !loopback || identity == nil && !loopback {
+                } else if backend.channel == .tcp && (!loopback || identity == nil && !loopback) {
                     // Close non-loopback plaintext (or any non-loopback traffic
                     // without a TLS identity) before HTTP parsing and without
                     // writing an HTTP error response.
@@ -573,24 +650,17 @@ final class TailHTTPConnection: @unchecked Sendable {
         bodyComplete = !chunked && remaining == 0
         bodyFailed = false
         expectContinue = headers["expect"]?.lowercased() == "100-continue" && method == "POST"
-        let ip: String
-        let clientPort: UInt16
-        if case .hostPort(let host, let port) = connection.endpoint {
-            ip = "\(host)"
-            clientPort = port.rawValue
-        } else {
-            ip = "unknown"
-            clientPort = 0
-        }
         return HTTPRequest(
             method: method,
             path: decodedPath,
             query: query,
             headers: headers,
-            clientIP: ip,
-            clientPort: clientPort,
+            clientIP: backend.peerHost,
+            clientPort: backend.peerPort,
             isTLS: tls != nil,
             contentLength: chunked ? nil : remaining,
+            channel: backend.channel,
+            peerUID: backend.peerUID,
             connection: self
         )
     }
@@ -658,10 +728,10 @@ final class TailHTTPConnection: @unchecked Sendable {
     private func sendRaw(_ data: Data) async throws {
         if timeout > 0 { timer.schedule(deadline: .now() + timeout) }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
+            backend.send(data, finalMessage: false) { error in
                 self.timer.schedule(deadline: .distantFuture)
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            })
+            }
         }
     }
     private func lingerClose() async {
@@ -669,16 +739,16 @@ final class TailHTTPConnection: @unchecked Sendable {
         timer.schedule(deadline: .now() + 2.0)
         defer { timer.schedule(deadline: .distantFuture) }
         let finSent: Bool = await withCheckedContinuation { continuation in
-            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+            backend.send(nil, finalMessage: true) { error in
                 continuation.resume(returning: error == nil)
-            })
+            }
         }
         guard finSent, !eof else { return }
         var drained = 0
         let maxDrain = 2 * 1024 * 1024
         while drained < maxDrain {
             let (count, complete): (Int, Bool) = await withCheckedContinuation { continuation in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
+                backend.receive(maxLength: 65536) { data, complete, error in
                     if error != nil { continuation.resume(returning: (0, true)) }
                     else { continuation.resume(returning: (data?.count ?? 0, complete)) }
                 }
@@ -728,7 +798,7 @@ final class TailHTTPConnection: @unchecked Sendable {
         } else if !response.body.isEmpty { try await send(response.body) }
     }
     func serve(_ handler: TailHTTPServer.Handler) async {
-        defer { timer.cancel(); connection.cancel() }
+        defer { timer.cancel(); backend.close() }
         while true {
             let request: HTTPRequest
             do {

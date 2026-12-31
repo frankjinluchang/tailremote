@@ -52,6 +52,13 @@ final class UnifiedAuthTests: XCTestCase {
     let choice = OSAllocatedUnfairLock<PairChoice?>(initialState: nil)
     let peer = OSAllocatedUnfairLock<PairPeer?>(initialState: nil)
     let client = ["name": "Studio iPad", "platform": "iPadOS"]
+    var adminEndpoints: [AdminTestSupport.Endpoint] = []
+
+    private func makeAdminEndpoint() throws -> AdminTestSupport.Endpoint {
+        let endpoint = try AdminTestSupport.makeEndpoint()
+        adminEndpoints.append(endpoint)
+        return endpoint
+    }
 
     func start(prompt: PairPrompt? = nil, preferredPort: UInt16 = 0) async throws {
         let approval = prompt ?? PairPrompt(available: { [available] in available.withLock { $0 } },
@@ -73,10 +80,12 @@ final class UnifiedAuthTests: XCTestCase {
             return host
         }
         host = controller
+        let adminEndpoint = try makeAdminEndpoint()
         let instance = HostHTTPServer(webRoot: root.appendingPathComponent("web"), port: 0,
                                       handler: { request in await controller.handle(request) },
                                       createUpload: { _, _, _, _, _, _ in throw CocoaError(.fileWriteUnknown) },
                                       downloadLookup: { _ in nil }, tailscaleProxyVerifier: { _, _, _ in true },
+                                      adminSocketURL: adminEndpoint.url,
                                       settings: settings, prompt: approval, denied: denyList,
                                       onDeny: { controller.media.endDirectViewers(from: $0) },
                                       onRevoke: { controller.media.endDeviceSessions(deviceID: $0) },
@@ -93,13 +102,30 @@ final class UnifiedAuthTests: XCTestCase {
     override func tearDown() async throws {
         session.invalidateAndCancel()
         await server?.stop()
+        for endpoint in adminEndpoints { AdminTestSupport.remove(endpoint) }
+        adminEndpoints.removeAll()
         try? FileManager.default.removeItem(at: root)
     }
 
     func call(_ path: String, _ json: [String: Any]? = nil, tls: Bool = false, cookie: String? = nil,
               delete: Bool = false, tailnet: Bool = false, local: Bool = false) async throws -> WireResponse {
-        let base = (tls ? "https" : "http") + "://127.0.0.1:\(tailnet || local ? localPort : port)"
         let fullPath = path.hasPrefix("/") ? path : "/api/" + path
+        if local {
+            let instance = try XCTUnwrap(server)
+            let adminValue = await instance.adminSocketURL
+            let adminURL = try XCTUnwrap(adminValue)
+            let method = delete ? "DELETE" : json == nil ? "GET" : "POST"
+            let body = try json.map { try JSONSerialization.data(withJSONObject: $0) }
+            let response = try AdminHTTPClient.request(
+                method: method,
+                path: fullPath,
+                body: body,
+                timeout: 5,
+                socketPath: adminURL.path
+            )
+            return WireResponse(status: response.status, headers: response.headers, body: response.body)
+        }
+        let base = (tls ? "https" : "http") + "://127.0.0.1:\(tailnet ? localPort : port)"
         var req = URLRequest(url: URL(string: base + fullPath)!)
         req.httpMethod = delete ? "DELETE" : json == nil ? "GET" : "POST"
         req.setValue(tailnet ? "https://mac.ts.net:7443" : base, forHTTPHeaderField: "Origin")
@@ -108,7 +134,6 @@ final class UnifiedAuthTests: XCTestCase {
             req.setValue("mac.ts.net:7443", forHTTPHeaderField: "Host")
             req.setValue("100.64.0.11", forHTTPHeaderField: "X-Forwarded-For")
         }
-        if local { req.setValue(server.localKey, forHTTPHeaderField: LocalKeyStore.headerName) }
         if let json {
             req.httpBody = try JSONSerialization.data(withJSONObject: json)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -195,7 +220,7 @@ final class UnifiedAuthTests: XCTestCase {
         let access = try await call("device", tls: true, cookie: newCookie)
         XCTAssertEqual(access.status, 200)
         let admin = try await call("access", tls: true, cookie: newCookie)
-        XCTAssertEqual(admin.status, 403)
+        XCTAssertEqual(admin.status, 404)
         let revoke = try await call("direct/credentials/" + id, delete: true, local: true)
         XCTAssertEqual(revoke.status, 200)
         let missing = try await call("direct/credentials/" + id, delete: true, local: true)
@@ -264,7 +289,7 @@ final class UnifiedAuthTests: XCTestCase {
         let authenticated = try await call("device", tls: true, cookie: cookie)
         XCTAssertEqual(authenticated.status, 200)
         let remoteAdmin = try await call("access", tls: true, cookie: cookie)
-        XCTAssertEqual(remoteAdmin.status, 403)
+        XCTAssertEqual(remoteAdmin.status, 404)
         let list = try await call("access", local: true)
         XCTAssertEqual(list.status, 200)
         XCTAssertFalse(String(decoding: list.body, as: UTF8.self).contains(unattended.cookieValue))

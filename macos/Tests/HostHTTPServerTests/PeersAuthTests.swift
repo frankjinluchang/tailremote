@@ -7,12 +7,21 @@ final class PeersAuthTests: XCTestCase {
     private var root: URL!
     private var server: HostHTTPServer?
     private var runTask: Task<Void, Error>?
+    private var adminEndpoints: [AdminTestSupport.Endpoint] = []
+
+    private func makeAdminEndpoint() throws -> AdminTestSupport.Endpoint {
+        let endpoint = try AdminTestSupport.makeEndpoint()
+        adminEndpoints.append(endpoint)
+        return endpoint
+    }
 
     override func tearDown() async throws {
         if let server { await server.stop() }
         runTask?.cancel()
         server = nil
         runTask = nil
+        for endpoint in adminEndpoints { AdminTestSupport.remove(endpoint) }
+        adminEndpoints.removeAll()
         if let root { try? FileManager.default.removeItem(at: root) }
         root = nil
         try await super.tearDown()
@@ -152,6 +161,7 @@ final class PeersAuthTests: XCTestCase {
             var trusted = true
         }
         let proxyGate = ProxyGate()
+        let adminEndpoint = try makeAdminEndpoint()
 
         let srv = HostHTTPServer(
             webRoot: webRoot,
@@ -162,6 +172,7 @@ final class PeersAuthTests: XCTestCase {
             tailscaleProxyVerifier: { _, _, _ in
                 proxyGate.lock.withLock { proxyGate.trusted }
             },
+            adminSocketURL: adminEndpoint.url,
             settings: root.appendingPathComponent("settings.json")
         )
         server = srv
@@ -174,20 +185,21 @@ final class PeersAuthTests: XCTestCase {
         let directResult = await srv.addUnattendedDevice(label: "Direct Test", secure: true)
         let directCookie = "tr_sess=" + (try directResult.get().cookieValue)
 
-        // 1. Local panel request -> 200
-        let localResp = try request(
-            "/api/peers",
-            hostHeader: "127.0.0.1:\(mainPort)",
-            headers: ["X-TailRemote-Local": srv.localKey],
-            on: mainPort
+        // 1. Local admin socket requests -> 200 and local form.
+        let adminValue = await srv.adminSocketURL
+        let adminURL = try XCTUnwrap(adminValue)
+        let localResp = try AdminTestSupport.request(
+            socketURL: adminURL,
+            method: "GET",
+            path: "/api/peers"
         )
         XCTAssertEqual(localResp.status, 200)
         try assertPeerPayload(localResp.body)
 
         let deviceResp = try request(
             "/api/device",
-            hostHeader: "127.0.0.1:\(mainPort)",
-            headers: ["X-TailRemote-Local": srv.localKey],
+            hostHeader: "mac.ts.net:7443",
+            headers: ["X-Forwarded-For": "100.64.0.99", "Cookie": directCookie],
             on: mainPort
         )
         XCTAssertEqual(deviceResp.status, 200)
@@ -195,15 +207,16 @@ final class PeersAuthTests: XCTestCase {
         let deviceId = try XCTUnwrap(deviceDict["deviceId"] as? String)
         XCTAssertTrue(SettingsStore.isValidDeviceID(deviceId))
 
-        let statusResp = try request(
-            "/api/status",
-            hostHeader: "127.0.0.1:\(mainPort)",
-            headers: ["X-TailRemote-Local": srv.localKey],
-            on: mainPort
+        let statusResp = try AdminTestSupport.request(
+            socketURL: adminURL,
+            method: "GET",
+            path: "/api/status"
         )
         XCTAssertEqual(statusResp.status, 200)
         let statusDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: statusResp.body) as? [String: Any])
         XCTAssertEqual(statusDict["deviceId"] as? String, deviceId)
+        XCTAssertEqual(statusDict["localSettings"] as? Bool, true)
+        XCTAssertEqual(statusDict["sameDevice"] as? Bool, true)
 
         // 2. Tailscale-authenticated remote request without approval -> 401
         let tsUnauth = try request(
@@ -273,7 +286,7 @@ final class PeersAuthTests: XCTestCase {
         XCTAssertEqual(untrustedProxy.status, 403)
         proxyGate.lock.withLock { proxyGate.trusted = true }
 
-        // 6. Local-only admin route remains rejected (403) for Tailscale remote viewers
+        // 6. Local-only admin route is rejected on TCP for Tailscale remote viewers.
         let remoteDirectPost = try request(
             "/api/direct",
             method: "POST",
@@ -287,7 +300,7 @@ final class PeersAuthTests: XCTestCase {
             body: Data("{\"enabled\":false}".utf8),
             on: mainPort
         )
-        XCTAssertEqual(remoteDirectPost.status, 403)
+        XCTAssertEqual(remoteDirectPost.status, 404)
     }
 
     func testConcurrentDiscoveryPreservesEachCallersRecentPeersAndNodes() async throws {
@@ -379,20 +392,23 @@ final class PeersAuthTests: XCTestCase {
             port: 0,
             handler: { req in await host.handle(req) },
             createUpload: { _, _, _, _, _, _ in throw PlatformError("unused", status: 500) },
-            downloadLookup: { _ in nil }
+            downloadLookup: { _ in nil },
+            adminSocketURL: try makeAdminEndpoint().url,
+            settings: root.appendingPathComponent("settings.json")
         )
         server = srv
         runTask = Task { try await srv.run() }
         try await srv.waitUntilListening()
         let listeningPort = await srv.listeningPort
         let mainPort = try XCTUnwrap(listeningPort)
+        let adminValue = await srv.adminSocketURL
+        let adminURL = try XCTUnwrap(adminValue)
 
         func fetchPeerIDs(_ path: String) throws -> [String] {
-            let resp = try request(
-                path,
-                hostHeader: "127.0.0.1:\(mainPort)",
-                headers: ["X-TailRemote-Local": srv.localKey],
-                on: mainPort
+            let resp = try AdminTestSupport.request(
+                socketURL: adminURL,
+                method: "GET",
+                path: path
             )
             XCTAssertEqual(resp.status, 200)
             let arr = try XCTUnwrap(try JSONSerialization.jsonObject(with: resp.body) as? [[String: Any]])

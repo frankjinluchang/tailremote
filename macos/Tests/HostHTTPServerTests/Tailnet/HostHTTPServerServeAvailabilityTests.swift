@@ -8,6 +8,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
     private var task: Task<Void, Error>!
     private var port: UInt16 = 0
     private var remoteCookie = ""
+    private var adminEndpoint: AdminTestSupport.Endpoint!
 
     private let serveHost = "mac.tail12345.ts.net:7443"
     private var serveURL: URL { URL(string: "https://\(serveHost)")! }
@@ -24,6 +25,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         let uploads = root.appendingPathComponent("uploads", isDirectory: true)
         try FileManager.default.createDirectory(at: uploads, withIntermediateDirectories: true)
         let transfer = await MainActor.run { PlatformTransfer() }
+        adminEndpoint = try AdminTestSupport.makeEndpoint()
 
         server = HostHTTPServer(
             webRoot: webRoot,
@@ -46,6 +48,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             },
             downloadLookup: { _ in nil },
             tailscaleProxyVerifier: { _, _, _ in true },
+            adminSocketURL: adminEndpoint.url,
             settings: root.appendingPathComponent("settings.json")
         )
         let instance = server!
@@ -61,6 +64,8 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         await server?.stop()
         task?.cancel()
         _ = await task?.result
+        if let adminEndpoint { AdminTestSupport.remove(adminEndpoint) }
+        adminEndpoint = nil
         if let root { try? FileManager.default.removeItem(at: root) }
     }
 
@@ -74,11 +79,6 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         var fields = headers
         if !fields.keys.contains(where: { $0.lowercased() == "host" }) {
             fields["Host"] = "127.0.0.1:\(port)"
-        }
-        if !fields.keys.contains(where: { $0.lowercased() == "x-forwarded-for" }) &&
-            !fields.keys.contains(where: { $0.lowercased() == "x-tailremote-local" }) &&
-            fields.first(where: { $0.key.lowercased() == "host" })?.value == "127.0.0.1:\(port)" {
-            fields[LocalKeyStore.headerName] = server.localKey
         }
         if !fields.keys.contains(where: { $0.lowercased() == "cookie" }),
            fields.first(where: { $0.key.lowercased() == "host" })?.value == serveHost,
@@ -203,9 +203,21 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             XCTAssertEqual(badOrigin.json["error"] as? String, "Open this action from TailRemote.")
         }
 
-        // Local loopback remains 200.
-        XCTAssertEqual(try send("/").status, 200)
-        XCTAssertEqual(try send("/api/status").status, 200)
+        // Loopback TCP no longer becomes local; the admin socket answers while
+        // Tailscale is unavailable.
+        let loopbackPage = try send("/")
+        XCTAssertTrue(loopbackPage.status == 403 || loopbackPage.status == 404)
+        let loopbackStatus = try send("/api/status")
+        XCTAssertTrue(loopbackStatus.status == 403 || loopbackStatus.status == 404)
+        let adminValue = await server.adminSocketURL
+        let adminURL = try XCTUnwrap(adminValue)
+        let adminStatus = try AdminTestSupport.request(
+            socketURL: adminURL,
+            method: "GET",
+            path: "/api/status"
+        )
+        XCTAssertEqual(adminStatus.status, 200)
+        XCTAssertEqual(adminStatus.json["local"] as? Bool, true)
     }
 
     func testTerminalClearAndNeverValidatedReturn403() async throws {

@@ -122,9 +122,9 @@ actor HostHTTPServer {
     private let downloadLookup: DownloadLookup
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
-    nonisolated let localKey: String
-    private let localKeyURL: URL?
-    private var persistedLocalKey = false
+    private let adminSocketOverride: URL?
+    private var adminServer: UnixAdminServer?
+    private(set) var adminSocketURL: URL?
     private var stopped = false
     private var remoteOrigin: String?
     private var remoteAvailable = false
@@ -177,8 +177,7 @@ actor HostHTTPServer {
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
-        localKey: String = LocalKeyStore.generateKey(),
-        localKeyURL: URL? = nil,
+        adminSocketURL: URL? = nil,
         settings: URL = SettingsStore.defaultURL,
         prompt: PairPrompt = .system,
         denied: DirectDenyList = .process,
@@ -200,8 +199,7 @@ actor HostHTTPServer {
         self.downloadLookup = downloadLookup
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
-        self.localKey = localKey
-        self.localKeyURL = localKeyURL
+        self.adminSocketOverride = adminSocketURL
     }
 
     func revoke(_ id: String) async throws {
@@ -260,31 +258,56 @@ actor HostHTTPServer {
         directConfig.enabled = false
         remoteOrigin = nil
         remoteAvailable = false
+        await stopAdminListener()
         await stopDirect()
         await listener.stop()
-        if persistedLocalKey, let localKeyURL {
-            LocalKeyStore.remove(at: localKeyURL, matching: localKey)
-            persistedLocalKey = false
-        }
     }
 
     func run() async throws {
-        defer {
-            if persistedLocalKey, let localKeyURL {
-                LocalKeyStore.remove(at: localKeyURL, matching: localKey)
-                persistedLocalKey = false
+        do {
+            try await listener.run(onListening: { try await self.startAdminListener() }) {
+                request in await self.httpResponse(to: request)
             }
+        } catch {
+            await stopAdminListener()
+            throw error
         }
-        try await listener.run(onListening: { try await self.persistLocalKey() }) {
-            request in await self.httpResponse(to: request)
-        }
+        await stopAdminListener()
     }
 
-    private func persistLocalKey() throws {
+    private func startAdminListener() async throws {
         guard !stopped else { throw CancellationError() }
-        if let localKeyURL {
-            try LocalKeyStore.write(localKey, to: localKeyURL)
-            persistedLocalKey = true
+        guard let boundPort = await listener.listeningPort else {
+            throw AdminSocketError.bindFailed("127.0.0.1", EADDRNOTAVAIL)
+        }
+        guard !stopped else { throw CancellationError() }
+        let resolution = try AdminSocketLocation.hostSocket(
+            port: boundPort,
+            settings: credentials.settings,
+            explicitOverride: adminSocketOverride
+        )
+        let server = UnixAdminServer(
+            path: resolution.url.path,
+            createPrivateDirectory: resolution.createDirectoryIfNeeded
+        )
+        let handler: UnixAdminServer.Handler = { [weak self] request in
+            guard let self else { return .error("TailRemote host is stopping.", status: 503) }
+            return await self.adminResponse(to: request)
+        }
+        try server.start(handler: handler)
+        adminServer = server
+        adminSocketURL = resolution.url
+        AdminSocketLocation.removeLegacyLocalKey(
+            inDirectory: credentials.settings.deletingLastPathComponent().path
+        )
+    }
+
+    private func stopAdminListener() async {
+        let server = adminServer
+        adminServer = nil
+        adminSocketURL = nil
+        if let server {
+            await server.stop()
         }
     }
 
@@ -379,30 +402,24 @@ actor HostHTTPServer {
     // MARK: - Loopback & Tailscale Serve Handler
 
     private func httpResponse(to request: HTTPRequest) async -> HostResponse {
+        if AdminRoutePolicy.isAdminOnly(method: request.method, path: request.path) {
+            return .error("Not found.", status: 404)
+        }
         let headers = request.headers
         // Serve passes the original authority. Never accept a public Funnel request.
         guard headers["tailscale-funnel-request"] == nil,
-              let host = headers["host"] else {
+              let host = headers["host"], !host.isEmpty else {
             return .error("Private connection required.", status: 403)
         }
         let boundPort = await listeningPort
-        let localAuthority = boundPort.map { "127.0.0.1:\($0)" }
-        let localSecretOk = !localKey.isEmpty
-            && headers["x-tailremote-local"].map { DirectNetworkConfig.constantTimeEqual($0, localKey) } == true
-        let noProxyHeaders = headers["x-forwarded-for"] == nil
-            && headers["forwarded"] == nil
-            && headers["x-real-ip"] == nil
-        let local = host == localAuthority && noProxyHeaders && localSecretOk
-            && TailHTTPServer.isLoopbackHost(request.clientIP)
-        let origin = (local ? "http://" : "https://") + host
-        let isVerifiedRemote = !local
-            && origin == remoteOrigin
+        let origin = "https://" + host
+        let isVerifiedRemote = origin == remoteOrigin
             && headers["x-forwarded-for"] != nil
             && boundPort.map { tailscaleProxyVerifier(request.clientIP, request.clientPort, $0) } == true
-        guard local || isVerifiedRemote else {
+        guard isVerifiedRemote else {
             return .error("Unknown host.", status: 403)
         }
-        if !local && !remoteAvailable {
+        if !remoteAvailable {
             if request.path.hasPrefix("/api/") && request.method != "GET",
                !originMatches(headers["origin"], expected: origin) {
                 return .error("Open this action from TailRemote.", status: 403)
@@ -416,9 +433,6 @@ actor HostHTTPServer {
 
         let clientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
             .trimmingCharacters(in: .whitespaces)
-        if local {
-            return await response(to: request, local: true, direct: false, origin: origin, clientIP: clientIP, hostHeader: host)
-        }
         let remoteIP = DirectNetwork.normalizeMappedIPv4(clientIP ?? "").lowercased()
         switch await authGate(to: request, transport: .serve, ip: remoteIP, secure: true, origin: origin) {
         case .respond(let response):
@@ -435,6 +449,42 @@ actor HostHTTPServer {
                 authorization: grant
             )
         }
+    }
+
+    func adminResponse(to request: HTTPRequest) async -> HostResponse {
+        guard request.channel == .adminSocket,
+              let peerUID = request.peerUID,
+              peerUID == geteuid(),
+              AdminRoutePolicy.allows(method: request.method, path: request.path) else {
+            return .error("Not found.", status: 404)
+        }
+        let response = await response(
+            to: request,
+            local: true,
+            direct: false,
+            origin: "",
+            clientIP: nil,
+            hostHeader: request.headers["host"],
+            inlineStatus: false,
+            authorization: nil
+        )
+        return Self.sanitizeAdminResponse(response)
+    }
+
+    private static func sanitizeAdminResponse(_ response: HostResponse) -> HostResponse {
+        var headers: [String: String] = [:]
+        for (key, value) in response.headers {
+            let lower = key.lowercased()
+            if lower == "set-cookie" || lower == "cache-control" { continue }
+            headers[key] = value
+        }
+        headers["cache-control"] = "no-store"
+        return HostResponse(
+            status: response.status,
+            headers: headers,
+            body: response.body,
+            file: response.file
+        )
     }
 
     func originMatches(_ actual: String?, expected: String) -> Bool {
@@ -575,6 +625,9 @@ actor HostHTTPServer {
     }
 
     func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true, authorization: DirectAuthorization? = nil) async -> HostResponse {
+        guard !local || request.channel == .adminSocket else {
+            return .error("Forbidden.", status: 403)
+        }
         if request.path == "/api/files/upload" && request.method == "POST" {
             guard originMatches(request.headers["origin"], expected: origin) else {
                 return .error("Open this action from TailRemote.", status: 403)
@@ -585,7 +638,8 @@ actor HostHTTPServer {
             return await handleFileDownload(request)
         }
         if request.path.hasPrefix("/api/") {
-            if request.method != "GET" && !originMatches(request.headers["origin"], expected: origin) {
+            if request.method != "GET" && request.channel != .adminSocket
+                && !originMatches(request.headers["origin"], expected: origin) {
                 return .error("Open this action from TailRemote.", status: 403)
             }
             // JSON can encode each clipboard byte as a six-byte Unicode escape.

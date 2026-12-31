@@ -132,7 +132,7 @@ enum TailRemoteCLI {
         if let lastStatus {
             return emitStatus(lastStatus, includePeers: false)
         }
-        return failC("Timed out waiting for TailRemote host on 127.0.0.1:17581.")
+        return failC("Timed out waiting for the TailRemote host admin socket.")
     }
 
     @inline(never)
@@ -1119,35 +1119,25 @@ enum TailRemoteCLI {
     }
 
     @inline(never)
-    private static func localRequest(method: UnsafePointer<CChar>, path: String, body: Data?, timeout: TimeInterval = 5) -> LocalRequestResult {
-        guard let url = URL(string: "http://127.0.0.1:17581" + path) else { return .transportError("Invalid local API URL.") }
-        let methodStr = String(cString: method)
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        req.httpMethod = methodStr
-        if let localKey = LocalKeyStore.read() {
-            req.setValue(localKey, forHTTPHeaderField: LocalKeyStore.headerName)
-        }
-        if methodStr != "GET" && methodStr != "HEAD" {
-            req.setValue("http://127.0.0.1:17581", forHTTPHeaderField: "Origin")
-        }
-        if let body {
-            req.httpBody = body
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        let sem = DispatchSemaphore(value: 0)
-        var result: LocalRequestResult = .transportError("Could not reach local TailRemote host.")
-        URLSession.shared.dataTask(with: req) { data, response, error in
-            if let http = response as? HTTPURLResponse {
-                result = .response(http.statusCode, data)
-            } else if let urlErr = error as? URLError, urlErr.code == .cannotConnectToHost {
-                result = .notRunning
-            } else {
-                result = .transportError(error?.localizedDescription ?? "Could not reach local TailRemote host.")
+    private static func localRequest(method: String, path: String, body: Data?, timeout: TimeInterval = 5) -> LocalRequestResult {
+        do {
+            let response = try AdminHTTPClient.request(
+                method: method,
+                path: path,
+                body: body,
+                timeout: timeout
+            )
+            return .response(response.status, response.body)
+        } catch let error as AdminHTTPError {
+            switch error {
+            case .unavailable:
+                return .notRunning
+            default:
+                return .transportError(error.localizedDescription)
             }
-            sem.signal()
-        }.resume()
-        sem.wait()
-        return result
+        } catch {
+            return .transportError(error.localizedDescription)
+        }
     }
 
     @inline(never)

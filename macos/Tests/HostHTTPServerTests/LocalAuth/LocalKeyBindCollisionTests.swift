@@ -1,49 +1,91 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import TailRemote
 
 final class LocalKeyBindCollisionTests: XCTestCase {
-    func testFailedBindPreservesRunningServerKey() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    func testFailedSecondHostDoesNotReplaceOrUnlinkRunningAdminSocket() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TailRemote-bind-collision-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let keyURL = root.appendingPathComponent("local.key")
-        func server(port: UInt16) -> HostHTTPServer {
+        let webRoot = root.appendingPathComponent("Web")
+        try FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
+        try Data("<!doctype html><title>collision</title>".utf8)
+            .write(to: webRoot.appendingPathComponent("index.html"))
+
+        let endpoint = try AdminTestSupport.makeEndpoint()
+        defer { AdminTestSupport.remove(endpoint) }
+        let settings = root.appendingPathComponent("settings.json")
+        let handler: HostHTTPServer.Handler = { req in
+            try .json(["local": req.local])
+        }
+
+        func server() -> HostHTTPServer {
             HostHTTPServer(
-                webRoot: root, port: port,
-                handler: { _ in try .json(["authorized": true]) },
-                createUpload: { _, _, _, _, _, _ in throw CancellationError() },
+                webRoot: webRoot,
+                port: 0,
+                handler: handler,
+                createUpload: { _, _, _, _, _, _ in throw SocketFailure("unused") },
                 downloadLookup: { _ in nil },
-                localKeyURL: keyURL
+                adminSocketURL: endpoint.url,
+                settings: settings
             )
         }
-        let first = server(port: 0)
+
+        let first = server()
         let firstTask = Task { try await first.run() }
         do {
             try await first.waitUntilListening()
-            let boundPort = await first.listeningPort
-            let port = try XCTUnwrap(boundPort)
-            let original = try Data(contentsOf: keyURL)
-            XCTAssertEqual(String(data: original, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), first.localKey)
-            let second = server(port: port)
+            let firstValue = await first.adminSocketURL
+            let firstURL = try XCTUnwrap(firstValue)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: firstURL.path))
+            let running = try AdminTestSupport.request(
+                socketURL: firstURL,
+                method: "GET",
+                path: "/api/status"
+            )
+            XCTAssertEqual(running.status, 200)
+            XCTAssertEqual(running.json["local"] as? Bool, true)
+
+            let second = server()
             let secondTask = Task { try await second.run() }
+            var startupFailed = false
             do {
                 try await second.waitUntilListening()
-                XCTFail("Second listener must fail to bind")
-            } catch {}
+            } catch {
+                startupFailed = true
+            }
+            XCTAssertTrue(startupFailed, "a second host sharing the admin socket must fail startup")
+            var taskFailed = false
             do {
-                try await secondTask.value
-                XCTFail("Second server must exit with a bind error")
-            } catch {}
-            XCTAssertEqual(try Data(contentsOf: keyURL), original)
+                _ = try await secondTask.value
+            } catch {
+                taskFailed = true
+            }
+            XCTAssertTrue(taskFailed, "the rejected host must exit with an error")
+
+            // The rejected host must neither unlink the live socket nor switch to TCP fallback.
+            XCTAssertTrue(FileManager.default.fileExists(atPath: firstURL.path))
+            let stillRunning = try AdminTestSupport.request(
+                socketURL: firstURL,
+                method: "GET",
+                path: "/api/status"
+            )
+            XCTAssertEqual(stillRunning.status, 200)
             await second.stop()
-            XCTAssertEqual(try Data(contentsOf: keyURL), original)
-            let client = try TCPClient(port: port)
-            try client.write("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nX-TailRemote-Local: \(first.localKey)\r\nConnection: close\r\n\r\n")
-            XCTAssertEqual(try client.response().status, 200)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: firstURL.path))
+            let afterStop = try AdminTestSupport.request(
+                socketURL: firstURL,
+                method: "GET",
+                path: "/api/status"
+            )
+            XCTAssertEqual(afterStop.status, 200)
+
             await first.stop()
-            try await firstTask.value
-            XCTAssertFalse(FileManager.default.fileExists(atPath: keyURL.path))
+            _ = try await firstTask.value
+            XCTAssertFalse(FileManager.default.fileExists(atPath: firstURL.path),
+                           "stopping the owning host removes its socket")
         } catch {
             await first.stop()
             _ = await firstTask.result
