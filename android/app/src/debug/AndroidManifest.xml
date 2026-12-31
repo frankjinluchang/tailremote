@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Debug-only test harness entry point: am instrument dev.tailremote.host/dev.tailremote.host.P0Instrumentation -->
+    <instrumentation
+        android:name="dev.tailremote.host.P0Instrumentation"
+        android:targetPackage="dev.tailremote.host"
+        android:functionalTest="true"
+        android:label="TailRemote P0 harness" />
+
+</manifest>

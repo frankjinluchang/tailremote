@@ -1,0 +1,14 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+**/build/
+.cxx/
+local.properties
+
+# IDE
+.idea/
+*.iml
+
+# Never commit signing material; debug builds use the runner's generated debug keystore.
+*.keystore
+*.jks

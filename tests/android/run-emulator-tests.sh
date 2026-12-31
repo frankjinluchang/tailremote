@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# Runs inside the GitHub Actions emulator step (after the emulator has booted).
+#
+#   1. pushes and runs the portable tailrtc C tests (built for x86_64) on the emulator
+#   2. installs the debug host APK
+#   3. starts the UDP relay harness + the P0 instrumentation (consent, capture, HTTPS, tailrtc)
+#   4. starts headless Chrome on the runner and drives the real web viewer through CDP
+#      (round 1: approve + stream; round 2: reload/reconnect without re-consent)
+#   5. collects results, screenshots, logcat and computes a pass/fail summary
+#
+# Artifacts: artifacts/android-p0/. Exit code 1 if any native test or E2E assertion fails.
+set -u -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE" ]; then
+  cd "$GITHUB_WORKSPACE"
+fi
+
+ART="${ANDROID_P0_ARTIFACTS:-$REPO_ROOT/artifacts/android-p0}"
+BUILD_DIR="${ANDROID_P0_BUILD_DIR:-$REPO_ROOT/artifacts/build}"
+mkdir -p "$ART/native" "$ART/viewer"
+
+ADB=(adb)
+if [ -n "${ANDROID_SERIAL:-}" ]; then
+  ADB=(adb -s "$ANDROID_SERIAL")
+fi
+
+FAIL=0
+INSTR_PID=""
+CHROME_PID=""
+RELAY_PID=""
+LOG_PID=""
+FORWARD_SET=0
+DEVICE_TESTS="/data/local/tmp/trtests"
+
+say() { echo "[run-emulator-tests $(date -u +%H:%M:%S)] $*"; }
+fail_step() { echo "STEP FAILED: $*" >&2; FAIL=1; }
+
+cleanup() {
+  set +e
+  if [ "$FORWARD_SET" = "1" ]; then "${ADB[@]}" forward --remove tcp:17444 >/dev/null 2>&1; fi
+  for pid in "$CHROME_PID" "$RELAY_PID" "$LOG_PID" "$INSTR_PID"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null
+      sleep 1
+      kill -9 "$pid" 2>/dev/null
+    fi
+  done
+}
+trap cleanup EXIT
+
+APK="${ANDROID_P0_APK:-}"
+if [ -z "$APK" ]; then
+  APK="$(find "$BUILD_DIR" -name 'app-debug.apk' 2>/dev/null | head -1)"
+fi
+NATIVE_DIR="${ANDROID_P0_NATIVE_DIR:-}"
+if [ -z "$NATIVE_DIR" ]; then
+  NATIVE_DIR="$(find "$BUILD_DIR" -type d -name bin -path '*native-tests*' 2>/dev/null | head -1)"
+fi
+say "workspace=$REPO_ROOT artifacts=$ART"
+say "apk=${APK:-MISSING}"
+say "native tests dir=${NATIVE_DIR:-MISSING}"
+
+# ---------------------------------------------------------------- device sanity
+say "device state:"
+"${ADB[@]}" wait-for-device || true
+"${ADB[@]}" shell getprop ro.build.version.sdk > "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell getprop ro.product.cpu.abi >> "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell getprop ro.build.fingerprint >> "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell wm size >> "$ART/device-info.txt" 2>&1 || true
+"${ADB[@]}" shell wm density >> "$ART/device-info.txt" 2>&1 || true
+say "device: $(tr '\n' ' ' < "$ART/device-info.txt")"
+
+# ---------------------------------------------------------------- native tests on device
+NATIVE_PASS=0
+NATIVE_FAIL=0
+if [ -z "$NATIVE_DIR" ] || [ ! -d "$NATIVE_DIR" ]; then
+  fail_step "native test binaries not found under $BUILD_DIR"
+  echo "native-summary: MISSING" > "$ART/native-summary.txt"
+else
+  say "pushing native tests from $NATIVE_DIR"
+  "${ADB[@]}" shell "rm -rf $DEVICE_TESTS && mkdir -p $DEVICE_TESTS"
+  "${ADB[@]}" push "$NATIVE_DIR/." "$DEVICE_TESTS/" > "$ART/native-push.log" 2>&1 || fail_step "adb push native tests failed"
+  "${ADB[@]}" shell "chmod 755 $DEVICE_TESTS/test_*" >> "$ART/native-push.log" 2>&1 || true
+  : > "$ART/native-summary.txt"
+  for f in "$NATIVE_DIR"/test_*; do
+    [ -f "$f" ] || continue
+    t="$(basename "$f")"
+    log="$ART/native/$t.log"
+    say "running $t"
+    timeout 240 "${ADB[@]}" shell "$DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
+    host_rc=$?
+    tr_exit="$(grep -o 'TR_EXIT:[0-9]\{1,3\}' "$log" | tail -1 | cut -d: -f2)"
+    if [ "$host_rc" -eq 124 ]; then
+      echo "$t TIMEOUT" >> "$ART/native-summary.txt"
+      NATIVE_FAIL=$((NATIVE_FAIL + 1))
+    elif [ -z "$tr_exit" ]; then
+      echo "$t FAIL(no TR_EXIT marker, host_rc=$host_rc)" >> "$ART/native-summary.txt"
+      NATIVE_FAIL=$((NATIVE_FAIL + 1))
+    elif [ "$tr_exit" = "0" ]; then
+      echo "$t PASS" >> "$ART/native-summary.txt"
+      NATIVE_PASS=$((NATIVE_PASS + 1))
+    else
+      echo "$t FAIL(exit=$tr_exit)" >> "$ART/native-summary.txt"
+      NATIVE_FAIL=$((NATIVE_FAIL + 1))
+    fi
+  done
+  echo "native tests: pass=$NATIVE_PASS fail=$NATIVE_FAIL" | tee -a "$ART/native-summary.txt"
+  if [ "$NATIVE_FAIL" -ne 0 ]; then fail_step "native tests failed ($NATIVE_FAIL)"; fi
+fi
+
+# ---------------------------------------------------------------- install + wake + instrument
+"${ADB[@]}" install -r "$APK" > "$ART/adb-install.log" 2>&1
+INSTALL_RC=$?
+if [ "$INSTALL_RC" -ne 0 ] || ! grep -q 'Success' "$ART/adb-install.log"; then
+  fail_step "adb install failed (rc=$INSTALL_RC)"; cat "$ART/adb-install.log" >&2
+fi
+"${ADB[@]}" shell svc power stayon true >/dev/null 2>&1 || true
+"${ADB[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+"${ADB[@]}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+"${ADB[@]}" logcat -c >/dev/null 2>&1 || true
+
+# Background logcat capture so P0_STAGE lines survive a buffer wrap.
+"${ADB[@]}" logcat -v threadtime -s TailRemoteP0:* > "$ART/p0-logcat.txt" 2>&1 &
+LOG_PID=$!
+
+say "starting UDP relay (guest 19556, browser 19557)"
+node "$REPO_ROOT/tests/android/udp-relay.mjs" 19556 19557 5000 > "$ART/relay.log" 2>&1 &
+RELAY_PID=$!
+sleep 1
+
+say "starting instrumentation"
+timeout 480 "${ADB[@]}" shell am instrument -w -r \
+  -e p0AutoApprove true \
+  -e p0RelayGuest 19556 \
+  -e p0RelayBrowser 19557 \
+  -e p0Port 7444 \
+  -e p0ExpectSessions 2 \
+  -e p0TimeoutSec 240 \
+  -e p0MaxEdge 1280 \
+  -e p0Fps 30 \
+  -e p0Bitrate 4000000 \
+  dev.tailremote.host/dev.tailremote.host.P0Instrumentation > "$ART/instrument.log" 2>&1 &
+INSTR_PID=$!
+
+"${ADB[@]}" forward tcp:17444 tcp:7444 > "$ART/adb-forward.log" 2>&1
+FORWARD_SET=1
+
+# Wait for the HTTPS server to answer 401 on /api/status (unauthenticated).
+HTTP_CODE=""
+for i in $(seq 1 150); do
+  HTTP_CODE="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 https://127.0.0.1:17444/api/status 2>/dev/null || true)"
+  if [ "$HTTP_CODE" = "401" ]; then break; fi
+  if [ $((i % 10)) -eq 0 ]; then say "waiting for HTTPS (status=${HTTP_CODE:-none})"; fi
+  if ! kill -0 "$INSTR_PID" 2>/dev/null; then say "instrumentation exited before HTTPS was ready"; break; fi
+  sleep 1
+done
+if [ "$HTTP_CODE" != "401" ]; then
+  fail_step "HTTPS server did not return 401 on /api/status (last=${HTTP_CODE:-none})"
+  "${ADB[@]}" logcat -d > "$ART/logcat-https-failure.txt" 2>&1 || true
+  cp "$ART/p0-logcat.txt" "$ART/p0-logcat-https-failure.txt" 2>/dev/null || true
+  "${ADB[@]}" exec-out uiautomator dump /dev/tty > "$ART/ui-failure.xml" 2>/dev/null || true
+else
+  say "HTTPS server is up (401 before approval)"
+
+  CHROME_BIN="${CHROME_BIN:-}"
+  if [ -z "$CHROME_BIN" ]; then
+    for c in google-chrome google-chrome-stable chromium chromium-browser; do
+      p="$(command -v "$c" 2>/dev/null || true)"
+      if [ -n "$p" ]; then CHROME_BIN="$p"; break; fi
+    done
+  fi
+  if [ -z "$CHROME_BIN" ]; then
+    fail_step "no Chrome/Chromium binary found on the runner"
+  else
+    say "starting headless Chrome: $CHROME_BIN"
+    "$CHROME_BIN" \
+      --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+      --remote-debugging-port=9222 --remote-allow-origins='*' \
+      --user-data-dir="$ART/chrome-profile" \
+      --ignore-certificate-errors \
+      --disable-features=WebRtcHideLocalIpsWithMdns \
+      --autoplay-policy=no-user-gesture-required \
+      --disable-background-timer-throttling \
+      --disable-renderer-backgrounding \
+      --disable-backgrounding-occluded-windows \
+      --window-size=1280,800 --no-first-run --no-default-browser-check \
+      about:blank > "$ART/chrome.log" 2>&1 &
+    CHROME_PID=$!
+    for i in $(seq 1 40); do
+      if curl -s --max-time 2 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then break; fi
+      sleep 0.5
+    done
+    if ! curl -s --max-time 2 http://127.0.0.1:9222/json/version > "$ART/chrome-version.json" 2>&1; then
+      fail_step "Chrome DevTools endpoint did not come up"
+    else
+      say "Chrome CDP up: $(head -c 200 "$ART/chrome-version.json")"
+      say "running viewer E2E"
+      node "$REPO_ROOT/tests/android/viewer-e2e.mjs" \
+        --cdp 9222 \
+        --url https://127.0.0.1:17444/ \
+        --out "$ART/viewer" \
+        --debug-url https://127.0.0.1:17444/p0/debug > "$ART/viewer-e2e.log" 2>&1
+      VIEWER_RC=$?
+      tail -40 "$ART/viewer-e2e.log" | sed 's/^/[viewer-e2e] /'
+      say "viewer-e2e exit=$VIEWER_RC"
+      if [ "$VIEWER_RC" -ne 0 ]; then fail_step "viewer E2E failed (exit $VIEWER_RC)"; fi
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------- collect device-side results
+say "waiting for p0-results.json from instrumentation"
+GOT_RESULTS=0
+for i in $(seq 1 150); do
+  TMP_RES="$ART/p0-results.json.tmp"
+  if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p0-results.json > "$TMP_RES" 2>/dev/null; then
+    if grep -q '"resultsWritten":true' "$TMP_RES" 2>/dev/null; then
+      mv "$TMP_RES" "$ART/p0-results.json"
+      GOT_RESULTS=1
+      break
+    fi
+  fi
+  rm -f "$TMP_RES"
+  if ! kill -0 "$INSTR_PID" 2>/dev/null; then
+    # One last try after exit (file should be complete).
+    if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p0-results.json > "$ART/p0-results.json" 2>/dev/null; then
+      GOT_RESULTS=1
+    fi
+    break
+  fi
+  sleep 1
+done
+if [ "$GOT_RESULTS" != "1" ]; then
+  fail_step "p0-results.json was not produced"
+fi
+
+# The instrumentation sleeps ~15 s after writing results, so capture now.
+"${ADB[@]}" exec-out screencap -p > "$ART/emulator-screen.png" 2>/dev/null || true
+say "screencap bytes=$(wc -c < "$ART/emulator-screen.png" 2>/dev/null || echo 0)"
+
+if kill -0 "$INSTR_PID" 2>/dev/null; then
+  for i in $(seq 1 90); do
+    kill -0 "$INSTR_PID" 2>/dev/null || break
+    sleep 1
+  done
+fi
+if kill -0 "$INSTR_PID" 2>/dev/null; then
+  say "instrumentation still running; terminating adb shell process"
+  kill "$INSTR_PID" 2>/dev/null || true
+fi
+wait "$INSTR_PID" 2>/dev/null
+INSTR_RC=$?
+say "instrumentation finished (adb rc=$INSTR_RC)"
+tail -20 "$ART/instrument.log" 2>/dev/null | sed 's/^/[instrument] /' || true
+
+# External-files fallback if run-as failed.
+if [ "$GOT_RESULTS" != "1" ]; then
+  "${ADB[@]}" exec-out cat /sdcard/Android/data/dev.tailremote.host/files/p0-results.json > "$ART/p0-results.json" 2>/dev/null || true
+  if [ -s "$ART/p0-results.json" ]; then GOT_RESULTS=1; fi
+fi
+
+say "collecting logcat and service state"
+"${ADB[@]}" logcat -d -v threadtime > "$ART/logcat.txt" 2>&1 || true
+"${ADB[@]}" shell dumpsys activity services dev.tailremote.host > "$ART/dumpsys-services.txt" 2>&1 || true
+"${ADB[@]}" shell dumpsys media_projection > "$ART/dumpsys-media-projection.txt" 2>&1 || true
+"${ADB[@]}" shell run-as dev.tailremote.host ls -l files > "$ART/app-files.txt" 2>&1 || true
+if "${ADB[@]}" exec-out run-as dev.tailremote.host cat files/p0-consent-failure.txt > "$ART/p0-consent-failure.txt" 2>/dev/null; then
+  say "consent UI dump captured ($(wc -c < "$ART/p0-consent-failure.txt") bytes)"
+else
+  rm -f "$ART/p0-consent-failure.txt"
+fi
+
+# ---------------------------------------------------------------- summary / assertions
+python3 - "$ART" "$NATIVE_PASS" "$NATIVE_FAIL" <<'PY'
+import json, os, sys
+art, npass, nfail = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+def load(name):
+    p = os.path.join(art, name)
+    try:
+        return json.load(open(p, encoding='utf-8'))
+    except Exception as e:
+        return {"_load_error": f"{name}: {e}"}
+res = load('p0-results.json')
+view = load('viewer/viewer-result.json')
+lines = []
+ok = True
+def check(name, cond, detail=""):
+    global ok
+    lines.append(f"{'PASS' if cond else 'FAIL'} {name}{(' :: ' + str(detail)) if detail else ''}")
+    if not cond:
+        ok = False
+
+# Native tests
+check('native.tests_all_passed', nfail == 0 and npass > 0, f"pass={npass} fail={nfail}")
+try:
+    for line in open(os.path.join(art, 'native-summary.txt'), encoding='utf-8'):
+        line = line.strip()
+        if line.startswith('test_'):
+            lines.append('  native ' + line)
+except Exception:
+    pass
+
+# Device-side result
+stats = res.get('stats', {}) if isinstance(res, dict) else {}
+check('device.results_present', isinstance(res, dict) and '_load_error' not in res, res.get('_load_error', '') if isinstance(res, dict) else 'missing')
+check('device.instrument_ok', res.get('ok') is True, res.get('failure', ''))
+for k, v in (res.get('assertions') or {}).items():
+    check(f'device.{k}', v is True)
+check('device.consent_requests_once', stats.get('consentRequests') == 1, stats.get('consentRequests'))
+check('device.projection_starts', (stats.get('projectionStarts') or 0) >= 1, stats.get('projectionStarts'))
+check('device.no_unexpected_projection_stop', stats.get('projectionStops') == 0, stats.get('projectionStops'))
+check('device.offers', (stats.get('offerCount') or 0) >= 2, stats.get('offerCount'))
+check('device.streaming_sessions', (stats.get('streamingSessionIds') or []) and len(stats.get('streamingSessionIds') or []) >= 2, stats.get('streamingSessionIds'))
+check('device.distinct_session_ids', len(set(stats.get('streamingSessionIds') or [])) >= 2)
+check('device.capture_still_active', stats.get('captureActive') is True)
+check('device.keyframes_sent', (stats.get('keyframesSent') or 0) > 0, stats.get('keyframesSent'))
+check('device.first_keyframe_recorded', stats.get('firstKeyframeNalTypes') not in (None, ''), stats.get('firstKeyframeNalTypes'))
+check('device.sdp_profile_recorded', bool(stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId')), stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId'))
+check('device.sps_recorded', stats.get('spsLevelIdc', -1) != -1 or stats.get('firstKeyframeInBandSpsPps') is True, f"inband={stats.get('firstKeyframeInBandSpsPps')} sps={stats.get('spsProfileIdc')}/{stats.get('spsConstraint')}/{stats.get('spsLevelIdc')}")
+
+# Viewer-side result
+vassert = view.get('assertions', {}) if isinstance(view, dict) else {}
+check('viewer.result_present', isinstance(view, dict) and '_load_error' not in view and bool(vassert), view.get('_load_error', '') if isinstance(view, dict) else 'missing')
+for k, v in vassert.items():
+    check(f'viewer.{k}', v is True)
+for i, name in [('round1', 'viewer-round1.png'), ('round2', 'viewer-round2.png')]:
+    shot = os.path.join(art, 'viewer', name)
+    check(f'viewer.screenshot_{i}', os.path.isfile(shot) and os.path.getsize(shot) > 5000, f"{os.path.getsize(shot) if os.path.isfile(shot) else 0} bytes")
+check('artifacts.emulator_screenshot', os.path.isfile(os.path.join(art, 'emulator-screen.png')) and os.path.getsize(os.path.join(art, 'emulator-screen.png')) > 5000)
+check('artifacts.logcat', os.path.isfile(os.path.join(art, 'logcat.txt')) and os.path.getsize(os.path.join(art, 'logcat.txt')) > 1000)
+
+lines.append('')
+lines.append('H.264/CSD findings:')
+for k in ['encoderName', 'encoderProfiles', 'chosenProfile', 'chosenLevel', 'csdSummary', 'firstKeyframeNalTypes', 'firstKeyframeInBandSpsPps', 'spsProfileIdc', 'spsConstraint', 'spsLevelIdc', 'answerProfileLevelId', 'sdpProfileLevelId', 'framesSent', 'keyframesSent']:
+    lines.append(f'  {k}={stats.get(k)}')
+lines.append('')
+lines.append(f'OVERALL: {"PASS" if ok else "FAIL"}')
+text = '\n'.join(lines) + '\n'
+open(os.path.join(art, 'summary.txt'), 'w', encoding='utf-8').write(text)
+print(text)
+sys.exit(0 if ok else 1)
+PY
+SUMMARY_RC=$?
+if [ "$SUMMARY_RC" -ne 0 ]; then FAIL=1; fi
+
+say "artifacts:"
+find "$ART" -maxdepth 2 -type f -printf '%10s  %p\n' 2>/dev/null | sort -k2 || ls -lR "$ART"
+if [ "$FAIL" -ne 0 ]; then
+  echo "RUN_EMULATOR_TESTS result=FAIL"
+  exit 1
+fi
+echo "RUN_EMULATOR_TESTS result=OK"
