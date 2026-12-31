@@ -547,8 +547,11 @@ std::wstring joinPath(const std::wstring& a, const std::wstring& b) {
 }
 
 bool pathExists(const std::wstring& p) {
-    std::error_code ec;
-    return fs::exists(fs::path(p), ec);
+    // Do not use std::filesystem::exists: MSVC follows reparse points, and an
+    // AF_UNIX socket is a reparse point (IO_REPARSE_TAG_AF_UNIX), so exists()
+    // reports false for a socket that is present. GetFileAttributesW reports
+    // the directory entry itself, so it sees live, stale and re-created sockets.
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 bool isReparsePointPath(const std::wstring& p) {
@@ -984,23 +987,23 @@ struct SpikeServer {
         }
         const size_t lineEnd = req.find("\r\n");
         const std::string firstLine = req.substr(0, lineEnd);
-        std::string method, path;
+        std::string method, requestPath;
         {
             const size_t sp1 = firstLine.find(' ');
             const size_t sp2 = sp1 == std::string::npos ? std::string::npos : firstLine.find(' ', sp1 + 1);
             if (sp1 != std::string::npos) {
                 method = firstLine.substr(0, sp1);
-                path = sp2 == std::string::npos ? firstLine.substr(sp1 + 1)
-                                                : firstLine.substr(sp1 + 1, sp2 - sp1 - 1);
+                requestPath = sp2 == std::string::npos ? firstLine.substr(sp1 + 1)
+                                                       : firstLine.substr(sp1 + 1, sp2 - sp1 - 1);
             }
         }
         (void)method;
-        const size_t q = path.find('?');
-        if (q != std::string::npos) path.resize(q);
+        const size_t q = requestPath.find('?');
+        if (q != std::string::npos) requestPath.resize(q);
         ++httpRequests;
         std::string status = "200 OK";
         std::string body;
-        if (path == "/api/spike" || path == "/api/status" || path == "/api/device") {
+        if (requestPath == "/api/spike" || requestPath == "/api/status" || requestPath == "/api/device") {
             body = "{\"ok\":true,\"service\":\"tailremote-afunix-spike\",\"channel\":\"admin\",\"pid\":" +
                    std::to_string(GetCurrentProcessId()) + "}";
         } else {
