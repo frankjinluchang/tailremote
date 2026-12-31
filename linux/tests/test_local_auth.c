@@ -78,6 +78,22 @@ static int make_unix_socket(const char *path, bool do_listen) {
     return fd;
 }
 
+static bool unix_connectable(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(fd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    assert(strlen(path) < sizeof(addr.sun_path));
+    memcpy(addr.sun_path, path, strlen(path) + 1);
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int saved = errno;
+    assert(close(fd) == 0);
+    if (rc == 0) return true;
+    assert(saved == ECONNREFUSED || saved == ENOENT);
+    return false;
+}
+
 static void dummy_handler(tailhttp_conn_t *conn, tailhttp_req_t *req, void *userdata) {
     (void)req;
     (void)userdata;
@@ -255,12 +271,16 @@ static void test_socket_lifecycle(void) {
     close(stale_fd);
     struct stat stale;
     assert(lstat(sock, &stale) == 0 && S_ISSOCK(stale.st_mode));
+    /* The stale socket is bound but has no listener. */
+    assert(!unix_connectable(sock));
     memset(&adm, 0, sizeof(adm));
     assert(tr_admin_socket_start(&adm, port, dummy_handler, NULL, NULL, &srv,
                                  err, sizeof(err)) == 0);
     struct stat fresh;
     assert(lstat(sock, &fresh) == 0 && S_ISSOCK(fresh.st_mode));
-    assert(fresh.st_ino != stale.st_ino);
+    /* The replacement must be a live listener. Do not compare inodes: CI temp
+     * filesystems can reuse the just-freed inode after unlink+rebind. */
+    assert(unix_connectable(sock));
     tr_admin_socket_stop(&adm, &srv);
     assert(lstat(sock, &st) != 0 && errno == ENOENT);
 
