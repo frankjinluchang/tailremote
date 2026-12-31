@@ -1,0 +1,6 @@
+artifacts/
+build/
+*.exe
+*.obj
+*.pdb
+spike-*.log

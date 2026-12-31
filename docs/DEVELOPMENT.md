@@ -144,3 +144,11 @@ That suite covers HTTPS-only Direct, TLS pinning, approval, credential login, un
 ```
 
 `windows_panel_render.ps1` runs the smoke first and then captures screenshots. The `Build Windows (Unsigned)` workflow runs CTest, `test_http_contract.py`, and `windows_ui_smoke.ps1`; the release workflow runs `windows_panel_render.ps1` for the smoke and screenshots. The GUI smoke requires an interactive Windows desktop session.
+
+The dedicated [Windows AF_UNIX ACL proof workflow](../.github/workflows/afunix-acl.yml) runs the two-account AF_UNIX ACL proof on `windows-latest` on `workflow_dispatch` or pushes touching `tests/windows/afunix-spike/**`. It requires an elevated runner and runs:
+
+```powershell
+.\tests\windows\afunix-spike\run-spike.ps1 -Build -AutoUsers -RequireMultiUser -Keep
+```
+
+To run the proof locally, use an elevated PowerShell in a throwaway Windows VM (the temporary users and profiles are test-only). `-AutoUsers` creates and removes two temporary standard users; for an existing account pair, pass `-AuthorizedUser`/`-AuthorizedPassword` and `-SecondUser`/`-SecondPassword` instead. The script writes `spike-<timestamp>.log` plus an `artifacts/` directory (logs, `summary.txt`, and `inspect-acl.txt`) beside itself, and `-Keep` preserves the inspected work directory under `%ProgramData%\TailRemoteAfunixSpike-*`. Never use `-AutoUsers` on a production machine.

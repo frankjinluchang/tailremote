@@ -1,0 +1,56 @@
+name: Windows AF_UNIX ACL Proof
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'tests/windows/afunix-spike/**'
+      - '.github/workflows/afunix-acl.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  afunix-acl:
+    name: Windows AF_UNIX ACL Proof
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Show runner and elevation
+        shell: pwsh
+        run: |
+          [System.Environment]::OSVersion.VersionString
+          whoami
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+          "elevated=$isAdmin"
+          if (-not $isAdmin) {
+            throw 'AF_UNIX ACL proof requires an elevated Windows runner (the two-account test cannot run).'
+          }
+
+      - name: Build and run Windows AF_UNIX ACL spike
+        shell: pwsh
+        run: |
+          ./tests/windows/afunix-spike/run-spike.ps1 -Build -AutoUsers -RequireMultiUser -Keep
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload AF_UNIX ACL spike artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: afunix-acl-proof
+          path: |
+            tests/windows/afunix-spike/spike-*.log
+            tests/windows/afunix-spike/artifacts/
+          if-no-files-found: warn
