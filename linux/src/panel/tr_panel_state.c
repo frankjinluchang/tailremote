@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -271,6 +272,10 @@ static void panel_wipe(void *ptr, size_t len) {
     while (len--) *p++ = 0;
 }
 
+/* The panel polls the admin socket continuously; log an override refusal once
+ * per process instead of spamming stderr every refresh. */
+static atomic_bool g_admin_override_warned;
+
 /* Local admin requests use the per-user AF_UNIX admin socket for <port>. */
 bool tr_panel_local_http_request(uint16_t port, const char *method, const char *path,
                                  const char *json_body, int timeout_ms,
@@ -289,6 +294,10 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
                                                 &status, &raw, &raw_len);
     if (http_status_out) *http_status_out = status;
     if (err != TR_UDS_HTTP_OK || !raw) {
+        const char *detail = tr_uds_http_last_error();
+        if (detail && detail[0] && !atomic_exchange(&g_admin_override_warned, true)) {
+            fprintf(stderr, "TailRemote panel: %s\n", detail);
+        }
         if (raw) {
             if (raw_len > 0) panel_wipe(raw, raw_len);
             free(raw);
@@ -315,11 +324,15 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st, bool ch
     size_t blen = 0;
     int status = 0;
     const char *path = check_update ? "/api/status?checkUpdate=1" : "/api/status";
-    if (!tr_panel_local_http_request(port, "GET", path, NULL, 350,
-                                     buf, sizeof(buf), &body, &blen, &status) ||
-        status != 200 || blen == 0) {
+    bool status_ok = tr_panel_local_http_request(port, "GET", path, NULL, 350,
+                                                 buf, sizeof(buf), &body, &blen, &status);
+    if (!status_ok || status != 200 || blen == 0) {
+        const char *detail = tr_uds_http_last_error();
+        snprintf(st->admin_error, sizeof(st->admin_error), "%s",
+                 (detail && detail[0]) ? detail : "");
         return false;
     }
+    st->admin_error[0] = '\0';
 
     tr_jv_t *root = tr_json_parse(body, blen);
     if (!root || !tr_jv_is_obj(root)) {
@@ -835,6 +848,7 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
         }
     }
     changed |= copy_str_changed(dst->access_error, sizeof(dst->access_error), src->access_error);
+    changed |= copy_str_changed(dst->admin_error, sizeof(dst->admin_error), src->admin_error);
     if (dst->share_tab == TR_TAB_ACCESS && !dst->access_enabled) {
         dst->share_tab = TR_TAB_TAILSCALE;
         changed = true;

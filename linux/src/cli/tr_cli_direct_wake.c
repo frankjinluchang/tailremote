@@ -34,6 +34,10 @@ static bool load_direct_state(uint16_t host_port, bool *enabled_out, uint16_t *p
         }
         tr_json_free(status);
     }
+    if (status_err == TR_CLI_HTTP_INSECURE_OVERRIDE ||
+        (status_err == TR_CLI_HTTP_ERROR && tr_cli_local_http_last_error()[0])) {
+        return false;
+    }
     if (status_err == TR_CLI_HTTP_PERMISSION_DENIED) return false;
 
     tr_direct_settings_t cfg;
@@ -103,6 +107,7 @@ int tr_cli_cmd_direct(int argc, char **argv) {
         bool enabled = false;
         uint16_t port = TR_DIRECT_DEFAULT_PORT;
         if (!load_direct_state(host_port, &enabled, &port, NULL)) {
+            if (tr_cli_local_http_last_error()[0]) return tr_cli_fail_admin_socket_override();
             return fail_admin_permission_denied(host_port);
         }
         print_direct_summary(enabled, port, false);
@@ -189,6 +194,11 @@ int tr_cli_cmd_direct(int argc, char **argv) {
     if (herr == TR_CLI_HTTP_PERMISSION_DENIED) {
         free(resp_body);
         return fail_admin_permission_denied(host_port);
+    }
+    if (herr == TR_CLI_HTTP_INSECURE_OVERRIDE ||
+        (herr == TR_CLI_HTTP_ERROR && tr_cli_local_http_last_error()[0])) {
+        free(resp_body);
+        return tr_cli_fail_admin_socket_override();
     }
     if (herr == TR_CLI_HTTP_TOO_LARGE) {
         free(resp_body);

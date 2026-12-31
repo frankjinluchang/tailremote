@@ -76,6 +76,10 @@ static bool access_api_call(uint16_t port, const char *method, const char *path,
     if (err != TR_CLI_HTTP_OK) {
         if (body && body_len > 0) secure_wipe_cli(body, body_len);
         free(body);
+        if (err == TR_CLI_HTTP_INSECURE_OVERRIDE) {
+            (void)tr_cli_fail_admin_socket_override();
+            return false;
+        }
         if (err == TR_CLI_HTTP_PERMISSION_DENIED) {
             (void)access_fail_permission_denied(port);
             return false;
@@ -94,6 +98,9 @@ static bool access_api_call(uint16_t port, const char *method, const char *path,
                      "Local admin response from port %u is too large to read "
                      "(exceeds 512 KiB).",
                      (unsigned)port);
+        } else if (tr_cli_local_http_last_error()[0]) {
+            snprintf(msg, sizeof(msg), "Local admin request on port %u failed: %s",
+                     (unsigned)port, tr_cli_local_http_last_error());
         } else {
             snprintf(msg, sizeof(msg), "Local admin request on port %u failed.",
                      (unsigned)port);

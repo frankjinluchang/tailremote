@@ -11,6 +11,7 @@ enum AdminHTTPError: Error, LocalizedError, Equatable {
     case invalidRequest(String)
     case invalidPath(String)
     case pathTooLong(Int)
+    case insecureOverride(String)
     case unavailable
     case permissionDenied
     case timeout
@@ -26,6 +27,8 @@ enum AdminHTTPError: Error, LocalizedError, Equatable {
             return "Invalid admin socket path '\(path)'. Use an absolute path without NUL bytes."
         case .pathTooLong(let maximum):
             return "Admin socket path is too long. macOS allows at most \(maximum - 1) UTF-8 bytes including the terminating NUL."
+        case .insecureOverride(let reason):
+            return "Refusing to connect to the TailRemote admin socket: \(reason)"
         case .unavailable:
             return "TailRemote is not running (its admin socket is unavailable or stale)."
         case .permissionDenied:
@@ -59,7 +62,8 @@ enum AdminHTTPClient {
         body: Data? = nil,
         timeout: TimeInterval = 5,
         socketPath: String = AdminSocketLocation.clientSocketPath(),
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> AdminHTTPResponse {
         let requestMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !requestMethod.isEmpty,
@@ -82,6 +86,17 @@ enum AdminHTTPClient {
             default:
                 throw AdminHTTPError.invalidPath(socketPath)
             }
+        }
+        do {
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: socketPath,
+                environment: environment
+            )
+        } catch let error as AdminSocketError {
+            if case .insecureDirectory(let reason) = error {
+                throw AdminHTTPError.insecureOverride(reason)
+            }
+            throw AdminHTTPError.invalidPath(socketPath)
         }
 
         var fields: [(String, String)] = [

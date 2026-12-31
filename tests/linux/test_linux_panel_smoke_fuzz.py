@@ -804,8 +804,9 @@ def run_l1_no_tcp_fallback(
     if sock_a.exists():
         raise RuntimeError(f"L1b created a socket unexpectedly: {sock_a}")
 
-    # Case B: the explicit admin socket path is under a non-searchable 0700
-    # config dir chmod'ed to 0000, so connect() fails with EACCES for non-root.
+    # Case B: the explicit admin socket path is under a non-searchable config
+    # dir chmod'ed to 0000; client-side override validation refuses it before
+    # connect() (the host would reject the same non-0700 parent).
     denied_root = tmp_dir / "denied-config"
     denied_dir = denied_root / "tailremote"
     denied_dir.mkdir(parents=True)
@@ -818,10 +819,44 @@ def run_l1_no_tcp_fallback(
     finally:
         denied_dir.chmod(0o700)
 
+    # Case C: the explicit override lives in a group-writable parent that does
+    # contain a live listening socket. The panel must refuse the override
+    # before connect(), so the listener must never accept a connection.
+    override_root = tmp_dir / "override-shared"
+    override_dir = override_root / "shared"
+    override_dir.mkdir(parents=True)
+    override_dir.chmod(0o770)
+    override_sock = override_dir / "admin.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(override_sock))
+    listener.listen(4)
+    listener.setblocking(False)
+    env_c = env.copy()
+    env_c["TAILREMOTE_ADMIN_SOCKET"] = str(override_sock)
+    try:
+        result_c = run_panel_no_tcp_case("insecure override", binary, env_c, deadline)
+        try:
+            accepted, _ = listener.accept()
+        except BlockingIOError:
+            accepted = None
+        if accepted is not None:
+            accepted.close()
+            raise RuntimeError(
+                "L1b: panel connected to a TAILREMOTE_ADMIN_SOCKET override in a "
+                f"group-writable parent: {override_sock}"
+            )
+    finally:
+        listener.close()
+        try:
+            override_sock.unlink()
+        except FileNotFoundError:
+            pass
+        override_dir.chmod(0o700)
+
     return {
         "elapsed_s": time.monotonic() - t0,
-        "cases": 2,
-        "ports": (result_a["port"], result_b["port"]),
+        "cases": 3,
+        "ports": (result_a["port"], result_b["port"], result_c["port"]),
         "tcp_accepts": 0,
     }
 

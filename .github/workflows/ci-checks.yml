@@ -320,5 +320,10 @@ jobs:
       - name: Run macOS HostHTTPServerTests
         run: swift test --package-path macos --filter HostHTTPServerTests
 
+      - name: Run macOS cross-UID admin socket test
+        env:
+          TAILREMOTE_REQUIRE_CROSS_UID: "1"
+        run: swift test --package-path macos --filter AdminCrossUIDTests
+
       - name: Run macOS release contract tests
         run: python3 -m unittest -v tests/macos/test_release_contract.py

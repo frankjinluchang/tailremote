@@ -105,7 +105,12 @@ enum TailRemoteCLI {
 
     @inline(never)
     private static func runStart(args: [String]) -> Int32 {
-        if let status = fetchStatus(), rawStr(status, "url") != nil {
+        let initial = localRequest(method: "GET", path: "/api/status", body: nil)
+        if case .transportError(let message) = initial {
+            return fail(message)
+        }
+        if case .response(let code, let data) = initial, code == 200,
+           let status = parseJSON(data), rawStr(status, "url") != nil {
             return emitStatus(status, includePeers: false)
         }
 
@@ -149,7 +154,12 @@ enum TailRemoteCLI {
 
     @inline(never)
     private static func runURL() -> Int32 {
-        guard let status = fetchStatus() else {
+        let result = localRequest(method: "GET", path: "/api/status", body: nil)
+        if case .transportError(let message) = result {
+            return fail(message)
+        }
+        guard case .response(let code, let data) = result, code == 200,
+              let status = parseJSON(data) else {
             return fail(notRunningMsg)
         }
         guard let url = rawStr(status, "url"), !url.isEmpty else {
@@ -161,7 +171,12 @@ enum TailRemoteCLI {
 
     @inline(never)
     private static func runStatus() -> Int32 {
-        guard let status = fetchStatus() else {
+        let result = localRequest(method: "GET", path: "/api/status", body: nil)
+        if case .transportError(let message) = result {
+            return fail(message)
+        }
+        guard case .response(let code, let data) = result, code == 200,
+              let status = parseJSON(data) else {
             fputs("Status:   Not running\n", stderr)
             emitPeers(stream: stderr)
             fputs("\nAction required:\n  - TailRemote is not running. Run `tailremote start`.\n", stderr)

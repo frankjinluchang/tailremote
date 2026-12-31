@@ -25,6 +25,7 @@ bool tr_settings_file_path(char *out, size_t cap, const char *name);
 bool tr_settings_verify_parent_dir(const char *path);
 bool tr_settings_local_admin_port_path(char *out, size_t cap);
 bool tr_settings_admin_socket_path(uint16_t port, char *out, size_t cap);
+bool tr_settings_validate_admin_socket_override(const char *path, char *err, size_t err_cap);
 bool tr_settings_ensure_admin_config_dir(char *out, size_t cap);
 bool tr_settings_remove_legacy_local_key(void);
 bool tr_settings_write_local_admin_port(uint16_t port);

@@ -133,6 +133,9 @@ typedef struct {
     bool access_enabled;
     bool access_loaded;
     char access_error[160];
+    /* Local admin socket / TAILREMOTE_ADMIN_SOCKET refusal detail, shown in
+     * place of the generic "Host not running" text when set. */
+    char admin_error[200];
     tr_panel_access_pending_t access_pending[TR_PANEL_ACCESS_MAX_PENDING];
     size_t access_pending_count;
     tr_panel_access_device_t access_devices[TR_PANEL_ACCESS_MAX_DEVICES];

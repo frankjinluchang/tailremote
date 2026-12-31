@@ -132,7 +132,7 @@ enum UnixSocketAddress {
         address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         address.sun_family = sa_family_t(AF_UNIX)
         let maxLen = MemoryLayout.size(ofValue: address.sun_path)
-        _ = withUnsafeMutablePointer(to: &address.sun_path.0) { pointer in
+        withUnsafeMutablePointer(to: &address.sun_path.0) { pointer in
             path.withCString { cString in
                 _ = strncpy(pointer, cString, maxLen - 1)
             }
@@ -205,6 +205,111 @@ enum AdminSocketLocation {
         let maximum = maximumPathBytes
         guard socketPath.utf8.count < maximum else {
             throw AdminSocketError.pathTooLong(maximum)
+        }
+    }
+
+    /// Validate an explicit `TAILREMOTE_ADMIN_SOCKET` override before a client
+    /// connects. Mirrors the host's private-parent check (real directory, owned
+    /// by the current user, mode 0700) and also walks every ancestor up to `/`,
+    /// failing closed on foreign-owned or group/world-writable directories and
+    /// on symlinks owned by another user. Root-owned sticky directories (such
+    /// as `/tmp`) and the root-owned system symlinks (`/tmp`, `/var`) are
+    /// accepted. Default per-user socket discovery is not affected.
+    static func validateClientOverride(
+        socketPath: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        guard let override = environment[environmentKey], !override.isEmpty,
+              override == socketPath else {
+            return
+        }
+        guard let components = overrideParentComponents(socketPath) else {
+            throw AdminSocketError.insecureDirectory(
+                "TAILREMOTE_ADMIN_SOCKET must be an absolute path without relative components, inside a parent directory"
+            )
+        }
+        let uid = geteuid()
+        try validateOverrideDirectory(
+            "/" + components.joined(separator: "/"),
+            uid: uid,
+            requirePrivate: true
+        )
+        var ancestorComponents = components
+        while !ancestorComponents.isEmpty {
+            ancestorComponents.removeLast()
+            let ancestor = ancestorComponents.isEmpty
+                ? "/"
+                : "/" + ancestorComponents.joined(separator: "/")
+            try validateOverrideDirectory(ancestor, uid: uid, requirePrivate: false)
+        }
+    }
+
+    private static func overrideParentComponents(_ path: String) -> [String]? {
+        guard path.hasPrefix("/"), !path.hasSuffix("/") else { return nil }
+        let components = path.dropFirst()
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init)
+        guard components.count >= 2,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            return nil
+        }
+        return Array(components.dropLast())
+    }
+
+    private static func validateOverrideDirectory(
+        _ directory: String,
+        uid: uid_t,
+        requirePrivate: Bool
+    ) throws {
+        var info = stat()
+        guard Darwin.lstat(directory, &info) == 0 else {
+            throw AdminSocketError.insecureDirectory(
+                "TAILREMOTE_ADMIN_SOCKET directory '\(directory)' cannot be inspected: \(adminErrnoString(errno))"
+            )
+        }
+        let owner = info.st_uid
+        if requirePrivate {
+            guard (info.st_mode & S_IFMT) == S_IFDIR else {
+                throw AdminSocketError.insecureDirectory(
+                    "TAILREMOTE_ADMIN_SOCKET parent '\(directory)' is not a real directory"
+                )
+            }
+            guard owner == uid else {
+                throw AdminSocketError.insecureDirectory(
+                    "TAILREMOTE_ADMIN_SOCKET parent '\(directory)' is owned by uid \(owner), not \(uid)"
+                )
+            }
+            guard (info.st_mode & 0o777) == 0o700 else {
+                throw AdminSocketError.insecureDirectory(
+                    "TAILREMOTE_ADMIN_SOCKET parent '\(directory)' has mode \(String(format: "%o", UInt32(info.st_mode & 0o777))); expected 0700"
+                )
+            }
+            return
+        }
+
+        let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
+        let isSymlink = (info.st_mode & S_IFMT) == S_IFLNK
+        guard isDirectory || isSymlink else {
+            throw AdminSocketError.insecureDirectory(
+                "TAILREMOTE_ADMIN_SOCKET ancestor '\(directory)' must be a real directory"
+            )
+        }
+        guard owner == uid || owner == 0 else {
+            throw AdminSocketError.insecureDirectory(
+                "TAILREMOTE_ADMIN_SOCKET ancestor '\(directory)' is owned by uid \(owner)"
+            )
+        }
+        if isSymlink {
+            // The current user's own links and root-owned system links
+            // (/tmp -> /private/tmp, /var -> /private/var) are trusted; a link
+            // owned by another user could redirect the connect path.
+            return
+        }
+        let writable = (info.st_mode & 0o022) != 0
+        if writable && !(owner == 0 && (info.st_mode & 0o1000) != 0) {
+            throw AdminSocketError.insecureDirectory(
+                "TAILREMOTE_ADMIN_SOCKET ancestor '\(directory)' must not be group/world-writable"
+            )
         }
     }
 
@@ -349,6 +454,12 @@ final class UnixAdminServer: @unchecked Sendable {
         let task: Task<Void, Never>
     }
 
+    private enum StopStartState {
+        case finished
+        case waitForStop
+        case proceed
+    }
+
     private let path: String
     private let createPrivateDirectory: Bool
     private let expectedPeerUID: uid_t
@@ -476,35 +587,38 @@ final class UnixAdminServer: @unchecked Sendable {
     }
 
     func stop() async {
-        lock.lock()
-        if fullyStopped {
-            lock.unlock()
-            return
+        let (startState, currentSource): (StopStartState, DispatchSourceRead?) = withStateLock { () -> (StopStartState, DispatchSourceRead?) in
+            if fullyStopped { return (.finished, nil) }
+            if stopInProgress { return (.waitForStop, nil) }
+            if !stateStarted {
+                stopping = true
+                fullyStopped = true
+                return (.finished, nil)
+            }
+            stopInProgress = true
+            stopping = true
+            return (.proceed, source)
         }
-        if stopInProgress {
-            lock.unlock()
+        switch startState {
+        case .finished:
+            return
+        case .waitForStop:
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                lock.lock()
-                if fullyStopped {
-                    lock.unlock()
-                    continuation.resume()
-                } else {
+                let resumeNow: Bool = withStateLock {
+                    if fullyStopped {
+                        return true
+                    }
                     stopWaiters.append(continuation)
-                    lock.unlock()
+                    return false
+                }
+                if resumeNow {
+                    continuation.resume()
                 }
             }
             return
+        case .proceed:
+            break
         }
-        if !stateStarted {
-            stopping = true
-            fullyStopped = true
-            lock.unlock()
-            return
-        }
-        stopInProgress = true
-        stopping = true
-        let currentSource = source
-        lock.unlock()
 
         if let currentSource {
             currentSource.cancel()
@@ -515,15 +629,16 @@ final class UnixAdminServer: @unchecked Sendable {
             }
         }
 
-        lock.lock()
-        let listener = listenerFD
-        listenerFD = -1
-        source = nil
-        let heldLock = lockFD
-        lockFD = -1
-        let identity = socketIdentity
-        socketIdentity = nil
-        lock.unlock()
+        let (listener, heldLock, identity): (Int32, Int32, AdminSocketIdentity?) = withStateLock { () -> (Int32, Int32, AdminSocketIdentity?) in
+            let listener = listenerFD
+            listenerFD = -1
+            source = nil
+            let heldLock = lockFD
+            lockFD = -1
+            let identity = socketIdentity
+            socketIdentity = nil
+            return (listener, heldLock, identity)
+        }
 
         if listener >= 0 { _ = Darwin.close(listener) }
         if let identity {
@@ -531,9 +646,7 @@ final class UnixAdminServer: @unchecked Sendable {
         }
         if heldLock >= 0 { Self.releaseLockFile(heldLock) }
 
-        lock.lock()
-        let connections = Array(active.values)
-        lock.unlock()
+        let connections = withStateLock { Array(active.values) }
         for connection in connections {
             connection.backend.cancel()
             connection.task.cancel()
@@ -542,19 +655,28 @@ final class UnixAdminServer: @unchecked Sendable {
             await connection.task.value
         }
 
-        lock.lock()
-        let remaining = Array(active.values)
-        active.removeAll()
-        fullyStopped = true
-        stopInProgress = false
-        let waiters = stopWaiters
-        stopWaiters.removeAll()
-        lock.unlock()
+        let (remaining, waiters): ([ActiveConnection], [CheckedContinuation<Void, Never>]) = withStateLock { () -> ([ActiveConnection], [CheckedContinuation<Void, Never>]) in
+            let remaining = Array(active.values)
+            active.removeAll()
+            fullyStopped = true
+            stopInProgress = false
+            let waiters = stopWaiters
+            stopWaiters.removeAll()
+            return (remaining, waiters)
+        }
         for connection in remaining {
             connection.backend.close()
             connection.task.cancel()
         }
         for waiter in waiters { waiter.resume() }
+    }
+
+    /// Runs `body` while holding the state lock. Kept synchronous so async
+    /// callers use scoped locking instead of `NSLock.lock()`/`unlock()` pairs.
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
     }
 
     // MARK: - Accept loop

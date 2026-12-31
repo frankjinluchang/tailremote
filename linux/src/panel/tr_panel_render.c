@@ -431,7 +431,8 @@ static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t
     status[0] = '\0';
     tr_rgba_t status_col = pal->warning;
     if (!st->host_running) {
-        snprintf(status, sizeof(status), "Host not running");
+        snprintf(status, sizeof(status), "%s",
+                 st->admin_error[0] ? st->admin_error : "Host not running");
     } else if (st->access_error[0]) {
         snprintf(status, sizeof(status), "%s", st->access_error);
     } else if (st->access_busy_id[0]) {

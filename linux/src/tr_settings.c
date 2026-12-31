@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -497,10 +498,140 @@ bool tr_settings_local_admin_port_path(char *out, size_t cap) {
     return tr_settings_file_path(out, cap, "local-admin.port");
 }
 
+static bool admin_override_fail(char *err, size_t cap, const char *fmt, ...) {
+    if (err && cap > 0) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err, cap, fmt, ap);
+        va_end(ap);
+    }
+    return false;
+}
+
+static bool validate_admin_override_ancestor(const char *dir, char *err, size_t cap) {
+    struct stat st;
+    if (lstat(dir, &st) != 0) {
+        return admin_override_fail(err, cap,
+                                   "TAILREMOTE_ADMIN_SOCKET ancestor '%s' cannot be inspected: %s",
+                                   dir, strerror(errno));
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return admin_override_fail(err, cap,
+                                   "TAILREMOTE_ADMIN_SOCKET ancestor '%s' must be a real directory",
+                                   dir);
+    }
+    /* The filesystem root is the POSIX analogue of the Windows volume-root
+     * special case: it is trusted regardless of the UID a container or user
+     * namespace exposes it as (some sandboxes map it to an unmapped overflow
+     * UID), but it is still required to be a real, non-group/world-writable
+     * directory. A process that can replace top-level entries already owns
+     * the host. */
+    if (strcmp(dir, "/") != 0 && st.st_uid != geteuid() && st.st_uid != 0) {
+        return admin_override_fail(err, cap,
+                                   "TAILREMOTE_ADMIN_SOCKET ancestor '%s' is owned by another user",
+                                   dir);
+    }
+    bool writable = (st.st_mode & (S_IWGRP | S_IWOTH)) != 0;
+    /* A root-owned sticky directory such as /tmp is safe to traverse: other
+     * users cannot rename or replace entries they do not own. */
+    if (writable && !(st.st_uid == 0 && (st.st_mode & S_ISVTX) != 0)) {
+        return admin_override_fail(err, cap,
+                                   "TAILREMOTE_ADMIN_SOCKET ancestor '%s' must not be group/world-writable",
+                                   dir);
+    }
+    return true;
+}
+
+/* Validate an explicit TAILREMOTE_ADMIN_SOCKET path before a client connects.
+ * The override parent must be the current user's private 0700 directory, and
+ * every ancestor up to / must be a real directory (not a symlink), owned by the
+ * current user or root (the filesystem root itself is always trusted), and not
+ * group/world-writable except for a root-owned sticky directory such as /tmp.
+ * The socket entry itself must not be a symlink or non-socket if it exists.
+ * Default per-user socket discovery is not affected. */
+bool tr_settings_validate_admin_socket_override(const char *path, char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    const char *override = getenv("TAILREMOTE_ADMIN_SOCKET");
+    if (!override || !override[0]) return true;
+    if (!path || !path[0] || strcmp(path, override) != 0) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET does not match the resolved override path");
+    }
+    if (!settings_path_override_is_safe(path)) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET must be an absolute path without relative components");
+    }
+    char parent[PATH_MAX];
+    int n = snprintf(parent, sizeof(parent), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(parent)) {
+        return admin_override_fail(err, err_cap, "TAILREMOTE_ADMIN_SOCKET path is too long");
+    }
+    char *slash = strrchr(parent, '/');
+    if (!slash || slash == parent) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET must name a socket inside a parent directory");
+    }
+    *slash = '\0';
+    struct stat st;
+    if (lstat(parent, &st) != 0) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET parent '%s' cannot be inspected: %s",
+                                   parent, strerror(errno));
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET parent '%s' must be a real directory",
+                                   parent);
+    }
+    if (st.st_uid != geteuid()) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET parent '%s' must be owned by the current user",
+                                   parent);
+    }
+    if ((st.st_mode & 0777) != 0700) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET parent '%s' must have private 0700 permissions",
+                                   parent);
+    }
+    while (strcmp(parent, "/") != 0) {
+        char *up = strrchr(parent, '/');
+        if (!up) break;
+        if (up == parent) {
+            parent[1] = '\0';
+        } else {
+            *up = '\0';
+        }
+        if (!validate_admin_override_ancestor(parent, err, err_cap)) return false;
+    }
+    struct stat socket_st;
+    if (lstat(path, &socket_st) == 0) {
+        if (S_ISLNK(socket_st.st_mode)) {
+            return admin_override_fail(err, err_cap,
+                                       "TAILREMOTE_ADMIN_SOCKET '%s' must not be a symbolic link",
+                                       path);
+        }
+        if (!S_ISSOCK(socket_st.st_mode)) {
+            return admin_override_fail(err, err_cap,
+                                       "TAILREMOTE_ADMIN_SOCKET '%s' exists and is not a local socket",
+                                       path);
+        }
+        if (socket_st.st_uid != geteuid()) {
+            return admin_override_fail(err, err_cap,
+                                       "TAILREMOTE_ADMIN_SOCKET '%s' must be owned by the current user",
+                                       path);
+        }
+    } else if (errno != ENOENT) {
+        return admin_override_fail(err, err_cap,
+                                   "TAILREMOTE_ADMIN_SOCKET '%s' cannot be inspected: %s",
+                                   path, strerror(errno));
+    }
+    return true;
+}
+
 /* Admin IPC uses the per-user config directory. It is intentionally separate
  * from the settings-file override so host and clients always agree on the
  * socket location. TAILREMOTE_ADMIN_SOCKET is an explicit absolute override
- * for test harnesses and advanced setups; its parent is validated by the host. */
+ * for test harnesses and advanced setups; both host and clients validate it. */
 bool tr_settings_admin_socket_path(uint16_t port, char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';

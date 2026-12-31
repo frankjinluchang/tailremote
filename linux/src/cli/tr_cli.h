@@ -17,9 +17,16 @@ typedef enum {
     TR_CLI_HTTP_ERROR = 3,
     TR_CLI_HTTP_PERMISSION_DENIED = 4,
     TR_CLI_HTTP_TOO_LARGE = 5,
+    TR_CLI_HTTP_INSECURE_OVERRIDE = 6,
 } tr_cli_http_err_t;
 
 int tr_cli_fail(const char *msg);
+/* Fails the command with the reason the most recent admin request refused
+ * the TAILREMOTE_ADMIN_SOCKET override (or a generic message if none). */
+int tr_cli_fail_admin_socket_override(void);
+/* Validation/transport detail for the most recent admin request on this
+ * thread; empty unless the request failed with a diagnosable cause. */
+const char *tr_cli_local_http_last_error(void);
 uint16_t tr_cli_host_port(void);
 uint16_t tr_cli_resolve_port(int override_port);
 bool tr_cli_parse_int_strict(const char *s, int *out);

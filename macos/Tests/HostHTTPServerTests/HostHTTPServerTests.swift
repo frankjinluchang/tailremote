@@ -15,6 +15,25 @@ func payload(_ size: Int) -> Data {
     return data
 }
 
+/// Thread-safe one-value box for observations captured by `@Sendable`
+/// callbacks without mutating a captured `var`.
+private final class LockedObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: (String, UInt16, UInt16)?
+
+    func set(_ newValue: (String, UInt16, UInt16)) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func snapshot() -> (String, UInt16, UInt16)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 final class HostHTTPServerTests: XCTestCase {
     var root: URL!
     var uploads: URL!
@@ -488,15 +507,14 @@ final class HostHTTPServerTests: XCTestCase {
         await strictServer.stop()
         _ = await strictTask.result
 
-        let lock = NSLock()
-        var observed: (String, UInt16, UInt16)?
+        let observed = LockedObservation()
         let verifiedServer = HostHTTPServer(
             webRoot: webRoot, port: 0,
             handler: { try .json(["path": $0.path, "local": $0.local, "clientIP": $0.clientIP ?? ""]) },
             createUpload: { _, _, _, _, _, _ in throw SocketFailure("unused") },
             downloadLookup: { _ in nil },
             tailscaleProxyVerifier: { clientIP, clientPort, serverPort in
-                lock.lock(); observed = (clientIP, clientPort, serverPort); lock.unlock()
+                observed.set((clientIP, clientPort, serverPort))
                 return true
             },
             adminSocketURL: verifiedEndpoint.url,
@@ -520,9 +538,7 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertEqual(ok.json["local"] as? Bool, false)
         XCTAssertEqual(ok.json["clientIP"] as? String, "100.64.0.9")
 
-        lock.lock()
-        let captured = observed
-        lock.unlock()
+        let captured = observed.snapshot()
         XCTAssertEqual(captured?.0, "127.0.0.1")
         XCTAssertGreaterThan(captured?.1 ?? 0, 0)
         XCTAssertEqual(captured?.2, verifiedPort)

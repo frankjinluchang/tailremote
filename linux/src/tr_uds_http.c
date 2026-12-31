@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,19 @@
 static void wipe(void *ptr, size_t len) {
     volatile unsigned char *p = (volatile unsigned char *)ptr;
     while (len--) *p++ = 0;
+}
+
+static _Thread_local char g_last_error[384];
+
+static void set_last_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
+    va_end(ap);
+}
+
+const char *tr_uds_http_last_error(void) {
+    return g_last_error;
 }
 
 static int64_t now_ms(void) {
@@ -36,7 +50,30 @@ static tr_uds_http_err_t map_connect_errno(int e) {
 static tr_uds_http_err_t connect_admin(uint16_t port, int *fd_out, int64_t deadline) {
     *fd_out = -1;
     char path[TR_ADMIN_SOCKET_SUN_PATH_MAX];
-    if (!tr_settings_admin_socket_path(port, path, sizeof(path))) return TR_UDS_HTTP_ERROR;
+    const char *override = getenv("TAILREMOTE_ADMIN_SOCKET");
+    if (!tr_settings_admin_socket_path(port, path, sizeof(path))) {
+        if (override && override[0]) {
+            set_last_error("TAILREMOTE_ADMIN_SOCKET override is invalid: it must be an "
+                           "absolute path inside a parent directory, without relative "
+                           "components, and fit within the %d-byte local socket path limit",
+                           TR_ADMIN_SOCKET_SUN_PATH_MAX - 1);
+        }
+        return TR_UDS_HTTP_ERROR;
+    }
+    if (override && override[0]) {
+        /* Defense in depth: the host refuses an override outside a private
+         * 0700 parent, but a client must also refuse it before connecting so
+         * a malicious environment cannot redirect local admin requests into an
+         * attacker-writable directory. Every checked ancestor is owned by the
+         * current user or root (the filesystem root is always trusted) and not
+         * writable by other users, so no other local user can replace a
+         * checked component between this validation and connect(). */
+        char verr[256];
+        if (!tr_settings_validate_admin_socket_override(path, verr, sizeof(verr))) {
+            set_last_error("%s", verr[0] ? verr : "TAILREMOTE_ADMIN_SOCKET override is not private");
+            return TR_UDS_HTTP_INSECURE_OVERRIDE;
+        }
+    }
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return TR_UDS_HTTP_ERROR;
@@ -93,6 +130,7 @@ tr_uds_http_err_t tr_uds_http_request(uint16_t port, const char *method, const c
     if (http_status_out) *http_status_out = 0;
     if (body_out) *body_out = NULL;
     if (body_len_out) *body_len_out = 0;
+    g_last_error[0] = '\0';
     if (!method || !method[0] || !path || !path[0]) return TR_UDS_HTTP_ERROR;
     if (json_body && json_body[0] && strlen(json_body) > TR_UDS_HTTP_MAX_BODY)
         return TR_UDS_HTTP_ERROR;

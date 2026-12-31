@@ -21,6 +21,22 @@ int tr_cli_fail(const char *msg) {
     return 1;
 }
 
+const char *tr_cli_local_http_last_error(void) {
+    return tr_uds_http_last_error();
+}
+
+int tr_cli_fail_admin_socket_override(void) {
+    const char *detail = tr_cli_local_http_last_error();
+    char msg[512];
+    if (detail && detail[0]) {
+        snprintf(msg, sizeof(msg), "Refusing TAILREMOTE_ADMIN_SOCKET override: %s", detail);
+    } else {
+        snprintf(msg, sizeof(msg),
+                 "Refusing TAILREMOTE_ADMIN_SOCKET override: its parent directory is not private.");
+    }
+    return tr_cli_fail(msg);
+}
+
 bool tr_cli_parse_int_strict(const char *s, int *out) {
     if (!s || !s[0]) return false;
     if (s[0] < '0' || s[0] > '9') return false;
@@ -68,6 +84,8 @@ tr_cli_http_err_t tr_cli_local_http(uint16_t port, const char *method, const cha
         return TR_CLI_HTTP_TIMEOUT;
     case TR_UDS_HTTP_TOO_LARGE:
         return TR_CLI_HTTP_TOO_LARGE;
+    case TR_UDS_HTTP_INSECURE_OVERRIDE:
+        return TR_CLI_HTTP_INSECURE_OVERRIDE;
     case TR_UDS_HTTP_ERROR:
     default:
         return TR_CLI_HTTP_ERROR;

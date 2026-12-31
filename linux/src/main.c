@@ -116,6 +116,7 @@ typedef enum {
     STATUS_Q_TIMEOUT = 2,
     STATUS_Q_BAD_RESPONSE = 3,
     STATUS_Q_PERMISSION_DENIED = 4,
+    STATUS_Q_INSECURE_OVERRIDE = 5,
 } status_query_err_t;
 
 static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
@@ -131,6 +132,8 @@ static tr_jv_t *query_local_status(uint16_t port, status_query_err_t *err_out) {
             if (err == TR_CLI_HTTP_NOT_RUNNING) *err_out = STATUS_Q_NOT_RUNNING;
             else if (err == TR_CLI_HTTP_TIMEOUT) *err_out = STATUS_Q_TIMEOUT;
             else if (err == TR_CLI_HTTP_PERMISSION_DENIED) *err_out = STATUS_Q_PERMISSION_DENIED;
+            else if (err == TR_CLI_HTTP_INSECURE_OVERRIDE)
+                *err_out = STATUS_Q_INSECURE_OVERRIDE;
         }
         return NULL;
     }
@@ -300,6 +303,13 @@ static int cmd_status(int argc, char **argv) {
             } else if (err == TR_CLI_HTTP_TIMEOUT) {
                 fprintf(stderr, "Timed out waiting for the local admin socket on port %u.\n",
                         (unsigned)port);
+            } else if (err == TR_CLI_HTTP_INSECURE_OVERRIDE) {
+                const char *detail = tr_cli_local_http_last_error();
+                fprintf(stderr, "Refusing TAILREMOTE_ADMIN_SOCKET override: %s\n",
+                        detail[0] ? detail : "parent directory is not private");
+            } else if (tr_cli_local_http_last_error()[0]) {
+                fprintf(stderr, "Local admin socket unavailable: %s\n",
+                        tr_cli_local_http_last_error());
             } else {
                 fprintf(stderr, "TailRemote local admin socket for port %u is unavailable.\n",
                         (unsigned)port);
@@ -327,6 +337,11 @@ static int cmd_status(int argc, char **argv) {
         } else if (qerr == STATUS_Q_PERMISSION_DENIED) {
             printf("Status:     Unavailable (permission denied for the local admin socket on port %u)\n",
                    (unsigned)port);
+        } else if (qerr == STATUS_Q_INSECURE_OVERRIDE) {
+            printf("Status:     Unavailable (unsafe TAILREMOTE_ADMIN_SOCKET override: %s)\n",
+                   tr_cli_local_http_last_error());
+        } else if (tr_cli_local_http_last_error()[0]) {
+            printf("Status:     Error (%s)\n", tr_cli_local_http_last_error());
         } else {
             printf("Status:     Error (invalid response from the local admin socket for port %u)\n",
                    (unsigned)port);

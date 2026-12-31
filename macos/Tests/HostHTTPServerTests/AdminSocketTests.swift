@@ -232,6 +232,188 @@ final class AdminSocketTests: XCTestCase {
         )
     }
 
+    func testClientOverrideParentValidationAcceptsPrivateAndRejectsInsecureParents() throws {
+        let key = AdminSocketLocation.environmentKey
+        let endpoint = try AdminTestSupport.makeEndpoint()
+        defer {
+            _ = Darwin.chmod(endpoint.directory.path, 0o700)
+            AdminTestSupport.remove(endpoint)
+        }
+        let socketPath = endpoint.url.path
+        let override = [key: socketPath]
+
+        // A 0700 parent owned by the current user is accepted, even though it
+        // sits under the root-owned /tmp -> /private/tmp symlink.
+        XCTAssertNoThrow(
+            try AdminSocketLocation.validateClientOverride(socketPath: socketPath, environment: override)
+        )
+        // Default discovery is not governed by the override validator, even
+        // when the path would be rejected as an override.
+        XCTAssertNoThrow(
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: "/private/tr-admin-default.sock",
+                environment: [:]
+            )
+        )
+        // An explicit path that is not the environment override is not
+        // validated as an override.
+        XCTAssertNoThrow(
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: "/tmp/tr-admin-explicit-\(UUID().uuidString).sock",
+                environment: override
+            )
+        )
+
+        // A root-owned sticky ancestor such as /private/tmp is traversable.
+        let stickyDir = URL(fileURLWithPath: "/private/tmp")
+            .appendingPathComponent("tr-admin-sticky-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stickyDir,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: stickyDir) }
+        let stickySocketPath = stickyDir.appendingPathComponent("admin.sock").path
+        XCTAssertNoThrow(
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: stickySocketPath,
+                environment: [key: stickySocketPath]
+            )
+        )
+
+        let insecureModes: [mode_t] = [0o775, 0o777, 0o755]
+        for mode in insecureModes {
+            XCTAssertEqual(Darwin.chmod(endpoint.directory.path, mode), 0)
+            let failure = capturedAdminSocketError({
+                try AdminSocketLocation.validateClientOverride(socketPath: socketPath, environment: override)
+            })
+            _ = Darwin.chmod(endpoint.directory.path, 0o700)
+            guard let failure else { return }
+            guard case .insecureDirectory(let reason) = failure else {
+                XCTFail("expected insecureDirectory for mode \(String(format: "%o", UInt32(mode))), got \(failure)")
+                return
+            }
+            XCTAssertTrue(reason.contains("TAILREMOTE_ADMIN_SOCKET parent"), reason)
+        }
+
+        let link = endpoint.directory.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: endpoint.directory)
+        let linkSocketPath = link.appendingPathComponent("admin.sock").path
+        let linkOverride = [key: linkSocketPath]
+        let linkFailure = capturedAdminSocketError({
+            try AdminSocketLocation.validateClientOverride(socketPath: linkSocketPath, environment: linkOverride)
+        })
+        if let linkFailure {
+            guard case .insecureDirectory(let reason) = linkFailure else {
+                XCTFail("expected insecureDirectory for symlink parent, got \(linkFailure)")
+                return
+            }
+            XCTAssertTrue(reason.contains("not a real directory"), reason)
+        }
+
+        // A group/world-writable ancestor owned by the current user is
+        // rejected even when the socket's immediate parent is private 0700.
+        let ancestor = endpoint.directory.appendingPathComponent("ancestor")
+        let privateChild = ancestor.appendingPathComponent("private")
+        try FileManager.default.createDirectory(
+            at: privateChild,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        XCTAssertEqual(Darwin.chmod(ancestor.path, 0o777), 0)
+        XCTAssertEqual(Darwin.chmod(privateChild.path, 0o700), 0)
+        let ancestorSocketPath = privateChild.appendingPathComponent("admin.sock").path
+        let ancestorOverride = [key: ancestorSocketPath]
+        let ancestorFailure = capturedAdminSocketError({
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: ancestorSocketPath,
+                environment: ancestorOverride
+            )
+        })
+        if let ancestorFailure {
+            guard case .insecureDirectory(let reason) = ancestorFailure else {
+                XCTFail("expected insecureDirectory for writable ancestor, got \(ancestorFailure)")
+                return
+            }
+            XCTAssertTrue(reason.contains("must not be group/world-writable"), reason)
+        }
+
+        // A system-owned parent (root, 0755) is rejected: not owned by the
+        // current user (or, when run as root, not 0700).
+        let systemSocketPath = "/private/tr-admin-\(UUID().uuidString.prefix(8)).sock"
+        let systemFailure = capturedAdminSocketError({
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: systemSocketPath,
+                environment: [key: systemSocketPath]
+            )
+        })
+        if let systemFailure {
+            guard case .insecureDirectory(let reason) = systemFailure else {
+                XCTFail("expected insecureDirectory for system parent, got \(systemFailure)")
+                return
+            }
+            XCTAssertTrue(reason.contains("TAILREMOTE_ADMIN_SOCKET parent"), reason)
+        }
+
+        // Relative components fail closed before any connect attempt.
+        let relativeFailure = capturedAdminSocketError({
+            try AdminSocketLocation.validateClientOverride(
+                socketPath: "/tmp/../tr-admin.sock",
+                environment: [key: "/tmp/../tr-admin.sock"]
+            )
+        })
+        if let relativeFailure {
+            guard case .insecureDirectory(let reason) = relativeFailure else {
+                XCTFail("expected insecureDirectory for relative components, got \(relativeFailure)")
+                return
+            }
+            XCTAssertTrue(reason.contains("relative components"), reason)
+        }
+    }
+
+    func testAdminHTTPClientRejectsInsecureOverrideBeforeConnect() throws {
+        let key = AdminSocketLocation.environmentKey
+        let endpoint = try AdminTestSupport.makeEndpoint()
+        defer {
+            _ = Darwin.chmod(endpoint.directory.path, 0o700)
+            AdminTestSupport.remove(endpoint)
+        }
+        let socketPath = endpoint.url.path
+
+        // A private override without a live socket still maps to the existing
+        // "not running" error after validation passes.
+        let missing = capturedAdminHTTPError({
+            try AdminHTTPClient.request(
+                method: "GET",
+                path: "/api/status",
+                timeout: 1,
+                socketPath: socketPath,
+                environment: [key: socketPath]
+            )
+        })
+        if let missing {
+            XCTAssertEqual(missing, .unavailable)
+        }
+
+        XCTAssertEqual(Darwin.chmod(endpoint.directory.path, 0o777), 0)
+        let insecure = capturedAdminHTTPError({
+            try AdminHTTPClient.request(
+                method: "GET",
+                path: "/api/status",
+                timeout: 1,
+                socketPath: socketPath,
+                environment: [key: socketPath]
+            )
+        })
+        if let insecure {
+            guard case .insecureOverride(let reason) = insecure else {
+                XCTFail("expected insecureOverride before connect, got \(insecure)")
+                return
+            }
+            XCTAssertTrue(reason.contains("TAILREMOTE_ADMIN_SOCKET"), reason)
+        }
+    }
+
     func testAdminRouteAllowlistIsExact() {
         let allowed: [(String, String)] = [
             ("GET", "/api/status"),

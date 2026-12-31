@@ -76,6 +76,10 @@ int tr_cli_cmd_start(int argc, char **argv) {
     if (status_err == TR_CLI_HTTP_PERMISSION_DENIED) {
         return fail_admin_permission_denied(port);
     }
+    if (status_err == TR_CLI_HTTP_INSECURE_OVERRIDE ||
+        (status_err == TR_CLI_HTTP_ERROR && tr_cli_local_http_last_error()[0])) {
+        return tr_cli_fail_admin_socket_override();
+    }
 
     if (!tr_proc_find_in_path("systemctl")) {
         return tr_cli_fail("systemctl is not available. Start the host directly with `tailremote up`.");
@@ -102,6 +106,11 @@ int tr_cli_cmd_start(int argc, char **argv) {
     for (int i = 0; i < 60; ++i) {
         tr_cli_http_err_t poll_err = TR_CLI_HTTP_OK;
         tr_jv_t *st = tr_cli_fetch_status(port, &poll_err);
+        if (!st && (poll_err == TR_CLI_HTTP_INSECURE_OVERRIDE ||
+                    (poll_err == TR_CLI_HTTP_ERROR && tr_cli_local_http_last_error()[0]))) {
+            tr_json_free(last_status);
+            return tr_cli_fail_admin_socket_override();
+        }
         if (!st && poll_err == TR_CLI_HTTP_PERMISSION_DENIED) {
             tr_json_free(last_status);
             return fail_admin_permission_denied(port);

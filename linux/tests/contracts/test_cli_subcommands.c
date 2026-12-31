@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -819,6 +820,73 @@ static void test_update_check(const char *bin, const char *path_nosd, bool have_
     CHECK(strstr(r.out, "Release:  https://github.com/LewisOrton/tailremote/releases/tag/v9.9.9") != NULL);
 }
 
+/* The client refuses a TAILREMOTE_ADMIN_SOCKET override whose parent is not a
+ * private 0700 directory, before connecting and with a clear diagnostic. */
+static void test_admin_override_refused_cli(const char *bin) {
+    char shared[320], sock[380], env_sock[420];
+    snprintf(shared, sizeof(shared), "%s/shared", g_clean.tmpdir);
+    CHECK(mkdir(shared, 0700) == 0);
+    CHECK(chmod(shared, 0770) == 0);
+    snprintf(sock, sizeof(sock), "%s/admin.sock", shared);
+
+    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(lfd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    CHECK(strlen(sock) < sizeof(addr.sun_path));
+    memcpy(addr.sun_path, sock, strlen(sock) + 1);
+    CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    CHECK(listen(lfd, 4) == 0);
+    int flags = fcntl(lfd, F_GETFL, 0);
+    CHECK(flags >= 0);
+    CHECK(fcntl(lfd, F_SETFL, flags | O_NONBLOCK) == 0);
+
+    snprintf(env_sock, sizeof(env_sock), "TAILREMOTE_ADMIN_SOCKET=%s", sock);
+    const char *env[] = { env_sock, "TAILREMOTE_HOST_PORT", NULL };
+    cmd_result_t r;
+
+    const char *a_json[] = { "status", "--json", NULL };
+    run_cli(bin, a_json, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+    CHECK(strstr(r.err, "0700") != NULL);
+
+    const char *a_status[] = { "status", NULL };
+    run_cli(bin, a_status, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.out, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+
+    const char *a_access[] = { "access", "list", "--json", NULL };
+    run_cli(bin, a_access, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+
+    const char *a_direct_status[] = { "direct", "status", NULL };
+    run_cli(bin, a_direct_status, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+
+    const char *a_direct_on[] = { "direct", "on", NULL };
+    run_cli(bin, a_direct_on, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+
+    const char *a_start[] = { "start", NULL };
+    run_cli(bin, a_start, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+
+    /* Fail closed: not one client command may have reached the socket. */
+    int accepted = accept(lfd, NULL, NULL);
+    if (accepted >= 0) close(accepted);
+    CHECK(accepted < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+    close(lfd);
+    CHECK(unlink(sock) == 0);
+    CHECK(rmdir(shared) == 0);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc >= 2 && argv[1] && argv[1][0]);
     const char *bin = argv[1];
@@ -859,6 +927,7 @@ int main(int argc, char **argv) {
     test_start_stop_systemd(bin, settings_path, web_dir, bin_dir);
     test_wake_validation(bin, bin_nosd);
     test_update_check(bin, bin_nosd, have_curl);
+    test_admin_override_refused_cli(bin);
 
     printf("[test_cli_subcommands] PASS (%d checks)\n", g_checks);
     return 0;

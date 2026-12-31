@@ -9,6 +9,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -188,6 +189,47 @@ static void run_server_and_call(fake_server_t *srv, uint16_t port, const char *m
     if (body_len_out) *body_len_out = body_len;
 }
 
+static void start_listener_nonblocking(fake_server_t *srv, const char *path) {
+    memset(srv, 0, sizeof(*srv));
+    start_fake_server(srv, path);
+    int flags = fcntl(srv->listen_fd, F_GETFL, 0);
+    assert(flags >= 0);
+    assert(fcntl(srv->listen_fd, F_SETFL, flags | O_NONBLOCK) == 0);
+}
+
+static void stop_listener(fake_server_t *srv) {
+    assert(srv->listen_fd >= 0);
+    close(srv->listen_fd);
+    srv->listen_fd = -1;
+    assert(unlink(srv->path) == 0);
+}
+
+static void assert_no_pending_connection(fake_server_t *srv) {
+    int accepted = accept(srv->listen_fd, NULL, NULL);
+    if (accepted >= 0) {
+        close(accepted);
+        assert(!"client connected despite the rejected TAILREMOTE_ADMIN_SOCKET override");
+    }
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+/* A refused override must fail closed (no connect) with a clear diagnostic
+ * naming the variable, and must leave the request outputs untouched. */
+static const char *expect_override_refusal(const char *path) {
+    assert(setenv("TAILREMOTE_ADMIN_SOCKET", path, 1) == 0);
+    int status = -1;
+    char *body = (char *)0x1;
+    size_t body_len = 99;
+    tr_cli_http_err_t err = tr_cli_local_http(18208, "GET", "/api/status", NULL, 500,
+                                              &status, &body, &body_len);
+    assert(err == TR_CLI_HTTP_INSECURE_OVERRIDE);
+    assert(status == 0 && body == NULL && body_len == 0);
+    const char *detail = tr_cli_local_http_last_error();
+    assert(detail != NULL && detail[0]);
+    assert(strstr(detail, "TAILREMOTE_ADMIN_SOCKET") != NULL);
+    return detail;
+}
+
 static void test_default_host_port(void) {
     char tmpl[] = "/tmp/tr-port-resolve-XXXXXX";
     char *root = mkdtemp(tmpl);
@@ -347,6 +389,168 @@ static void test_override_socket_path(void) {
     rmdir(root);
 }
 
+static void test_override_parent_and_ancestor_validation(void) {
+    char root[PATH_MAX];
+    make_temp_root(root, sizeof(root));
+    char dir[PATH_MAX], priv[PATH_MAX], path[PATH_MAX], target[PATH_MAX], link[PATH_MAX];
+    fake_server_t srv;
+    const char *detail = NULL;
+
+    /* Parent permission bits: only the host-equivalent private 0700 mode is
+     * accepted; group/world-writable or merely non-private parents are refused
+     * before connect. */
+    const mode_t bad_modes[] = { 0755, 0770, 0702, 0777 };
+    for (size_t i = 0; i < sizeof(bad_modes) / sizeof(bad_modes[0]); ++i) {
+        snprintf(dir, sizeof(dir), "%s/open-%zu", root, i);
+        assert(mkdir(dir, 0700) == 0);
+        assert(chmod(dir, bad_modes[i]) == 0);
+        snprintf(path, sizeof(path), "%s/admin.sock", dir);
+        start_listener_nonblocking(&srv, path);
+        detail = expect_override_refusal(path);
+        assert(strstr(detail, "0700") != NULL);
+        assert_no_pending_connection(&srv);
+        stop_listener(&srv);
+        assert(rmdir(dir) == 0);
+    }
+
+    /* A system directory owned by another user (root on a normal host, an
+     * unmapped UID in a userns sandbox) is not a valid override parent; a
+     * non-private parent must fail closed at the parent check. Do not rely on
+     * /tmp here: other tests may run in a sandbox where /tmp is user-owned. */
+    const char *const system_dirs[] = { "/usr", "/etc", "/home", "/var", "/opt", "/bin" };
+    bool tested_nonprivate_parent = false;
+    for (size_t i = 0; i < sizeof(system_dirs) / sizeof(system_dirs[0]); ++i) {
+        struct stat sysst;
+        if (lstat(system_dirs[i], &sysst) != 0 || !S_ISDIR(sysst.st_mode)) continue;
+        if ((sysst.st_mode & 0777) == 0700) continue;
+        snprintf(path, sizeof(path), "%s/tailremote-override-refused-%ld.sock",
+                 system_dirs[i], (long)getpid());
+        detail = expect_override_refusal(path);
+        if (sysst.st_uid != geteuid()) {
+            assert(strstr(detail, "owned by the current user") != NULL);
+        } else {
+            assert(strstr(detail, "0700") != NULL);
+        }
+        assert(access(path, F_OK) != 0);
+        tested_nonprivate_parent = true;
+        break;
+    }
+    assert(tested_nonprivate_parent);
+
+    /* A group- or world-writable ancestor (even when owned by us) can let a
+     * different local user swap the private parent component; refuse it. */
+    const mode_t bad_ancestor_modes[] = { 0770, 0702, 0777 };
+    for (size_t i = 0; i < sizeof(bad_ancestor_modes) / sizeof(bad_ancestor_modes[0]); ++i) {
+        snprintf(dir, sizeof(dir), "%s/anc-%zu", root, i);
+        assert(mkdir(dir, 0700) == 0);
+        assert(chmod(dir, bad_ancestor_modes[i]) == 0);
+        snprintf(priv, sizeof(priv), "%s/private", dir);
+        assert(mkdir(priv, 0700) == 0);
+        snprintf(path, sizeof(path), "%s/admin.sock", priv);
+        start_listener_nonblocking(&srv, path);
+        detail = expect_override_refusal(path);
+        assert(strstr(detail, "must not be group/world-writable") != NULL);
+        assert_no_pending_connection(&srv);
+        stop_listener(&srv);
+        assert(rmdir(priv) == 0);
+        assert(rmdir(dir) == 0);
+    }
+
+    /* Symlinked ancestors, parents, and socket entries are refused. */
+    snprintf(dir, sizeof(dir), "%s/real", root);
+    assert(mkdir(dir, 0700) == 0);
+    snprintf(priv, sizeof(priv), "%s/real/private", root);
+    assert(mkdir(priv, 0700) == 0);
+    snprintf(link, sizeof(link), "%s/link", root);
+    assert(symlink("real", link) == 0);
+    snprintf(path, sizeof(path), "%s/link/private/admin.sock", root);
+    start_listener_nonblocking(&srv, path);
+    detail = expect_override_refusal(path);
+    assert(strstr(detail, "must be a real directory") != NULL);
+    assert_no_pending_connection(&srv);
+    stop_listener(&srv);
+    assert(rmdir(priv) == 0);
+    assert(unlink(link) == 0);
+    assert(rmdir(dir) == 0);
+
+    snprintf(priv, sizeof(priv), "%s/privdir", root);
+    assert(mkdir(priv, 0700) == 0);
+    snprintf(link, sizeof(link), "%s/plink", root);
+    assert(symlink("privdir", link) == 0);
+    snprintf(path, sizeof(path), "%s/plink/admin.sock", root);
+    start_listener_nonblocking(&srv, path);
+    detail = expect_override_refusal(path);
+    assert(strstr(detail, "must be a real directory") != NULL);
+    assert_no_pending_connection(&srv);
+    stop_listener(&srv);
+    assert(unlink(link) == 0);
+    assert(rmdir(priv) == 0);
+
+    snprintf(dir, sizeof(dir), "%s/final", root);
+    assert(mkdir(dir, 0700) == 0);
+    snprintf(target, sizeof(target), "%s/final/target.sock", root);
+    start_listener_nonblocking(&srv, target);
+    snprintf(link, sizeof(link), "%s/final/link.sock", root);
+    assert(symlink("target.sock", link) == 0);
+    detail = expect_override_refusal(link);
+    assert(strstr(detail, "must not be a symbolic link") != NULL);
+    assert_no_pending_connection(&srv);
+    close(srv.listen_fd);
+    assert(unlink(target) == 0);
+    assert(unlink(link) == 0);
+    assert(rmdir(dir) == 0);
+
+    snprintf(dir, sizeof(dir), "%s/file", root);
+    assert(mkdir(dir, 0700) == 0);
+    snprintf(path, sizeof(path), "%s/admin.sock", dir);
+    int fd = open(path, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    detail = expect_override_refusal(path);
+    assert(strstr(detail, "is not a local socket") != NULL);
+    assert(unlink(path) == 0);
+    assert(rmdir(dir) == 0);
+
+    /* Missing override parents fail closed with a diagnostic, never creating
+     * anything. */
+    snprintf(path, sizeof(path), "%s/missing/admin.sock", root);
+    detail = expect_override_refusal(path);
+    assert(strstr(detail, "cannot be inspected") != NULL);
+    assert(access(path, F_OK) != 0);
+
+    unsetenv("TAILREMOTE_ADMIN_SOCKET");
+    rmdir(root);
+}
+
+static void test_default_discovery_unchanged(void) {
+    char root[PATH_MAX];
+    make_temp_root(root, sizeof(root));
+    ensure_cfg_dir(root);
+    char cfg[PATH_MAX], path[PATH_MAX];
+    snprintf(cfg, sizeof(cfg), "%s/tailremote", root);
+    /* Default discovery (local-admin.port / config path) is not the explicit
+     * override and must keep its existing behavior: no override validation. */
+    assert(chmod(cfg, 0777) == 0);
+    uint16_t port = 18209;
+    snprintf(path, sizeof(path), "%s/admin-%u.sock", cfg, (unsigned)port);
+    fake_server_t srv;
+    memset(&srv, 0, sizeof(srv));
+    start_fake_server(&srv, path);
+    tr_cli_http_err_t err;
+    int status = -1;
+    char *body = NULL;
+    size_t body_len = 0;
+    run_server_and_call(&srv, port, "GET", "/api/status", NULL, 1500,
+                        &err, &status, &body, &body_len);
+    assert(err == TR_CLI_HTTP_OK && status == 200);
+    assert(body != NULL && strcmp(body, "{}") == 0);
+    free(body);
+    assert(chmod(cfg, 0700) == 0);
+    unlink(path);
+    rmdir(cfg);
+    rmdir(root);
+}
+
 static void test_permission_denied_mapping(void) {
     if (geteuid() == 0) return; /* root bypasses directory mode checks. */
     char root[PATH_MAX];
@@ -355,8 +559,14 @@ static void test_permission_denied_mapping(void) {
     snprintf(priv, sizeof(priv), "%s/private", root);
     assert(mkdir(priv, 0700) == 0);
     snprintf(path, sizeof(path), "%s/admin.sock", priv);
+    /* Connect-time EACCES: the parent is a valid private 0700 directory and
+     * the socket itself is mode 0000. (A non-0700 parent is now rejected as an
+     * insecure override before any connect attempt.) */
+    fake_server_t srv;
+    memset(&srv, 0, sizeof(srv));
+    start_fake_server(&srv, path);
+    assert(chmod(path, 0000) == 0);
     assert(setenv("TAILREMOTE_ADMIN_SOCKET", path, 1) == 0);
-    assert(chmod(priv, 0000) == 0);
 
     int status = -1;
     char *body = (char *)0x1;
@@ -366,7 +576,9 @@ static void test_permission_denied_mapping(void) {
     assert(err == TR_CLI_HTTP_PERMISSION_DENIED);
     assert(status == 0 && body == NULL && body_len == 0);
 
-    assert(chmod(priv, 0700) == 0);
+    assert(chmod(path, 0600) == 0);
+    close(srv.listen_fd);
+    assert(unlink(path) == 0);
     unsetenv("TAILREMOTE_ADMIN_SOCKET");
     rmdir(priv);
     rmdir(root);
@@ -493,6 +705,8 @@ int main(void) {
     test_absent_and_stale_socket();
     test_request_shape_and_no_legacy_credentials();
     test_override_socket_path();
+    test_override_parent_and_ancestor_validation();
+    test_default_discovery_unchanged();
     test_permission_denied_mapping();
     test_large_valid_response();
     test_oversized_response_fails_closed();
