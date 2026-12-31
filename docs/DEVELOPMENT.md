@@ -91,11 +91,11 @@ The fork's approval, HTTPS, local-admin, and host-preference changes add focused
 ### Shared web viewer
 
 - `node --test tests/*.test.mjs` includes `tests/approval-flow.test.mjs` (waiting, approve/deny, expiry, and rate-limit flow), `tests/display-mode.test.mjs` (Match-my-screen 1x default), the extended `tests/input-sender.test.mjs` (`0x04` touch-wheel flag), and `tests/i18n.test.mjs` (all nine locale tables, including the new approval keys and removed code-login keys).
-- `python3 scripts/minify-web.py --check` validates the web bundle. `python3 tests/web_smoke.py` runs headless Chromium smoke coverage, including the rewritten `tests/e2e/smoke/web_auth_checks.py` approval checks and the updated match-screen, touch, and desktop checks. `tests/e2e/release_smoke.py` is the manual release gate.
+- `python3 scripts/minify-web.py --check` validates the web bundle. `python3 tests/web_smoke.py` runs headless Chromium smoke coverage, including the rewritten `tests/e2e/smoke/web_auth_checks.py` approval checks and the updated match-screen, touch, and desktop checks. `tests/e2e/release_smoke.py` is the manual release gate. It approves its own browser through the host's AF_UNIX admin socket (resolved from the local host port using the platform default path, or `TAILREMOTE_ADMIN_SOCKET`), or uses `TAILREMOTE_SESSION_COOKIE` for remote/unattended runs. Linux and macOS use the stdlib `socket.AF_UNIX` client. Standard Windows CPython lacks `socket.AF_UNIX`, so on Windows 10 1803+, Windows 11, or Windows Server 2025 the runner tries `curl.exe --unix-socket` when the installed curl supports it; if curl is unavailable or fails, automatic approval is disabled and the run needs `TAILREMOTE_SESSION_COOKIE`, a host-side approval, or a Linux/macOS host. A direct-only host needs `TAILREMOTE_ADMIN_SOCKET` (for example `admin-7444.sock`) because a local HTTPS Direct URL resolves the default host-port socket. The admin socket must be locally reachable for automatic approval.
 
 ### Linux
 
-`ctest --test-dir linux/build --output-on-failure` runs the Linux contract suite. The fork additions include `test_direct_device_persistence`, `test_direct_protocol` (Direct/Serve TLS approval, persistent/once/deny, pending limits, local-admin aliases), `test_cli_subcommands` (`access` commands, `--cookie-out`, removed token surfaces), `test_tailhttp_contract` (its `DirectTransportTest` covers TLS 1.2/1.3, host-key identity, local-key admin, approval, and restart persistence), `test_local_http_transport`, `test_tailscale_proxy_peer`, `test_embedded_cursor_settings`, `test_scroll_direction_settings`, embedded portal cursor checks inside `test_portal_pipewire`, and `test_waybar_local_key`.
+`ctest --test-dir linux/build --output-on-failure` runs the Linux contract suite. The fork additions include `test_local_auth` (AF_UNIX admin socket lifecycle, override, and legacy key cleanup), `test_local_http_transport` (CLI AF_UNIX client path, request, and error handling), `test_local_key_bind` (host socket bind, stale/live/symlink/override safety, and no TCP fallback), `test_direct_device_persistence`, `test_direct_protocol` (Direct/Serve TLS approval, persistent/once/deny, pending limits, local-admin aliases over the socket), `test_cli_subcommands` (`access` commands, `--cookie-out`, removed token surfaces), `test_tailhttp_contract` (its `DirectTransportTest` covers TLS 1.2/1.3, host-key identity, the AF_UNIX admin channel, approval, and restart persistence), `test_tailscale_proxy_peer`, `test_embedded_cursor_settings`, `test_scroll_direction_settings`, embedded portal cursor checks inside `test_portal_pipewire`, and `test_waybar_local_key`.
 
 ```sh
 # Everything through CTest
@@ -114,11 +114,11 @@ bash linux/tests/test_waybar_local_key.sh linux/packaging/waybar-tailremote.sh
 
 ### Linux panel
 
-`python3 tests/linux/test_linux_panel_smoke_fuzz.py --bin linux/build/tailremote --timeout 180` runs the headless-Weston panel smoke/fuzz suite (L1 through L4): the same-UID loopback guard (L1b, which needs a C compiler at test runtime for its LD_PRELOAD fixture), firewall notes, the Access tab, host-options toggles, tray behavior, and preview renders. `--mode l4 --timeout 120` runs the preview renders without a compositor. `tests/linux/test_linux_panel_theme_watch.py` needs a live Hyprland session, and `tests/linux/panel_tray_e2e.py` covers the tray path. These compositor-dependent panel suites are run locally, not in CI Checks.
+`python3 tests/linux/test_linux_panel_smoke_fuzz.py --bin linux/build/tailremote --timeout 180` runs the headless-Weston panel smoke/fuzz suite (L1 through L4): the no-TCP-fallback admin socket cases (L1b: missing and permission-denied AF_UNIX admin sockets must not fall back to loopback TCP), firewall notes, the Access tab, host-options toggles, tray behavior, and preview renders. `--mode l4 --timeout 120` runs the preview renders without a compositor. `tests/linux/test_linux_panel_theme_watch.py` needs a live Hyprland session, and `tests/linux/panel_tray_e2e.py` covers the tray path. These compositor-dependent panel suites are run locally, not in CI Checks.
 
 ### macOS
 
-`swift test --package-path macos --filter HostHTTPServerTests` runs the only Swift test target, so it covers the rewritten `UnifiedAuthTests` and new `ApprovalTests` and `DirectTLSIdentityTests`, the renamed `DirectNetworkTests`, and the updated `HostHTTPServerTests`, `DirectSameDeviceTests`, `DirectBonjourTests`, `PeersAuthTests`, `SessionOwnershipTests`, `HostHTTPServerServeAvailabilityTests`, and `TSAccessTUNTests`. A plain `swift test --package-path macos` runs the same target and builds the app. The fork does not add `tests/macos` CLI or Direct integration scripts; `tests/macos/` contains the upstream `test_package_compression.py`, `test_release_contract.py`, and `ui_smoke_fuzz.py`, with the release contract test run in CI.
+`swift test --package-path macos --filter HostHTTPServerTests` runs the only Swift test target, so it covers the rewritten `UnifiedAuthTests` and new `ApprovalTests` and `DirectTLSIdentityTests`, the renamed `DirectNetworkTests`, and the updated `HostHTTPServerTests`, `DirectSameDeviceTests`, `DirectBonjourTests`, `PeersAuthTests`, `SessionOwnershipTests`, `HostHTTPServerServeAvailabilityTests`, and `TSAccessTUNTests`. It also covers the AF_UNIX admin channel in `AdminSocketTests` (path and override validation, allowlist, peer UID, client, and response sanitizing), `LocalManagementAuthTests` (legacy `local.key` retired and cleanup), and `LocalKeyBindCollisionTests` (a second host cannot replace a live socket). A plain `swift test --package-path macos` runs the same target and builds the app. The fork does not add `tests/macos` CLI or Direct integration scripts; `tests/macos/` contains the upstream `test_package_compression.py`, `test_release_contract.py`, and `ui_smoke_fuzz.py`, with the release contract test run in CI.
 
 ### Windows
 
@@ -129,14 +129,14 @@ Build and run the CTest unit suite:
 ctest --test-dir "$env:LOCALAPPDATA\TailRemoteBuild\build-x64" -C Release --output-on-failure
 ```
 
-The approval and access coverage lives in the new `test_host_access` and `test_cli_access` targets, plus the updated `test_direct_auth`, `test_peers_auth`, and `test_direct_network`. For the raw TCP HTTP contract suite:
+The approval, access, and local-admin coverage lives in `test_host_access`, `test_cli_access`, `test_admin_socket`, and `test_afunix_http`, plus the updated `test_direct_auth`, `test_peers_auth`, and `test_direct_network`. For the raw TCP HTTP contract suite:
 
 ```powershell
 .\windows\build.ps1 -Architecture x64 -HttpTests
 python tests\windows\test_http_contract.py --host "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\tailremote-http-test.exe"
 ```
 
-That suite covers HTTPS-only Direct, TLS pinning, approval, credential login, unattended provisioning, rate limits, and the local-admin-only API. There is no separate `test_http_approval_contract.py`, Playwright `test_browser_e2e.py`, or `requirements-browser.txt` in this tree. The native panel smoke and render scripts are:
+That suite covers HTTPS-only Direct, TLS pinning, approval, credential login, unattended provisioning, rate limits, and the local-admin-only API (driven over the test-only loopback TCP-to-AF_UNIX admin proxy). There is no separate `test_http_approval_contract.py`, Playwright `test_browser_e2e.py`, or `requirements-browser.txt` in this tree. The native panel smoke and render scripts are:
 
 ```powershell
 .\tests\gui\windows_ui_smoke.ps1 -ExePath "$env:LOCALAPPDATA\TailRemoteBuild\build-x64\Release\TailRemote.exe"

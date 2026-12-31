@@ -26,15 +26,26 @@ using Headless Chrome over CDP (zero third-party Python dependencies):
                       paste-sync preservation (plus native HTML & PNG on local hosts)
 
 Usage:
+  python3 tests/e2e/release_smoke.py --url http://127.0.0.1:7442 --direct --skip-virtual-display
+  python3 tests/e2e/release_smoke.py --url http://127.0.0.1:7442
   python3 tests/e2e/release_smoke.py --url http://127.0.0.1:17581 --direct --skip-virtual-display
   python3 tests/e2e/release_smoke.py --url http://127.0.0.1:17581
   python3 tests/e2e/release_smoke.py --url https://<host>.ts.net:7443 --skip-audio-tone
   python3 tests/e2e/release_smoke.py --url https://<host>.ts.net:7443 --tone-cmd "ssh host ..."
 
-Browser access requires host approval on Serve and Direct. When the local
-lifecycle API is reachable, the smoke runner approves its own pending request
-from that browser. Otherwise provision an unattended device and pass its
-`tr_sess` cookie with TAILREMOTE_SESSION_COOKIE (or approve it from the host).
+Linux uses local host port 7442; macOS and Windows use 17581. Browser access
+requires host approval on Serve and Direct. When the local AF_UNIX admin socket
+is reachable, the smoke runner lists pending requests and approves its own
+browser through that socket (path resolved from the local URL port and the
+platform default, or TAILREMOTE_ADMIN_SOCKET). The stdlib client uses
+socket.AF_UNIX on Linux and macOS. Standard Windows CPython does not expose
+socket.AF_UNIX, so the runner tries `curl.exe --unix-socket` on Windows 10
+1803+, Windows 11, or Windows Server 2025 when the installed curl supports the
+option. If curl is unavailable or fails, automatic approval is disabled and the
+browser must be approved with TAILREMOTE_SESSION_COOKIE or from the host.
+For a direct-only host, set TAILREMOTE_ADMIN_SOCKET because a local HTTPS
+Direct URL resolves the default host-port socket. The admin socket is
+local-only; the runner never calls an HTTP admin endpoint.
 """
 
 from __future__ import annotations
@@ -45,13 +56,13 @@ import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -78,48 +89,332 @@ else:
     from smoke.web_harness import find_chrome, launch_chrome
 
 
-def _read_local_key() -> str | None:
-    candidates: list[Path] = []
-    override = os.environ.get("TAILREMOTE_SETTINGS_PATH")
+class AdminRouteError(RuntimeError):
+    """HTTP error returned by an admin-socket route."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _admin_error_is_forbidden(exc: RuntimeError) -> bool:
+    """Whether an admin call failed because the route requires local access."""
+    if isinstance(exc, AdminRouteError):
+        return exc.status == 403
+    text = str(exc)
+    return "returned 403" in text or "Local access required" in text
+
+
+def _default_local_port() -> int:
+    return 7442 if platform.system() == "Linux" else 17581
+
+
+def _admin_socket_path(port: int | None) -> str | None:
+    """Resolve the host's admin socket path without any HTTP fallback."""
+    override = os.environ.get("TAILREMOTE_ADMIN_SOCKET", "").strip()
     if override:
-        candidates.append(Path(override).parent / "local.key")
+        return override
+    if not port:
+        return None
     system = platform.system()
     if system == "Darwin":
-        candidates.append(Path.home() / "Library/Application Support/TailRemote/local.key")
-    elif system == "Windows":
-        prog_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
-        candidates.append(Path(prog_data) / "TailRemote" / "local.key")
-    else:
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else (Path.home() / ".config")
-        candidates.append(base / "tailremote" / "local.key")
-    for path in candidates:
-        try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            key = path.read_text(encoding="utf-8").strip()
-            if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
-                return key
-        except OSError:
-            continue
+        settings = os.environ.get("TAILREMOTE_SETTINGS_PATH", "").strip()
+        if settings:
+            directory = Path(settings).parent
+        else:
+            directory = Path.home() / "Library/Application Support/TailRemote"
+        return str(directory / f"admin-{port}.sock")
+    if system == "Windows":
+        program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+        return str(Path(program_data) / "TailRemote" / f"admin-{port}.sock")
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return str(base / "tailremote" / f"admin-{port}.sock")
+
+
+def _admin_socket_for_url(url: str) -> str | None:
+    """Pick the admin socket for a local viewer URL, or an explicit override."""
+    if os.environ.get("TAILREMOTE_ADMIN_SOCKET", "").strip():
+        return _admin_socket_path(None)
+    if not is_loopback_url(url):
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port if parsed.scheme == "http" and parsed.port else _default_local_port()
+    return _admin_socket_path(port)
+
+
+def _curl_executable() -> str | None:
+    """Return a curl executable for the Windows AF_UNIX fallback."""
+    names = ("curl.exe", "curl") if platform.system() == "Windows" else ("curl", "curl.exe")
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
     return None
 
 
-def _http_json(url: str, *, method: str = "GET", body: dict[str, Any] | None = None, origin: str | None = None) -> dict[str, Any]:
-    headers = {"Accept": "application/json"}
-    data = None
-    if is_loopback_url(url):
-        local_key = _read_local_key()
-        if local_key:
-            headers["X-TailRemote-Local"] = local_key
-    if origin:
-        headers["Origin"] = origin
+def _admin_transport() -> str:
+    """Return the local admin transport: af_unix, curl, or none."""
+    if hasattr(socket, "AF_UNIX"):
+        return "af_unix"
+    if _curl_executable():
+        return "curl"
+    return "none"
+
+
+def _admin_transport_hint() -> str:
+    """Explain how to make local admin-socket approval work on this host."""
+    if not hasattr(socket, "AF_UNIX"):
+        if _curl_executable():
+            return (
+                "this Python has no socket.AF_UNIX, so the runner tries curl --unix-socket; "
+                "the OS and curl build must support Unix sockets (on Windows: Windows 10 1803+, "
+                "Windows 11, or Windows Server 2025 with curl --unix-socket); check that curl "
+                "can reach the admin socket, set TAILREMOTE_SESSION_COOKIE, or run the smoke "
+                "on Linux or macOS"
+            )
+        return (
+            "this Python has no socket.AF_UNIX and no curl executable was found; install a "
+            "curl that supports --unix-socket (on Windows: Windows 10 1803+, Windows 11, or "
+            "Windows Server 2025), set TAILREMOTE_SESSION_COOKIE, or run the smoke on Linux "
+            "or macOS"
+        )
+    return (
+        "ensure the host is running and the local admin socket is reachable; a local HTTPS "
+        "Direct URL resolves the default host-port socket, so a direct-only host needs "
+        "TAILREMOTE_ADMIN_SOCKET, or set TAILREMOTE_SESSION_COOKIE"
+    )
+
+
+def _admin_request_parts(
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+) -> tuple[list[str], bytes]:
+    payload = b""
+    headers = [
+        "Host: localhost",
+        "Accept: application/json",
+        "Connection: close",
+    ]
     if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=8.0) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        payload = json.dumps(body).encode("utf-8")
+        headers.extend(["Content-Type: application/json", f"Content-Length: {len(payload)}"])
+    elif method not in ("GET", "HEAD"):
+        headers.append("Content-Length: 0")
+    return headers, payload
+
+
+def _admin_http_unix(
+    socket_path: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+    timeout: float,
+) -> bytes:
+    headers, payload = _admin_request_parts(method, path, body)
+    request = (
+        "\r\n".join([f"{method} {path} HTTP/1.1", *headers]) + "\r\n\r\n"
+    ).encode("utf-8") + payload
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        conn.connect(socket_path)
+        conn.sendall(request)
+        chunks: list[bytes] = []
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _curl_request_args(
+    curl_executable: str,
+    socket_path: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+    timeout: float,
+) -> list[str]:
+    headers, payload = _admin_request_parts(method, path, body)
+    args = [
+        curl_executable,
+        "--silent",
+        "--show-error",
+        "--include",
+        "--noproxy",
+        "*",
+        "--max-time",
+        f"{timeout:.3f}",
+        "--unix-socket",
+        socket_path,
+        "--request",
+        method,
+        "--header",
+        "Expect:",
+    ]
+    for header in headers:
+        args.extend(["--header", header])
+    if body is not None:
+        args.extend(["--data-binary", payload.decode("utf-8")])
+    args.extend(["--url", f"http://localhost{path}"])
+    return args
+
+
+def _admin_http_curl(
+    curl_executable: str,
+    socket_path: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+    timeout: float,
+) -> bytes:
+    args = _curl_request_args(curl_executable, socket_path, method, path, body, timeout)
+    try:
+        completed = subprocess.run(args, capture_output=True, check=False, timeout=timeout + 5.0)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"curl executable {curl_executable} disappeared: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"curl admin-socket request timed out after {timeout:.1f}s") from exc
+    stdout = completed.stdout
+    stderr = completed.stderr
+    if isinstance(stdout, str):
+        stdout = stdout.encode("utf-8")
+    elif stdout is None:
+        stdout = b""
+    if isinstance(stderr, str):
+        stderr = stderr.encode("utf-8", "replace")
+    elif stderr is None:
+        stderr = b""
+    if completed.returncode != 0:
+        detail = stderr.decode("utf-8", "replace").strip()[:300]
+        raise RuntimeError(
+            f"curl admin-socket request failed (exit {completed.returncode})"
+            + (f": {detail}" if detail else "")
+        )
+    if not stdout:
+        raise RuntimeError("curl admin-socket request returned no response")
+    return stdout
+
+
+def _decode_chunked(data: bytes) -> bytes:
+    body = bytearray()
+    pos = 0
+    while True:
+        end = data.find(b"\r\n", pos)
+        if end < 0:
+            raise RuntimeError("malformed chunked response from the admin socket")
+        size_text = data[pos:end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_text, 16)
+        except ValueError as exc:
+            raise RuntimeError("malformed chunk size from the admin socket") from exc
+        pos = end + 2
+        if size == 0:
+            return bytes(body)
+        chunk_end = pos + size
+        if chunk_end + 2 > len(data):
+            raise RuntimeError("truncated chunked response from the admin socket")
+        body.extend(data[pos:chunk_end])
+        pos = chunk_end + 2
+
+
+def _parse_admin_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    head, sep, remainder = raw.partition(b"\r\n\r\n")
+    if not sep:
+        raise RuntimeError("malformed response from the admin socket")
+    status_line = head.split(b"\r\n", 1)[0]
+    parts = status_line.split(b" ", 2)
+    if len(parts) < 2:
+        raise RuntimeError("malformed status line from the admin socket")
+    try:
+        status = int(parts[1])
+    except ValueError as exc:
+        raise RuntimeError("malformed status code from the admin socket") from exc
+    headers: dict[str, str] = {}
+    for line in head.split(b"\r\n")[1:]:
+        key, colon, value = line.partition(b":")
+        if not colon:
+            continue
+        headers[key.strip().decode("latin-1").lower()] = value.strip().decode("latin-1")
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        response_body = _decode_chunked(remainder)
+    else:
+        content_length = headers.get("content-length")
+        if content_length is not None:
+            try:
+                length = int(content_length)
+            except ValueError as exc:
+                raise RuntimeError("malformed Content-Length from the admin socket") from exc
+            if length < 0:
+                raise RuntimeError(f"negative Content-Length {length} from the admin socket")
+            if len(remainder) < length:
+                raise RuntimeError(
+                    "truncated response from the admin socket: "
+                    f"declared Content-Length {length}, received {len(remainder)} bytes"
+                )
+            response_body = remainder[:length]
+        else:
+            response_body = remainder
+    return status, headers, response_body
+
+
+def _admin_http(
+    socket_path: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    timeout: float = 8.0,
+) -> tuple[int, dict[str, str], bytes]:
+    """Send one HTTP/1.1 request over the local admin socket.
+
+    Uses the stdlib AF_UNIX client where socket.AF_UNIX exists (Linux and
+    macOS). Standard Windows CPython omits socket.AF_UNIX, so it falls back to
+    `curl.exe --unix-socket`. The admin socket ignores Host, Origin, proxy, and
+    retired authentication headers, so the request carries only
+    transport-neutral headers.
+    """
+    if hasattr(socket, "AF_UNIX"):
+        raw = _admin_http_unix(socket_path, method, path, body, timeout)
+    else:
+        curl_executable = _curl_executable()
+        if not curl_executable:
+            raise RuntimeError(
+                "cannot reach the admin socket: Python has no socket.AF_UNIX and no curl "
+                "executable was found; install a curl that supports --unix-socket (on Windows: "
+                "Windows 10 1803+, Windows 11, or Windows Server 2025), set "
+                "TAILREMOTE_SESSION_COOKIE, or run on Linux or macOS"
+            )
+        raw = _admin_http_curl(curl_executable, socket_path, method, path, body, timeout)
+    return _parse_admin_response(raw)
+
+
+def _admin_json(
+    socket_path: str,
+    path: str,
+    *,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Call one JSON admin route on the AF_UNIX socket."""
+    try:
+        status, _headers, raw = _admin_http(socket_path, method, path, body)
+    except OSError as exc:
+        raise RuntimeError(f"admin socket {socket_path} unavailable: {exc}") from exc
+    if status < 200 or status >= 300:
+        detail = raw.decode("utf-8", "replace").strip()[:200]
+        raise AdminRouteError(
+            f"admin socket {method} {path} returned {status}" + (f": {detail}" if detail else ""),
+            status,
+        )
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid JSON from admin socket {method} {path}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"unexpected JSON from admin socket {method} {path}")
+    return parsed
 
 
 def _session_cookie() -> str | None:
@@ -132,10 +427,10 @@ def _session_cookie() -> str | None:
     return raw.split(";", 1)[0].strip() or None
 
 
-def _pending_ids(admin_origin: str) -> set[str]:
+def _pending_ids(admin_socket: str) -> set[str]:
     """Snapshot pending request ids already queued before the smoke browser opens."""
     try:
-        access = _http_json(f"{admin_origin}/api/access")
+        access = _admin_json(admin_socket, "/api/access")
     except Exception:
         return set()
     pending = access.get("pending") if isinstance(access, dict) else None
@@ -147,17 +442,17 @@ def _pending_ids(admin_origin: str) -> set[str]:
 
 
 def _approve_pending_browser(
-    admin_origin: str,
+    admin_socket: str,
     timeout: float,
     exclude: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Approve the smoke browser's new pending request through the local admin API."""
+    """Approve the smoke browser's new pending request through the AF_UNIX admin socket."""
     deadline = time.monotonic() + timeout
     last_error = ""
     skipped = {str(item) for item in (exclude or set())}
     while time.monotonic() < deadline:
         try:
-            access = _http_json(f"{admin_origin}/api/access")
+            access = _admin_json(admin_socket, "/api/access")
         except Exception as exc:
             last_error = str(exc)
             time.sleep(.25)
@@ -177,35 +472,39 @@ def _approve_pending_browser(
             continue
         row = candidates[0]
         request_id = urllib.parse.quote(str(row["id"]), safe="")
-        _http_json(
-            f"{admin_origin}/api/access/pending/{request_id}/approve",
+        _admin_json(
+            admin_socket,
+            f"/api/access/pending/{request_id}/approve",
             method="POST",
             body={"scope": "once"},
-            origin=admin_origin,
         )
         return row
     raise RuntimeError(
         "Timed out waiting for the browser approval request"
         + (f" ({last_error})" if last_error else "")
-        + "; approve it on the host, pass --admin-url, or set TAILREMOTE_SESSION_COOKIE"
+        + "; approve it on the host, make the local admin socket reachable, "
+        "or set TAILREMOTE_SESSION_COOKIE"
     )
 
 
 def resolve_viewer_target(url: str, check_direct: bool) -> tuple[str, str | None, Callable[[], None]]:
-    """Resolve the viewer URL (origin-only https Direct) and return (url, admin_origin, restore)."""
+    """Resolve the viewer URL (origin-only https Direct) and return (url, admin_socket, restore)."""
     noop: Callable[[], None] = lambda: None
-    if not is_loopback_url(url):
+    admin_socket = _admin_socket_for_url(url)
+    if _admin_transport() == "none":
         return url, None, noop
+    if not is_loopback_url(url):
+        return url, admin_socket, noop
 
-    parsed = urllib.parse.urlparse(url)
-    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if not admin_socket:
+        return url, None, noop
     try:
-        status = _http_json(f"{origin}/api/status")
+        status = _admin_json(admin_socket, "/api/status")
     except Exception:
         return url, None, noop
 
     if not (status.get("sameDevice") and status.get("localSettings")):
-        return url, origin, noop
+        return url, admin_socket, noop
 
     direct = status.get("direct") or {}
     was_enabled = bool(direct.get("enabled"))
@@ -213,28 +512,39 @@ def resolve_viewer_target(url: str, check_direct: bool) -> tuple[str, str | None
     def restore() -> None:
         if not was_enabled:
             try:
-                _http_json(
-                    f"{origin}/api/direct",
+                _admin_json(
+                    admin_socket,
+                    "/api/direct",
                     method="POST",
                     body={"enabled": False},
-                    origin=origin,
                 )
             except Exception:
                 pass
 
     mutated = False
     try:
-        if not was_enabled or not direct.get("listening"):
-            mutated = True
-            direct = _http_json(
-                f"{origin}/api/direct",
-                method="POST",
-                body={"enabled": True},
-                origin=origin,
-            )
+        # Linux and Windows status omit direct.listening; an enabled Direct
+        # listener is considered ready in that case. Only an explicit false
+        # (macOS reports it) means the listener still needs to be started.
+        direct_ready = was_enabled and direct.get("listening") is not False
+        if not direct_ready:
+            try:
+                direct = _admin_json(
+                    admin_socket,
+                    "/api/direct",
+                    method="POST",
+                    body={"enabled": True},
+                )
+                mutated = not was_enabled
+            except RuntimeError as exc:
+                # A direct-only host reports direct.enabled=true and rejects
+                # POST /api/direct with 403 because there is no Serve+Direct
+                # toggle; keep the current Direct state instead of failing.
+                if not (was_enabled and _admin_error_is_forbidden(exc)):
+                    raise
 
         if check_direct:
-            return f"https://127.0.0.1:{direct['port']}", origin, restore
+            return f"https://127.0.0.1:{direct['port']}", admin_socket, restore
         urls = [
             str(item) for item in (direct.get("urls") or [])
             if isinstance(item, str) and item.strip()
@@ -243,14 +553,14 @@ def resolve_viewer_target(url: str, check_direct: bool) -> tuple[str, str | None
             urls = [f"https://127.0.0.1:{direct['port']}"]
         if not urls:
             raise RuntimeError(
-                "Local host has sameDevice=true and no Direct Network URLs available after enabling /api/direct."
+                "Local host has sameDevice=true and no Direct Network URLs available."
             )
     except Exception:
         if mutated:
             restore()
         raise
 
-    return str(urls[0]), origin, restore
+    return str(urls[0]), admin_socket, restore
 
 
 # ---------------------------------------------------------------------------
@@ -383,28 +693,46 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
     results: list[CheckResult] = []
 
     try:
-        target_url, admin_origin, restore_direct = resolve_viewer_target(args.url, args.direct)
-        admin_origin = (args.admin_url or os.environ.get("TAILREMOTE_ADMIN_URL") or admin_origin or "").rstrip("/") or None
+        target_url, admin_socket, restore_direct = resolve_viewer_target(args.url, args.direct)
+        session_cookie = _session_cookie()
+        parsed_input = urllib.parse.urlsplit(args.url)
+        local_https_without_override = (
+            is_loopback_url(args.url)
+            and parsed_input.scheme == "https"
+            and (parsed_input.port or 443) != _default_local_port()
+            and not os.environ.get("TAILREMOTE_ADMIN_SOCKET", "").strip()
+        )
+        if not session_cookie and local_https_without_override:
+            print(
+                "release_smoke: note: a local HTTPS Direct URL resolves the admin socket "
+                f"from the default host port ({_default_local_port()}), not the Direct port; "
+                "for a direct-only host set TAILREMOTE_ADMIN_SOCKET (for example to "
+                "admin-<direct-port>.sock).",
+                file=sys.stderr,
+            )
+        if args.direct and not session_cookie and not admin_socket:
+            raise RuntimeError(
+                "--direct needs local admin-socket approval (run on the host or set "
+                "TAILREMOTE_ADMIN_SOCKET) or TAILREMOTE_SESSION_COOKIE; "
+                + _admin_transport_hint()
+            )
+        if not session_cookie and not admin_socket:
+            print(
+                "release_smoke: no local admin socket or TAILREMOTE_SESSION_COOKIE; "
+                + _admin_transport_hint(),
+                file=sys.stderr,
+            )
         if args.direct:
             parsed = urllib.parse.urlsplit(target_url)
             if parsed.scheme != "https" or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
-                raise RuntimeError("--direct needs a local management URL or an HTTPS Direct origin URL without path/query")
+                raise RuntimeError(
+                    "--direct needs an HTTPS Direct origin URL without path/query, "
+                    "or a local host URL with local admin-socket approval"
+                )
             target_url = target_url.rstrip("/")
         parsed_target = urllib.parse.urlsplit(target_url)
         target_origin = f"{parsed_target.scheme}://{parsed_target.netloc}"
-        session_cookie = _session_cookie()
-        if args.direct and not session_cookie and not admin_origin:
-            raise RuntimeError(
-                "--direct needs a local management URL, --admin-url/TAILREMOTE_ADMIN_URL, "
-                "or TAILREMOTE_SESSION_COOKIE to approve browser access"
-            )
-        if not session_cookie and not admin_origin:
-            print(
-                "release_smoke: no local admin origin or TAILREMOTE_SESSION_COOKIE; "
-                "approve this browser on the host if the waiting page appears",
-                file=sys.stderr,
-            )
-        pending_before = _pending_ids(admin_origin) if admin_origin and not session_cookie else set()
+        pending_before = _pending_ids(admin_socket) if admin_socket and not session_cookie else set()
         chrome_proc, ws_url = launch_chrome(
             chrome_path,
             profile_dir,
@@ -450,8 +778,8 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         cdp.on_event(on_load)
         cdp.call("Page.navigate", {"url": target_url}, session_id=session_id)
         load_event.wait(timeout=args.timeout)
-        if session_cookie is None and admin_origin:
-            _approve_pending_browser(admin_origin, args.timeout, exclude=pending_before)
+        if session_cookie is None and admin_socket:
+            _approve_pending_browser(admin_socket, args.timeout, exclude=pending_before)
         if args.direct:
             results.append(verify_direct_auth(cdp, session_id, target_origin, args.timeout))
             if not diag.challenged:
@@ -765,7 +1093,7 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
 
 def run_cli_smoke(args: argparse.Namespace) -> CheckResult:
     """Verify `tailremote status` outputs human-readable text (never raw JSON)."""
-    if is_loopback_url(args.url) and urllib.parse.urlsplit(args.url).port != 17581:
+    if is_loopback_url(args.url) and urllib.parse.urlsplit(args.url).port != _default_local_port():
         return CheckResult("5. CLI 0-JSON", True, "isolated host port", skipped=True, status_label="SKIP")
     if not args.cli and not is_loopback_url(args.url):
         return CheckResult(
@@ -833,10 +1161,21 @@ def print_summary(url: str, results: list[CheckResult], elapsed_s: float, expect
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TailRemote pre-release E2E smoke gate")
-    parser.add_argument("--url", required=True, help="Viewer URL (e.g. http://127.0.0.1:17581 or https://<host>.ts.net:7443)")
-    parser.add_argument("--direct", action="store_true", help="Check Direct TLS and browser approval via a local management URL or HTTPS Direct origin URL")
-    parser.add_argument("--admin-url", default=None, help="Local lifecycle/admin origin for approving the smoke browser (e.g. http://127.0.0.1:17581)")
+    parser = argparse.ArgumentParser(
+        description="TailRemote pre-release E2E smoke gate",
+        epilog=(
+            "Automatic browser approval uses the local admin socket: the stdlib socket.AF_UNIX client "
+            "on Linux and macOS; standard Windows CPython lacks socket.AF_UNIX and falls back to "
+            "curl.exe --unix-socket on Windows 10 1803+, Windows 11, or Windows Server 2025 when "
+            "the installed curl supports it. If neither transport is available or the socket is "
+            "unreachable, automatic approval is disabled: set TAILREMOTE_SESSION_COOKIE or run "
+            "the smoke on Linux/macOS. For a direct-only host set TAILREMOTE_ADMIN_SOCKET "
+            "(for example admin-7444.sock), because a local HTTPS Direct URL resolves the default "
+            "host-port socket."
+        ),
+    )
+    parser.add_argument("--url", required=True, help="Viewer URL (e.g. http://127.0.0.1:7442 on Linux, http://127.0.0.1:17581 on macOS/Windows, or https://<host>.ts.net:7443)")
+    parser.add_argument("--direct", action="store_true", help="Check Direct TLS and browser approval via the local admin socket (AF_UNIX, or curl.exe fallback on Windows) or an HTTPS Direct origin URL")
     parser.add_argument("--skip-virtual-display", action="store_true", help="Skip virtual display creation and mode changes")
     parser.add_argument("--skip-audio-tone", action="store_true", help="Skip playing the 440Hz tone (e.g. remote host without audio playback)")
     parser.add_argument("--clipboard", action="store_true", help="Run optional Check 7 (/api/clipboard roundtrip and preservation; mutates host clipboard)")

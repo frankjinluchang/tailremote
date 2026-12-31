@@ -23,7 +23,7 @@ On the Linux host, a browser running on the host itself can open this node's own
 
 ### Headless Direct mode and the `access` CLI
 
-`tailremote up --direct` runs the public Direct listener as HTTPS-only on `0.0.0.0` with the same approved-device gate. Remote requests must use TLS; same-UID loopback admin and CLI requests authenticate with the local key, and the public listener rejects local-key admin routes from non-local clients. The admin port and local key are published with mode `0600` as `<config>/local-admin.port` and `<config>/local.key`; the CLI discovers them automatically and verifies that the loopback server socket belongs to the same user before sending the key.
+`tailremote up --direct` runs the public Direct listener as HTTPS-only on `0.0.0.0` with the same approved-device gate. Remote requests must use TLS. The local admin and CLI channel is an admin-only AF_UNIX socket at `<config>/admin-<bound-port>.sock`, where `<config>` is `$XDG_CONFIG_HOME/tailremote` or `~/.config/tailremote`; the directory is `0700`, the socket is `0600`, and the host accepts only same-UID peers via `SO_PEERCRED`. Admin-only routes return `404` on the Direct and Serve TCP listeners. The host still publishes its bound port in `<config>/local-admin.port` (mode `0600`) so the CLI can find the socket; no `local.key` is generated or read, and the CLI and panel connect to the socket instead of loopback HTTP. `TAILREMOTE_ADMIN_SOCKET` overrides the socket path, but its parent must already exist as a private `0700` directory owned by the user.
 
 ```sh
 tailremote up --direct --web-dir /usr/share/tailremote/web
@@ -45,7 +45,7 @@ tailremote access device add --label "Living room TV" --unattended --cookie-out 
 # file mode 0600, content: tr_sess=<64hex>
 ```
 
-Run `access` commands as the exact host user, for example `sudo -u <host-user> tailremote access pending`; do not run them as plain root or another account, because the admin listener only accepts same-UID loopback clients and its files are not readable by other users. Revoking a device immediately invalidates its cookie and closes its sessions.
+Run `access` commands as the exact host user, for example `sudo -u <host-user> tailremote access pending`; do not run them as plain root or another account. The admin socket only accepts same-UID clients and its config directory is `0700`, so other accounts cannot connect; a plain root process is rejected when the host runs as another user. Revoking a device immediately invalidates its cookie and closes its sessions.
 
 ## Support Matrix
 
