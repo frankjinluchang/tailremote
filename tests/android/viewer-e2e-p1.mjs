@@ -8,7 +8,8 @@
 //      video renders the phone screen;
 //   2. cookies cleared + reload: approval overlay again, host taps Always trust, video;
 //   3. reload with the persistent cookie: auto-connect, no approval overlay;
-//   4. second tab/page with the same persistent cookie: two concurrent sessions;
+//   4. second client in an isolated Chrome browser context (separate cookie jar/storage/
+//      BroadcastChannel partition, copied trusted device cookie): two concurrent sessions;
 //   5. rotation while both sessions stream (runner rotates the emulator): both videos
 //      change orientation and keep playing; no re-consent, no reconnect;
 //   6. host revokes the trusted browser: reload shows the approval overlay again, host
@@ -22,6 +23,7 @@ import path from 'node:path';
 import process from 'node:process';
 import {
   approvalVisible,
+  buildContextCookieParams,
   buildViewerAssertionsP1,
   debugConnectedSessions,
   debugLiveSessions,
@@ -29,6 +31,7 @@ import {
   deniedMessageShown,
   isLandscape,
   isPortrait,
+  multiSessionFailureDetail,
   videoReady,
 } from './viewer-result-p1.mjs';
 
@@ -159,8 +162,13 @@ function httpsRequest(url, { method = 'GET', headers = {}, timeoutMs = 10000 } =
   });
 }
 
-async function fetchHttps(url, opts) {
-  const r = await httpsRequest(url, opts);
+async function fetchHttps(url, opts = {}, label = '') {
+  let r;
+  try {
+    r = await httpsRequest(url, opts);
+  } catch (e) {
+    throw new Error(`HTTPS request failed${label ? ' (' + label + ')' : ''} ${url}: ${e?.message || e}`);
+  }
   let json = null;
   try {
     json = JSON.parse(r.body);
@@ -168,15 +176,15 @@ async function fetchHttps(url, opts) {
   return { ...r, json };
 }
 
-async function fetchDebugRetry(attempts = 3, timeoutMs = 8000) {
+async function fetchDebugRetry(attempts = 3, timeoutMs = 8000, label = '') {
   let lastError = null;
   for (let i = 0; i < attempts; i++) {
     try {
-      const r = await fetchHttps(debugUrl, { timeoutMs });
+      const r = await fetchHttps(debugUrl, { timeoutMs }, label ? 'debug ' + label : 'debug');
       if (r.status !== 200 || !r.json) throw new Error(`debug status ${r.status}`);
       return r.json;
     } catch (e) {
-      lastError = e;
+      lastError = new Error(`debug fetch${label ? ' (' + label + ')' : ''} failed: ${e?.message || e}`);
       if (i + 1 < attempts) await sleep(500);
     }
   }
@@ -312,45 +320,79 @@ async function preparePage(cdp) {
   } catch {}
 }
 
-async function openSecondPage(url) {
-  for (const method of ['PUT', 'GET']) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${cdpPort}/json/new?${encodeURIComponent(url)}`, { method });
-      if (res.ok) {
-        const t = await res.json();
-        if (t && t.webSocketDebuggerUrl) return t;
-      }
-    } catch {}
+async function openBrowserCdp() {
+  let res;
+  try {
+    res = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
+  } catch (e) {
+    throw new Error('Chrome /json/version fetch failed: ' + (e?.message || e));
   }
-  // Fallback: browser-level Target.createTarget over the DevTools websocket.
-  const ver = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`)).json();
-  const ws = new WebSocket(ver.webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', () => reject(new Error('browser CDP open failed')), { once: true });
-  });
-  const reply = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Target.createTarget timeout')), 10000);
-    ws.addEventListener('message', (ev) => {
-      try {
-        const m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8'));
-        if (m.id === 1) {
-          clearTimeout(timer);
-          resolve(m);
-        }
-      } catch {}
-    });
-    ws.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url } }));
-  });
-  ws.close();
-  if (!reply.result || !reply.result.targetId) throw new Error('Target.createTarget failed: ' + JSON.stringify(reply));
-  for (let i = 0; i < 60; i++) {
-    const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
-    const t = list.find((x) => x.id === reply.result.targetId);
-    if (t && t.webSocketDebuggerUrl) return t;
+  if (!res.ok) throw new Error(`Chrome /json/version status ${res.status}`);
+  const ver = await res.json();
+  if (!ver || !ver.webSocketDebuggerUrl) throw new Error('Chrome has no browser websocket URL');
+  const browser = new Cdp(ver.webSocketDebuggerUrl);
+  await browser.open();
+  return browser;
+}
+
+async function waitForTarget(targetId, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+      const t = list.find((x) => x.id === targetId && x.webSocketDebuggerUrl);
+      if (t) return t;
+    } catch {}
     await sleep(250);
   }
-  throw new Error('new page target not found in /json/list');
+  throw new Error(`new page target ${targetId} not found in /json/list`);
+}
+
+/**
+ * Create the second concurrent client in its own browser context (separate cookie jar,
+ * localStorage and BroadcastChannel partition) and copy the trusted device cookie into
+ * it. The web viewer deliberately allows only one active tab per storage partition
+ * (BroadcastChannel claim); a second tab in the same profile retires the first page and
+ * DELETEs its session, so it cannot demonstrate concurrent host sessions. The host allows
+ * a persistent grant to hold several concurrent sessions.
+ */
+async function openIsolatedSecondPage(url, cookieParams) {
+  const browser = await openBrowserCdp();
+  let contextId = null;
+  try {
+    const created = await browser.send('Target.createBrowserContext', { disposeOnDetach: false }, 15000);
+    contextId = created && created.browserContextId;
+    if (!contextId) throw new Error('Target.createBrowserContext returned no browserContextId');
+    await browser.send('Storage.setCookies', { cookies: cookieParams, browserContextId: contextId }, 15000);
+    const made = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId }, 15000);
+    if (!made || !made.targetId) throw new Error('Target.createTarget returned no targetId');
+    const target = await waitForTarget(made.targetId);
+    return { browser, contextId, target };
+  } catch (e) {
+    try {
+      if (contextId) await browser.send('Target.disposeBrowserContext', { browserContextId: contextId }, 5000);
+    } catch {}
+    try {
+      browser.close();
+    } catch {}
+    throw new Error('could not create isolated second browser context: ' + (e?.message || e));
+  }
+}
+
+async function trustedCookieParamsFrom(cdp, url) {
+  const res = await cdp.send('Storage.getCookies', {}, 10000);
+  const params = buildContextCookieParams(res && res.cookies, url);
+  if (params.length === 0) throw new Error('primary viewer context has no trusted tr_sess cookie to copy');
+  return params;
+}
+
+async function disposeBrowserContext(browser, contextId) {
+  if (!browser || !contextId) return;
+  try {
+    await browser.send('Target.disposeBrowserContext', { browserContextId: contextId }, 5000);
+  } catch (e) {
+    result.warnings.push('dispose isolated browser context: ' + String(e?.message || e));
+  }
 }
 
 async function closePage(targetId) {
@@ -408,6 +450,8 @@ function writeResult() {
 let cdp = null;
 let page2 = null;
 let page2Id = null;
+let browserCdp = null;
+let browserContextId = null;
 try {
   const target = await findPageTarget();
   log(`CDP page target: ${target.url} (${target.id})`);
@@ -485,7 +529,7 @@ try {
     },
   });
   const persistentShot = await screenshot(cdp, 'viewer-persistent.png');
-  const persistentDebug = await fetchDebugRetry();
+  const persistentDebug = await fetchDebugRetry(3, 8000, 'persistentReload');
   result.phases.persistentReload = {
     approvalSeen: approvalSeenPersistent,
     video: persistentVideoResult.snap,
@@ -494,35 +538,120 @@ try {
   };
   log(`P1_PHASE persistent_reload_done video=${persistentVideoResult.snap.video.width}x${persistentVideoResult.snap.video.height} approvalSeen=${approvalSeenPersistent}`);
 
-  // ---- Phase 4: second tab/page with the same persistent cookie -> concurrent sessions ----
+  // ---- Phase 4: second client in an isolated browser context -> concurrent sessions ----
+  log('P1_PHASE multi_wait_slot');
+  let preMultiDebug = null;
+  {
+    // The Allow-once session from phase 1 may still occupy the other relay slot until its
+    // ~10 s reap after the always-trust reload. Open the second client only once the host
+    // reports exactly the primary viewer session, so the new offer has a free session and
+    // relay slot instead of deterministically hitting the 2-session/2-slot limit (409).
+    const deadline = Date.now() + 45000;
+    let lastPreDebug = null;
+    let lastPreError = null;
+    while (Date.now() < deadline) {
+      try {
+        const d = await fetchDebugRetry(2, 4000, 'multiPre');
+        lastPreDebug = d;
+        lastPreError = null;
+        if (debugLiveSessions(d).length === 1 && debugConnectedSessions(d) >= 1) {
+          preMultiDebug = d;
+          break;
+        }
+      } catch (e) {
+        lastPreError = e;
+      }
+      await sleep(700);
+    }
+    if (!preMultiDebug) {
+      throw new Error('primary viewer session did not settle to one live session before the second client: ' + JSON.stringify({
+        offers: debugStats(lastPreDebug).offerCount ?? null,
+        live: debugLiveSessions(lastPreDebug).length,
+        connected: debugConnectedSessions(lastPreDebug),
+        sessions: debugLiveSessions(lastPreDebug).map((s) => ({
+          id: typeof s.id === 'string' ? s.id.slice(0, 8) : s.id,
+          connected: s.connected === true,
+          relaySlot: s.relaySlot ?? null,
+        })),
+        lastPreError: lastPreError ? String(lastPreError.message || lastPreError) : null,
+      }));
+    }
+  }
+  log(`P1_PHASE multi_ready live=${debugLiveSessions(preMultiDebug).length} connected=${debugConnectedSessions(preMultiDebug)} offers=${debugStats(preMultiDebug).offerCount}`);
+
   log('P1_PHASE multi_session');
-  const t2 = await openSecondPage(viewerUrl);
-  page2Id = t2.id;
-  page2 = new Cdp(t2.webSocketDebuggerUrl);
+  const offersAtMulti = debugStats(preMultiDebug).offerCount ?? 0;
+  const trustedCookieParams = await trustedCookieParamsFrom(cdp, viewerUrl);
+  const opened2 = await openIsolatedSecondPage(viewerUrl, trustedCookieParams);
+  browserCdp = opened2.browser;
+  browserContextId = opened2.contextId;
+  page2Id = opened2.target.id;
+  page2 = new Cdp(opened2.target.webSocketDebuggerUrl);
   await page2.open();
   await preparePage(page2);
+  // Verify the isolated context received the trusted cookie before the viewer loads.
+  // Network.getCookies with the viewer URL reports what this page's own cookie jar sends.
+  const copiedCookies = await page2.send('Network.getCookies', { urls: [viewerUrl] }, 10000);
+  const copied = buildContextCookieParams(copiedCookies && copiedCookies.cookies, viewerUrl);
+  if (!copied.some((c) => c.value === trustedCookieParams[0].value)) {
+    throw new Error('isolated browser context is missing the trusted cookie: ' + JSON.stringify({
+      names: ((copiedCookies && copiedCookies.cookies) || []).map((c) => c.name),
+    }));
+  }
+  log(`P1_PHASE multi_context_ready context=${browserContextId} target=${page2Id}`);
+  await page2.send('Page.navigate', { url: viewerUrl });
+
   let multiDebug = null;
   let multi1 = null;
   let multi2 = null;
+  let lastDebugError = null;
+  let debugUnreachableSince = 0;
   {
     const deadline = Date.now() + 180000;
     while (Date.now() < deadline) {
       try {
         multi1 = await snapshotOf(cdp);
         multi2 = await snapshotOf(page2);
-        if (videoReady(multi1) && videoReady(multi2)) {
-          multiDebug = await fetchDebugRetry();
-          if (debugLiveSessions(multiDebug).length >= 2 && debugConnectedSessions(multiDebug) >= 2) break;
-        }
       } catch (e) {
-        result.warnings.push('multi poll: ' + String(e?.message || e));
+        result.warnings.push('multi snapshot: ' + String(e?.message || e));
+      }
+      try {
+        const d = await fetchDebugRetry(2, 4000, 'multi');
+        multiDebug = d;
+        lastDebugError = null;
+        debugUnreachableSince = 0;
+        if (videoReady(multi1) && videoReady(multi2) && debugLiveSessions(d).length >= 2 && debugConnectedSessions(d) >= 2) break;
+      } catch (e) {
+        lastDebugError = e;
+        result.warnings.push('multi debug poll: ' + String(e?.message || e));
+        // The instrumentation host lingers 45 s after an aborted flow and then stops; do
+        // not sit for the full 180 s on a dead debug endpoint. Remember the error and let
+        // the failure diagnostic below / outer handler write viewer-result.json cleanly.
+        if (!debugUnreachableSince) debugUnreachableSince = Date.now();
+        else if (Date.now() - debugUnreachableSince >= 12000) break;
       }
       await sleep(1000);
     }
   }
-  if (!multiDebug) multiDebug = await fetchDebugRetry();
-  if (!videoReady(multi1) || !videoReady(multi2)) {
-    throw new Error('second page did not render video: ' + JSON.stringify({ multi1: multi1?.video, multi2: multi2?.video }));
+  if (!multiDebug && !debugUnreachableSince) {
+    try {
+      multiDebug = await fetchDebugRetry(2, 4000, 'multiFinal');
+    } catch (e) {
+      lastDebugError = e;
+    }
+  }
+  const multiConcurrent = videoReady(multi1) && videoReady(multi2) &&
+    debugLiveSessions(multiDebug).length >= 2 && debugConnectedSessions(multiDebug) >= 2;
+  if (!multiConcurrent) {
+    const detail = multiSessionFailureDetail({
+      offersAtMulti,
+      debug: multiDebug,
+      page1: multi1,
+      page2: multi2,
+      preMultiDebug,
+      lastDebugError,
+    });
+    throw new Error('second isolated-context client did not stream concurrently: ' + JSON.stringify(detail));
   }
   const multiShot = await screenshot(cdp, 'viewer-multisession.png');
   result.phases.multiSession = {
@@ -531,8 +660,10 @@ try {
     screenshot: multiShot,
     debug: multiDebug,
     page2TargetId: page2Id,
+    isolatedBrowserContext: browserContextId,
+    preMultiDebug,
   };
-  log(`P1_PHASE multi_session_done live=${debugLiveSessions(multiDebug).length} connected=${debugConnectedSessions(multiDebug)} offers=${debugStats(multiDebug).offerCount}`);
+  log(`P1_PHASE multi_session_done live=${debugLiveSessions(multiDebug).length} connected=${debugConnectedSessions(multiDebug)} offers=${debugStats(multiDebug).offerCount} page2Context=${browserContextId}`);
 
   // ---- Phase 5: rotation while streaming (runner rotates when it sees rotation_ready) ----
   log('P1_PHASE rotation_ready');
@@ -541,14 +672,14 @@ try {
   const landLater1 = await snapshotOf(cdp);
   const landLater2 = await snapshotOf(page2);
   const landShot = await screenshot(cdp, 'viewer-rotation-landscape.png');
-  const landDebug = await fetchDebugRetry();
+  const landDebug = await fetchDebugRetry(3, 8000, 'rotationLandscape');
   log(`P1_PHASE landscape_observed page1=${landscape.page1.video.width}x${landscape.page1.video.height} page2=${landscape.page2.video.width}x${landscape.page2.video.height}`);
   const portrait = await waitBothPages(cdp, page2, 120000, (s) => isPortrait(s) && videoReady(s), 'portrait');
   await sleep(1200);
   const portLater1 = await snapshotOf(cdp);
   const portLater2 = await snapshotOf(page2);
   const portShot = await screenshot(cdp, 'viewer-rotation-portrait.png');
-  const portDebug = await fetchDebugRetry();
+  const portDebug = await fetchDebugRetry(3, 8000, 'rotationPortrait');
   result.phases.rotationLandscape = {
     page1Video: landscape.page1,
     page2Video: landscape.page2,
@@ -577,13 +708,21 @@ try {
     page2 = null;
     page2Id = null;
   }
+  if (browserContextId) {
+    await disposeBrowserContext(browserCdp, browserContextId);
+    browserContextId = null;
+  }
+  try {
+    browserCdp?.close();
+  } catch {}
+  browserCdp = null;
   log('P1_PHASE revoke_wait');
   let revokeDebug = null;
   {
     const deadline = Date.now() + 180000;
     while (Date.now() < deadline) {
       try {
-        const d = await fetchDebugRetry(2, 5000);
+        const d = await fetchDebugRetry(2, 5000, 'revoke');
         if (Number(debugStats(d).authDevices ?? 0) === 0 && debugLiveSessions(d).length === 0) {
           revokeDebug = d;
           break;
@@ -603,7 +742,7 @@ try {
   const revokeApproval = await waitForApproval(cdp, 120000, 'revokeApproval');
   log(`P1_PHASE revoke_code code=${revokeApproval.approval.code}`);
   const revokeApprovalShot = await screenshot(cdp, 'viewer-approval-denied.png');
-  const revokeApprovalDebug = await fetchDebugRetry();
+  const revokeApprovalDebug = await fetchDebugRetry(3, 8000, 'revokeApproval');
   result.phases.revokeApproval = {
     approval: revokeApproval,
     screenshot: revokeApprovalShot,
@@ -629,8 +768,8 @@ try {
   }
   if (!deniedSnap) throw new Error('viewer did not show the denied message; last=' + JSON.stringify(await snapshotOf(cdp)));
   const deniedShot = await screenshot(cdp, 'viewer-denied.png');
-  const deniedDebug = await fetchDebugRetry();
-  const authInfo = await fetchHttps(`${origin}/api/auth-info`, { timeoutMs: 8000 });
+  const deniedDebug = await fetchDebugRetry(3, 8000, 'denied');
+  const authInfo = await fetchHttps(`${origin}/api/auth-info`, { timeoutMs: 8000 }, 'auth-info');
   result.phases.denied = {
     snapshot: deniedSnap,
     screenshot: deniedShot,
@@ -651,6 +790,13 @@ try {
   result.errors.push(String(e?.stack || e));
   log('FATAL ' + String(e?.stack || e));
 } finally {
+  try {
+    await disposeBrowserContext(browserCdp, browserContextId);
+  } catch {}
+  browserContextId = null;
+  try {
+    browserCdp?.close();
+  } catch {}
   try {
     page2?.close();
   } catch {}

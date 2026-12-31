@@ -685,22 +685,42 @@ class P1Instrumentation : Instrumentation() {
             )
             Log.i(TAG, "STAGE p1_phase persistent_reload_done offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} pending=${pendingCount()}")
 
-            // ---- Phase 5: second viewer page -> concurrent multi-session ----
+            // ---- Phase 5: second viewer client (isolated browser context) -> concurrent multi-session ----
             val offersAtMulti = HostStats.offerCount
             if (!waitUntil(120000) {
                     HostStats.offerCount >= offersAtMulti + 1 && liveSessionCount() >= 2 && liveConnectedCount() >= 2
                 }
             ) {
-                throw IllegalStateException("second concurrent session not established (offers=${HostStats.offerCount} live=${liveSessionCount()} connected=${liveConnectedCount()})")
+                val live = liveSessions()
+                val liveSummary = live.joinToString(";") { s ->
+                    val id = s.optString("id", "").take(8)
+                    "id=$id up=${s.optBoolean("connected", false)} slot=${s.optInt("relaySlot", -1)}"
+                }
+                val transport = if (HostConfig.relayMode) {
+                    "relay(127.0.0.1 guest=${HostConfig.relayGuestPort} browser=${HostConfig.relayBrowserPort})"
+                } else {
+                    "direct"
+                }
+                throw IllegalStateException(
+                    "second concurrent session not established (offers=${HostStats.offerCount} offersAtMulti=$offersAtMulti " +
+                        "live=${live.size} connected=${liveConnectedCount()} sessions=[$liveSummary] " +
+                        "pending=${pendingCount()} trusted=${HostStats.trustedDeviceCount} " +
+                        "transport=$transport relaySlots=${HostConfig.relaySlots})"
+                )
             }
             sleep(1500)
             val multiSessions = liveSessions()
+            val multiRelaySlots = JSONArray()
+            for (s in multiSessions) multiRelaySlots.put(s.optInt("relaySlot", -1))
             val multi = JSONObject()
                 .put("offers", HostStats.offerCount)
+                .put("offersAtMulti", offersAtMulti)
                 .put("streaming", HostStats.streamingCount())
                 .put("liveSessions", multiSessions.size)
                 .put("connectedSessions", liveConnectedCount())
                 .put("sessionIds", JSONArray(multiSessions.map { it.optString("id") }))
+                .put("relaySlots", multiRelaySlots)
+                .put("relayMode", HostConfig.relayMode)
                 .put("pending", pendingCount())
                 .put("trustedDevices", HostStats.trustedDeviceCount)
             evidence.put("multiSession", multi)
@@ -910,6 +930,13 @@ class P1Instrumentation : Instrumentation() {
                 multiEv.optInt("liveSessions", 0) >= 2 && multiEv.optInt("connectedSessions", 0) >= 2 &&
                     multiEv.optInt("offers", 0) >= 4
             )
+            val multiSlotArr = multiEv.optJSONArray("relaySlots")
+            val multiDistinctSlots = if (multiSlotArr == null) {
+                0
+            } else {
+                (0 until multiSlotArr.length()).map { multiSlotArr.optInt(it, -1) }.filter { it >= 0 }.toSet().size
+            }
+            assertions.put("multiSessionTwoRelaySlots", !HostConfig.relayMode || multiDistinctSlots >= 2)
             assertions.put("approvalUiSecureFlag", allowUi.optBoolean("secureFlag", false) && trustUi.optBoolean("secureFlag", false) && denyUi.optBoolean("secureFlag", false))
             assertions.put("approvalUiStatsSecure", allowUi.optBoolean("statsSecure", false) && trustUi.optBoolean("statsSecure", false) && denyUi.optBoolean("statsSecure", false))
             assertions.put(

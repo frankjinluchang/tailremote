@@ -426,12 +426,38 @@ except Exception:
     pass
 
 # Device-side result
-stats = res.get('statsBeforeRestart', {}) if isinstance(res, dict) else {}
-final_stats = res.get('stats', {}) if isinstance(res, dict) else {}
+res_obj = res if isinstance(res, dict) else {}
+stats_before = res_obj.get('statsBeforeRestart') if isinstance(res_obj.get('statsBeforeRestart'), dict) else {}
+final_stats = res_obj.get('stats') if isinstance(res_obj.get('stats'), dict) else {}
+stats_source = 'statsBeforeRestart'
+if stats_before:
+    stats = stats_before
+else:
+    # statsBeforeRestart is only populated at the TLS-restart phase. If the flow aborted
+    # earlier, use the final stats so the checks below reflect what actually happened
+    # instead of cascading empty-field failures. The flow completeness checks still fail.
+    stats = final_stats
+    stats_source = 'stats (final fallback)'
+    lines.append('  NOTE device stats fallback: statsBeforeRestart empty (main/TLS phases incomplete); using final stats')
+lines.append(f'  device.stats_source={stats_source}')
 check('device.results_present', isinstance(res, dict) and '_load_error' not in res, res.get('_load_error', '') if isinstance(res, dict) else 'missing')
-check('device.instrument_ok', res.get('ok') is True, res.get('failure', ''))
-for k, v in (res.get('assertions') or {}).items():
+check('device.instrument_ok', res_obj.get('ok') is True, res_obj.get('failure', ''))
+for k, v in (res_obj.get('assertions') or {}).items():
     check(f'device.{k}', v is True)
+device_evidence = res_obj.get('evidence') if isinstance(res_obj.get('evidence'), dict) else {}
+expected_device_evidence = [
+    'launch', 'startViaUi', 'sharingReady', 'approvalUiAllowOnce', 'notificationAllowOnce',
+    'allowOnce', 'approvalUiAlwaysTrust', 'notificationAlwaysTrust', 'alwaysTrust',
+    'persistentReload', 'multiSession', 'rotationLandscape', 'rotation', 'devicesUi',
+    'revoke', 'approvalUiDeny', 'deny', 'tlsRestart', 'settingsUi', 'h264', 'assertions',
+]
+completed_device = [k for k in expected_device_evidence if k in device_evidence]
+missing_device = [k for k in expected_device_evidence if k not in device_evidence]
+check('device.flow_phases_complete', len(missing_device) == 0,
+      ('missing=' + ','.join(missing_device)) if missing_device else '')
+lines.append(f'  device.completed_phases={",".join(completed_device)}')
+if missing_device or res_obj.get('failure'):
+    lines.append(f'  device.aborted: phase={res_obj.get("phase")} failure={res_obj.get("failure")} missing={",".join(missing_device)}')
 check('device.consent_requests_once', stats.get('consentRequests') == 1, stats.get('consentRequests'))
 check('device.projection_starts', (stats.get('projectionStarts') or 0) >= 1, stats.get('projectionStarts'))
 check('device.no_unexpected_projection_stop', stats.get('projectionStops') == 0, stats.get('projectionStops'))
@@ -460,10 +486,26 @@ check('logcat.p1_result_ready_ok', 'P1_RESULT_READY ok=true' in stage_log or 'P1
 check('logcat.no_flow_failed', 'STAGE p1_flow_failed' not in stage_log and 'STAGE flow_failed' not in stage_log)
 
 # Viewer-side result
-vassert = view.get('assertions', {}) if isinstance(view, dict) else {}
+view_obj = view if isinstance(view, dict) else {}
+vphases = view_obj.get('phases') if isinstance(view_obj.get('phases'), dict) else {}
+vassert = view_obj.get('assertions') if isinstance(view_obj.get('assertions'), dict) else {}
+viewer_errors = view_obj.get('errors') or []
 check('viewer.result_present', isinstance(view, dict) and '_load_error' not in view and bool(vassert), view.get('_load_error', '') if isinstance(view, dict) else 'missing')
+check('viewer.ok', view_obj.get('ok') is True, ('errors=' + json.dumps(viewer_errors)[:500]) if viewer_errors else '')
+check('viewer.no_errors', not viewer_errors, json.dumps(viewer_errors)[:700] if viewer_errors else '')
 for k, v in vassert.items():
     check(f'viewer.{k}', v is True)
+expected_viewer_phases = [
+    'allowOnce', 'alwaysTrust', 'persistentReload', 'multiSession', 'rotationLandscape',
+    'rotationPortrait', 'revokeApproval', 'denied',
+]
+completed_viewer = [p for p in expected_viewer_phases if p in vphases]
+missing_viewer = [p for p in expected_viewer_phases if p not in vphases]
+check('viewer.flow_phases_complete', len(missing_viewer) == 0,
+      ('missing=' + ','.join(missing_viewer)) if missing_viewer else '')
+lines.append(f'  viewer.completed_phases={",".join(completed_viewer)}')
+if missing_viewer or viewer_errors:
+    lines.append(f'  viewer.aborted: missing={",".join(missing_viewer)} errors={json.dumps(viewer_errors)[:700]}')
 for name in ['viewer-approval-once.png', 'viewer-once.png', 'viewer-approval-always.png', 'viewer-always.png',
              'viewer-persistent.png', 'viewer-multisession.png', 'viewer-rotation-landscape.png',
              'viewer-rotation-portrait.png', 'viewer-approval-denied.png', 'viewer-denied.png']:

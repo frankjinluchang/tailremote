@@ -80,6 +80,76 @@ export function deniedMessageShown(snap) {
   return /denied/i.test(a.errorText || '');
 }
 
+export const TRUSTED_COOKIE_NAME = 'tr_sess';
+
+/**
+ * Build Storage.setCookies CookieParam objects for the isolated browser context that
+ * drives the second concurrent client. Only the trusted-session cookie is copied: it is
+ * the persistent device grant that the host allows to open multiple sessions. The new
+ * context has its own cookie jar, localStorage and BroadcastChannel partition, so the
+ * viewer's single-active-tab claim cannot retire the first page.
+ */
+export function buildContextCookieParams(cookies, url) {
+  if (!Array.isArray(cookies)) return [];
+  let origin;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return [];
+    origin = parsed.origin;
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const c of cookies) {
+    if (!c || c.name !== TRUSTED_COOKIE_NAME) continue;
+    if (typeof c.value !== 'string' || c.value === '') continue;
+    const p = {
+      name: c.name,
+      value: c.value,
+      url: origin + '/',
+      path: typeof c.path === 'string' && c.path ? c.path : '/',
+      secure: c.secure !== false,
+      httpOnly: c.httpOnly === true,
+    };
+    if (typeof c.sameSite === 'string' && c.sameSite) p.sameSite = c.sameSite;
+    if (Number.isFinite(c.expires) && c.expires > 0) p.expires = c.expires;
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Failure diagnostics for the multi-session phase: host offers/live/connected state,
+ * per-session relay slot/connection, pre-multi settle state, and both page snapshots.
+ * Shared with the node tests so a future harness regression cannot silently drop the
+ * fields that made the first CI failure diagnosable.
+ */
+export function multiSessionFailureDetail({ offersAtMulti, debug, page1, page2, preMultiDebug, lastDebugError } = {}) {
+  const d = debug || {};
+  const stats = debugStats(d);
+  const live = debugLiveSessions(d);
+  const preLive = debugLiveSessions(preMultiDebug);
+  return {
+    offersAtMulti: offersAtMulti ?? null,
+    offers: stats.offerCount ?? null,
+    liveSessions: live.length,
+    connectedSessions: debugConnectedSessions(d),
+    live: live.map((s) => ({
+      id: typeof s.id === 'string' ? s.id.slice(0, 8) : s.id,
+      connected: s.connected === true,
+      relaySlot: s.relaySlot ?? null,
+      awaitingKeyframe: s.awaitingKeyframe === true,
+    })),
+    pending: debugAuthPending(d),
+    trustedDevices: debugTrustedDevices(d),
+    preMultiLive: preMultiDebug ? preLive.length : null,
+    page1Video: page1 && page1.video ? page1.video : null,
+    page2Video: page2 && page2.video ? page2.video : null,
+    page2Approval: page2 && page2.approval ? page2.approval : null,
+    lastDebugError: lastDebugError ? String(lastDebugError.message || lastDebugError) : null,
+  };
+}
+
 function hex2(v) {
   if (!Number.isInteger(v) || v < 0 || v > 255) return null;
   return v.toString(16).padStart(2, '0');

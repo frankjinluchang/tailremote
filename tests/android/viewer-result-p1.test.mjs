@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   approvalVisible,
+  buildContextCookieParams,
   buildViewerAssertionsP1,
   debugAuthPending,
   debugConnectedSessions,
@@ -14,7 +15,9 @@ import {
   isLandscape,
   isPortrait,
   isSixLetterCode,
+  multiSessionFailureDetail,
   spsProfileLevelId,
+  TRUSTED_COOKIE_NAME,
   videoReady,
 } from './viewer-result-p1.mjs';
 
@@ -62,6 +65,67 @@ test('denied message comes from the auth error panel', () => {
   assert.equal(deniedMessageShown(snap({ approval: { authFormVisible: true, errorVisible: true, errorText: 'The host denied access.' } })), true);
   assert.equal(deniedMessageShown(snap({ approval: { authFormVisible: true, errorVisible: false, errorText: 'The host denied access.' } })), false);
   assert.equal(deniedMessageShown(snap({ approval: { authFormVisible: true, errorVisible: true, errorText: 'Waiting for host approval…' } })), false);
+});
+
+test('isolated context copies only the trusted session cookie', () => {
+  assert.equal(TRUSTED_COOKIE_NAME, 'tr_sess');
+  const cookies = [
+    { name: 'other', value: 'x', domain: '127.0.0.1', path: '/' },
+    { name: 'tr_sess', value: 'abc', domain: '127.0.0.1', path: '/', secure: true, httpOnly: true, sameSite: 'Strict', expires: 1700000000, session: false },
+    { name: 'tr_sess', value: '', domain: '127.0.0.1', path: '/' },
+  ];
+  assert.deepEqual(buildContextCookieParams(cookies, 'https://127.0.0.1:17444/'), [
+    { name: 'tr_sess', value: 'abc', url: 'https://127.0.0.1:17444/', path: '/', secure: true, httpOnly: true, sameSite: 'Strict', expires: 1700000000 },
+  ]);
+  // Session cookie without an expiry: omit expires (Chrome rejects an invalid one).
+  assert.deepEqual(buildContextCookieParams([{ name: 'tr_sess', value: 'v', path: '/', sameSite: 'Lax' }], 'https://h/'), [
+    { name: 'tr_sess', value: 'v', url: 'https://h/', path: '/', secure: true, httpOnly: false, sameSite: 'Lax' },
+  ]);
+  assert.deepEqual(buildContextCookieParams(undefined, 'https://h/'), []);
+  assert.deepEqual(buildContextCookieParams(cookies, 'not a url'), []);
+  assert.deepEqual(buildContextCookieParams([{ name: 'tr_sess', value: 'v' }], 'ftp://h/'), []);
+});
+
+test('multi-session failure detail includes offers/live/connected and page state', () => {
+  const debug = {
+    offerCount: 4,
+    authPending: 1,
+    authDevices: 1,
+    session: {
+      sessions: [
+        { id: 'a'.repeat(32), connected: false, relaySlot: 0, awaitingKeyframe: true },
+        { id: 'b'.repeat(32), connected: true, relaySlot: 1, awaitingKeyframe: false },
+      ],
+    },
+  };
+  const page2 = snap({ approval: { authFormVisible: true, codeVisible: true, code: 'QWERTY', errorVisible: false, errorText: '' } });
+  const detail = multiSessionFailureDetail({
+    offersAtMulti: 3,
+    debug,
+    page1: snap(),
+    page2,
+    preMultiDebug: { session: { sessions: [] } },
+    lastDebugError: new Error('client network socket disconnected'),
+  });
+  assert.equal(detail.offersAtMulti, 3);
+  assert.equal(detail.offers, 4);
+  assert.equal(detail.liveSessions, 2);
+  assert.equal(detail.connectedSessions, 1);
+  assert.deepEqual(detail.live, [
+    { id: 'aaaaaaaa', connected: false, relaySlot: 0, awaitingKeyframe: true },
+    { id: 'bbbbbbbb', connected: true, relaySlot: 1, awaitingKeyframe: false },
+  ]);
+  assert.equal(detail.pending, 1);
+  assert.equal(detail.trustedDevices, 1);
+  assert.equal(detail.preMultiLive, 0);
+  assert.equal(detail.page1Video.width, 576);
+  assert.equal(detail.page2Approval.code, 'QWERTY');
+  assert.match(detail.lastDebugError, /socket disconnected/);
+  const missing = multiSessionFailureDetail({});
+  assert.equal(missing.offersAtMulti, null);
+  assert.equal(missing.liveSessions, 0);
+  assert.equal(missing.connectedSessions, 0);
+  assert.equal(missing.lastDebugError, null);
 });
 
 test('debug payload helpers accept flat and wrapped shapes', () => {
