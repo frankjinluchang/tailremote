@@ -243,12 +243,21 @@ else
       --window-size=1280,800 --no-first-run --no-default-browser-check \
       about:blank > "$ART/chrome.log" 2>&1 &
     CHROME_PID=$!
-    for i in $(seq 1 40); do
+    # The DevTools endpoint can come up slowly on a loaded runner (a P1 run reached it
+    # just after the old 20s cutoff); wait up to CHROME_CDP_WAIT_SECONDS (default 60)
+    # in 0.5s polls and report the actual wait on failure.
+    CDP_WAIT_SECONDS="${CHROME_CDP_WAIT_SECONDS:-60}"
+    case "$CDP_WAIT_SECONDS" in ''|*[!0-9]*) CDP_WAIT_SECONDS=60 ;; esac
+    CDP_WAIT_SECONDS=$((10#$CDP_WAIT_SECONDS))
+    CDP_WAIT_STARTED=$SECONDS
+    CDP_WAIT_DEADLINE=$((SECONDS + CDP_WAIT_SECONDS))
+    say "waiting for Chrome DevTools endpoint (up to ${CDP_WAIT_SECONDS}s; see $ART/chrome.log)"
+    while [ "$SECONDS" -lt "$CDP_WAIT_DEADLINE" ]; do
       if curl -s --max-time 2 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then break; fi
       sleep 0.5
     done
     if ! curl -s --max-time 2 http://127.0.0.1:9222/json/version > "$ART/chrome-version.json" 2>&1; then
-      fail_step "Chrome DevTools endpoint did not come up"
+      fail_step "Chrome DevTools endpoint did not come up after $((SECONDS - CDP_WAIT_STARTED))s (wait budget ${CDP_WAIT_SECONDS}s; Chrome log: $ART/chrome.log)"
     else
       say "Chrome CDP up: $(head -c 200 "$ART/chrome-version.json")"
       say "running viewer E2E"

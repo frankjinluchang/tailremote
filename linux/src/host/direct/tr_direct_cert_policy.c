@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include <openssl/opensslv.h>
 #include <openssl/x509v3.h>
 
 #define TR_DIRECT_CERT_RENEW_BEFORE ((30L * 24L + 12L) * 3600L)
@@ -64,13 +65,25 @@ static int parse_desired_san(const char *desired, desired_san_entry_t *out, int 
     return count;
 }
 
+/* ASN1_STRING_length() is deprecated in OpenSSL 4.1 in favor of
+ * ASN1_STRING_get_length(), which returns size_t. Keep the 3.x path for the
+ * OpenSSL 3.0+ compatibility baseline. */
+static size_t san_string_length(const ASN1_STRING *value) {
+#if OPENSSL_VERSION_PREREQ(4, 1)
+    return ASN1_STRING_get_length(value);
+#else
+    int len = ASN1_STRING_length(value);
+    return len > 0 ? (size_t)len : 0;
+#endif
+}
+
 static bool dns_matches(const desired_san_entry_t *desired, int desired_count,
-                        const unsigned char *data, int len) {
-    if (!data || len < 0) return false;
+                        const unsigned char *data, size_t len) {
+    if (!data) return false;
     for (int i = 0; i < desired_count; ++i) {
         if (!desired[i].is_dns) continue;
         size_t want = strlen(desired[i].text);
-        if (want == (size_t)len && strncasecmp(desired[i].text, (const char *)data, want) == 0) {
+        if (want == len && strncasecmp(desired[i].text, (const char *)data, want) == 0) {
             return true;
         }
     }
@@ -78,12 +91,12 @@ static bool dns_matches(const desired_san_entry_t *desired, int desired_count,
 }
 
 static bool ip_matches(const desired_san_entry_t *desired, int desired_count,
-                       const unsigned char *data, int len) {
-    if (!data || len <= 0) return false;
+                       const unsigned char *data, size_t len) {
+    if (!data || len == 0) return false;
     for (int i = 0; i < desired_count; ++i) {
         if (desired[i].is_dns) continue;
-        if (desired[i].addr_len == (size_t)len &&
-            memcmp(desired[i].addr, data, (size_t)len) == 0) {
+        if (desired[i].addr_len == len &&
+            memcmp(desired[i].addr, data, len) == 0) {
             return true;
         }
     }
@@ -104,11 +117,11 @@ bool tr_direct_cert_san_matches(X509 *cert, const char *desired_san) {
         if (gn->type == GEN_DNS) {
             const ASN1_STRING *value = gn->d.dNSName;
             ok = dns_matches(desired, desired_count,
-                             ASN1_STRING_get0_data(value), ASN1_STRING_length(value));
+                             ASN1_STRING_get0_data(value), san_string_length(value));
         } else if (gn->type == GEN_IPADD) {
             const ASN1_STRING *value = gn->d.iPAddress;
             ok = ip_matches(desired, desired_count,
-                            ASN1_STRING_get0_data(value), ASN1_STRING_length(value));
+                            ASN1_STRING_get0_data(value), san_string_length(value));
         } else {
             ok = false;
         }
@@ -119,17 +132,16 @@ bool tr_direct_cert_san_matches(X509 *cert, const char *desired_san) {
             GENERAL_NAME *gn = sk_GENERAL_NAME_value(names, j);
             if (desired[i].is_dns && gn->type == GEN_DNS) {
                 const ASN1_STRING *value = gn->d.dNSName;
-                int len = ASN1_STRING_length(value);
+                size_t len = san_string_length(value);
                 size_t want = strlen(desired[i].text);
-                found = want == (size_t)len &&
+                found = want == len &&
                         strncasecmp(desired[i].text,
                                     (const char *)ASN1_STRING_get0_data(value), want) == 0;
             } else if (!desired[i].is_dns && gn->type == GEN_IPADD) {
                 const ASN1_STRING *value = gn->d.iPAddress;
-                int len = ASN1_STRING_length(value);
-                found = desired[i].addr_len == (size_t)len &&
-                        memcmp(desired[i].addr, ASN1_STRING_get0_data(value),
-                               (size_t)len) == 0;
+                size_t len = san_string_length(value);
+                found = desired[i].addr_len == len &&
+                        memcmp(desired[i].addr, ASN1_STRING_get0_data(value), len) == 0;
             }
         }
         ok = found;

@@ -27,6 +27,15 @@ This fork release merges upstream v2.6.1 (tag `v2.6.1` at `e2adb37`, plus the po
 - **Host Resolution codec-level reconnect**: Raising Host Resolution beyond the negotiated codec level reconnects the affected owner's session on that display, guarded by the same owner check; the virtual-display routes remain on the fork's local-admin or approved-session paths.
 - **Fork documentation and packaging**: The fork README, fork docs, and deleted upstream translation files remain; the unsigned release-packages lane and its tag-derived versioning are unchanged, and the next fork tag is `v2.6.1-fork.1` (the previous line ended at `v2.6.0-fork.33`).
 
+### Fork release (v2.6.1-fork.4)
+
+This fork release fixes a Linux OpenSSL 4.1 build break, a Windows updater fallback release-link bug, and the client external-resource guard under CI's pinned esbuild, and hardens the Android emulator proof's Chrome DevTools wait.
+
+- **Linux OpenSSL 4.1 direct-certificate policy build**: The direct-certificate SAN matching code now uses OpenSSL 4.1's non-deprecated `ASN1_STRING_get_length()` accessor on OpenSSL 4.1 and later, with the existing `ASN1_STRING_length()` path kept for the OpenSSL 3.x baseline. This fixes the Linux host build under OpenSSL 4.1 without changing SAN matching behavior.
+- **Windows updater fallback release URL**: When a manifest's `releaseUrl` is absent or unsafe, the Windows updater now passes the final resolved version (`res.info.version`) to `forkReleaseUrl()` instead of the moved-from `remoteVer` string. The fallback now opens the correct fork tag page for the available version.
+- **Client external-resource guard with esbuild-folded release URLs**: CI's pinned esbuild 0.28.2 bundles `web/panels.js` and folds `FORK_RELEASE_TAG_BASE + 'v' + version` into the literal prefix `https://github.com/frankjinluchang/tailremote/releases/tag/v`. The guard's click-only allowlist now accepts exactly that folded prefix, so the staged minified output passes without weakening the host-only guarantee. The exact folded literal is the only new entry; other URL literals, the single click-only `window.open(releaseUrl, ...)`, and the no-prefetch/no-fetch/no-href-sink release URL checks are unchanged.
+- **Android emulator proof Chrome DevTools startup wait**: The P0 and P1 emulator proof scripts now wait up to 60 seconds (overridable with `CHROME_CDP_WAIT_SECONDS`, still 0.5-second polls) for headless Chrome's DevTools endpoint instead of 20 seconds, and on failure report the elapsed wait and the Chrome log path. A loaded API 35 P1 runner reached the endpoint just after the old 20-second cutoff, failing the emulator job and cascading into the viewer, approval, and streaming steps; the prior successful P1 run's DevTools wait had taken about 7.3 seconds, and an earlier run's wait about 19.3 seconds. This is test-only hardening; no host, viewer, or workflow behavior changes.
+
 ### Fork release (v2.6.1-fork.3)
 
 This fork release changes how the web client gets its resources and how hosts check for updates. `v2.6.1-fork.2` was a tests-only guard release for macOS hardware-only tests; the fork line continues with `v2.6.1-fork.3`.

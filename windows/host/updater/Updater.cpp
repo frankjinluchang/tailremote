@@ -358,7 +358,7 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
     res.info.isSetup = chosenSetup;
     res.info.autoInstall = autoInstall;
     res.info.releaseUrl =
-        isSafeReleaseUrl(releaseUrlRaw) ? releaseUrlRaw : forkReleaseUrl(remoteVer);
+        isSafeReleaseUrl(releaseUrlRaw) ? releaseUrlRaw : forkReleaseUrl(res.info.version);
     return res;
 }
 

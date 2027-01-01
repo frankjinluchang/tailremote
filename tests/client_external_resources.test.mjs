@@ -39,6 +39,13 @@ const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
 const SKILL_DOCS_URL = 'https://tailremote.com/SKILL.md';
 const FORK_RELEASE_TAG_BASE =
   'https://github.com/frankjinluchang/tailremote/releases/tag/';
+// esbuild 0.28.2 folds FORK_RELEASE_TAG_BASE + 'v' + version inside
+// forkReleaseTagUrl() into this literal prefix when it bundles app.js. It is
+// still the same click-only View Release target. Only this exact prefix is
+// accepted by the URL-literal scan; any other URL literal (including a full
+// versioned URL or any other GitHub URL) stays rejected there.
+const FORK_RELEASE_TAG_FOLDED_PREFIX =
+  'https://github.com/frankjinluchang/tailremote/releases/tag/v';
 
 // Explicit allowlist: every absolute URL literal allowed in client-served code.
 // Values are never loaded by the page; see each entry's note.
@@ -51,6 +58,7 @@ const NON_NETWORK_URL_ALLOWLIST = new Map([
 // may be used in a fetch/src/href/srcset/CSS/worker/preload sink.
 const USER_INITIATED_LINK_ALLOWLIST = new Map([
   [FORK_RELEASE_TAG_BASE, 'View Release target, built and validated locally in panels.js'],
+  [FORK_RELEASE_TAG_FOLDED_PREFIX, 'esbuild-folded "tag/v" prefix from the same click-only release target'],
   [SKILL_DOCS_URL, 'optional docs link in user-facing copy'],
 ]);
 
