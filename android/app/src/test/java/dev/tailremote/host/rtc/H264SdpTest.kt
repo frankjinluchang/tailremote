@@ -91,4 +91,27 @@ class H264SdpTest {
             r.sdp
         )
     }
+
+    @Test
+    fun preservesConstrainedBaselineNegotiatedByFirefoxWhenEncoderIsMain() {
+        val answer = "v=0\r\n" +
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" +
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e020\r\n" +
+            "a=rtpmap:96 H264/90000\r\n"
+        val r = H264Sdp.alignAnswerProfile(answer, 0x4d, 0x40, 0x32)
+        assertFalse(r.changed)
+        assertEquals("42e020", r.profileLevelId)
+        assertEquals(answer, r.sdp)
+    }
+
+    @Test
+    fun preservesHighProfileNegotiatedByChromeWhenEncoderIsMain() {
+        val answer = "v=0\r\n" +
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n" +
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640020\r\n"
+        val r = H264Sdp.alignAnswerProfile(answer, 0x4d, 0x40, 0x32)
+        assertFalse(r.changed)
+        assertEquals("640020", r.profileLevelId)
+        assertEquals(answer, r.sdp)
+    }
 }

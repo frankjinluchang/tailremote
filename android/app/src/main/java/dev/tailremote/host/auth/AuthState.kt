@@ -135,10 +135,7 @@ class AuthState(
         } catch (_: Throwable) {
             emptyList()
         }
-        for (d in loaded) {
-            if (d.id.isEmpty() || d.name.isEmpty() || !HEX64.matches(d.cookieSha256)) continue
-            if (devices.none { it.id == d.id }) devices.add(d)
-        }
+        devices.addAll(DeviceRecords.sanitize(loaded))
     }
 
     // ------------------------------------------------------------------ auth endpoints
@@ -373,9 +370,7 @@ class AuthState(
     }
 
     fun deviceViews(): List<DeviceView> = synchronized(lock) {
-        devices.sortedBy { it.createdAt }.map {
-            DeviceView(it.id, it.name, it.platform, it.ip, it.createdAt, it.lastSeen)
-        }
+        DeviceRecords.views(devices)
     }
 
     fun deviceCount(): Int = synchronized(lock) { devices.size }

@@ -4,7 +4,8 @@
 #   1. pushes and runs the portable tailrtc C tests (built for x86_64) on the emulator
 #   2. installs the debug host APK (debug build only: P1Instrumentation is debug-only)
 #   3. starts two UDP relay pairs (slots 0 and 1) and P1Instrumentation, which drives the
-#      PRODUCT flow on the phone (no auto-approve, no test pattern): Start sharing, system
+#      PRODUCT flow on the phone (no auto-approve, no test pattern): idle trusted-device
+#      management from the app-private store (no service/listener), Start sharing, system
 #      consent once, in-app ApprovalActivity (FLAG_SECURE + obscured-touch filter + pairing
 #      code), Allow once, Always trust, trusted devices revoke, Deny, TLS identity restart,
 #      Settings
@@ -466,7 +467,8 @@ for k, v in (res_obj.get('assertions') or {}).items():
     check(f'device.{k}', v is True)
 device_evidence = res_obj.get('evidence') if isinstance(res_obj.get('evidence'), dict) else {}
 expected_device_evidence = [
-    'launch', 'startViaUi', 'sharingReady', 'approvalUiAllowOnce', 'notificationAllowOnce',
+    'idleAccess', 'idleDevices', 'idleRevoke', 'launch', 'startViaUi', 'sharingReady',
+    'approvalUiAllowOnce', 'notificationAllowOnce',
     'allowOnce', 'approvalUiAlwaysTrust', 'notificationAlwaysTrust', 'alwaysTrust',
     'persistentReload', 'multiSession', 'rotationLandscape', 'rotation', 'devicesUi',
     'revoke', 'approvalUiDeny', 'deny', 'tlsRestart', 'settingsUi', 'h264', 'assertions',
@@ -499,6 +501,7 @@ check('device.h264_answer_aligned_to_sps', sps_hex is not None and stats.get('an
 check('logcat.profile_aligned', len(re.findall(r'STAGE profile_aligned', stage_log)) >= 1 and 'aligned=true' in stage_log)
 check('logcat.capture_resized', len(re.findall(r'STAGE capture_resized', stage_log)) >= 2, len(re.findall(r'STAGE capture_resized', stage_log)))
 check('logcat.device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass', stage_log)) >= 2, len(re.findall(r'STAGE device_auth_bypass', stage_log)))
+check('logcat.idle_device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)) >= 1, len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)))
 tls_lines = re.findall(r'STAGE tls_identity [^\n]*', stage_log)
 check('logcat.tls_identity_two_starts', len(tls_lines) >= 2 and any('keyReused=true' in l for l in tls_lines[1:]), f"starts={len(tls_lines)}")
 check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve_once', r'STAGE ui_approve_always', r'STAGE ui_deny', r'STAGE ui_revoke_device']))

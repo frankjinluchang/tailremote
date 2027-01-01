@@ -16,11 +16,18 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
+import dev.tailremote.host.auth.DeviceAdmin
+import dev.tailremote.host.auth.DeviceRecord
+import dev.tailremote.host.auth.DeviceStores
+import dev.tailremote.host.auth.DeviceView
+import dev.tailremote.host.auth.FileDeviceStore
 import dev.tailremote.host.auth.PendingView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
  * Debug-only instrumented end-to-end driver for the Android host P1.
@@ -143,10 +150,59 @@ class P1Instrumentation : Instrumentation() {
         null
     }
 
-    private fun deviceViewsCount(): Int = try {
-        HostRuntime.service?.deviceViews()?.size ?: 0
+    private fun currentDeviceViews(): List<DeviceView> = try {
+        val svc = HostRuntime.service
+        if (svc != null && svc.hasAuthState()) svc.deviceViews()
+        else DeviceAdmin(DeviceStores.open(targetContext.filesDir)).deviceViews()
     } catch (_: Throwable) {
-        0
+        emptyList()
+    }
+
+    private fun deviceViewsCount(): Int = currentDeviceViews().size
+
+    private fun hostServicePresent(): Boolean =
+        HostRuntime.service != null || HostRuntime.serviceForeground || HostService.running
+
+    private fun httpListenerOpen(): Boolean = try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", HostConfig.httpPort), 300)
+            true
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    private data class ControlState(val found: Boolean, val enabled: Boolean)
+
+    private fun controlState(automation: UiAutomation, label: String): ControlState = try {
+        val node = activeNodes(automation).firstOrNull {
+            (it.text?.toString() ?: "").trim().equals(label, ignoreCase = true)
+        }
+        ControlState(node != null, node?.isEnabled == true)
+    } catch (_: Throwable) {
+        ControlState(false, false)
+    }
+
+    private fun seedIdleFixtureDevice(): Boolean {
+        val store = FileDeviceStore(DeviceStores.file(targetContext.filesDir))
+        val fixture = DeviceRecord(
+            id = "idle-fixture-device",
+            name = "Idle Firefox",
+            platform = "web",
+            cookieSha256 = "a".repeat(64),
+            transport = "direct",
+            ip = "192.168.50.10",
+            createdAt = 1_700_000_000_000L,
+            lastSeen = 1_700_000_060_000L,
+            secure = true
+        )
+        return store.save(listOf(fixture))
+    }
+
+    private fun idleStoreCount(): Int = try {
+        DeviceAdmin(DeviceStores.open(targetContext.filesDir)).deviceCount()
+    } catch (_: Throwable) {
+        -1
     }
 
     private fun liveSessions(): List<JSONObject> {
@@ -504,11 +560,9 @@ class P1Instrumentation : Instrumentation() {
     private fun inspectDevicesUi(automation: UiAutomation): JSONObject {
         val act = HostRuntime.devicesActivity as? Activity
             ?: return JSONObject().put("error", "devices activity missing")
-        val views = try {
-            HostRuntime.service?.deviceViews() ?: emptyList()
-        } catch (_: Throwable) {
-            emptyList()
-        }
+        val svc = HostRuntime.service
+        val authReady = svc?.hasAuthState() == true
+        val views = currentDeviceViews()
         val first = views.firstOrNull()
         // The trusted-device rows are rebuilt by the activity's main-thread tick after
         // creation. Wait briefly for the device name/platform to render; the returned
@@ -532,6 +586,9 @@ class P1Instrumentation : Instrumentation() {
         o.put("nameShown", first != null && texts.any { it.contains(first.name) })
         o.put("platformShown", first != null && texts.any { it.contains(first.platform) })
         o.put("textCount", texts.size)
+        o.put("sourceIsStore", !authReady)
+        o.put("authReady", authReady)
+        o.put("servicePresent", svc != null)
         return o
     }
 
@@ -611,6 +668,12 @@ class P1Instrumentation : Instrumentation() {
         val statsBeforeRestart = JSONObject()
         try {
             Log.i(TAG, "STAGE p1_flow_start")
+            // Pre-start idle fixture: one previously trusted browser in the real app-private
+            // store, with no HostService/HTTP listener. The idle UI must manage it from disk.
+            if (!seedIdleFixtureDevice()) {
+                throw IllegalStateException("could not seed idle trusted-device fixture")
+            }
+            Log.i(TAG, "STAGE p1_idle_fixture_seeded storeCount=${idleStoreCount()}")
             val intent = Intent(targetContext, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val started = startActivitySync(intent)
@@ -639,6 +702,72 @@ class P1Instrumentation : Instrumentation() {
             }
             Log.i(TAG, "STAGE p1_home_ready texts=${homeTexts.size}")
             evidence.put("launch", JSONObject().put("productHome", true).put("homeTexts", JSONArray(homeTexts.take(24))))
+
+            // ---- pre-start idle trusted-device management phase (no service, no listener) ----
+            if (!waitUntil(10000) {
+                    nodeTexts(automation).any { it.trim().equals("Trusted devices: 1", ignoreCase = true) }
+                }
+            ) {
+                throw IllegalStateException(
+                    "idle trusted-device count did not load from store; texts=${nodeTexts(automation).take(24)}"
+                )
+            }
+            val idleHomeTexts = nodeTexts(automation)
+            val idleManage = controlState(automation, "Manage trusted devices")
+            val idleReview = controlState(automation, "Review approvals")
+            val idleAccess = JSONObject()
+                .put("trustedCountShown", idleHomeTexts.any { it.trim().equals("Trusted devices: 1", ignoreCase = true) })
+                .put("manageFound", idleManage.found)
+                .put("manageEnabled", idleManage.enabled)
+                .put("reviewFound", idleReview.found)
+                .put("reviewEnabled", idleReview.enabled)
+                .put("storeCount", idleStoreCount())
+                .put("servicePresent", hostServicePresent())
+                .put("httpReady", HostRuntime.httpReady)
+                .put("listenerOpen", httpListenerOpen())
+            evidence.put("idleAccess", idleAccess)
+            Log.i(TAG, "STAGE p1_idle_access $idleAccess")
+            if (!openDevicesUi(automation)) throw IllegalStateException("idle DevicesActivity did not open")
+            val idleDevices = inspectDevicesUi(automation)
+            evidence.put("idleDevices", idleDevices)
+            Log.i(TAG, "STAGE p1_idle_devices_ui $idleDevices")
+            if (idleDevices.optInt("deviceViews", 0) != 1) {
+                throw IllegalStateException("idle devices UI did not list fixture (deviceViews=${idleDevices.optInt("deviceViews", 0)})")
+            }
+            if (!clickText(automation, "idle Revoke row", 8000) { it.trim().equals("Revoke", ignoreCase = true) }) {
+                throw IllegalStateException("idle Revoke button not found")
+            }
+            val idleConfirm = waitForNodeTexts(automation, 8000) { it.equals("Cancel", ignoreCase = true) }
+            if (idleConfirm.none { it.trim().equals("Cancel", ignoreCase = true) }) {
+                throw IllegalStateException("idle Revoke confirmation dialog not shown; texts=${idleConfirm.take(20)}")
+            }
+            if (!clickText(automation, "idle Revoke confirm", 8000, last = true) { it.trim().equals("Revoke", ignoreCase = true) }) {
+                throw IllegalStateException("idle Revoke confirmation button not found")
+            }
+            if (!waitUntil(12000) { currentDeviceViews().isEmpty() && idleStoreCount() == 0 }) {
+                throw IllegalStateException("idle revoke did not empty store (views=${currentDeviceViews().size} store=${idleStoreCount()})")
+            }
+            val idleEmptyTexts = waitForNodeTexts(automation, 8000) { it.trim().equals("No trusted devices.", ignoreCase = true) }
+            val idleEmptyShown = idleEmptyTexts.any { it.trim().equals("No trusted devices.", ignoreCase = true) }
+            val idleRevoke = JSONObject()
+                .put("confirmed", true)
+                .put("deviceViewsAfter", deviceViewsCount())
+                .put("storeCountAfter", idleStoreCount())
+                .put("emptyShown", idleEmptyShown)
+                .put("servicePresent", hostServicePresent())
+                .put("httpReady", HostRuntime.httpReady)
+                .put("listenerOpen", httpListenerOpen())
+                .put("deviceAuthBypass", HostConfig.deviceAuthBypass && BuildConfig.DEBUG)
+            runOnMainSync { (HostRuntime.devicesActivity as? Activity)?.finish() }
+            waitUntil(6000) { HostRuntime.devicesActivity == null }
+            waitUntil(5000) { HostRuntime.activityResumed }
+            val idleMainAfterTexts = waitForNodeTexts(automation, 8000) {
+                it.trim().equals("Trusted devices: 0", ignoreCase = true)
+            }
+            val idleMainCountAfter = idleMainAfterTexts.any { it.trim().equals("Trusted devices: 0", ignoreCase = true) }
+            idleRevoke.put("mainCountAfter", if (idleMainCountAfter) 0 else -1)
+            evidence.put("idleRevoke", idleRevoke)
+            Log.i(TAG, "STAGE p1_idle_revoke $idleRevoke")
 
             // ---- start sharing through the product UI + system consent ----
             val startClicked = startSharingViaUi(automation)
@@ -991,8 +1120,59 @@ class P1Instrumentation : Instrumentation() {
             val denyEv = evidence.optJSONObject("deny") ?: JSONObject()
             val settingsEv = evidence.optJSONObject("settingsUi") ?: JSONObject()
             val tlsEv = evidence.optJSONObject("tlsRestart") ?: JSONObject()
+            val idleAccessEv = evidence.optJSONObject("idleAccess") ?: JSONObject()
+            val idleDevicesEv = evidence.optJSONObject("idleDevices") ?: JSONObject()
+            val idleRevokeEv = evidence.optJSONObject("idleRevoke") ?: JSONObject()
 
             assertions.put("productHomeShown", evidence.optJSONObject("launch")?.optBoolean("productHome", false) == true)
+            assertions.put(
+                "idleManageEnabled",
+                idleAccessEv.optBoolean("manageFound", false) && idleAccessEv.optBoolean("manageEnabled", false)
+            )
+            assertions.put(
+                "idleTrustedCountFromStore",
+                idleAccessEv.optBoolean("trustedCountShown", false) && idleAccessEv.optInt("storeCount", -1) == 1
+            )
+            assertions.put(
+                "idleReviewGated",
+                idleAccessEv.optBoolean("reviewFound", false) && !idleAccessEv.optBoolean("reviewEnabled", true)
+            )
+            assertions.put(
+                "idleNoHostServiceOrListener",
+                !idleAccessEv.optBoolean("servicePresent", true) &&
+                    !idleAccessEv.optBoolean("listenerOpen", true) &&
+                    !idleAccessEv.optBoolean("httpReady", true) &&
+                    !idleRevokeEv.optBoolean("servicePresent", true) &&
+                    !idleRevokeEv.optBoolean("listenerOpen", true) &&
+                    !idleRevokeEv.optBoolean("httpReady", true)
+            )
+            assertions.put(
+                "idleDeviceListedFromStore",
+                idleDevicesEv.optBoolean("sourceIsStore", false) &&
+                    idleDevicesEv.optBoolean("nameShown", false) &&
+                    idleDevicesEv.optBoolean("platformShown", false) &&
+                    idleDevicesEv.optInt("deviceViews", 0) == 1
+            )
+            assertions.put(
+                "idleDevicesSecureFlag",
+                idleDevicesEv.optBoolean("secureFlag", false) && idleDevicesEv.optBoolean("statsSecure", false)
+            )
+            assertions.put(
+                "idleDevicesObscuredTouchFilter",
+                idleDevicesEv.optBoolean("obscuredFilter", false) && idleDevicesEv.optBoolean("statsObscuredFilter", false)
+            )
+            assertions.put("idleRevokeConfirmed", idleRevokeEv.optBoolean("confirmed", false))
+            assertions.put(
+                "idleRevokeDeviceAuthBypassDebugHarnessOnly",
+                idleRevokeEv.optBoolean("deviceAuthBypass", false)
+            )
+            assertions.put(
+                "idleRevokePersisted",
+                idleRevokeEv.optBoolean("emptyShown", false) &&
+                    idleRevokeEv.optInt("deviceViewsAfter", -1) == 0 &&
+                    idleRevokeEv.optInt("storeCountAfter", -1) == 0
+            )
+            assertions.put("idleMainCountAfterRevoke", idleRevokeEv.optInt("mainCountAfter", -1) == 0)
             assertions.put("startViaUiAndConsent", startClicked)
             assertions.put("consentOnceInMainFlow", consentBeforeRestart == 1)
             assertions.put("projectionStarted", startsBeforeRestart >= 1)

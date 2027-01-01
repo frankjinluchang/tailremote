@@ -186,7 +186,13 @@ class ApprovalActivity : AdminActivity() {
     }
 
     private fun allowAlways(p: PendingView) {
-        requestDeviceAuth("Trust \"${p.name}\" without asking again") { ok ->
+        requestDeviceAuth(
+            "Trust \"${p.name}\" without asking again",
+            { message ->
+                errorText = message
+                refresh()
+            }
+        ) { ok ->
             if (!ok) return@requestDeviceAuth
             val svc = HostRuntime.service ?: return@requestDeviceAuth
             val r = svc.approvePersistent(p.request)

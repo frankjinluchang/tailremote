@@ -18,8 +18,8 @@ import android.view.WindowManager
 import dev.tailremote.host.auth.ApproveResult
 import dev.tailremote.host.auth.AuthLog
 import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.DeviceStores
 import dev.tailremote.host.auth.DeviceView
-import dev.tailremote.host.auth.FileDeviceStore
 import dev.tailremote.host.auth.PendingView
 import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.capture.CaptureController
@@ -204,7 +204,7 @@ class HostService : Service() {
                 val a = AuthState(
                     hostKey = id.hostKey,
                     deviceId = deviceId,
-                    store = FileDeviceStore(File(filesDir, "auth/devices.json")),
+                    store = DeviceStores.open(filesDir),
                     autoApprove = { HostConfig.autoApprove && BuildConfig.DEBUG },
                     grantInUse = { gid -> sessionMgr.isOwnerActive(gid) },
                     log = { msg -> HostLog.stage(if (BuildConfig.DEBUG) msg else AuthLog.redact(msg)) }
@@ -352,14 +352,22 @@ class HostService : Service() {
 
     fun denyRequest(request: String): Boolean = auth?.deny(request) ?: false
 
+    /** True while the sharing server's AuthState is initialized and authoritative. */
+    fun hasAuthState(): Boolean = auth != null
+
     fun deviceViews(): List<DeviceView> = try {
         auth?.deviceViews() ?: emptyList()
     } catch (_: Throwable) {
         emptyList()
     }
 
-    fun revokeDeviceFromUi(deviceId: String): RevokeResult {
-        val a = auth ?: return RevokeResult(emptyList(), true)
+    /**
+     * Revoke through the live AuthState (in-memory grants + owned sessions) and persist.
+     * Returns null when auth is not initialized (service starting/tearing down): the caller
+     * must not claim a revoke or write the store directly during that window.
+     */
+    fun revokeDeviceFromUi(deviceId: String): RevokeResult? {
+        val a = auth ?: return null
         val r = a.revokeDevice(deviceId)
         val s = sessions
         var ended = 0

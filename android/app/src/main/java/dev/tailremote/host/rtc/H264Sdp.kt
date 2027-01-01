@@ -5,9 +5,12 @@ package dev.tailremote.host.rtc
  *
  * The tailrtc engine answers with its own H.264 profile-level-id (observed `4d001f`,
  * Main/level 31) while the MediaCodec encoder emits SPS with a different level (observed
- * `4d4032`, Main/constraint_set1/level 50). Chrome can accept SDP that disagrees with the
- * in-band SPS, but aligning the answer's `profile-level-id` to the actual encoder SPS is
- * cleaner and matches what other hosts do. Pure JVM, unit-tested.
+ * `4d4032`, Main/constraint_set1/level 50). When the browser negotiated the same H.264
+ * profile id, aligning the answer's level/constraint flags to the encoder SPS is cleaner
+ * and matches what other hosts do. The profile id itself must stay within the profile the
+ * browser offered: Firefox negotiates constrained baseline (`42e020`) while the encoder
+ * emits Main (`4d4032`), and rewriting `42e020` to `4d4032` makes Firefox reject the answer
+ * in setRemoteDescription (no ICE/DTLS/video). Pure JVM, unit-tested.
  */
 data class H264ProfileAlign(
     val sdp: String,
@@ -33,8 +36,10 @@ object H264Sdp {
 
     /**
      * Rewrite every H.264 `a=fmtp` line's `profile-level-id` to the encoder SPS value.
-     * Returns the SDP unchanged when the SPS is unknown or the answer carries no
-     * H.264 `profile-level-id` (the engine value is then kept and the caller logs it).
+     * Returns the SDP unchanged when the SPS is unknown, the answer carries no
+     * H.264 `profile-level-id`, or the negotiated profile id differs from the encoder SPS
+     * profile id (the browser-negotiated profile is preserved so a browser that only
+     * offered e.g. constrained baseline is not sent a Main-profile answer).
      * Non-H.264 fmtp lines and other fmtp parameters are untouched.
      */
     fun alignAnswerProfile(answerSdp: String, profileIdc: Int, constraint: Int, levelIdc: Int): H264ProfileAlign {
@@ -43,6 +48,13 @@ object H264Sdp {
         val current = profileLevelIdOf(answerSdp)
         if (current.isEmpty()) return H264ProfileAlign(answerSdp, false, "")
         if (current == sps) return H264ProfileAlign(answerSdp, false, sps)
+        // profile-level-id is profile_idc + constraint flags + level_idc (6 hex chars).
+        // Never rewrite across H.264 profiles: the answer must stay in the profile the
+        // remote browser offered and negotiated. Align level/constraint flags only when
+        // the profile id matches the encoder SPS.
+        if (current.substring(0, 2) != sps.substring(0, 2)) {
+            return H264ProfileAlign(answerSdp, false, current)
+        }
         var changed = false
         val lines = answerSdp.split("\r\n").map { line ->
             if (line.startsWith("a=fmtp:") && line.contains("profile-level-id=")) {

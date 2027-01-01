@@ -71,17 +71,43 @@ abstract class AdminActivity : Activity() {
         super.onPause()
     }
 
+    /** Fallback when an admin screen does not provide its own inline no-auth notice. */
+    protected open fun onDeviceAuthUnavailable(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    protected fun requestDeviceAuth(reason: String, onResult: (Boolean) -> Unit) {
+        requestDeviceAuth(reason, { message -> onDeviceAuthUnavailable(message) }, onResult)
+    }
+
     /**
      * Confirm it's the device owner before a persistent trust or a revoke. The debug
      * instrumentation harness may bypass via [DeviceAuthPolicy] (debug build + harness flag
-     * only). API 30+ uses BiometricPrompt (strong biometric or device credential); API 29
-     * uses the system confirm-credential screen.
+     * only). Without a secure lock screen (no device credential) no prompt is possible:
+     * [onUnavailable] receives an inline message and [onResult] is called with false, so
+     * callers keep the pending request and never store a trusted grant without auth.
+     *
+     * API 30+ uses BiometricPrompt with strong biometric or device credential. A custom
+     * negative button is intentionally not set: when DEVICE_CREDENTIAL is allowed the system
+     * replaces the negative button with the device-credential fallback (cancelling still
+     * arrives via onAuthenticationError). API 29 uses the system confirm-credential screen.
      */
-    protected fun requestDeviceAuth(reason: String, onResult: (Boolean) -> Unit) {
+    protected fun requestDeviceAuth(
+        reason: String,
+        onUnavailable: (String) -> Unit,
+        onResult: (Boolean) -> Unit
+    ) {
         if (authInFlight) return
         if (DeviceAuthPolicy.bypassAllowed(BuildConfig.DEBUG, HostConfig.harnessActive, HostConfig.deviceAuthBypass)) {
             HostLog.stage("device_auth_bypass reason=$reason")
             onResult(true)
+            return
+        }
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        if (keyguard == null || !keyguard.isDeviceSecure) {
+            HostLog.warn("STAGE device_auth_unavailable reason=no_device_credential")
+            onUnavailable("Set a screen lock to use this action.")
+            onResult(false)
             return
         }
         if (Build.VERSION.SDK_INT >= 30) {
@@ -95,10 +121,6 @@ abstract class AdminActivity : Activity() {
                         BiometricManager.Authenticators.BIOMETRIC_STRONG or
                             BiometricManager.Authenticators.DEVICE_CREDENTIAL
                     )
-                    .setNegativeButton("Cancel", executor) { _, _ ->
-                        authInFlight = false
-                        onResult(false)
-                    }
                     .build()
                 val signal = CancellationSignal()
                 prompt.authenticate(signal, executor, object : BiometricPrompt.AuthenticationCallback() {
@@ -122,12 +144,13 @@ abstract class AdminActivity : Activity() {
             }
         }
         val intent = try {
-            getSystemService(KeyguardManager::class.java)?.createConfirmDeviceCredentialIntent("Confirm it's you", reason)
+            keyguard.createConfirmDeviceCredentialIntent("Confirm it's you", reason)
         } catch (_: Throwable) {
             null
         }
         if (intent == null) {
-            Toast.makeText(this, "Set a screen lock to use this action.", Toast.LENGTH_LONG).show()
+            HostLog.warn("STAGE device_auth_unavailable reason=no_credential_intent")
+            onUnavailable("Set a screen lock to use this action.")
             onResult(false)
             return
         }

@@ -22,6 +22,8 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import dev.tailremote.host.auth.DeviceAdmin
+import dev.tailremote.host.auth.DeviceStores
 
 /**
  * Product host screen: start/stop screen sharing, see status, viewer URLs and the host key.
@@ -69,6 +71,9 @@ class MainActivity : Activity() {
     private var consentUiOpen = false
     private var pendingStartAfterPermission = false
     private var wasSharing = false
+    private val deviceAdmin by lazy { DeviceAdmin(DeviceStores.open(filesDir)) }
+    private var cachedIdleDeviceCount = -1
+    private var lastServiceAuthReady = false
 
     private val tick = object : Runnable {
         override fun run() {
@@ -99,6 +104,11 @@ class MainActivity : Activity() {
         HostRuntime.activityResumed = true
         if (!HostConfig.harnessActive && !HostRuntime.sharing && !HostRuntime.serviceForeground) {
             HostConfig.applySettings(HostSettings.load(this))
+        }
+        // The trusted-device count is persisted app state; reload it on resume so returning
+        // from DevicesActivity (idle revoke) or a cold idle launch shows the real count.
+        if (HostRuntime.service?.hasAuthState() != true) {
+            refreshIdleDeviceCount()
         }
         refreshUi()
     }
@@ -396,7 +406,25 @@ class MainActivity : Activity() {
         approvalView.setTextColor(if (pending > 0) ACCENT else TEXT)
         reviewButton.text = if (pending > 0) "Review approvals ($pending)" else "Review approvals"
         reviewButton.isEnabled = sharing || pending > 0
-        devicesView.text = "Trusted devices: ${HostStats.trustedDeviceCount}"
-        manageButton.isEnabled = HostRuntime.service != null
+        val authReady = svc != null && svc.hasAuthState()
+        if (authReady) {
+            lastServiceAuthReady = true
+        } else {
+            if (lastServiceAuthReady || cachedIdleDeviceCount < 0) refreshIdleDeviceCount()
+            lastServiceAuthReady = false
+        }
+        val trustedCount = if (authReady) HostStats.trustedDeviceCount else cachedIdleDeviceCount.coerceAtLeast(0)
+        devicesView.text = "Trusted devices: $trustedCount"
+        // Idle management reads/revokes the app-private store directly; no HostService or
+        // network listener is needed. Review approvals stays gated on sharing/pending above.
+        manageButton.isEnabled = true
+    }
+
+    private fun refreshIdleDeviceCount() {
+        cachedIdleDeviceCount = try {
+            deviceAdmin.deviceCount()
+        } catch (_: Throwable) {
+            0
+        }
     }
 }

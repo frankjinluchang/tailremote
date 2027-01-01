@@ -9,6 +9,8 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import dev.tailremote.host.auth.DeviceAdmin
+import dev.tailremote.host.auth.DeviceStores
 import dev.tailremote.host.auth.DeviceView
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -19,6 +21,12 @@ import java.util.Locale
  * device and offers Revoke, gated by device auth and a confirmation dialog. A revoke that
  * could not be persisted (device store write failure) is reported explicitly: the grant is
  * gone for this sharing period but would return after a restart.
+ *
+ * While sharing with an initialized auth state this uses the HostService (live grants and
+ * owned sessions are cleaned up). When no host service exists it manages the app-private
+ * persistent store directly, with no service or HTTP listener started. During a service
+ * startup/teardown transition where auth is not ready yet, it shows the persisted store
+ * read-only and disables Revoke.
  */
 class DevicesActivity : AdminActivity() {
     private val handler = Handler(Looper.getMainLooper())
@@ -28,6 +36,8 @@ class DevicesActivity : AdminActivity() {
     private var snapshot: List<DeviceView> = emptyList()
     private var notice = ""
     private var noticeIsError = false
+    private var canRevoke = true
+    private val deviceAdmin by lazy { DeviceAdmin(DeviceStores.open(filesDir)) }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -79,21 +89,29 @@ class DevicesActivity : AdminActivity() {
     private fun refresh() {
         if (!::listView.isInitialized) return
         val svc = HostRuntime.service
+        val authReady = svc?.hasAuthState() == true
         val views = try {
-            svc?.deviceViews() ?: emptyList()
+            if (svc != null && authReady) svc.deviceViews() else deviceAdmin.deviceViews()
         } catch (_: Throwable) {
             emptyList()
         }
-        if (views != snapshot) {
+        val can = svc == null || authReady
+        if (views != snapshot || can != canRevoke) {
             snapshot = views
-            rebuild(views)
+            canRevoke = can
+            rebuild(views, can)
         }
-        noticeView.text = notice
-        noticeView.setTextColor(if (noticeIsError) ERROR_COLOR else MUTED)
+        val serviceStarting = svc != null && !authReady
+        noticeView.text = when {
+            notice.isNotEmpty() -> notice
+            serviceStarting -> "Sharing is starting. Try again in a moment."
+            else -> ""
+        }
+        noticeView.setTextColor(if (notice.isNotEmpty() && noticeIsError) ERROR_COLOR else MUTED)
         emptyView.visibility = if (views.isEmpty()) View.VISIBLE else View.GONE
     }
 
-    private fun rebuild(views: List<DeviceView>) {
+    private fun rebuild(views: List<DeviceView>, canRevoke: Boolean) {
         listView.removeAllViews()
         val fmt = SimpleDateFormat("MMM d, HH:mm", Locale.US)
         for (d in views) {
@@ -120,6 +138,8 @@ class DevicesActivity : AdminActivity() {
                 setTextColor(android.graphics.Color.WHITE)
                 backgroundTintList = android.content.res.ColorStateList.valueOf(STOP_COLOR)
                 textSize = 13f
+                isEnabled = canRevoke
+                alpha = if (canRevoke) 1f else 0.5f
                 setOnClickListener { confirmRevoke(d) }
             }
             card.addView(revoke, LinearLayout.LayoutParams(
@@ -135,21 +155,58 @@ class DevicesActivity : AdminActivity() {
             .setTitle("Revoke trusted browser?")
             .setMessage("${d.name.ifEmpty { "This browser" }} will have to request approval again, and any open viewer session from it will end.")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Revoke") { _, _ -> requestDeviceAuth("Revoke \"${d.name}\"") { ok ->
-                if (ok) revoke(d)
-            } }
+            .setPositiveButton("Revoke") { _, _ ->
+                requestDeviceAuth(
+                    "Revoke \"${d.name}\"",
+                    { message ->
+                        notice = message
+                        noticeIsError = true
+                        refresh()
+                    }
+                ) { ok ->
+                    if (ok) revoke(d)
+                }
+            }
             .show()
     }
 
     private fun revoke(d: DeviceView) {
-        val svc = HostRuntime.service ?: return
-        val r = svc.revokeDeviceFromUi(d.id)
-        adminLog("ui_revoke_device device=${d.id} grants=${r.grants.size} persisted=${r.persisted}")
+        val svc = HostRuntime.service
+        if (svc != null) {
+            if (!svc.hasAuthState()) {
+                notice = "Sharing is starting. Try again in a moment."
+                noticeIsError = true
+                adminLog("ui_revoke_device device=${d.id} unavailable=service_auth")
+                refresh()
+                return
+            }
+            val r = svc.revokeDeviceFromUi(d.id)
+            if (r == null) {
+                notice = "Sharing is starting. Try again in a moment."
+                noticeIsError = true
+                adminLog("ui_revoke_device device=${d.id} unavailable=missing_auth")
+                refresh()
+                return
+            }
+            adminLog("ui_revoke_device device=${d.id} grants=${r.grants.size} persisted=${r.persisted}")
+            if (r.persisted) {
+                notice = "Revoked."
+                noticeIsError = false
+            } else {
+                notice = "Revoked for this session, but the change could not be saved. The browser may reappear after a restart."
+                noticeIsError = true
+            }
+            refresh()
+            return
+        }
+        // No host service: idle direct-store path. There are no live grants or sessions.
+        val r = deviceAdmin.revokeDevice(d.id)
+        adminLog("ui_revoke_device device=${d.id} grants=0 persisted=${r.persisted} idle=true")
         if (r.persisted) {
             notice = "Revoked."
             noticeIsError = false
         } else {
-            notice = "Revoked for this session, but the change could not be saved. The browser may reappear after a restart."
+            notice = "Could not remove the trusted browser. It is still trusted."
             noticeIsError = true
         }
         refresh()

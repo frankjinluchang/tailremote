@@ -13,10 +13,11 @@ Android emulator:
   product shell — Start/Stop sharing, the real approval state machine with the in-app
   approval screen (6-letter pairing code), trusted devices (persistent browsers) and
   revoke, settings, notification, `FLAG_SECURE`/obscured-touch protection, device-auth
-  gating (with a debug-only harness bypass), multi-session (up to 4 concurrent viewer
-  sessions, 409 when full), rotation/resize while streaming, H.264 SPS/SDP profile-level
-  alignment, and a persistent Keystore-wrapped TLS identity (stable `hostKey`). No
-  auto-approve, no test pattern.
+  gating (with a debug-only harness bypass), trusted-device management while sharing is
+  stopped, multi-session (up to 4 concurrent viewer sessions, 409 when full),
+  rotation/resize while streaming, H.264 SPS/SDP profile-level alignment when the
+  negotiated profile matches the encoder SPS, and a persistent Keystore-wrapped TLS
+  identity (stable `hostKey`). No auto-approve, no test pattern.
 
 The debug CI APK is still not a release build: it has no publisher release signing and
 no remote input/audio yet (those are P2/P3). The push-triggered release lane publishes
@@ -45,10 +46,18 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
    from an overlay (`filterTouchesWhenObscured` + `AdminUi` flag check). Always trust
    requires device auth (`BiometricPrompt` with strong biometric or device credential on
    API 30+, keyguard confirm-credential on API 29), with a bypass that is only honoured
-   in debug builds with the harness flag (`DeviceAuthPolicy`).
+   in debug builds with the harness flag (`DeviceAuthPolicy`). The `USE_BIOMETRIC`
+   permission is declared; without a secure lock screen Always trust shows an inline
+   "Set a screen lock to use this action." message, keeps the pending request, and never
+   stores a trusted grant.
 2. **Trusted devices UI** (`DevicesActivity`): lists trusted browsers (name, platform, IP,
    trusted/last-seen times); Revoke is device-auth gated, confirms, persists the removal,
    ends every session owned by that device's grants, and surfaces a persistence failure.
+   While sharing is running with initialized auth it uses the service path; while sharing
+   is stopped (no `HostService` or HTTP listener) it reads and revokes the app-private
+   device store directly, and during service startup/teardown it is read-only. Main
+   **Manage trusted devices** is always enabled with its count from the persistent store
+   when idle; **Review approvals** stays gated on sharing or pending requests.
 3. **Settings UI** (`SettingsActivity`): port, capture long edge, fps, max bitrate,
    tailnet-only, validated/clamped (`HostSettings.sanitized()`), saved to
    app-private SharedPreferences and applied on the next Start (read-only while the debug
@@ -74,8 +83,11 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
    re-selection and a full re-offer).
 7. **H.264 SPS/SDP alignment** (`H264Sdp`): the offer answer's `a=fmtp`
    `profile-level-id` is rewritten to the encoder's in-band SPS profile/constraint/level
-   (`4d001f` engine value → `4d4032` from SPS 77/64/50 on the emulator), logged as
-   `profile_aligned engine=... answer=... sps=... aligned=...`.
+   only when the answer's negotiated profile id matches the SPS profile id (`4d001f`
+   engine value → `4d4032` from SPS 77/64/50 on the emulator), logged as
+   `profile_aligned engine=... answer=... sps=... aligned=...`. A different negotiated
+   profile is preserved: Firefox's constrained baseline `42e020` is not rewritten to the
+   encoder's Main `4d4032`, which Firefox rejects in `setRemoteDescription`.
 8. **Persistent TLS identity** (`TlsIdentityStore` + `AndroidKeyProtector`): app-private
    `files/tls/identity.json` with a Keystore-wrapped PKCS#8 EC key (AES-256-GCM,
    `AndroidKeyStore` alias `tailremote_tls_identity_v1`) and the certificate chain; the
@@ -94,7 +106,10 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
 10. **P1 CI proof**: `P1Instrumentation` drives the real phone UI; `viewer-e2e-p1.mjs`
     drives the real web viewer; `run-emulator-tests-p1.sh` coordinates rotation and
     combines device + viewer evidence; `android-p1.yml` mirrors the P0 JDK 17 pins and
-    runner setup. `android-p0.yml` is unchanged and stays green.
+    runner setup. Before starting sharing, P1 seeds one trusted-device fixture and proves
+    idle count/Manage/Review gating, idle DevicesActivity listing and device-auth-gated
+    revoke, an emptied store, and no service or HTTP listener. `android-p0.yml` is
+    unchanged and stays green.
 
 ## Layout
 
@@ -139,10 +154,13 @@ node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.
 bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.sh
 ```
 
-The JVM unit tests (78 at P1) cover the approval/auth state machine, HTTP parser
+The JVM unit tests (93) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
-debug-only device-auth bypass policy. No private release signing material is committed:
+debug-only device-auth bypass policy, plus shared store-only device management
+(`DeviceAdminTest`: validation/dedup/ordering, targeted revoke, idempotent missing id,
+write failure) and the `USE_BIOMETRIC` manifest declaration (`ManifestPermissionsTest`).
+No private release signing material is committed:
 debug builds use the local auto-generated debug keystore. The only intentionally
 committed signing material is the public, non-secret CI keystore under
 `android/ci-signing/`, used for the release APK's install/update compatibility and not
@@ -163,8 +181,12 @@ logcat, `dumpsys` and computes `summary.txt`.
 capture) then:
 
 1. starts `P1Instrumentation` (`autoApprove=false`, `deviceAuthBypass=true` debug harness);
-   it taps the product **Start sharing** button, accepts the system consent dialog, waits
-   for capture + `httpReady`;
+   it seeds one trusted-device fixture, checks the idle main screen (count from the store,
+   **Manage trusted devices** enabled, **Review approvals** disabled), opens the idle
+   **Trusted devices** screen, revokes and confirms, sees an emptied store and no
+   `HostService`/HTTP listener, and verifies the main count returns to 0; then it taps the
+   product **Start sharing** button, accepts the system consent dialog, waits for capture
+   + `httpReady`;
 2. the runner starts headless Chrome and `viewer-e2e-p1.mjs` (in the background) and a
    rotation coordinator that watches the viewer log (`P1_PHASE rotation_ready`) and
    `/p0/debug`;
@@ -178,7 +200,8 @@ capture) then:
 4. instrument then verifies the TLS identity across a product **Stop** → **Start sharing**
    restart (same `hostKey`, log `keyReused=true`, one new consent) and opens the Settings
    screen (`FLAG_SECURE`);
-5. collects `p1-results.json`, `viewer/viewer-result.json`, 10 viewer screenshots,
+5. collects `p1-results.json` (including `idleAccess`/`idleDevices`/`idleRevoke`),
+   `viewer/viewer-result.json`, 10 viewer screenshots,
    logcat, `dumpsys notification/media_projection/services`, app files listing, and
    computes `summary.txt` (exit 1 on any failed assertion, native test, missing artifact,
    or missing log marker).
@@ -186,9 +209,10 @@ capture) then:
 `P1Instrumentation` writes evidence and assertions to `files/p1-results.json`; the
 runner/`summary.txt` cross-checks them against `viewer-result.json` and device logcat
 markers (`profile_aligned ... aligned=true`, `capture_resized` ×2,
-`device_auth_bypass` ×2, `tls_identity ... keyReused=true` on the second start,
-`ui_approve_once`/`ui_approve_always`/`ui_deny`/`ui_revoke_device`, `P1_RESULT_READY
-ok=true`).
+`device_auth_bypass` ×2 plus `device_auth_bypass reason=Revoke "Idle Firefox"` for the
+idle phase, `tls_identity ... keyReused=true` on the second start,
+`ui_approve_once`/`ui_approve_always`/`ui_deny`/`ui_revoke_device` (idle revoke logs
+`idle=true`), `P1_RESULT_READY ok=true`).
 
 ## Security model (P1)
 
@@ -205,7 +229,15 @@ ok=true`).
   lockscreen `publicVersion` with `VISIBILITY_PRIVATE`.
 - Always trust and revoke require device auth (strong biometric or device credential).
   The bypass (`DeviceAuthPolicy`) requires `BuildConfig.DEBUG && harnessActive &&
-  deviceAuthBypass` and is only set by `P1Instrumentation`.
+  deviceAuthBypass` and is only set by `P1Instrumentation`. Without a secure lock screen
+  there is no prompt and no persistent grant; the UI shows an inline message and the
+  pending request stays. `AndroidManifest.xml` declares `USE_BIOMETRIC` so the release
+  `BiometricPrompt` path does not throw.
+- Trusted-device management while sharing is stopped reads and revokes the same
+  app-private `files/auth/devices.json` store directly, with the same validation, dedup,
+  ordering and device-auth gate as the live auth state. It starts no `HostService`, HTTP
+  listener, capture or new endpoint; Review approvals remains gated, and the service path
+  is authoritative whenever its auth state is initialized.
 - HTTPS: TLS 1.2+ only, ECDSA/ECDHE-GCM suite intersection, restrictions fail closed,
   COOP/CSP/X-Frame-Options on the viewer shell, same-origin + `Sec-Fetch-Site` CSRF
   checks, 16-connection cap, per-request deadline, strict bounded HTTP parser, one
@@ -218,7 +250,8 @@ ok=true`).
   per-IP block for the sharing period; rotation on API 29-33 uses the display-listener
   fallback, which is not exercised by the API 35 CI (API 34+ uses
   `onCapturedContentResize`); the debug harness does not test the biometric prompt
-  itself, only the device-auth gate/bypass policy.
+  itself, only the device-auth gate/bypass policy (no-lock and locked-prompt behavior is
+  checked manually on the emulator).
 
 ## Not shipped yet (P2/P3)
 

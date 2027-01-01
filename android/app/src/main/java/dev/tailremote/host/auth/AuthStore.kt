@@ -23,6 +23,49 @@ interface DeviceStore {
 }
 
 /**
+ * Shared path/factory for the app-private trusted-device store. Both the sharing
+ * HostService's AuthState and the idle in-app DeviceAdmin use this single path so they
+ * cannot drift apart.
+ */
+object DeviceStores {
+    const val PATH = "auth/devices.json"
+    fun file(filesDir: File): File = File(filesDir, PATH)
+    fun open(filesDir: File): DeviceStore = FileDeviceStore(file(filesDir))
+}
+
+/**
+ * Shared DeviceRecord validation / dedup / view mapping so the live AuthState and the
+ * store-only idle DeviceAdmin agree on which records are visible and in what order.
+ */
+internal object DeviceRecords {
+    private val HEX64 = Regex("^[0-9a-f]{64}$")
+
+    fun isValid(d: DeviceRecord): Boolean =
+        d.id.isNotEmpty() && d.name.isNotEmpty() && HEX64.matches(d.cookieSha256)
+
+    fun sanitize(loaded: List<DeviceRecord>): List<DeviceRecord> {
+        val out = ArrayList<DeviceRecord>(loaded.size)
+        for (d in loaded) {
+            if (!isValid(d)) continue
+            if (out.none { it.id == d.id }) out.add(d)
+        }
+        return out
+    }
+
+    fun view(d: DeviceRecord): DeviceView = DeviceView(
+        id = d.id,
+        name = d.name,
+        platform = d.platform,
+        ip = d.ip,
+        createdAtMs = d.createdAt,
+        lastSeenMs = d.lastSeen
+    )
+
+    fun views(devices: List<DeviceRecord>): List<DeviceView> =
+        devices.sortedBy { it.createdAt }.map { view(it) }
+}
+
+/**
  * App-private JSON device store (`files/auth/devices.json`). Writes a temp file and renames
  * so a crash cannot leave a half-written store. Raw cookies are never persisted, only their
  * SHA-256 digest (desktop `tr_direct_auth.c` parity).
