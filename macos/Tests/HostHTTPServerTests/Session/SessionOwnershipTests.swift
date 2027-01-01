@@ -67,6 +67,12 @@ final class SessionOwnershipTests: XCTestCase {
 
     @MainActor
     func testConnectedQualityStatus() async throws {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw XCTSkip("Screen Recording permission is unavailable on this test host")
+        }
+        guard HardwareVideoToolbox.h264HardwareEncoderAvailable else {
+            throw XCTSkip("Hardware H.264 VideoToolbox encoder is unavailable on this test host")
+        }
         let host = HostController()
         host.directConfig = DirectNetworkConfig(enabled: true, port: 7444)
         let display = try XCTUnwrap(host.displays.list().first?["id"] as? String)
@@ -192,7 +198,6 @@ final class SessionOwnershipTests: XCTestCase {
     @MainActor
     func testRemotePeerCannotAccessOrDeleteAnotherPeersSession() async throws {
         let host = HostController()
-        let token = "A3K9M7"
         host.directConfig = DirectNetworkConfig(enabled: true, port: 7444)
         defer { host.media.endDirectViewers() }
 
@@ -289,7 +294,6 @@ final class SessionOwnershipTests: XCTestCase {
     @MainActor
     func testSameDeviceMultiWindowAndLocalManagementRemainAllowed() async throws {
         let host = HostController()
-        let token = "A3K9M7"
         host.directConfig = DirectNetworkConfig(enabled: true, port: 7444)
         defer { host.media.endDirectViewers() }
 

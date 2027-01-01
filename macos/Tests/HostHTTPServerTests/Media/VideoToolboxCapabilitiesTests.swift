@@ -289,6 +289,7 @@ final class VideoToolboxCapabilitiesTests: XCTestCase {
 
     @MainActor
     func testStalledSessionUsesRealtimeAverageBitrate() async throws {
+        try requireHardwareHEVCEncoder()
         let session = try TailRTCSession(useSystemAudioCapture: false, probeCapabilities: { _ in .stalled })
         defer { session.close() }
         try await prepare(session)
@@ -300,6 +301,7 @@ final class VideoToolboxCapabilitiesTests: XCTestCase {
 
     @MainActor
     func testRejectedPassthroughPropertiesDiscardEncoder() async throws {
+        try requireHardwareHEVCEncoder()
         for rejectedKey in [kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_AverageBitRate] {
             let session = try TailRTCSession(useSystemAudioCapture: false, probeCapabilities: { _ in .dynamicQuality },
                                               writeEncoderProperty: { encoder, key, value in
@@ -317,6 +319,12 @@ final class VideoToolboxCapabilitiesTests: XCTestCase {
         }
     }
 
+    private func requireHardwareHEVCEncoder() throws {
+        guard HardwareVideoToolbox.hevcHardwareEncoderAvailable else {
+            throw XCTSkip("Hardware HEVC VideoToolbox encoder is unavailable on this test host")
+        }
+    }
+
     private func isM1TestHost() throws -> Bool {
         var name = [CChar](repeating: 0, count: 256)
         var size = name.count
@@ -328,6 +336,7 @@ final class VideoToolboxCapabilitiesTests: XCTestCase {
 
     @MainActor
     func testHardwareEncoderStartupAtConstantRate() async throws {
+        try requireHardwareHEVCEncoder()
         let session = try TailRTCSession(useSystemAudioCapture: false, probeCapabilities: { _ in .bitrateOnly })
         defer { session.close() }
         try await negotiate(session, dataSaver: false)
@@ -368,6 +377,7 @@ final class VideoToolboxCapabilitiesTests: XCTestCase {
 
     @MainActor
     func testLiveRateControlChangesOnHardwareEncoder() async throws {
+        try requireHardwareHEVCEncoder()
         let requiresDrain = try isM1TestHost()
         var buffer: CVPixelBuffer?
         let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
@@ -414,6 +424,7 @@ final class VideoToolboxCapabilitiesTests: XCTestCase {
 
     @MainActor
     func testRejectedQualityUpdateReplacesEncoder() async throws {
+        try requireHardwareHEVCEncoder()
         var acceptQuality = true
         let session = try TailRTCSession(useSystemAudioCapture: false, probeCapabilities: { _ in .dynamicQuality },
                                           writeEncoderProperty: { encoder, key, value in
