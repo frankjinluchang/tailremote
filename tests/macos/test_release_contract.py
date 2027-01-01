@@ -452,7 +452,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
         publish = _extract_job_block(yml, "publish")
 
         self.assertIn(
-            "actions/download-artifact@d3f86a1060a0bac45b974a628896c90dbdf5c8093",
+            "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
             publish,
         )
         self.assertNotIn("merge-multiple", publish)
@@ -475,6 +475,45 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertNotIn("--prerelease", publish)
         for phrase in ("UNSIGNED", "NOT NOTARIZED", "Gatekeeper", "SmartScreen", "Android", "release.yml"):
             self.assertIn(phrase, publish)
+
+    def test_release_packages_action_pins_are_known_full_commit_shas(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        pins = re.findall(r"uses:\s+([^\s@]+)@([^\s#]+)\s*(?:#.*)?$", yml, re.M)
+        self.assertTrue(pins, "expected action pins in release-packages.yml")
+
+        # Every external action must be a full lowercase 40-hex commit SHA.
+        for action, ref in pins:
+            self.assertRegex(
+                ref,
+                r"^[0-9a-f]{40}$",
+                f"{action}@{ref} is not a 40-character lowercase commit SHA",
+            )
+        expected_actions = {
+            "actions/cache",
+            "actions/checkout",
+            "actions/download-artifact",
+            "actions/upload-artifact",
+        }
+        self.assertEqual({action for action, _ in pins}, expected_actions)
+
+        # This workflow must use the same reviewed pins as the other workflows.
+        known_good_pins = set()
+        for path in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+            if path == RELEASE_PACKAGES_YML:
+                continue
+            known_good_pins.update(
+                re.findall(
+                    r"uses:\s+([^\s@]+)@([0-9a-f]{40})\s*(?:#.*)?$",
+                    path.read_text(encoding="utf-8"),
+                    re.M,
+                )
+            )
+        for action, ref in pins:
+            self.assertIn(
+                (action, ref),
+                known_good_pins,
+                f"{action}@{ref} is not a known pin used by another workflow",
+            )
 
     def test_signed_release_workflow_remains_manual_and_fail_closed(self):
         yml = RELEASE_YML.read_text(encoding="utf-8")
