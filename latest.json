@@ -1,0 +1,62 @@
+{
+  "version": "2.6.1-fork.2",
+  "pubDate": "2027-01-01",
+  "releaseUrl": "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.2",
+  "notes": "TailRemote fork release v2.6.1-fork.2 (unsigned). See the release page and verify the SHA-256 checksums before installing.",
+  "autoInstall": false,
+  "platforms": {
+    "macos-arm64": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/TailRemote-2.6.1-fork.2-arm64.zip"
+      ],
+      "sha256": "384670de0ed52be66abc8c20c306230f9eecebe7da4ae82bc9f6df81c77197e8",
+      "xzArm64Url": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/TailRemote-2.6.1-fork.2-arm64.tar.xz",
+      "xzArm64Sha256": "b7adac0497bce01bbc32a238a2da0c5bd53fc4f902081592aafa703ad34284a4"
+    },
+    "macos-x86_64": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/TailRemote-2.6.1-fork.2-x86_64.zip"
+      ],
+      "sha256": "c079dca22fd0493a4a12390b8f15732c8cec442237cf76058bc6cbfd907f4a00",
+      "xzUrl": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/TailRemote-2.6.1-fork.2-x86_64.tar.xz",
+      "xzSha256": "d898ec61591afc38c3d56fd659eccd7e0c0c92d15790d45b190af8e90bac056e"
+    },
+    "windows-x64-setup": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/TailRemote-2.6.1-fork.2-windows-x64-setup.exe"
+      ],
+      "sha256": "67808a96cf91d6b3d5d6921a61ed950987b32f31652f66e9ab00ab2f1fbcf2eb"
+    },
+    "windows-x64": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/TailRemote-2.6.1-fork.2-windows-x64.zip"
+      ],
+      "sha256": "f740a339e19d0bf6e4676d3cb5bec2415c6f6996b9135b6f49bc008a232cbe41"
+    },
+    "linux-arch-x86_64": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote-2.6.1_fork.2-1-x86_64.pkg.tar.zst"
+      ],
+      "sha256": "de4323242e86f1b47b706209933aafa8dadd08af1771d714e370d79b0b256e41"
+    },
+    "linux-deb-amd64": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote_2.6.1-fork.2_amd64.deb"
+      ],
+      "sha256": "2169c4c3cdc00b966368aea82b59b8d74ac73f74caef721d92c005829ecbaa68"
+    },
+    "linux-deb-arm64": {
+      "version": "2.6.1-fork.2",
+      "urls": [
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote_2.6.1-fork.2_arm64.deb"
+      ],
+      "sha256": "635f7b163cb35ef743a2b09ee5c5c142dac982f0fc369d5181e42dc89bfc54e2"
+    }
+  }
+}
