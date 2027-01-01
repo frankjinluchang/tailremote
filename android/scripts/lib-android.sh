@@ -14,6 +14,28 @@ sha256_of() {
   fi
 }
 
+# Resolve an Android SDK build-tool (for example apksigner, zipalign, aapt2):
+# PATH first, then the newest build-tools version under ANDROID_HOME,
+# ANDROID_SDK_ROOT, or the runner's default SDK path.
+find_android_build_tool() {
+  local tool="$1" sdk d
+  if command -v "$tool" >/dev/null 2>&1; then
+    command -v "$tool"
+    return 0
+  fi
+  for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+    [ -n "$sdk" ] || continue
+    [ -d "$sdk/build-tools" ] || continue
+    while IFS= read -r d; do
+      if [ -x "$d/$tool" ]; then
+        printf '%s\n' "$d/$tool"
+        return 0
+      fi
+    done < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -xtype d 2>/dev/null | sort -Vr)
+  done
+  return 1
+}
+
 # Resolve the Android NDK (honors ANDROID_NDK_HOME/ROOT/NDK, else the runner's default SDK path).
 find_android_ndk() {
   local cand d sdk ndk=""

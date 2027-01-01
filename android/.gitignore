@@ -9,6 +9,8 @@ local.properties
 .idea/
 *.iml
 
-# Never commit signing material; debug builds use the runner's generated debug keystore.
+# Never commit real signing material; debug builds use the runner's generated debug keystore.
+# The only intentionally tracked signing material is the public, non-secret CI
+# keystore under ci-signing/ (install/update compatibility only, not a publisher identity).
 *.keystore
 *.jks

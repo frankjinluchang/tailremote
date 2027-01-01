@@ -2,7 +2,8 @@
 # Verify an APK produced by android/ and collect build evidence.
 #
 # Usage: bash tests/android/verify-build.sh [artifact-dir] [debug|release] [apk-path]
-#   `debug` is the default; `release` selects the unsigned release APK.
+#   `debug` is the default; `release` selects the unsigned release APK that
+#   tests/android/sign-release-apk.sh signs afterwards in the release lane.
 # Optional environment for release verification:
 #   EXPECT_VERSION_NAME, EXPECT_VERSION_CODE, EXPECT_UNSIGNED=true
 #
@@ -21,25 +22,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=../../android/scripts/lib-android.sh
 . "$REPO_ROOT/android/scripts/lib-android.sh"
-
-find_android_build_tool() {
-  local tool="$1" sdk d
-  if command -v "$tool" >/dev/null 2>&1; then
-    command -v "$tool"
-    return 0
-  fi
-  for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
-    [ -n "$sdk" ] || continue
-    [ -d "$sdk/build-tools" ] || continue
-    while IFS= read -r d; do
-      if [ -x "$d/$tool" ]; then
-        printf '%s\n' "$d/$tool"
-        return 0
-      fi
-    done < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -Vr)
-  done
-  return 1
-}
 
 ART="${1:-$REPO_ROOT/artifacts/build}"
 BUILD_TYPE="${2:-debug}"

@@ -2,10 +2,13 @@ name: Release Packages (Unsigned)
 
 # Every push to main produces unsigned, optimized release packages for every
 # supported desktop architecture and uploads them as downloadable Actions
-# artifacts. Fork-tagged commits also build the unsigned Android release APK
-# and, when the run fully succeeds, publish a published GitHub Release with
-# those unsigned packages. Signed and notarized releases stay manual in
-# release.yml (never triggered here).
+# artifacts. Fork-tagged commits also build the Android release APK and sign it
+# in CI with a fixed, committed public non-secret key, then — when the run
+# fully succeeds — publish a GitHub Release with those packages. The Android
+# signature only makes the APK installable and keeps same-key in-place updates
+# working; it is not a publisher-authenticity guarantee. Desktop packages stay
+# unsigned here. Signed and notarized releases stay manual in release.yml
+# (never triggered here).
 on:
   push:
     branches:
@@ -427,7 +430,7 @@ jobs:
   # Build the Android release APK only when this fork-tagged run will publish
   # a release; untagged pushes keep their desktop-only artifact set.
   build-android:
-    name: Android release APK (unsigned)
+    name: Android release APK (CI-signed)
     needs: meta
     if: success() && needs.meta.outputs.fork_tag == 'true'
     runs-on: ubuntu-latest
@@ -495,7 +498,7 @@ jobs:
             -PtailremoteVersionCode="$ANDROID_VERSION_CODE" \
             --stacktrace
 
-      - name: Verify and stage Android unsigned release APK
+      - name: Verify unsigned Android release APK
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           EXPECT_VERSION_NAME: ${{ needs.meta.outputs.version }}
@@ -504,11 +507,28 @@ jobs:
         run: |
           set -euo pipefail
           bash tests/android/verify-build.sh "$RUNNER_TEMP/android-release-evidence" release
+
+      - name: Sign and stage Android CI-signed release APK
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          CI_ANDROID_KEYSTORE: android/ci-signing/tailremote-ci-public.p12
+          CI_ANDROID_KEY_ALIAS: tailremote-ci
+          CI_ANDROID_STORE_PASSWORD: tailremote-ci-public
+          CI_ANDROID_KEY_PASSWORD: tailremote-ci-public
+          CI_ANDROID_SIGNER_SHA256_FILE: android/ci-signing/cert-sha256.txt
+        run: |
+          set -euo pipefail
           stage="artifacts/release-android"
           rm -rf "$stage"
           mkdir -p "$stage"
-          asset="TailRemote-${VERSION}-android-unsigned.apk"
-          cp "android/app/build/outputs/apk/release/app-release-unsigned.apk" "$stage/$asset"
+          asset="TailRemote-${VERSION}-android-ci-signed.apk"
+          bash tests/android/sign-release-apk.sh \
+            --input android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            --output "$stage/$asset" \
+            --keystore "$CI_ANDROID_KEYSTORE" \
+            --alias "$CI_ANDROID_KEY_ALIAS" \
+            --expected-cert-sha256-file "$CI_ANDROID_SIGNER_SHA256_FILE" \
+            --evidence-dir "$RUNNER_TEMP/android-sign-evidence"
           (
             cd "$stage"
             sha256sum "$asset" > SHA256SUMS.txt
@@ -516,18 +536,18 @@ jobs:
           )
           ls -lh "$stage"
 
-      - name: Upload Android unsigned release package
+      - name: Upload Android CI-signed release package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-android-unsigned
+          name: release-android-ci-signed
           if-no-files-found: error
           retention-days: 14
           path: |
-            artifacts/release-android/TailRemote-${{ needs.meta.outputs.version }}-android-unsigned.apk
+            artifacts/release-android/TailRemote-${{ needs.meta.outputs.version }}-android-ci-signed.apk
             artifacts/release-android/SHA256SUMS.txt
 
   publish:
-    name: Publish unsigned GitHub Release
+    name: Publish release and update feed
     needs: [meta, build-macos, build-windows, build-linux-arch, build-linux-deb, build-android]
     if: success() && needs.meta.outputs.fork_tag == 'true'
     runs-on: ubuntu-latest
@@ -576,10 +596,10 @@ jobs:
           name: release-linux-deb-arm64-unsigned
           path: release-artifacts/linux-deb-arm64
 
-      - name: Download Android unsigned package
+      - name: Download Android CI-signed package
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-android-unsigned
+          name: release-android-ci-signed
           path: release-artifacts/android
 
       - name: Verify artifact checksums
@@ -623,7 +643,7 @@ jobs:
             "TailRemote-${VERSION}-x86_64.tar.xz"
             "TailRemote-${VERSION}-windows-x64-setup.exe"
             "TailRemote-${VERSION}-windows-x64.zip"
-            "TailRemote-${VERSION}-android-unsigned.apk"
+            "TailRemote-${VERSION}-android-ci-signed.apk"
             "tailremote_${VERSION}_amd64.deb"
             "tailremote_${VERSION}_arm64.deb"
           )
@@ -668,7 +688,7 @@ jobs:
             --auto-install false \
             --notes "TailRemote fork release v$VERSION (unsigned). See the release page and verify the SHA-256 checksums before installing."
 
-      - name: Write unsigned release notes
+      - name: Write release notes
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           TAG: ${{ needs.meta.outputs.tag }}
@@ -678,23 +698,23 @@ jobs:
           ARCH_PKGVER="${VERSION//-/_}"
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           cat > release-notes.md <<EOF
-          # TailRemote ${VERSION} (unsigned CI build)
+          # TailRemote ${VERSION} (unsigned desktop; CI-signed Android APK)
 
-          **These packages are UNSIGNED and NOT NOTARIZED.** They were built automatically by GitHub Actions from commit ${COMMIT} on fork tag ${TAG}. They are not signed with an Apple Developer ID, a Windows code-signing certificate, or any other publisher identity.
+          **The desktop packages are UNSIGNED and NOT NOTARIZED.** They were built automatically by GitHub Actions from commit ${COMMIT} on fork tag ${TAG}. They are not signed with an Apple Developer ID, a Windows code-signing certificate, or any other publisher identity. The Android APK is signed with the public, non-secret TailRemote CI key so Android accepts it and in-place updates signed with the same key work; this is an install/update signature, **not a publisher-authenticity guarantee**. Anyone can sign an APK with that public key. The manual Release workflow (.github/workflows/release.yml) remains the signed and notarized path.
 
           - Version: ${VERSION}
           - Tag: ${TAG}
           - Commit: ${COMMIT}
           - Workflow run: ${RUN_URL}
 
-          This release is separate from the signed and notarized release path: the manual Release workflow (.github/workflows/release.yml) builds signed packages when signing credentials are configured. The Android APK is an unsigned release build; Android will reject it until it is signed with your own key. It is not a debug APK and is not included in the update-feed manifest.
+          This release is separate from the signed and notarized release path: the manual Release workflow (.github/workflows/release.yml) builds signed desktop packages when signing credentials are configured. The Android APK is a release build signed in CI with the committed public, non-secret key; it is not a debug APK, not a publisher identity, and not included in the update-feed manifest.
 
           ## Assets
 
           - macOS arm64: TailRemote-${VERSION}-arm64.dmg, TailRemote-${VERSION}-arm64.zip, TailRemote-${VERSION}-arm64.tar.xz
           - macOS x86_64: TailRemote-${VERSION}-x86_64.dmg, TailRemote-${VERSION}-x86_64.zip, TailRemote-${VERSION}-x86_64.tar.xz
           - Windows x64: TailRemote-${VERSION}-windows-x64-setup.exe, TailRemote-${VERSION}-windows-x64.zip
-          - Android: TailRemote-${VERSION}-android-unsigned.apk (unsigned release build; must be signed before installation)
+          - Android: TailRemote-${VERSION}-android-ci-signed.apk (release build signed with the public, non-secret CI key; install/update only, not a publisher identity; not in the update-feed manifest)
           - Linux Arch x86_64: tailremote-${ARCH_PKGVER}-1-x86_64.pkg.tar.zst
           - Linux Debian amd64: tailremote_${VERSION}_amd64.deb
           - Linux Debian arm64: tailremote_${VERSION}_arm64.deb
@@ -707,7 +727,7 @@ jobs:
           - **macOS:** the app and DMG are ad-hoc signed only and are not notarized, so Gatekeeper will warn or block them. To open a package you trust, right-click TailRemote.app and choose Open, or run: xattr -dr com.apple.quarantine TailRemote.app
           - **Windows:** the installer and ZIP are unsigned. SmartScreen may show "Windows protected your PC"; choose More info, then Run anyway only if you trust this build.
           - **Linux:** the packages are unsigned. Check the SHA-256 checksums before installing.
-          - **Android:** the APK is an unsigned release build, so Android will reject it at install time. Sign it yourself with apksigner and your own keystore before installing; it is not a debug-signed APK.
+          - **Android:** the APK is signed with the public, non-secret TailRemote CI key, so Android will install it and accept in-place updates signed with the same key. It is not a debug-signed APK and not a publisher-authenticity guarantee. Verify SHA256SUMS.txt; for a trusted signed release use the manual Release workflow.
 
           These artifacts are intended for testing and direct use at your own risk. For a signed, notarized release, use the manual Release workflow instead.
           EOF
@@ -726,7 +746,7 @@ jobs:
           else
             gh release create "$TAG" assets/* \
               --verify-tag \
-              --title "TailRemote ${TAG} (unsigned)" \
+              --title "TailRemote ${TAG} (unsigned desktop; CI-signed Android APK)" \
               --notes-file release-notes.md
           fi
 

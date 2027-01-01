@@ -18,9 +18,12 @@ Android emulator:
   alignment, and a persistent Keystore-wrapped TLS identity (stable `hostKey`). No
   auto-approve, no test pattern.
 
-It is still not a release build: no release signing and no remote input/audio yet (those
-are P2/P3). The phased design is in `tmp/android-host-design.md` (task-114) and the P1
-status/evidence report is in `tmp/android-p1-report.md`.
+The debug CI APK is still not a release build: it has no publisher release signing and
+no remote input/audio yet (those are P2/P3). The push-triggered release lane publishes
+a separate release-variant APK signed with the public, non-secret CI key for
+install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design is in
+`tmp/android-host-design.md` (task-114) and the P1 status/evidence report is in
+`tmp/android-p1-report.md`.
 
 ## What P0 proves
 
@@ -139,9 +142,12 @@ bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.
 The JVM unit tests (78 at P1) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
-debug-only device-auth bypass policy. No signing material is committed: debug builds use
-the local auto-generated debug keystore. `android/.gitignore` excludes `build/`,
-`.gradle/`, `.cxx/`, `local.properties` and `*.keystore`/`*.jks`.
+debug-only device-auth bypass policy. No private release signing material is committed:
+debug builds use the local auto-generated debug keystore. The only intentionally
+committed signing material is the public, non-secret CI keystore under
+`android/ci-signing/`, used for the release APK's install/update compatibility and not
+as a publisher identity. `android/.gitignore` excludes `build/`, `.gradle/`, `.cxx/`,
+`local.properties` and `*.keystore`/`*.jks`.
 
 ## How the emulator proof works
 

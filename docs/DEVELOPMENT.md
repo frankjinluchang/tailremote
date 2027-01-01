@@ -66,15 +66,15 @@ NOTARY_PROFILE=tailremote ./macos/release.sh
 
 Output artifacts are written to `macos/dist/`.
 
-### Push-triggered unsigned packages and releases
+### Push-triggered unsigned desktop packages and CI-signed Android releases
 
-Every push to `main` runs [`.github/workflows/release-packages.yml`](../.github/workflows/release-packages.yml), which builds optimized, unsigned desktop release packages for every supported architecture and uploads them as per-architecture Actions artifacts (retained 14 days, each with a `SHA256SUMS.txt`). Fork-tagged pushes also build the Android release APK so it can be published; untagged pushes skip the Android job:
+Every push to `main` runs [`.github/workflows/release-packages.yml`](../.github/workflows/release-packages.yml), which builds optimized, unsigned desktop release packages for every supported architecture and uploads them as per-architecture Actions artifacts (retained 14 days, each with a `SHA256SUMS.txt`). Fork-tagged pushes also build and CI-sign the Android release APK so it can be published; untagged pushes skip the Android job:
 
 - macOS arm64 and x86_64: `release-macos-<arch>-unsigned` (`.dmg`, `.zip`, `.tar.xz`)
 - Windows x64: `release-windows-x64-unsigned` (`-setup.exe`, `.zip`)
 - Linux Arch x86_64: `release-linux-arch-x86_64-unsigned` (`.pkg.tar.zst`)
 - Linux `.deb` amd64 and arm64: `release-linux-deb-<arch>-unsigned` (`.deb`)
-- Android (fork-tagged pushes only): `release-android-unsigned` (`TailRemote-<version>-android-unsigned.apk`)
+- Android (fork-tagged pushes only): `release-android-ci-signed` (`TailRemote-<version>-android-ci-signed.apk`)
 
 The package version is derived from the fork tag at the pushed commit (`2.6.1-fork.N`), falling back to `<upstream>-g<sha7>` if the tag is not visible yet. Both macOS variants are built on the Intel macOS runner (GitHub's arm64 hosted runners can queue indefinitely under capacity constraints); the arm64 app is cross-compiled, and `macos/release.sh` verifies the built Mach-O architecture with `lipo` before packaging so an x86_64 build can never be uploaded as arm64. These macOS packages are ad-hoc signed and not notarized; use `./macos/release.sh --unsigned` for a local unsigned build. Ad-hoc apps may need a Gatekeeper override (right-click → Open, or `xattr -dr com.apple.quarantine TailRemote.app`).
 
@@ -85,11 +85,21 @@ The Android release APK is built with the release variant (`./gradlew --no-daemo
   -PtailremoteVersionName=2.6.1-fork.3 -PtailremoteVersionCode=2060103)
 EXPECT_VERSION_NAME=2.6.1-fork.3 EXPECT_VERSION_CODE=2060103 EXPECT_UNSIGNED=true \
   bash tests/android/verify-build.sh artifacts/release-android release
+
+# Sign the verified copy with the committed public, non-secret CI key
+CI_ANDROID_STORE_PASSWORD=tailremote-ci-public \
+CI_ANDROID_KEY_PASSWORD=tailremote-ci-public \
+  bash tests/android/sign-release-apk.sh \
+    --input artifacts/release-android/app-release-unsigned.apk \
+    --output artifacts/release-android/TailRemote-2.6.1-fork.3-android-ci-signed.apk \
+    --keystore android/ci-signing/tailremote-ci-public.p12 \
+    --alias tailremote-ci \
+    --expected-cert-sha256-file android/ci-signing/cert-sha256.txt
 ```
 
-The verifier checks the manifest and classes, both ABIs, the web viewer assets (including every locale pack), 16 KB page alignment, the expected package/version metadata, and that `apksigner verify` reports the APK as unsigned. The Android APK is an unsigned **release** build: it is not installable until the user signs it with their own key (for example with `apksigner` and their own keystore). The debug Android APKs from the Android CI lanes remain separate, debug-signed CI artifacts and are not release assets.
+The verifier checks the manifest and classes, both ABIs, the web viewer assets (including every locale pack), 16 KB page alignment, the expected package/version metadata, and that `apksigner verify` reports the raw Gradle output as unsigned. The release job then signs the verified base with the fixed public, non-secret keystore in `android/ci-signing/tailremote-ci-public.p12` using `tests/android/sign-release-apk.sh`: it runs `zipalign -P 16 -f 4`, signs with `apksigner` using v1 disabled, v2 and v3 enabled, and v4 disabled (so no `.idsig` sidecar is produced), then verifies the signed APK both with default SDK selection and explicitly with `--min-sdk-version 24` so both v2 and v3 are asserted, compares the signer certificate SHA-256 with `android/ci-signing/cert-sha256.txt`, and checks `zipalign -c -P 16 4`. Because the key and passwords are public, the signature is **install/update compatibility only, not publisher authenticity**: anyone can sign an APK with it. It makes the APK installable and keeps in-place updates signed with the same key working; rotating to a different key would require uninstalling (losing app data) before installing a build signed with the new key. The signed asset is `TailRemote-<version>-android-ci-signed.apk`. The debug Android APKs from the Android CI lanes remain separate, debug-signed CI artifacts and are not release assets.
 
-When the pushed commit has a fork tag (`v<version>-fork.<n>`) and **every** job in the run succeeds (`meta` plus all seven build jobs, including the gated `build-android` job), the workflow also publishes a **published** (not draft, not prerelease) GitHub Release for that tag, titled `TailRemote v<version>-fork.<n> (unsigned)`. Untagged commits (fallback `<upstream>-g<sha7>` version) produce only Actions artifacts, and any failed or skipped build job prevents publishing. The release assets are the flattened package files (`11` desktop files plus the Android APK, `12` files total) plus one combined `SHA256SUMS.txt` (`13` assets); each downloaded artifact's checksums are verified before publishing. If a release for the tag already exists, the workflow replaces its assets with `gh release upload --clobber` instead of failing, leaving the existing title and notes untouched. The generated notes mark the packages as unsigned and not notarized, include the version, tag, commit, workflow run URL, and asset list, and document macOS Gatekeeper and Windows SmartScreen warnings; they also state that the Android release APK must be signed before installation. Debug Android APKs are not included. The signed and notarized path (manual `release.yml`) remains separate and unchanged.
+When the pushed commit has a fork tag (`v<version>-fork.<n>`) and **every** job in the run succeeds (`meta` plus all seven build jobs, including the gated `build-android` job), the workflow also publishes a **published** (not draft, not prerelease) GitHub Release for that tag, titled `TailRemote v<version>-fork.<n> (unsigned desktop; CI-signed Android APK)`. Untagged commits (fallback `<upstream>-g<sha7>` version) produce only Actions artifacts, and any failed or skipped build job prevents publishing. The release assets are the flattened package files (`11` desktop files plus the CI-signed Android APK, `12` files total) plus one combined `SHA256SUMS.txt` (`13` assets); each downloaded artifact's checksums are verified before publishing. If a release for the tag already exists, the workflow replaces its assets with `gh release upload --clobber` instead of failing, leaving the existing title and notes untouched. The generated notes mark the desktop packages as unsigned and not notarized and explain that the Android APK is signed with the public, non-secret CI key for install/update only and **not** as a publisher identity; they include the version, tag, commit, workflow run URL, and asset list, and document macOS Gatekeeper and Windows SmartScreen warnings. Debug Android APKs are not included. The signed and notarized path (manual `release.yml`) remains separate and unchanged.
 
 ### Fork update feed (GitHub Pages)
 

@@ -463,28 +463,49 @@ class MacOSReleaseContractTest(unittest.TestCase):
             "release-linux-arch-x86_64-unsigned",
             "release-linux-deb-amd64-unsigned",
             "release-linux-deb-arm64-unsigned",
-            "release-android-unsigned",
+            "release-android-ci-signed",
         ):
             self.assertIn(f"name: {name}", publish)
         self.assertIn("sha256sum -c SHA256SUMS.txt", publish)
         self.assertIn('gh release create "$TAG" assets/*', publish)
         self.assertIn("--verify-tag", publish)
-        self.assertIn('--title "TailRemote ${TAG} (unsigned)"', publish)
+        self.assertIn(
+            '--title "TailRemote ${TAG} (unsigned desktop; CI-signed Android APK)"',
+            publish,
+        )
         self.assertIn("--notes-file release-notes.md", publish)
         self.assertIn('gh release upload "$TAG" assets/* --clobber', publish)
         self.assertNotIn("--draft", publish)
         self.assertNotIn("--prerelease", publish)
         for phrase in ("UNSIGNED", "NOT NOTARIZED", "Gatekeeper", "SmartScreen", "Android", "release.yml"):
             self.assertIn(phrase, publish)
+        for phrase in (
+            "public, non-secret",
+            "not a publisher-authenticity guarantee",
+            "Anyone can sign an APK with that public key",
+            "in-place updates signed with the same key",
+            "not a debug APK",
+            "android-ci-signed.apk",
+        ):
+            self.assertIn(phrase, publish)
+        for stale in (
+            "TailRemote-${VERSION}-android-unsigned.apk",
+            "release-android-unsigned",
+            "Android will reject it until it is signed",
+            "The Android APK is an unsigned release build",
+            "the APK is an unsigned release build",
+        ):
+            self.assertNotIn(stale, publish)
 
-    def test_release_packages_builds_unsigned_android_release_apk(self):
+    def test_release_packages_builds_and_signs_android_release_apk(self):
         yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
         job = _extract_job_block(yml, "build-android")
         publish = _extract_job_block(yml, "publish")
         compute = _extract_step_block(yml, "Validate Android release version and compute versionCode")
         build = _extract_step_block(yml, "Build unsigned Android release APK")
-        verify = _extract_step_block(yml, "Verify and stage Android unsigned release APK")
-        upload = _extract_step_block(yml, "Upload Android unsigned release package")
+        verify = _extract_step_block(yml, "Verify unsigned Android release APK")
+        sign = _extract_step_block(yml, "Sign and stage Android CI-signed release APK")
+        upload = _extract_step_block(yml, "Upload Android CI-signed release package")
 
         self.assertIn("needs: meta", job)
         self.assertIn("if: success() && needs.meta.outputs.fork_tag == 'true'", job)
@@ -523,17 +544,49 @@ class MacOSReleaseContractTest(unittest.TestCase):
             verify,
         )
         self.assertIn("EXPECT_UNSIGNED: 'true'", verify)
-        self.assertIn("android/app/build/outputs/apk/release/app-release-unsigned.apk", verify)
-        self.assertIn('asset="TailRemote-${VERSION}-android-unsigned.apk"', verify)
-        self.assertIn("sha256sum -c SHA256SUMS.txt", verify)
+        # The raw Gradle output stays unsigned and is verified as such before
+        # the separate post-build signing step runs.
+        self.assertNotIn("sign-release-apk.sh", verify)
+        self.assertNotIn("asset=", verify)
+        self.assertNotIn("ci-signed", verify)
+
+        self.assertLess(
+            job.index("name: Verify unsigned Android release APK"),
+            job.index("name: Sign and stage Android CI-signed release APK"),
+        )
+        self.assertLess(
+            job.index("name: Sign and stage Android CI-signed release APK"),
+            job.index("name: Upload Android CI-signed release package"),
+        )
+        self.assertIn('stage="artifacts/release-android"', sign)
+        self.assertIn('asset="TailRemote-${VERSION}-android-ci-signed.apk"', sign)
+        for fragment in (
+            "bash tests/android/sign-release-apk.sh",
+            "--input android/app/build/outputs/apk/release/app-release-unsigned.apk",
+            '--output "$stage/$asset"',
+            '--keystore "$CI_ANDROID_KEYSTORE"',
+            '--alias "$CI_ANDROID_KEY_ALIAS"',
+            '--expected-cert-sha256-file "$CI_ANDROID_SIGNER_SHA256_FILE"',
+            '--evidence-dir "$RUNNER_TEMP/android-sign-evidence"',
+            "CI_ANDROID_KEYSTORE: android/ci-signing/tailremote-ci-public.p12",
+            "CI_ANDROID_KEY_ALIAS: tailremote-ci",
+            "CI_ANDROID_STORE_PASSWORD: tailremote-ci-public",
+            "CI_ANDROID_KEY_PASSWORD: tailremote-ci-public",
+            "CI_ANDROID_SIGNER_SHA256_FILE: android/ci-signing/cert-sha256.txt",
+            'sha256sum "$asset" > SHA256SUMS.txt',
+            "sha256sum -c SHA256SUMS.txt",
+            'ls -lh "$stage"',
+        ):
+            self.assertIn(fragment, sign)
+        self.assertNotIn("secrets.", sign)
 
         self.assertIn(
             "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
             upload,
         )
-        self.assertIn("name: release-android-unsigned", upload)
+        self.assertIn("name: release-android-ci-signed", upload)
         self.assertIn(
-            "TailRemote-${{ needs.meta.outputs.version }}-android-unsigned.apk",
+            "TailRemote-${{ needs.meta.outputs.version }}-android-ci-signed.apk",
             upload,
         )
         self.assertIn("SHA256SUMS.txt", upload)
@@ -541,14 +594,18 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertIn("retention-days: 14", upload)
 
         self.assertIn("build-android", publish)
-        self.assertIn("name: release-android-unsigned", publish)
+        self.assertIn("name: release-android-ci-signed", publish)
         self.assertIn("path: release-artifacts/android", publish)
         self.assertIn(
             "for name in macos-arm64 macos-x86_64 windows-x64 linux-arch-x86_64 linux-deb-amd64 linux-deb-arm64 android; do",
             publish,
         )
-        self.assertIn('"TailRemote-${VERSION}-android-unsigned.apk"', publish)
-        self.assertIn("Android will reject it until it is signed", publish)
+        self.assertIn('"TailRemote-${VERSION}-android-ci-signed.apk"', publish)
+        self.assertNotIn("android-unsigned.apk", publish)
+        self.assertNotIn("release-android-unsigned", publish)
+        self.assertIn("not a publisher-authenticity guarantee", publish)
+        self.assertIn("public, non-secret", publish)
+        self.assertIn("same key", publish)
         self.assertNotIn("Android debug APKs are not included", publish)
 
         # Exercise the real versionCode shell step, not only its text.
@@ -607,6 +664,92 @@ class MacOSReleaseContractTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("below 100", proc.stdout + proc.stderr)
 
+    def test_release_packages_ci_signing_key_pin_and_script(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        signing_dir = REPO_ROOT / "android" / "ci-signing"
+        keystore = signing_dir / "tailremote-ci-public.p12"
+        pin_file = signing_dir / "cert-sha256.txt"
+        readme = signing_dir / "README.md"
+        script = REPO_ROOT / "tests" / "android" / "sign-release-apk.sh"
+        gitignore = (REPO_ROOT / "android" / ".gitignore").read_text(encoding="utf-8")
+        release_yml = RELEASE_YML.read_text(encoding="utf-8")
+
+        self.assertTrue(keystore.is_file())
+        self.assertTrue(pin_file.is_file())
+        self.assertTrue(readme.is_file())
+        self.assertTrue(script.is_file())
+        self.assertTrue(script.stat().st_mode & stat.S_IXUSR)
+
+        # The committed keystore is a binary PKCS12 file, not a PEM text blob.
+        keystore_bytes = keystore.read_bytes()
+        self.assertGreater(len(keystore_bytes), 1000)
+        self.assertTrue(keystore_bytes.startswith(b"\x30"))
+        self.assertNotIn(b"-----BEGIN", keystore_bytes)
+
+        pin = pin_file.read_text(encoding="utf-8").strip()
+        self.assertRegex(pin, r"^[0-9a-f]{64}$")
+        readme_text = readme.read_text(encoding="utf-8")
+        for fragment in (
+            "public, non-secret",
+            pin,
+            "not a secret",
+            "not a publisher-authenticity guarantee",
+            "install/update compatibility only",
+            "anyone can sign an APK",
+            "same key",
+            "uninstall",
+            "no GitHub Actions `secrets.*` entry",
+            "tailremote-ci-public.p12",
+            "cert-sha256.txt",
+        ):
+            self.assertIn(fragment, readme_text)
+
+        script_text = script.read_text(encoding="utf-8")
+        for fragment in (
+            "--ks-type PKCS12",
+            "--ks-pass \"pass:$STORE_PASSWORD\"",
+            "--key-pass \"pass:$KEY_PASSWORD\"",
+            "--v1-signing-enabled false",
+            "--v2-signing-enabled true",
+            "--v3-signing-enabled true",
+            "--v4-signing-enabled false",
+            "--min-sdk-version 24",
+            "-P 16 -f 4",
+            "-c -P 16 4",
+            "CI_ANDROID_STORE_PASSWORD",
+            "CI_ANDROID_KEY_PASSWORD",
+            "find_android_build_tool apksigner",
+            "find_android_build_tool zipalign",
+            "Signer.*certificate SHA-256 digest:",
+            "certificate SHA-256 mismatch",
+            "unexpected v4 .idsig sidecar",
+            "Verified using v2 scheme (APK Signature Scheme v2): true",
+            "Verified using v3 scheme (APK Signature Scheme v3): true",
+            "Verified using v1 scheme (JAR signing): false",
+        ):
+            self.assertIn(fragment, script_text)
+        self.assertNotIn("--v4-signing-enabled true", script_text)
+
+        for fragment in (
+            "CI_ANDROID_KEYSTORE: android/ci-signing/tailremote-ci-public.p12",
+            "CI_ANDROID_KEY_ALIAS: tailremote-ci",
+            "CI_ANDROID_STORE_PASSWORD: tailremote-ci-public",
+            "CI_ANDROID_KEY_PASSWORD: tailremote-ci-public",
+            "CI_ANDROID_SIGNER_SHA256_FILE: android/ci-signing/cert-sha256.txt",
+        ):
+            self.assertIn(fragment, yml)
+        self.assertNotIn("secrets.", yml)
+
+        # Real signing/notarization stays in the separate manual release lane.
+        self.assertNotIn("sign-release-apk", release_yml)
+        self.assertNotIn("android-ci-signed", release_yml)
+        self.assertNotIn("tailremote-ci-public", release_yml)
+
+        # Real private keys stay ignored; only the public CI key is tracked.
+        self.assertIn("*.keystore", gitignore)
+        self.assertIn("*.jks", gitignore)
+        self.assertIn("ci-signing", gitignore)
+
     def test_release_packages_publish_generates_and_publishes_fork_update_feed(self):
         yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
         publish = _extract_job_block(yml, "publish")
@@ -626,7 +769,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
         markers = [
             "name: Assemble release assets and combined checksums",
             "name: Generate fork update feed",
-            "name: Write unsigned release notes",
+            "name: Write release notes",
             "name: Publish GitHub Release",
             "name: Publish fork update feed to gh-pages",
         ]
