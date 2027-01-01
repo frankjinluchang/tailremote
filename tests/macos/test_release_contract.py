@@ -45,7 +45,12 @@ def _extract_step_run(yml: str, step_name: str) -> str:
 
 
 class MacOSReleaseContractTest(unittest.TestCase):
-    def _run_release(self, env_overrides: dict[str, str | None], stub_env: dict[str, str] | None = None):
+    def _run_release(
+        self,
+        env_overrides: dict[str, str | None],
+        stub_env: dict[str, str] | None = None,
+        args: tuple[str, ...] = (),
+    ):
         with tempfile.TemporaryDirectory(prefix="tailremote-release-test-") as tmp:
             root = Path(tmp)
             macos_dir = root / "macos"
@@ -61,7 +66,16 @@ class MacOSReleaseContractTest(unittest.TestCase):
 
             log_file = root / "calls.log"
             for helper in ("repack-dmg.py", "repack-zip.py"):
-                (macos_dir / helper).write_text("pass\n", encoding="utf-8")
+                (macos_dir / helper).write_text(
+                    textwrap.dedent(
+                        f"""
+                        import sys
+                        with open({str(log_file)!r}, "a", encoding="utf-8") as log:
+                            log.write({helper!r} + " " + " ".join(sys.argv[1:]) + "\\n")
+                        """
+                    ).lstrip("\n"),
+                    encoding="utf-8",
+                )
             _write_exe(stub_bin / "unzip", "#!/bin/bash\nexit 0\n")
             _write_exe(
                 scripts_dir / "build_mbedtls_min.sh",
@@ -200,7 +214,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
                     env[k] = v
 
             proc = subprocess.run(
-                ["bash", str(macos_dir / "release.sh")],
+                ["bash", str(macos_dir / "release.sh"), *args],
                 cwd=macos_dir,
                 env=env,
                 capture_output=True,
@@ -222,6 +236,49 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertTrue(any(f.endswith(".dmg") for f in dist_files))
         self.assertTrue(any(f.endswith(".zip") for f in dist_files))
         self.assertTrue(any(f.endswith(".tar.xz") for f in dist_files))
+
+    def test_unsigned_mode_builds_adhoc_packages_without_signing_credentials(self):
+        # --unsigned must not require NOTARY_PROFILE, a keychain identity, or
+        # APPLE_TEAM_ID; it forces ad-hoc signing even when stray credentials
+        # are present and never invokes notarytool/stapler/spctl/metadata checks.
+        for arch in ("arm64", "x86_64"):
+            with self.subTest(arch=arch):
+                proc, calls, dist_files = self._run_release(
+                    {
+                        "ARCH": arch,
+                        "NOTARY_PROFILE": None,
+                        "APPLE_TEAM_ID": "WRONG99999",
+                        "SIGN_IDENTITY": DEV_ID,
+                    },
+                    {"STUB_SECURITY_FAIL": "1", "STUB_IDENTITIES": ""},
+                    ("--unsigned",),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("SIGN_IDENTITY=- HARDENED_RUNTIME=0", calls)
+                self.assertIn("codesign --force --sign - --timestamp=none", calls)
+                self.assertIn("codesign --verify --deep --strict", calls)
+                self.assertIn("codesign --verify --strict", calls)
+                self.assertNotIn("codesign -dv", calls)
+                self.assertNotIn("Developer ID Application", calls)
+                self.assertNotIn("xcrun", calls)
+                self.assertNotIn("spctl", calls)
+                self.assertIn("Built unsigned", proc.stdout)
+                self.assertNotIn("Notarized and verified", proc.stdout)
+                self.assertIn("repack-zip.py", calls)
+                if arch == "arm64":
+                    self.assertIn("repack-dmg.py", calls)
+                else:
+                    self.assertNotIn("repack-dmg.py", calls)
+                self.assertIn(f"TailRemote-2.0.0-{arch}.dmg", dist_files)
+                self.assertIn(f"TailRemote-2.0.0-{arch}.zip", dist_files)
+                self.assertIn(f"TailRemote-2.0.0-{arch}.tar.xz", dist_files)
+
+    def test_rejects_unknown_argument_before_build(self):
+        proc, calls, dist_files = self._run_release({}, args=("--notarize",))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Unknown argument: --notarize", proc.stderr)
+        self.assertEqual(calls, "")
+        self.assertEqual(dist_files, [])
 
     def test_fails_before_build_on_missing_or_invalid_credentials(self):
         cases = [
@@ -309,6 +366,8 @@ class MacOSReleaseContractTest(unittest.TestCase):
         build_step = _extract_step_block(yml, "Build and package macOS app")
         self.assertIn("APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}", build_step)
         self.assertIn("run: ./macos/release.sh", build_step)
+        self.assertNotIn("--unsigned", build_step)
+        self.assertNotIn("--unsigned", yml)
         self.assertIn("name: macos-arm64\n          if-no-files-found: error", yml)
 
 

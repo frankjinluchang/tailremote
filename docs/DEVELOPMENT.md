@@ -66,6 +66,17 @@ NOTARY_PROFILE=tailremote ./macos/release.sh
 
 Output artifacts are written to `macos/dist/`.
 
+### Push-triggered unsigned packages
+
+Every push to `main` runs [`.github/workflows/release-packages.yml`](../.github/workflows/release-packages.yml), which builds optimized, unsigned release packages for every supported architecture and uploads them as per-architecture Actions artifacts (retained 14 days, each with a `SHA256SUMS.txt`):
+
+- macOS arm64 and x86_64: `release-macos-<arch>-unsigned` (`.dmg`, `.zip`, `.tar.xz`)
+- Windows x64: `release-windows-x64-unsigned` (`-setup.exe`, `.zip`)
+- Linux Arch x86_64: `release-linux-arch-x86_64-unsigned` (`.pkg.tar.zst`)
+- Linux `.deb` amd64 and arm64: `release-linux-deb-<arch>-unsigned` (`.deb`)
+
+The package version is derived from the fork tag at the pushed commit (`2.6.0-fork.N`), falling back to `<upstream>-g<sha7>` if the tag is not visible yet. These macOS packages are ad-hoc signed and not notarized; use `./macos/release.sh --unsigned` for a local unsigned build. The signed and notarized path (manual `release.yml`) is unchanged. Ad-hoc apps may need a Gatekeeper override (right-click → Open, or `xattr -dr com.apple.quarantine TailRemote.app`).
+
 ---
 
 ## End-to-End Tests

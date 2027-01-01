@@ -1,0 +1,392 @@
+name: Release Packages (Unsigned)
+
+# Every push to main produces unsigned, optimized release packages for every
+# supported architecture and uploads them as downloadable Actions artifacts.
+# Signed and notarized releases stay manual in release.yml (never triggered here).
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ESBUILD_VERSION: '0.28.2'
+
+concurrency:
+  # Deduplicate reruns of the same commit only. Never cancel in-progress runs:
+  # each pushed commit must keep its own packages.
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve release package version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      commit: ${{ steps.v.outputs.commit }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Resolve fork version
+        id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [[ -z "$tag" ]]; then
+            # The release lane may push the branch and the fork tag as separate
+            # pushes. Poll briefly for a tag that lands seconds after this job
+            # starts so a normal push still resolves to the fork tag version.
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+              sleep 5
+              git fetch --tags --force --quiet origin || true
+              tag="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$' | sort -V | tail -n 1 || true)"
+              if [[ -n "$tag" ]]; then
+                echo "Resolved fork tag ${tag} on attempt ${attempt}"
+                break
+              fi
+            done
+          fi
+          if [[ -n "$tag" ]]; then
+            raw="$tag"
+          else
+            base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null | sed -E 's/^v([0-9]+\.[0-9]+\.[0-9]+).*/\1/' || true)"
+            [[ -n "$base" ]] || base="2.6.0"
+            raw="v${base}-g$(git rev-parse --short=7 HEAD)"
+          fi
+          version="${raw#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z._-]*)?$ ]]; then
+            echo "::error::Derived version '${version}' has unsupported characters"
+            exit 1
+          fi
+          commit="$(git rev-parse HEAD)"
+          {
+            echo "version=${version}"
+            echo "tag=v${version}"
+            echo "commit=${commit}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release package version"
+            echo "- Version: \`${version}\` (tag \`v${version}\`)"
+            echo "- Commit: \`${commit}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-macos:
+    name: macOS ${{ matrix.arch }} (unsigned)
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+            esbuild_pkg: darwin-arm64
+          - arch: x86_64
+            runner: macos-26-intel
+            esbuild_pkg: darwin-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Select newest stable Xcode
+        id: xcode
+        run: |
+          BEST=$(
+            for candidate in /Applications/Xcode_*.app; do
+              if [[ -d "$candidate/Contents/Developer" && ! "$candidate" =~ (beta|rc) ]]; then
+                printf '%s\n' "$candidate"
+              fi
+            done | sort -V | tail -n 1
+          ) || true
+          if [[ -n "$BEST" && -d "$BEST/Contents/Developer" ]]; then
+            sudo xcode-select -s "$BEST/Contents/Developer"
+          fi
+          xcodebuild -version
+          swiftc --version
+          VER=$(xcodebuild -version | tr '\n' '-' | tr -cs 'A-Za-z0-9._-' '_')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Set macOS bundle version
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" macos/Packaging/Info.plist
+
+      - name: Cache Mbed TLS (macOS ${{ matrix.arch }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tailrtc/.deps/mbedtls-min
+          key: mbedtls-macos-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
+
+      - name: Install xz and pinned esbuild
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew install xz
+          python3 -m venv "$RUNNER_TEMP/packaging-python"
+          "$RUNNER_TEMP/packaging-python/bin/pip" install zopfli==0.2.3.post1
+          echo "$RUNNER_TEMP/packaging-python/bin" >> "$GITHUB_PATH"
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+
+      - name: Build and package macOS ${{ matrix.arch }} (unsigned)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: ./macos/release.sh --unsigned
+
+      - name: Checksum macOS ${{ matrix.arch }} packages
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cd macos/dist
+          shasum -a 256 "TailRemote-${VERSION}-${ARCH}.dmg" "TailRemote-${VERSION}-${ARCH}.zip" "TailRemote-${VERSION}-${ARCH}.tar.xz" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh "TailRemote-${VERSION}-${ARCH}.dmg" "TailRemote-${VERSION}-${ARCH}.zip" "TailRemote-${VERSION}-${ARCH}.tar.xz"
+
+      - name: Upload macOS ${{ matrix.arch }} unsigned packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos-${{ matrix.arch }}-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            macos/dist/TailRemote-${{ needs.meta.outputs.version }}-${{ matrix.arch }}.dmg
+            macos/dist/TailRemote-${{ needs.meta.outputs.version }}-${{ matrix.arch }}.zip
+            macos/dist/TailRemote-${{ needs.meta.outputs.version }}-${{ matrix.arch }}.tar.xz
+            macos/dist/SHA256SUMS.txt
+
+  build-windows:
+    name: Windows x64 (unsigned)
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Cache Mbed TLS (Windows x64)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tailrtc/.deps/mbedtls-min
+          key: mbedtls-win-x64-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.ps1', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/cng_alt/**') }}
+
+      - name: Install esbuild for AST web minification
+        shell: pwsh
+        run: |
+          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION" terser@5.44.1
+          $npmRoot = (npm root -g).Trim()
+          $resolved = $null
+          foreach ($cand in @(
+            (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
+            (Join-Path $npmRoot '@esbuild\win32-x64\esbuild.exe')
+          )) {
+            if (Test-Path -LiteralPath $cand) {
+              $resolved = $cand
+              break
+            }
+          }
+          if (-not $resolved) { throw "Pinned esbuild binary not found under $npmRoot" }
+          $actual = (& $resolved --version).Trim()
+          if ($actual -ne $env:ESBUILD_VERSION) { throw "Expected esbuild $env:ESBUILD_VERSION, got $actual" }
+          "ESBUILD_PATH=$resolved" >> $env:GITHUB_ENV
+
+      - name: Build and package Windows x64 (unsigned)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: ./windows/release.ps1 -Architecture x64 -Version "$env:VERSION"
+
+      - name: Verify packaged Windows release
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          python windows/tests/verify_packaged_release.py "dist/TailRemote-$env:VERSION-windows-x64-setup.exe" "dist/TailRemote-$env:VERSION-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaged release verification failed' }
+
+      - name: Checksum Windows x64 packages
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $files = @(
+            "dist/TailRemote-$env:VERSION-windows-x64-setup.exe",
+            "dist/TailRemote-$env:VERSION-windows-x64.zip"
+          )
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower()
+            "{0}  {1}" -f $hash, (Split-Path -Leaf $file)
+          }
+          $lines | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+          Get-Content -LiteralPath 'dist/SHA256SUMS.txt'
+          Get-ChildItem -LiteralPath dist -Filter "TailRemote-$env:VERSION-windows-x64*" | Format-Table Name, Length
+
+      - name: Upload Windows x64 unsigned packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows-x64-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe
+            dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64.zip
+            dist/SHA256SUMS.txt
+
+  build-linux-arch:
+    name: Linux Arch x86_64 (unsigned)
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: archlinux:base-devel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            cmake ninja pkgconf libdrm wayland wayland-protocols libpipewire libei wl-clipboard \
+            curl openssl bzip2 tar zstd python nodejs npm x264
+          npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          ESBUILD_DIR=/opt/tailremote-esbuild
+          chmod -R a+rX /opt/tailremote-esbuild
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+
+      - name: Build Arch package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          PKGVER="${VERSION//-/_}"
+          useradd -m builder
+          WORK_DIR="/tmp/tailremote-arch-pkg"
+          mkdir -p "$WORK_DIR" dist
+          cp linux/packaging/arch/PKGBUILD linux/packaging/arch/tailremote.install "$WORK_DIR/"
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" "$WORK_DIR/PKGBUILD"
+          chown -R builder:builder "$WORK_DIR"
+          chmod -R a+rX "$PWD"
+          echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
+          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' ESBUILD_PATH='$ESBUILD_PATH' ESBUILD_VERSION='$ESBUILD_VERSION' makepkg -f --noconfirm"
+          cp "$WORK_DIR"/tailremote-*.pkg.tar.zst dist/
+          ls -lh dist/
+
+      - name: Checksum Arch package
+        run: |
+          cd dist
+          sha256sum tailremote-*.pkg.tar.zst > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh tailremote-*.pkg.tar.zst
+
+      - name: Upload Linux Arch x86_64 unsigned package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux-arch-x86_64-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/tailremote-*.pkg.tar.zst
+            dist/SHA256SUMS.txt
+
+  build-linux-deb:
+    name: Linux .deb ${{ matrix.arch }} (unsigned)
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            esbuild_pkg: linux-x64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            esbuild_pkg: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Debian/Ubuntu build dependencies and pinned esbuild
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libwayland-dev libdrm-dev wayland-protocols libpipewire-0.3-dev \
+            libssl-dev libpam0g-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
+            libxkbcommon0 python3 dpkg-dev binutils
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+
+      - name: Build and test Linux host
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cmake -S linux -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTAILREMOTE_VERSION="$VERSION"
+          cmake --build build-linux --parallel
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Build Debian package
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          ./linux/packaging/deb/build-deb.sh \
+            --binary build-linux/tailremote \
+            --version "$VERSION" \
+            --arch "${{ matrix.arch }}" \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Checksum Debian package
+        run: |
+          cd dist
+          sha256sum tailremote_*.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh tailremote_*.deb
+
+      - name: Upload Linux .deb ${{ matrix.arch }} unsigned package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux-deb-${{ matrix.arch }}-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/tailremote_*.deb
+            dist/SHA256SUMS.txt
