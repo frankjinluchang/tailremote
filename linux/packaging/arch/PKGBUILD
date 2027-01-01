@@ -20,6 +20,11 @@ options=('!debug')
 
 build() {
     local root="${TAILREMOTE_SRC_DIR:-${startdir}/../../..}"
+    # Arch pkgver cannot contain hyphens, so the release workflows replace
+    # them with underscores (e.g. 2.6.0_fork.29). The compiled version must be
+    # strict SemVer (underscores are invalid), so restore the hyphens for
+    # CMake and the update check.
+    local tr_version="${pkgver//_/-}"
     CFLAGS="${CFLAGS//-fexceptions/}"
     CFLAGS="${CFLAGS//-fno-omit-frame-pointer/}"
     CXXFLAGS="${CXXFLAGS//-fexceptions/}"
@@ -27,7 +32,7 @@ build() {
     export CFLAGS CXXFLAGS
     cmake -S "${root}/linux" -B "${srcdir}/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DTAILREMOTE_VERSION="${pkgver}"
+        -DTAILREMOTE_VERSION="${tr_version}"
     cmake --build "${srcdir}/build"
 }
 
