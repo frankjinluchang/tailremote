@@ -27,6 +27,10 @@ This fork release merges upstream v2.6.1 (tag `v2.6.1` at `e2adb37`, plus the po
 - **Host Resolution codec-level reconnect**: Raising Host Resolution beyond the negotiated codec level reconnects the affected owner's session on that display, guarded by the same owner check; the virtual-display routes remain on the fork's local-admin or approved-session paths.
 - **Fork documentation and packaging**: The fork README, fork docs, and deleted upstream translation files remain; the unsigned release-packages lane and its tag-derived versioning are unchanged, and the next fork tag is `v2.6.1-fork.1` (the previous line ended at `v2.6.0-fork.33`).
 
+### Fork release (v2.6.1-fork.5)
+
+- **Web smoke match-screen expectation/state stabilization (test-only)**: After the update-notify smoke added extra reconnect/state transitions, the headless Chromium match-screen checks could observe a display-mode POST before `/api/offer` had assigned a session id (`sessionID: null`) and fail a stale exact-dict expectation. The checks now assert the exact `/api/displays/*/mode` endpoint and width/height/hiDPI while rejecting unknown fields and tolerating the optional `sessionID` field (`null` while a connection attempt is in flight, or the established session id), and the macOS/Retina expectations share one helper. This is test-only; no host, viewer, or workflow behavior changes.
+
 ### Fork release (v2.6.1-fork.4)
 
 This fork release fixes a Linux OpenSSL 4.1 build break, a Windows updater fallback release-link bug, and the client external-resource guard under CI's pinned esbuild, and hardens the Android emulator proof's Chrome DevTools wait.

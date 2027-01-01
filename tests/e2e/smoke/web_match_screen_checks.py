@@ -7,6 +7,35 @@ import threading
 from typing import Any
 
 
+def assert_mode_post_payload(
+    request: tuple[str, dict[str, Any]],
+    endpoint: str,
+    expected: dict[str, Any],
+    label: str,
+) -> None:
+    """Assert a display-mode POST targets the endpoint with the expected mode fields.
+
+    The viewer always adds ``sessionID: getCurrent()?.id`` to a mode POST. While
+    a WebRTC connection attempt is in flight that id is ``None`` (and the JSON
+    includes ``"sessionID": null``); once ``/api/offer`` resolves it is a
+    non-empty string. Whether the offer has completed by the time Match Screen
+    is clicked is timing-dependent, so the optional ``sessionID`` field is not
+    part of this display-mode contract. Every other field is still exact.
+    """
+    path, body = request
+    if path != endpoint:
+        raise RuntimeError(f"Unexpected {label} POST endpoint: {request!r}")
+    for field, value in expected.items():
+        if body.get(field) != value:
+            raise RuntimeError(f"Unexpected {label} POST payload: {request!r}")
+    extras = set(body) - set(expected) - {"sessionID"}
+    if extras:
+        raise RuntimeError(f"Unexpected {label} POST payload fields: {request!r}")
+    session_id = body.get("sessionID")
+    if session_id is not None and not (isinstance(session_id, str) and session_id):
+        raise RuntimeError(f"Unexpected {label} POST sessionID: {request!r}")
+
+
 def run_match_screen_checks(
     cdp: Any,
     session_id: str,
@@ -121,8 +150,12 @@ def run_match_screen_checks(
         lambda: len(mode_requests) >= 1 and cdp.evaluate("document.querySelector('#panel [data-match]')?.disabled === true", session_id),
         lambda: f"Timed out waiting for notched macOS Match Screen POST: {match_diag()!r}",
     )
-    if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": False}):
-        raise RuntimeError(f"Unexpected macOS mode POST payload: {mode_requests[-1]!r}")
+    assert_mode_post_payload(
+        mode_requests[-1],
+        "/api/displays/mac-1/mode",
+        {"width": 1280, "height": 800, "hiDPI": False},
+        "macOS mode",
+    )
     mac_after = read_match_state()
     if mac_after != {"label": "Matched (1280 × 800)", "disabled": True, "dotHidden": True}:
         raise RuntimeError(f"Notched macOS fullscreen post-match mismatch: {mac_after!r}")
@@ -150,8 +183,12 @@ def run_match_screen_checks(
         lambda: len(mode_requests) >= 2 and cdp.evaluate("document.querySelector('#panel [data-scale=\"2\"]')?.getAttribute('aria-pressed') === 'true'", session_id),
         lambda: f"Timed out waiting for manual Retina 2x Match Screen POST: {match_diag()!r}",
     )
-    if mode_requests[-1] != ("/api/displays/mac-1/mode", {"width": 1280, "height": 800, "hiDPI": True}):
-        raise RuntimeError(f"Unexpected manual Retina mode POST payload: {mode_requests[-1]!r}")
+    assert_mode_post_payload(
+        mode_requests[-1],
+        "/api/displays/mac-1/mode",
+        {"width": 1280, "height": 800, "hiDPI": True},
+        "manual Retina mode",
+    )
     wait_until(
         lambda: cdp.evaluate(
             "(() => { const fieldset = document.querySelector('#panel fieldset'); return Boolean(fieldset && !fieldset.disabled); })()",
