@@ -5,7 +5,7 @@ description: Autonomously install, configure networking, start, inspect, and tro
 
 # TailRemote Fork Agent Skill
 
-TailRemote is the `frankjinluchang/tailremote` fork of the open-source (AGPL-3.0) TailRemote peer-to-peer remote desktop host for macOS, Windows, and Linux Wayland. It is based on upstream v2.6.0. The fork adds HTTPS-only remote access, host approval for Serve and Direct (including the host's own Serve browser), local pending/device management, unattended device provisioning, and retained host/UI extras; it removes 6-character code login, `/T/` links, and the shared Direct token. See [README.md](README.md) for the fork feature list.
+TailRemote is the `frankjinluchang/tailremote` fork of the open-source (AGPL-3.0) TailRemote peer-to-peer remote desktop host for macOS, Windows, and Linux Wayland. It is based on upstream v2.6.1. The fork adds HTTPS-only remote access, host approval for Serve and Direct (including the host's own Serve browser), local pending/device management, unattended device provisioning, and retained host/UI extras; it removes 6-character code login, `/T/` links, and the shared Direct token. See [README.md](README.md) for the fork feature list.
 
 - Upstream original project: <https://github.com/LewisOrton/tailremote>
 - This fork: <https://github.com/frankjinluchang/tailremote>

@@ -3,6 +3,30 @@
 All notable changes to TailRemote are documented in this file.
 Each release section is the single source of truth for GitHub Release notes (extracted via `python3 scripts/extract-changelog.py <version>`).
 
+## v2.6.1 (2026-12-31)
+
+> **Fork note:** The upstream v2.6.1 notes below describe upstream behavior. This fork release merges upstream v2.6.1 and keeps the remote-access model documented in **Fork release (v2.6.0-fork.1)** in the v2.6.0 section below: Direct is HTTPS-only, browser access requires host approval on Serve and Direct, the local admin channel is an AF_UNIX socket, and there is no 6-character code login or legacy-device migration.
+
+A focused macOS update that fixes Apple M1 TailVision video startup, sharpens static text on Apple Silicon, and adds connected stream diagnostics.
+
+### Highlights
+- **Apple M1 TailVision fix**: Worked around an Apple M1 hardware encoder bug so M1 Macs keep the full TailVision experience without disabling it (#455, #459).
+- **Automatic standard HEVC fallback**: Automatically falls back to standard HEVC encoding if VideoToolbox quality probing or setup ever stalls (#455).
+- **Sharper static text and keyframes**: Fixed blurry text on static screens after scrolling stops or keyframe refreshes on macOS HEVC (#464, #465).
+- **Higher default macOS bitrate cap**: Raised the default macOS stream bitrate cap from 25 Mbps to 50 Mbps to match Windows and Linux (#457).
+- **Connected Copy for AI diagnostics**: Added one-click Copy for AI under Stream Settings > Advanced while connected, including resolution, codec, bitrate, and TailVision telemetry.
+
+### Fixes
+- **Display resolution codec-level reconnect**: Automatically reconnects viewers when raising Host Resolution exceeds the negotiated codec level (#461).
+
+### Fork release (v2.6.1-fork.1)
+
+This fork release merges upstream v2.6.1 (tag `v2.6.1` at `e2adb37`, plus the post-release `322f71e` commit that updates the macOS installer size in upstream's README) and keeps the fork's remote-access guarantees and host/UI extras from the v2.6.0 line. HTTPS-only Direct, approval for every browser on Serve and Direct (including the host's own browser), the local AF_UNIX admin channel, approved unattended provisioning, and the removal of 6-character code login, `/T/` links, and the shared Direct token are unchanged. There is no legacy device migration.
+
+- **Upstream diagnostics on fork terms**: Connected stream diagnostics (`tailremote status`, `status --json`, and Copy for AI in Stream Settings > Advanced) are included. Session diagnostics in `/api/status` remain behind the fork's approval/session gate, and the status `clientIp` reports the fork's approved client address.
+- **Host Resolution codec-level reconnect**: Raising Host Resolution beyond the negotiated codec level reconnects the affected owner's session on that display, guarded by the same owner check; the virtual-display routes remain on the fork's local-admin or approved-session paths.
+- **Fork documentation and packaging**: The fork README, fork docs, and deleted upstream translation files remain; the unsigned release-packages lane and its tag-derived versioning are unchanged, and the next fork tag is `v2.6.1-fork.1` (the previous line ended at `v2.6.0-fork.33`).
+
 ## v2.6.0 (2026-12-31)
 
 > **Fork note:** The upstream v2.6.0 notes below describe upstream behavior. This fork release adopts upstream's auth/TLS stack but changes remote access as described in the **Fork release (v2.6.0-fork.1)** subsection at the end of this section: Direct is HTTPS-only (no plaintext HTTP on the LAN port), the 6-character code login and `/T/` links are removed, approval covers Serve as well as Direct, and no legacy devices are migrated.
