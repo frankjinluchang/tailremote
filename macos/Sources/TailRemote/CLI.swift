@@ -75,7 +75,7 @@ enum TailRemoteCLI {
           tailremote stop                    Stop the running TailRemote host
           tailremote status                  Show host status, URL, displays, and online peers
           tailremote url                     Print this device's HTTPS remote desktop URL
-          tailremote update                  Check for updates and install if available
+          tailremote update                  Check for updates and show the release page
           tailremote display add --width W --height H [--hidpi]
                                              Create a virtual display
           tailremote display remove          Remove the virtual display
@@ -203,6 +203,7 @@ enum TailRemoteCLI {
             let current = rawStr(update, "current") ?? ""
             let available = rawStr(update, "available") ?? ""
             let state = rawStr(update, "state") ?? "idle"
+            let autoInstall = (update?["autoInstall"] as? Bool) ?? true
             if available.isEmpty || available == current || state == "idle" {
                 if current.isEmpty {
                     puts("Up to date.")
@@ -212,18 +213,16 @@ enum TailRemoteCLI {
                 return 0
             }
 
-            switch localRequest(method: "POST", path: "/api/update/install", body: nil, timeout: 15) {
-            case .notRunning:
-                return fail(notRunningMsg)
-            case .transportError(let message):
-                return fail(message)
-            case .response(let installCode, let installData):
-                guard installCode == 200 else {
-                    return fail(extractError(installData) ?? "Could not start update.")
-                }
-                out("Updating " + current + " -> " + available + "...")
-                return 0
+            out("Update available: " + current + " -> " + available)
+            let releasePage = str(update, "releaseUrl")
+                ?? UpdateRelease.fallbackReleaseURL(forVersion: available)?.absoluteString
+            if let releasePage, !releasePage.isEmpty {
+                out("Release page: " + releasePage)
             }
+            if !autoInstall {
+                out("Automatic installation is disabled. Download and verify the update from the release page.")
+            }
+            return 0
         }
     }
 

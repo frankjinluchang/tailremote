@@ -277,7 +277,9 @@ void tr_panel_draw_update_sheet(const tr_gfx_t *g, cairo_t *cr,
                      : now_hot ? pal->accent_hover
                                : pal->accent;
     tr_panel_draw_primary_btn_chrome(g, cr, l->update_sheet_now_btn, 8.0, now_bg, pal);
-    tr_panel_draw_text_box(g, cr, st->update_sha256[0] ? "Update Now" : "View Release",
+    tr_panel_draw_text_box(g, cr,
+                           (st->update_auto_install && st->update_sha256[0]) ? "Update Now"
+                                                                            : "View Release",
                            l->update_sheet_now_btn.x, l->update_sheet_now_btn.y,
                            l->update_sheet_now_btn.w, l->update_sheet_now_btn.h,
                            &f_btn, pal->accent_fg);

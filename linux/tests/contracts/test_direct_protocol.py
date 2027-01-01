@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,15 @@ PERSISTENT_COOKIE = re.compile(
     r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure$")
 ONCE_COOKIE = re.compile(
     r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Secure$")
+OFFER_SDP = "\r\n".join([
+    "v=0", "o=- 6003 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0",
+    "m=video 9 UDP/TLS/RTP/SAVPF 104", "c=IN IP4 127.0.0.1",
+    "a=ice-ufrag:candufrag", "a=ice-pwd:candpassword123456789012",
+    "a=fingerprint:sha-256 " + ":".join(["11"] * 32),
+    "a=setup:actpass", "a=mid:0", "a=recvonly", "a=rtcp-mux",
+    "a=rtpmap:104 H264/90000", "a=fmtp:104 packetization-mode=1;profile-level-id=640032",
+    "",
+])
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -210,6 +220,45 @@ class DirectProtocol(unittest.TestCase):
 
     def pending_json(self):
         return json.loads(self.cli(["access", "pending", "--json"]).stdout)
+
+    def approve_device(self, *, tls=False, tailnet=False):
+        handle = self.pair_request(tls=tls, tailnet=tailnet)
+        data, headers = self.prompt_decide(handle, "y", tls=tls, tailnet=tailnet)
+        self.assertEqual(data["scope"], "persistent")
+        return self.session(headers.get("set-cookie"))
+
+    def make_offer(self, *, tls=False, tailnet=False, cookie, client_id="probe"):
+        origin = f"https://127.0.0.1:{self.direct}" if tls else "https://desk.ts.net:7443"
+        status, data, _ = self.call(
+            "/api/offer",
+            {"displayID": "monitor", "clientId": client_id, "sdp": OFFER_SDP, "fps": 30},
+            tls=tls, tailnet=tailnet, cookie=cookie, headers={"Origin": origin})
+        self.assertEqual(status, 200, data)
+        return data["sdp"]
+
+    @staticmethod
+    def offer_candidate_ips(sdp):
+        return re.findall(r"^a=candidate:\d+ 1 udp \d+ (\S+) \d+ typ host", sdp, re.M)
+
+    def peer_certificate(self):
+        ctx = ssl._create_unverified_context()
+        with socket.create_connection(("127.0.0.1", self.direct), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                der = tls.getpeercert(binary_form=True)
+        pem_path = self.root / "peer-cert.pem"
+        pem_path.write_text(ssl.DER_cert_to_PEM_cert(der))
+        return ssl._ssl._test_decode_cert(str(pem_path))
+
+    @staticmethod
+    def cert_sans(cert):
+        sans = set()
+        for kind, value in cert.get("subjectAltName", []):
+            if kind == "IP Address":
+                value = str(ipaddress.ip_address(value))
+            elif kind == "DNS":
+                value = value.lower()
+            sans.add((kind, value))
+        return sans
 
     # ------------------------------------------------------------------
     def test_auth_info_legacy_routes_and_unauthenticated(self):
@@ -761,6 +810,81 @@ class DirectProtocol(unittest.TestCase):
             _, access, _ = self.admin_call("GET", "/api/access")
             self.assertEqual(access["devices"], [])
             self.assertEqual(access["pending"], [])
+
+    def assert_direct_offer_candidates(self, sdp):
+        got = self.offer_candidate_ips(sdp)
+        self.assertIn("100.64.0.1", got)
+        self.assertEqual(got.count("100.64.0.1"), 1)
+        self.assertIn("192.168.0.5", got)
+        if "fd7a:115c:a1e0::1" in got:
+            self.assertEqual(
+                got, ["100.64.0.1", "fd7a:115c:a1e0::1", "192.168.0.5", "fd00::5"])
+        else:
+            # IPv4-only kernels make tailrtc filter IPv6 candidates.
+            self.assertEqual(got, ["100.64.0.1", "192.168.0.5"])
+        self.assertRegex(sdp, r"(?m)^c=IN IP4 100\.64\.0\.1\r$")
+        self.assertRegex(sdp, r"(?m)^a=rtcp:\d+ IN IP4 100\.64\.0\.1\r$")
+
+    def test_direct_and_serve_offer_advertise_tailnet_candidates_first(self):
+        with self.host():
+            direct_cookie = self.approve_device(tls=True)
+            self.assert_direct_offer_candidates(
+                self.make_offer(tls=True, cookie=direct_cookie))
+            serve_cookie = self.approve_device(tailnet=True)
+            self.assert_direct_offer_candidates(
+                self.make_offer(tailnet=True, cookie=serve_cookie))
+        with self.host("direct"):
+            cookie = self.approve_device(tls=True)
+            self.assert_direct_offer_candidates(
+                self.make_offer(tls=True, cookie=cookie))
+
+    def test_status_advertises_tailnet_first_direct_urls(self):
+        with self.host():
+            _, status, _ = self.admin_call("GET", "/api/status")
+            direct = status["direct"]
+            self.assertTrue(direct["enabled"])
+            expected = f"https://100.64.0.1:{self.direct}/"
+            self.assertEqual(direct["urls"][0], expected)
+            _, changed, _ = self.admin_call("POST", "/api/direct", {"enabled": True})
+            self.assertTrue(changed["enabled"])
+            self.assertEqual(changed["urls"][0], expected)
+            self.assertNotIn("token", changed)
+        with self.host("direct"):
+            _, status, _ = self.admin_call("GET", "/api/status")
+            self.assertEqual(status["direct"]["urls"][0],
+                             f"https://100.64.0.1:{self.direct}/")
+
+    def test_direct_cert_sans_and_renewal_keep_host_key(self):
+        with self.host():
+            _, info, _ = self.call("/api/auth-info", tls=True)
+            host_key = info["hostKey"]
+            cert = self.peer_certificate()
+            sans = self.cert_sans(cert)
+            serial = cert["serialNumber"]
+            for entry in (("DNS", "localhost"), ("DNS", "desk.tailnet.ts.net"),
+                          ("DNS", "desk.ts.net"), ("IP Address", "127.0.0.1"),
+                          ("IP Address", "100.64.0.1"),
+                          ("IP Address", "fd7a:115c:a1e0::1")):
+                self.assertIn(entry, sans)
+        # Unchanged SAN set: no rewrite, same key, serial, and SANs.
+        with self.host():
+            _, info2, _ = self.call("/api/auth-info", tls=True)
+            self.assertEqual(info2["hostKey"], host_key)
+            cert2 = self.peer_certificate()
+            self.assertEqual(cert2["serialNumber"], serial)
+            self.assertEqual(self.cert_sans(cert2), sans)
+        # Changed desired SAN set: leaf is rebuilt, old SAN removed, key kept.
+        self.env["TAILREMOTE_TEST_TS_DNS"] = "desk-2.tailnet.ts.net"
+        with self.host():
+            _, info3, _ = self.call("/api/auth-info", tls=True)
+            self.assertEqual(info3["hostKey"], host_key)
+            cert3 = self.peer_certificate()
+            sans3 = self.cert_sans(cert3)
+            self.assertNotEqual(cert3["serialNumber"], serial)
+            self.assertIn(("DNS", "desk-2.tailnet.ts.net"), sans3)
+            self.assertNotIn(("DNS", "desk.tailnet.ts.net"), sans3)
+            self.assertIn(("IP Address", "100.64.0.1"), sans3)
+            self.assertIn(("IP Address", "fd7a:115c:a1e0::1"), sans3)
 
 
 if __name__ == "__main__":

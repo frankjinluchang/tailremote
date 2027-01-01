@@ -312,8 +312,15 @@ class HTTPContract(unittest.TestCase):
         (self.root / 'private.txt').write_bytes(b'private parent resource')
         for name in ['app.js', 'style.css', 'image.webp', 'icon.png', 'icon.svg', 'app.webmanifest']:
             (self.web / name).write_bytes(('fixture:' + name).encode())
+        self.i18n_locales = ['zh-Hans', 'zh-Hant', 'ja', 'ko', 'de', 'fr', 'es', 'pt']
+        (self.web / 'i18n').mkdir()
+        for lang in self.i18n_locales:
+            (self.web / 'i18n' / f'{lang}.json').write_bytes(self.i18n_pack(lang))
         self.addCleanup(self.tmp.cleanup)
         self.start_host()
+    @staticmethod
+    def i18n_pack(lang):
+        return ('{"stage.aria":"fixture:' + lang + '"}').encode()
     def start_host(self):
         self.log = open(self.root / 'host.log', 'w')
         self.key_path = self.root / 'local.key'
@@ -584,8 +591,21 @@ class HTTPContract(unittest.TestCase):
             with self.subTest(file=file):
                 r = self.request('/'+file); self.assertEqual(r[0], 200); self.assertEqual(r[1]['content-type'], mime)
                 self.assertEqual(r[2], ('fixture:'+file).encode()); head=self.request('/'+file, 'HEAD'); self.assertEqual(head[0],200); self.assertEqual(head[2], b''); self.assertEqual(int(head[1]['content-length']),len(r[2]))
-        for p in ['/../private.txt', '/%2e%2e/private.txt', '/sub/file.js', '/missing.js']:
-            self.assertEqual(self.request(p)[0], 404)
+        # Host-served locale packs live in a nested i18n/ directory and must be
+        # reachable without an approval cookie even with the cache-busting query.
+        for lang in self.i18n_locales:
+            with self.subTest(i18n=lang):
+                r = self.request(f'/i18n/{lang}.json?v=889493d705d2')
+                self.assertEqual(r[0], 200)
+                self.assertEqual(r[1]['content-type'], 'application/json')
+                self.assertEqual(r[2], self.i18n_pack(lang))
+                head = self.request(f'/i18n/{lang}.json?v=889493d705d2', 'HEAD')
+                self.assertEqual(head[0], 200); self.assertEqual(head[2], b'')
+                self.assertEqual(int(head[1]['content-length']), len(r[2]))
+        for p in ['/../private.txt', '/%2e%2e/private.txt', '/sub/file.js', '/missing.js',
+                  '/i18n/../private.txt', '/i18n/%2e%2e/private.txt', '/i18n/..%2fprivate.txt',
+                  '/i18n/missing.json', '/i18n/zh-Hans.json/extra', '/sub/i18n/zh-Hans.json']:
+            self.assertEqual(self.request(p)[0], 404, p)
     def test_loopback_security(self):
         for h in [{'Tailscale-Funnel-Request':'true'}, {'Host':'unknown.test'}, {'X-Forwarded-For':'100.64.0.9'}, {'Host':'unknown.test','X-Forwarded-For':'100.64.0.9'}]:
             self.assertEqual(self.request(headers=h)[0], 403)

@@ -1264,6 +1264,23 @@ def verify_panel_previews(
     if access_disabled.read_bytes() != no_access_bytes:
         raise RuntimeError("Access tab did not fall back to Tailscale when /api/access is disabled")
 
+    update_sheet = render_panel_preview(
+        binary, env, home, previews / "update-sheet.png",
+        {"TAILREMOTE_PREVIEW_UPDATE": "2.4.0", "TAILREMOTE_PREVIEW_UPDATE_SHEET": "1"},
+    )
+    if png_dimensions(update_sheet) != (ACCESS_PREVIEW_W, TAILSCALE_PREVIEW_H):
+        raise RuntimeError("Update sheet preview has unexpected dimensions")
+    if update_sheet.read_bytes() == default_png.read_bytes():
+        raise RuntimeError("Update sheet preview did not open the update sheet")
+    upd_channels, upd_rows = read_png_rows(update_sheet)
+    update_primary_bright, _, _ = luma_counts(
+        upd_rows, upd_channels, (262, 381, 122, 32), 150.0, 50.0
+    )
+    if update_primary_bright < 100:
+        raise RuntimeError(
+            f"Update sheet primary button label not visible (bright pixels={update_primary_bright})"
+        )
+
     toggle_default = default_png.read_bytes()
     toggle_variants = {
         "cursor-off.png": {"TAILREMOTE_PREVIEW_EMBEDDED_CURSOR": "0"},
@@ -1281,7 +1298,7 @@ def verify_panel_previews(
             raise RuntimeError(f"Host-options preview {name} did not change the host-options strip")
 
     return {
-        "previews": len(toggle_variants) + 10,
+        "previews": len(toggle_variants) + 11,
         "tailscale_note_bright": note_bright,
         "direct_note_bright": direct_note_bright,
         "direct_qr_bright": qr_bright,
@@ -1290,6 +1307,7 @@ def verify_panel_previews(
         "access_trust_bright": trust_bright,
         "access_deny_bright": deny_bright,
         "access_revoke_bright": revoke_bright,
+        "update_primary_bright": update_primary_bright,
     }
 
 

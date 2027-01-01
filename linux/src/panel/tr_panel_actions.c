@@ -1129,6 +1129,8 @@ static void *update_launch_worker(void *arg) {
     if (!job->show_sheet) {
         if (!job->info.available) {
             snprintf(toast, sizeof(toast), "No update available");
+        } else if (!job->info.auto_install) {
+            snprintf(toast, sizeof(toast), "Automatic updates are disabled");
         } else if (tr_update_launch_terminal(job->info.latest, job->info.pkg_url, job->info.sha256)) {
             snprintf(toast, sizeof(toast), "Opening terminal to update...");
         } else {
@@ -1174,6 +1176,7 @@ void tr_panel_poll_update_result(tr_wl_panel_t *p) {
         snprintf(p->state.update_release_url, sizeof(p->state.update_release_url), "%s", p->update_result.release_url);
         snprintf(p->state.update_pkg_url, sizeof(p->state.update_pkg_url), "%s", p->update_result.pkg_url);
         snprintf(p->state.update_sha256, sizeof(p->state.update_sha256), "%s", p->update_result.sha256);
+        p->state.update_auto_install = p->update_result.auto_install;
         if (p->update_show_sheet) p->state.update_sheet_open = p->state.update_available;
         tr_panel_relayout(p);
         p->dirty = true;
@@ -1211,6 +1214,7 @@ static void action_run_update(tr_wl_panel_t *p, bool show_sheet) {
     if (!job) return;
     job->panel = p;
     job->info.available = p->state.update_available;
+    job->info.auto_install = p->state.update_auto_install;
     job->checked_ms = p->update_checked_ms;
     job->show_sheet = show_sheet;
     snprintf(job->info.latest, sizeof(job->info.latest), "%s", p->state.update_latest);
@@ -1232,6 +1236,28 @@ static void action_run_update(tr_wl_panel_t *p, bool show_sheet) {
         free(job);
         tr_panel_show_toast(p, "Failed to launch update", 2000);
     }
+}
+
+static bool update_url_is_safe_https(const char *url) {
+    return url && strncmp(url, "https://", 8) == 0 && tr_update_is_safe_url(url);
+}
+
+/* Open the release page for the available update in the default browser.
+ * Only safe HTTPS links are opened; absent/unsafe links fall back to the fork
+ * release tag (never upstream). */
+static void action_open_update_release_page(tr_wl_panel_t *p) {
+    char fallback[320];
+    const char *url = p->state.update_release_url;
+    if (!update_url_is_safe_https(url)) {
+        const char *ver = p->state.update_latest[0] ? p->state.update_latest : p->state.version;
+        if (ver[0]) {
+            snprintf(fallback, sizeof(fallback), TR_UPDATE_FORK_RELEASE_BASE "/tag/v%s", ver);
+        } else {
+            snprintf(fallback, sizeof(fallback), "%s", TR_UPDATE_FORK_RELEASE_BASE);
+        }
+        url = fallback;
+    }
+    tr_panel_open_default_browser(url);
 }
 
 static void action_peer_copy_url(tr_wl_panel_t *p, int idx) {
@@ -1312,12 +1338,10 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     case TR_HIT_UPDATE_SHEET_NOW:
         p->state.update_sheet_open = false;
         tr_panel_relayout(p);
-        if (p->state.update_sha256[0]) {
+        if (p->state.update_auto_install && p->state.update_sha256[0]) {
             action_run_update(p, false);
         } else {
-            const char *url = p->state.update_release_url;
-            tr_panel_open_default_browser(tr_update_is_safe_url(url)
-                ? url : "https://github.com/LewisOrton/tailremote/releases");
+            action_open_update_release_page(p);
         }
         break;
     case TR_HIT_UPDATE_SHEET_LATER:

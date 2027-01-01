@@ -174,4 +174,85 @@ extension UpdaterMenuTests {
             _ = await waitUntil { if case .error = updater.state { return true }; return false }
         }
     }
+
+    func testForkNotifyFeedRefreshesWithoutDownloadingAndRejectsUpstream() async throws {
+        let app = try createAppBundle(
+            at: fixtureRoot.appendingPathComponent("ForkFresh/TailRemote.app", isDirectory: true),
+            version: "2.6.1-fork.2"
+        )
+        let executable = app.appendingPathComponent("Contents/MacOS/TailRemote")
+        let clock = Locked(Date())
+        let manifestData = Locked(Data())
+        let downloads = Locked<[String]>([])
+
+        StubUpdaterURLProtocol.installHandler { request, proto in
+            if request.url == AppUpdater.manifestURL {
+                proto.respond(headers: ["Content-Type": "application/json"], data: manifestData.value)
+                return
+            }
+            downloads.withLock { $0.append(request.url?.absoluteString ?? "") }
+            proto.respond(status: 404, data: Data())
+        }
+
+        func publish(_ version: String) {
+            let payload: [String: Any] = [
+                "version": version,
+                "notes": "Fork notes",
+                "autoInstall": false,
+                "releaseUrl": "https://github.com/frankjinluchang/tailremote/releases/tag/v\(version)",
+                "platforms": [
+                    "macos": [
+                        "version": version,
+                        "url": "https://github.com/frankjinluchang/tailremote/releases/download/v\(version)/TailRemote-\(version).zip",
+                        "sha256": String(repeating: "d", count: 64),
+                    ],
+                ],
+            ]
+            manifestData.value = try! JSONSerialization.data(withJSONObject: payload)
+        }
+
+        let updater = AppUpdater(
+            now: { clock.value },
+            makeSessionConfiguration: {
+                let config = URLSessionConfiguration.ephemeral
+                config.protocolClasses = [StubUpdaterURLProtocol.self]
+                return config
+            },
+            executableURLProvider: { executable },
+            openURL: { _ in true }
+        )
+
+        publish("2.6.1-fork.3")
+        await updater.checkForUpdates(manual: false, showAlerts: false)
+        XCTAssertEqual(updater.currentVersion, "2.6.1-fork.2")
+        XCTAssertEqual(updater.availableRelease?.version, "2.6.1-fork.3")
+        XCTAssertEqual(updater.availableRelease?.autoInstall, false)
+        XCTAssertEqual(updater.remoteStatusPayload()["autoInstall"] as? Bool, false)
+        XCTAssertEqual(
+            updater.remoteStatusPayload()["releaseUrl"] as? String,
+            "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.3"
+        )
+
+        // Stale refresh picks up the next fork release and still does not install.
+        publish("2.6.1-fork.10")
+        clock.value = clock.value.addingTimeInterval(301)
+        updater.checkIfStale()
+        let refreshed = await waitUntil { updater.availableRelease?.version == "2.6.1-fork.10" }
+        XCTAssertTrue(refreshed)
+        let latest = try XCTUnwrap(updater.availableRelease)
+        XCTAssertEqual(updater.state, .available(latest))
+        XCTAssertFalse(updater.installAvailableForRemote())
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(downloads.value.isEmpty)
+        XCTAssertEqual(updater.state, .available(latest))
+
+        // A higher plain/upstream version must never be offered to a fork build.
+        publish("2.6.2")
+        clock.value = clock.value.addingTimeInterval(301)
+        await updater.checkForUpdates(manual: false, showAlerts: false)
+        XCTAssertNil(updater.availableRelease)
+        XCTAssertEqual(updater.remoteStatusPayload()["state"] as? String, "idle")
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(downloads.value.isEmpty)
+    }
 }

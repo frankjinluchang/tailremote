@@ -369,6 +369,7 @@ bool Server::staticFile(const std::string& path, Response& res) const {
         else { ext.clear(); break; }
     }
     static const Fields types{{".html","text/html"},{".js","text/javascript"},{".css","text/css"},
+                              {".json","application/json"},
                               {".webp","image/webp"},{".png","image/png"},{".svg","image/svg+xml"},
                               {".webmanifest","application/manifest+json"}};
     auto it = types.find(lower(ext));

@@ -1,4 +1,4 @@
-export const I18N_VERSION = '889493d705d2';
+export const I18N_VERSION = '290a99cc889f';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -13,9 +13,18 @@ export const SUPPORTED_LOCALES = [
 ];
 
 const SUPPORTED_SET = new Set(SUPPORTED_LOCALES);
-const DEFAULT_CDN_BASE = 'https://dl.tailremote.com/i18n';
+// Locale packs are static assets shipped and served by the host itself. The
+// base stays origin-relative so the viewer works from any host without an
+// external web dependency; deployments behind a path prefix can still set
+// __TAILREMOTE_I18N_BASE__.
+const DEFAULT_I18N_BASE = '/i18n';
 const DEFAULT_FETCH_TIMEOUT_MS = 4000;
-const STORAGE_PREFIX = 'tailremote.i18n.';
+// Cache namespace for host-served packs. It is versioned independently of
+// I18N_VERSION so clients that cached the retired upstream CDN packs (which
+// share the same pack hash) ignore and drop those stale entries instead of
+// keeping the old translations forever.
+const STORAGE_PREFIX = 'tailremote.i18n.host.';
+const LEGACY_STORAGE_PREFIX = 'tailremote.i18n.';
 
 const EN_DICT = {
   "stage.aria": "Remote desktop",
@@ -175,8 +184,11 @@ const EN_DICT = {
   "transfer.multiProgress": "{count} items ({done}/{total} files)",
   "update.buttonAria": "Update host",
   "update.buttonTitle": "Update host to v{version}",
+  "update.availableTitle": "Update available: v{version}",
+  "update.availableAria": "Update available",
   "update.panelTitle": "New Version",
   "update.action": "Update Host",
+  "update.viewRelease": "View Release",
   "update.downloading": "Downloading v{version}… {pct}%",
   "update.verifying": "Verifying update…",
   "update.installing": "Installing & restarting…",
@@ -195,6 +207,25 @@ let languageListenerBound = false;
 
 function storageKey(lang) {
   return STORAGE_PREFIX + lang + '.' + I18N_VERSION;
+}
+
+function isLegacyStorageKey(key) {
+  if (!key || !key.startsWith(LEGACY_STORAGE_PREFIX) || key.startsWith(STORAGE_PREFIX)) return false;
+  const rest = key.slice(LEGACY_STORAGE_PREFIX.length);
+  const dot = rest.indexOf('.');
+  return dot > 0 && SUPPORTED_SET.has(rest.slice(0, dot));
+}
+
+function purgeLegacyCachedPacks() {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const stale = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (isLegacyStorageKey(k)) stale.push(k);
+    }
+    for (const k of stale) localStorage.removeItem(k);
+  } catch {}
 }
 
 function validatePack(obj) {
@@ -249,7 +280,7 @@ function resolveBaseUrl() {
   if (typeof custom === 'string' && custom.trim()) {
     return custom.trim().replace(/\/+$/, '');
   }
-  return DEFAULT_CDN_BASE;
+  return DEFAULT_I18N_BASE;
 }
 
 function resolveTimeoutMs() {
@@ -315,6 +346,7 @@ export function detectBrowserLanguage() {
   return 'en';
 }
 
+purgeLegacyCachedPacks();
 currentLang = detectBrowserLanguage();
 if (currentLang !== 'en') {
   const cached = readCachedPack(currentLang);

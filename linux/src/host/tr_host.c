@@ -229,9 +229,15 @@ static void run_update_check(tr_host_t *host, tr_update_info_t *info, uint64_t c
 
     if (notify_ver[0]) {
         char body[192];
-        snprintf(body, sizeof(body),
-                 "TailRemote v%s is available. Click Update in the TailRemote panel to upgrade.",
-                 notify_ver);
+        if (info->auto_install) {
+            snprintf(body, sizeof(body),
+                     "TailRemote v%s is available. Click Update in the TailRemote panel to upgrade.",
+                     notify_ver);
+        } else {
+            snprintf(body, sizeof(body),
+                     "TailRemote v%s is available. Open the release page in the TailRemote panel to download it.",
+                     notify_ver);
+        }
         (void)tr_omarchy_notify("TailRemote update available", body);
     }
 }
@@ -300,12 +306,15 @@ static void *reaper_thread_main(void *arg) {
             pthread_mutex_lock(&host->mu);
             tr_update_info_t upd = host->update;
             pthread_mutex_unlock(&host->mu);
-            bool launched = upd.available && tr_update_launch_terminal(upd.latest, upd.pkg_url, upd.sha256);
+            bool launched = upd.auto_install && upd.available &&
+                            tr_update_launch_terminal(upd.latest, upd.pkg_url, upd.sha256);
             const char *err = launched
                 ? ""
-                : (upd.available && upd.sha256[0] && tr_update_platform_key()
-                       ? "Could not open a terminal on the host."
-                       : "Automatic update unavailable. Download the latest release from GitHub.");
+                : (!upd.auto_install
+                       ? "Automatic installation is disabled for this update. Open the release page to download it."
+                       : (upd.available && upd.sha256[0] && tr_update_platform_key()
+                              ? "Could not open a terminal on the host."
+                              : "Automatic update unavailable. Download the latest release from GitHub."));
             pthread_mutex_lock(&host->mu);
             host->update_launching = false;
             snprintf(host->update_error, sizeof(host->update_error), "%s", err);
@@ -322,6 +331,9 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     if (!cfg) return NULL;
     tr_host_t *host = (tr_host_t *)calloc(1, sizeof(*host));
     if (!host) return NULL;
+
+    /* Legacy/default policy until a manifest explicitly sets autoInstall=false. */
+    host->update.auto_install = true;
 
     host->cfg = *cfg;
     const char *vision = getenv("TAILREMOTE_TAILVISION");
@@ -417,8 +429,13 @@ int tr_host_start(tr_host_t *host) {
     uint16_t bound_port = tailhttp_port(host->http);
     (void)tr_settings_write_local_admin_port(bound_port);
     if (host->cfg.direct_mode) {
-        char ips[4][64];
-        size_t n = tr_tailscale_local_ipv4s(ips, 4);
+        char local[TR_HOST_MAX_CANDIDATES][64];
+        const char *local_ptrs[TR_HOST_MAX_CANDIDATES];
+        size_t ln = tr_tailscale_local_ipv4s(local, TR_HOST_MAX_CANDIDATES);
+        for (size_t i = 0; i < ln; ++i) local_ptrs[i] = local[i];
+        char ips[TR_HOST_MAX_CANDIDATES][64];
+        size_t n = tr_host_select_direct_ipv4s(host->ts.ipv4, local_ptrs, ln,
+                                               ips, TR_HOST_MAX_CANDIDATES);
         tr_host_format_direct_share_url(n > 0 ? ips[0] : "127.0.0.1", bound_port,
                                         NULL, host->url, sizeof(host->url));
     } else if (host->ts.running && host->ts.url[0] && !host->cfg.no_serve) {

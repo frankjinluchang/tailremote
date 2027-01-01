@@ -1,12 +1,18 @@
 import AppKit
 import Foundation
 
+enum RemoteInstallDecision: Equatable {
+    case start
+    case noUpdate
+    case autoInstallDisabled(releaseURL: URL?)
+}
+
 @MainActor
 final class AppUpdater {
     static let shared = AppUpdater()
     static let didChangeNotification = Notification.Name("TailRemoteAppUpdaterDidChange")
 
-    nonisolated static let manifestURL = URL(string: "https://updates.tailremote.com/latest.json")!
+    nonisolated static let manifestURL = URL(string: "https://frankjinluchang.github.io/tailremote/latest.json")!
     private static let appBundleRequiredMessage = "Automatic updates are only available when running from TailRemote.app."
 
     enum State: Equatable {
@@ -27,8 +33,10 @@ final class AppUpdater {
     }
     var onStateChanged: (([String: Any]) -> Void)?
     private(set) var lastAvailableRelease: UpdateRelease?
+    private(set) var lastManifestAutoInstall = true
     let manifestEndpoint: URL
     let now: () -> Date
+    let openURL: @MainActor (URL) -> Bool
     private var manifestCheckInFlight = false
     private var pendingManualAlert = false
     private var checkWaiters: [@MainActor (String?) -> Void] = []
@@ -40,12 +48,14 @@ final class AppUpdater {
         manifestURL: URL = AppUpdater.manifestURL,
         now: @escaping () -> Date = Date.init,
         makeSessionConfiguration: @escaping () -> URLSessionConfiguration = { .ephemeral },
-        executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() }
+        executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() },
+        openURL: @escaping @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
     ) {
         self.manifestEndpoint = manifestURL
         self.now = now
         self.makeSessionConfiguration = makeSessionConfiguration
         self.executableURLProvider = executableURLProvider
+        self.openURL = openURL
         self.cachedInitialVersion = InstalledAppBundle.resolve(executableURL: executableURLProvider())?.version
     }
 
@@ -66,21 +76,40 @@ final class AppUpdater {
         if payload["state"] as? String != "idle", let release = lastAvailableRelease {
             payload["available"] = release.version
             if !release.notes.isEmpty { payload["notes"] = release.notes }
+            if let releaseURL = release.resolvedReleaseURL {
+                payload["releaseUrl"] = releaseURL.absoluteString
+            }
         }
+        payload["autoInstall"] = lastAvailableRelease?.autoInstall ?? lastManifestAutoInstall
         return payload
+    }
+
+    var isAutoInstallEnabled: Bool {
+        lastAvailableRelease?.autoInstall ?? lastManifestAutoInstall
     }
 
     @discardableResult
     func installAvailableForRemote() -> Bool {
-        switch state {
-        case .downloading, .verifying, .installing: return true
-        case .available: prepareAvailableUpdate(install: true)
-        case .checking, .error:
-            guard lastAvailableRelease != nil else { return false }
-            prepareAvailableUpdate(install: true)
-        default: return false
+        if case .start = remoteInstallDecision() { return true }
+        return false
+    }
+
+    func remoteInstallDecision() -> RemoteInstallDecision {
+        guard isAutoInstallEnabled else {
+            return .autoInstallDisabled(releaseURL: lastAvailableRelease?.resolvedReleaseURL)
         }
-        return true
+        switch state {
+        case .downloading, .verifying, .installing:
+            return .start
+        case .available:
+            prepareAvailableUpdate(install: true)
+        case .checking, .error:
+            guard lastAvailableRelease != nil else { return .noUpdate }
+            prepareAvailableUpdate(install: true)
+        default:
+            return .noUpdate
+        }
+        return .start
     }
 
     private var lastCheckedAt: Date = .distantPast
@@ -182,6 +211,7 @@ final class AppUpdater {
                 default:
                     break
                 }
+                self.lastManifestAutoInstall = manifest.autoInstall
                 guard let release = self.release(from: manifest, installed: installed) else {
                     self.lastAvailableRelease = nil
                     self.state = .idle
@@ -239,7 +269,7 @@ final class AppUpdater {
             case .downloading, .verifying, .installing: return
             default: break
             }
-            if install { self.install(release: release) }
+            if install && release.autoInstall { self.install(release: release) }
             else { self.showAvailableUpdate(release) }
         }
         if manifestCheckInFlight || now().timeIntervalSince(lastCheckedAt) >= minInterval {
@@ -273,6 +303,10 @@ final class AppUpdater {
             state = .error(Self.appBundleRequiredMessage)
             return
         }
+        guard isAutoInstallEnabled else {
+            prepareAvailableUpdate(install: false, minInterval: 0)
+            return
+        }
         prepareAvailableUpdate(install: true, minInterval: 0)
     }
 
@@ -294,11 +328,17 @@ final class AppUpdater {
             version: version,
             notes: manifest.localizedNotes(for: AppLanguage.shared.resolvedCode),
             urls: selected.urls,
-            sha256: selected.sha256
+            sha256: selected.sha256,
+            releaseUrl: manifest.releaseUrl ?? UpdateRelease.fallbackReleaseURL(forVersion: version),
+            autoInstall: manifest.autoInstall
         )
     }
 
     func install(release: UpdateRelease) {
+        guard release.autoInstall else {
+            NSLog("TailRemote update install skipped: automatic installation is disabled for %@.", release.version)
+            return
+        }
         let opID = cancelActiveOperation()
         lastAvailableRelease = release
         let target: InstalledAppBundle
@@ -407,14 +447,31 @@ final class AppUpdater {
         alert.alertStyle = .informational
         alert.messageText = AppLanguage.t("update.availableTitle", ["version": release.version])
         alert.informativeText = release.notes
-        let updateButton = alert.addButton(withTitle: AppLanguage.t("update.now"))
-        updateButton.keyEquivalent = "\r"
+        let notifyOnly = !release.autoInstall
+        let primaryTitle = notifyOnly ? AppLanguage.t("update.viewRelease") : AppLanguage.t("update.now")
+        let primaryButton = alert.addButton(withTitle: primaryTitle)
+        primaryButton.keyEquivalent = "\r"
         let laterButton = alert.addButton(withTitle: AppLanguage.t("update.later"))
         laterButton.keyEquivalent = "\u{1b}"
         NonModalAlert.present(alert, tag: "update-available", onResponse: { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
-            self.prepareAvailableUpdate(install: true)
+            if notifyOnly {
+                self.openReleasePage(for: release)
+            } else {
+                self.prepareAvailableUpdate(install: true)
+            }
         })
+    }
+
+    private func openReleasePage(for release: UpdateRelease) {
+        guard let url = release.resolvedReleaseURL,
+              url.scheme?.lowercased() == "https" else {
+            NSLog("TailRemote update release page is unavailable for %@.", release.version)
+            return
+        }
+        if !openURL(url) {
+            NSLog("TailRemote update release page could not be opened: %@", url.absoluteString)
+        }
     }
 
     @inline(never)
@@ -436,7 +493,7 @@ final class AppUpdater {
             summary: summary,
             context: context,
             rawError: rawError,
-            status: "currentVersion=\(currentVersion), manifestURL=\(Self.manifestURL.absoluteString)"
+            status: "currentVersion=\(currentVersion), manifestURL=\(manifestEndpoint.absoluteString)"
         )
     }
 }

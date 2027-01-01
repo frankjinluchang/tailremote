@@ -722,6 +722,8 @@ void apply(Snapshot next) {
             next.updateAvailable = model.updateAvailable;
             next.updateNotes = model.updateNotes;
             next.updateCurrent = model.updateCurrent;
+            next.updateReleaseUrl = model.updateReleaseUrl;
+            next.updateAutoInstall = model.updateAutoInstall;
         }
         if (!next.updateAvailable.empty()) {
             dialogs.activeUpdateCurrentVer = next.updateCurrent.empty() ? tv::updater::currentVersion() : next.updateCurrent;
@@ -731,6 +733,8 @@ void apply(Snapshot next) {
         next.updateAvailable = dialogs.activeUpdateInfo->version;
         next.updateNotes = dialogs.activeUpdateInfo->notes;
         next.updateCurrent = dialogs.activeUpdateCurrentVer;
+        next.updateReleaseUrl = dialogs.activeUpdateInfo->releaseUrl;
+        next.updateAutoInstall = dialogs.activeUpdateInfo->autoInstall;
     }
     hasFetched = true;
     model = std::move(next);

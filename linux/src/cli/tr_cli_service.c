@@ -404,6 +404,22 @@ int tr_cli_cmd_update(int argc, char **argv) {
         return 0;
     }
 
+    /* Notify-only feed policy: never install automatically or print an
+     * auto-install command; point the user at the fork release page. */
+    if (!info.auto_install) {
+        const char *current = info.current[0] ? info.current : TAILREMOTE_VERSION;
+        if (check_only) {
+            printf("Current:  %s\n", current);
+            printf("Latest:   %s\n", info.latest);
+            if (info.release_url[0]) printf("Release:  %s\n", info.release_url);
+        } else {
+            printf("Update available: %s -> %s\n", current, info.latest);
+            if (info.release_url[0]) printf("Release:  %s\n", info.release_url);
+        }
+        printf("Automatic installation is disabled for this update. Open the release page to download it.\n");
+        return 0;
+    }
+
     char cmd[1024];
     bool has_cmd = tr_update_format_command(info.latest, info.pkg_url, info.sha256, cmd, sizeof(cmd));
 
@@ -422,12 +438,14 @@ int tr_cli_cmd_update(int argc, char **argv) {
     }
 
     if (!has_cmd) {
+        char fallback[320];
+        snprintf(fallback, sizeof(fallback), TR_UPDATE_FORK_RELEASE_BASE "/tag/v%s",
+                 info.latest);
         char msg[512];
         snprintf(msg, sizeof(msg),
                  "Automatic update unavailable. Download v%s from %s",
                  info.latest,
-                 info.release_url[0] ? info.release_url
-                                     : "https://github.com/LewisOrton/tailremote/releases");
+                 info.release_url[0] ? info.release_url : fallback);
         return tr_cli_fail(msg);
     }
 

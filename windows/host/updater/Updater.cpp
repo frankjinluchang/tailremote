@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cwchar>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,11 +57,21 @@ namespace {
 struct SemVer {
     int major = 0, minor = 0, patch = 0;
     std::string prerelease;
+    bool forkTagged = false;
+    uint64_t forkNumber = 0;
     bool valid = false;
 };
 
+std::string trimCopy(std::string_view s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(first, last - first + 1));
+}
+
 SemVer parseSemVer(std::string s) {
     SemVer v;
+    s = trimCopy(s);
     if (!s.empty() && (s.front() == 'v' || s.front() == 'V')) s.erase(s.begin());
     auto plus = s.find('+');
     if (plus != std::string::npos) s.erase(plus);
@@ -75,6 +86,19 @@ SemVer parseSemVer(std::string s) {
     v.major = a;
     v.minor = b;
     v.patch = (count >= 3) ? c : 0;
+    if (!v.prerelease.empty() && v.prerelease.rfind("fork.", 0) == 0) {
+        const std::string digits = v.prerelease.substr(5);
+        if (digits.empty()) return v;
+        uint64_t n = 0;
+        for (unsigned char ch : digits) {
+            if (ch < '0' || ch > '9') return v;
+            const uint64_t digit = static_cast<uint64_t>(ch - '0');
+            if (n > (std::numeric_limits<uint64_t>::max() - digit) / 10) return v;
+            n = n * 10 + digit;
+        }
+        v.forkTagged = true;
+        v.forkNumber = n;
+    }
     v.valid = true;
     return v;
 }
@@ -111,6 +135,26 @@ std::string currentVersion() {
         if (size > 0) {
             std::vector<uint8_t> buf(size);
             if (GetFileVersionInfoW(self.c_str(), 0, size, buf.data())) {
+                auto queryString = [&](const wchar_t* key) -> std::string {
+                    wchar_t* value = nullptr;
+                    UINT len = 0;
+                    if (!VerQueryValueW(buf.data(), key, reinterpret_cast<void**>(&value), &len) ||
+                        !value || len == 0) return {};
+                    size_t chars = 0;
+                    while (chars < len && value[chars] != L'\0') ++chars;
+                    if (chars == 0) return {};
+                    const int needed = WideCharToMultiByte(CP_UTF8, 0, value,
+                                                           static_cast<int>(chars), nullptr, 0,
+                                                           nullptr, nullptr);
+                    if (needed <= 0) return {};
+                    std::string out(static_cast<size_t>(needed), '\0');
+                    if (!WideCharToMultiByte(CP_UTF8, 0, value, static_cast<int>(chars),
+                                             out.data(), needed, nullptr, nullptr)) return {};
+                    return trimCopy(out);
+                };
+                std::string full = queryString(L"\\StringFileInfo\\040904b0\\ProductVersion");
+                if (full.empty()) full = queryString(L"\\StringFileInfo\\040904b0\\FileVersion");
+                if (!full.empty()) return full;
                 VS_FIXEDFILEINFO* fi = nullptr;
                 UINT len = 0;
                 if (VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &len) && fi) {
@@ -129,12 +173,63 @@ bool isNewerVersion(const std::string& remote, const std::string& current) {
     auto r = parseSemVer(remote);
     auto c = parseSemVer(current);
     if (!r.valid || !c.valid) return false;
+    // A fork-tagged build must never be offered an upstream (non-fork) release,
+    // even when the remote numeric base is higher.
+    if (c.forkTagged && !r.forkTagged) return false;
     if (r.major != c.major) return r.major > c.major;
     if (r.minor != c.minor) return r.minor > c.minor;
     if (r.patch != c.patch) return r.patch > c.patch;
-    // Stable release > prerelease for same numeric version
+    if (r.forkTagged && c.forkTagged) return r.forkNumber > c.forkNumber;
+    if (r.forkTagged != c.forkTagged) return r.forkTagged;
+    // Stable release > prerelease for same numeric non-fork version
     if (r.prerelease.empty() != c.prerelease.empty()) return r.prerelease.empty();
     return r.prerelease > c.prerelease;
+}
+
+UpdateStatusView describeUpdateStatus(const RemoteSnapshot& s) {
+    UpdateStatusView view;
+    view.current = s.current;
+    view.autoInstall = s.autoInstall;
+    switch (s.phase) {
+    case RemotePhase::Idle:        view.state = "idle"; break;
+    case RemotePhase::Available:   view.state = "available"; break;
+    case RemotePhase::Downloading: view.state = "downloading"; break;
+    case RemotePhase::Verifying:   view.state = "verifying"; break;
+    case RemotePhase::Installing:  view.state = "installing"; break;
+    case RemotePhase::Error:       view.state = "error"; break;
+    }
+    if (s.phase == RemotePhase::Downloading) {
+        view.hasProgress = true;
+        view.progress = std::clamp(s.progress, 0.0, 1.0);
+    }
+    if (s.phase == RemotePhase::Error && !s.error.empty()) view.error = s.error;
+    if (s.phase != RemotePhase::Idle && !s.available.empty()) {
+        view.available = s.available;
+        view.notes = s.notes;
+        view.releaseUrl = s.releaseUrl;
+    }
+    return view;
+}
+
+std::string forkReleaseUrl(std::string version) {
+    version = trimCopy(version);
+    if (!version.empty() && (version.front() == 'v' || version.front() == 'V'))
+        version.erase(version.begin());
+    if (version.empty()) return "https://github.com/frankjinluchang/tailremote/releases";
+    return "https://github.com/frankjinluchang/tailremote/releases/tag/v" + version;
+}
+
+bool isSafeReleaseUrl(std::string_view url) {
+    if (url.size() < 9 || url.size() > 2048) return false;
+    if (url.substr(0, 8) != "https://") return false;
+    bool hasHost = false;
+    for (size_t i = 8; i < url.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(url[i]);
+        if (c <= 0x20 || c == 0x7f || c == '\\') return false;
+        if (c == '/') break;
+        hasHost = true;
+    }
+    return hasHost;
 }
 
 bool isInstalledBuild() {
@@ -182,6 +277,18 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
         return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
     };
     const std::string topVer = trimWS(j.str("version"));
+    bool autoInstall = true;
+    if (j.contains("autoInstall")) {
+        if (!j["autoInstall"].isBool()) {
+            res.error = "Invalid update manifest";
+            return res;
+        }
+        autoInstall = j["autoInstall"].boolean();
+    }
+    // Keep the last seen policy even when no newer version is offered so
+    // /api/status reports the feed's autoInstall value while idle.
+    res.info.autoInstall = autoInstall;
+    const std::string releaseUrlRaw = trimWS(j.str("releaseUrl"));
 
     const std::string baseKey = archKeyBase();
     const std::string setupKey = baseKey + "-setup";
@@ -249,6 +356,9 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
     res.info.urls = std::move(urls);
     res.info.sha256 = detail::toLowerAscii(std::move(sha));
     res.info.isSetup = chosenSetup;
+    res.info.autoInstall = autoInstall;
+    res.info.releaseUrl =
+        isSafeReleaseUrl(releaseUrlRaw) ? releaseUrlRaw : forkReleaseUrl(remoteVer);
     return res;
 }
 
@@ -262,6 +372,7 @@ struct RemoteManager::Impl {
     bool checking = false;
     bool installPending = false;
     std::string lastLanguage = "en";
+    std::wstring manifestUrlOverride;
     ULONGLONG lastCheckedAtMs = 0;
 
     Impl() {
@@ -335,6 +446,11 @@ RemoteSnapshot RemoteManager::snapshot() const {
     return impl_->snapshotLocked();
 }
 
+void RemoteManager::setManifestUrlOverride(const std::wstring& url) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->manifestUrlOverride = url;
+}
+
 void RemoteManager::checkIfStale(const std::string& resolvedLang, const std::string& skippedVersion,
                                  uint64_t minIntervalMs) {
     {
@@ -348,6 +464,7 @@ void RemoteManager::checkIfStale(const std::string& resolvedLang, const std::str
 }
 
 void RemoteManager::checkAsync(const std::string& resolvedLang, const std::string& skippedVersion) {
+    std::wstring manifestUrl;
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->checking || impl_->installPending ||
@@ -359,10 +476,11 @@ void RemoteManager::checkAsync(const std::string& resolvedLang, const std::strin
         impl_->checking = true;
         impl_->lastLanguage = resolvedLang;
         impl_->lastCheckedAtMs = GetTickCount64();
+        manifestUrl = impl_->manifestUrlOverride;
     }
     std::weak_ptr<Impl> weak = impl_;
-    std::thread([weak, resolvedLang, skippedVersion] {
-        auto res = checkForUpdates(resolvedLang, false, skippedVersion);
+    std::thread([weak, resolvedLang, skippedVersion, manifestUrl] {
+        auto res = checkForUpdates(resolvedLang, false, skippedVersion, manifestUrl);
         auto impl = weak.lock();
         if (!impl) return;
         RemoteSnapshot snap;
@@ -379,11 +497,15 @@ void RemoteManager::checkAsync(const std::string& resolvedLang, const std::strin
             if (res.ok && res.updateAvailable) {
                 const bool same = impl->state.phase == RemotePhase::Available &&
                                   impl->state.available == res.info.version &&
-                                  impl->state.notes == res.info.notes;
+                                  impl->state.notes == res.info.notes &&
+                                  impl->state.releaseUrl == res.info.releaseUrl &&
+                                  impl->state.autoInstall == res.info.autoInstall;
                 impl->lastAvailable = res.info;
                 impl->state.current = res.currentVersion;
                 impl->state.available = res.info.version;
                 impl->state.notes = res.info.notes;
+                impl->state.releaseUrl = res.info.releaseUrl;
+                impl->state.autoInstall = res.info.autoInstall;
                 impl->state.phase = RemotePhase::Available;
                 impl->state.progress = 0.0;
                 impl->state.error.clear();
@@ -392,9 +514,15 @@ void RemoteManager::checkAsync(const std::string& resolvedLang, const std::strin
                 impl->lastAvailable.reset();
                 impl->state.available.clear();
                 impl->state.notes.clear();
+                impl->state.releaseUrl.clear();
+                impl->state.autoInstall = res.info.autoInstall;
                 impl->state.phase = RemotePhase::Idle;
                 impl->state.progress = 0.0;
                 impl->state.error.clear();
+                changed = true;
+            } else if (res.ok && !res.updateAvailable &&
+                       impl->state.autoInstall != res.info.autoInstall) {
+                impl->state.autoInstall = res.info.autoInstall;
                 changed = true;
             }
             snap = impl->snapshotLocked();
@@ -405,14 +533,16 @@ void RemoteManager::checkAsync(const std::string& resolvedLang, const std::strin
 
 CheckResult RemoteManager::checkNow(const std::string& resolvedLang, bool manual,
                                     const std::string& skippedVersion) {
+    std::wstring manifestUrl;
     {
         std::unique_lock lock(impl_->mutex);
         impl_->callbackCv.wait(lock, [&] { return !impl_->checking; });
         impl_->checking = true;
         impl_->lastLanguage = resolvedLang;
         impl_->lastCheckedAtMs = GetTickCount64();
+        manifestUrl = impl_->manifestUrlOverride;
     }
-    auto res = checkForUpdates(resolvedLang, manual, skippedVersion);
+    auto res = checkForUpdates(resolvedLang, manual, skippedVersion, manifestUrl);
     RemoteSnapshot snap;
     bool changed = false;
     {
@@ -425,11 +555,15 @@ CheckResult RemoteManager::checkNow(const std::string& resolvedLang, bool manual
             if (res.ok && res.updateAvailable) {
                 const bool same = impl_->state.phase == RemotePhase::Available &&
                                   impl_->state.available == res.info.version &&
-                                  impl_->state.notes == res.info.notes;
+                                  impl_->state.notes == res.info.notes &&
+                                  impl_->state.releaseUrl == res.info.releaseUrl &&
+                                  impl_->state.autoInstall == res.info.autoInstall;
                 impl_->lastAvailable = res.info;
                 impl_->state.current = res.currentVersion;
                 impl_->state.available = res.info.version;
                 impl_->state.notes = res.info.notes;
+                impl_->state.releaseUrl = res.info.releaseUrl;
+                impl_->state.autoInstall = res.info.autoInstall;
                 impl_->state.phase = RemotePhase::Available;
                 impl_->state.progress = 0.0;
                 impl_->state.error.clear();
@@ -438,9 +572,15 @@ CheckResult RemoteManager::checkNow(const std::string& resolvedLang, bool manual
                 impl_->lastAvailable.reset();
                 impl_->state.available.clear();
                 impl_->state.notes.clear();
+                impl_->state.releaseUrl.clear();
+                impl_->state.autoInstall = res.info.autoInstall;
                 impl_->state.phase = RemotePhase::Idle;
                 impl_->state.progress = 0.0;
                 impl_->state.error.clear();
+                changed = true;
+            } else if (res.ok && !res.updateAvailable &&
+                       impl_->state.autoInstall != res.info.autoInstall) {
+                impl_->state.autoInstall = res.info.autoInstall;
                 changed = true;
             }
         }
@@ -454,6 +594,7 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
                                      unsigned long panelPid,
                                      const std::string& manualRefreshLang) {
     std::string refreshLanguage;
+    std::wstring manifestUrl;
     RemoteSnapshot pending;
     {
         std::lock_guard lock(impl_->mutex);
@@ -462,19 +603,26 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
             impl_->state.phase == RemotePhase::Installing) {
             return true;
         }
+        // Notify-only feeds never download or install; the release page is the
+        // only action.
+        if (!impl_->state.autoInstall ||
+            (impl_->lastAvailable && !impl_->lastAvailable->autoInstall)) {
+            return false;
+        }
         if ((impl_->state.phase != RemotePhase::Available && impl_->state.phase != RemotePhase::Error &&
              manualRefreshLang.empty()) ||
             (!impl_->lastAvailable && manualRefreshLang.empty())) {
             return false;
         }
         refreshLanguage = manualRefreshLang.empty() ? impl_->lastLanguage : manualRefreshLang;
+        manifestUrl = impl_->manifestUrlOverride;
         impl_->installPending = true;
         pending = impl_->snapshotLocked();
     }
     impl_->notify(pending);
 
     std::weak_ptr<Impl> weak = impl_;
-    std::thread([weak, relaunchPanel, panelPid, refreshLanguage] {
+    std::thread([weak, relaunchPanel, panelPid, refreshLanguage, manifestUrl] {
         UpdateInfo release;
         RemoteSnapshot snap;
         bool needsManualRefresh;
@@ -489,6 +637,8 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
             impl->installPending = false;
             impl->state.available = release.version;
             impl->state.notes = release.notes;
+            impl->state.releaseUrl = release.releaseUrl;
+            impl->state.autoInstall = release.autoInstall;
             impl->state.phase = RemotePhase::Downloading;
             impl->state.progress = 0.0;
             impl->state.error.clear();
@@ -510,7 +660,7 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
         };
 
         if (needsManualRefresh) {
-            auto check = checkForUpdates(refreshLanguage, true, "");
+            auto check = checkForUpdates(refreshLanguage, true, "", manifestUrl);
             auto impl = weak.lock();
             if (!impl) return;
             {
@@ -521,10 +671,13 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
                     impl->lastAvailable = release;
                     impl->state.available = release.version;
                     impl->state.notes = release.notes;
+                    impl->state.releaseUrl = release.releaseUrl;
+                    impl->state.autoInstall = release.autoInstall;
                 } else if (check.ok) {
                     impl->lastAvailable.reset();
                     impl->state = RemoteSnapshot{};
                     impl->state.current = check.currentVersion;
+                    impl->state.autoInstall = check.info.autoInstall;
                 }
             }
             if (check.ok && !check.updateAvailable) {
@@ -533,9 +686,43 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
                 impl->notify(idle);
                 return;
             }
+            if (check.ok && check.updateAvailable && !release.autoInstall) {
+                RemoteSnapshot available;
+                {
+                    std::lock_guard lock(impl->mutex);
+                    impl->state.available = release.version;
+                    impl->state.notes = release.notes;
+                    impl->state.releaseUrl = release.releaseUrl;
+                    impl->state.autoInstall = false;
+                    impl->state.phase = RemotePhase::Available;
+                    impl->state.progress = 0.0;
+                    impl->state.error.clear();
+                    available = impl->state;
+                }
+                impl->notify(available);
+                return;
+            }
             emitPhase(RemotePhase::Downloading, 0.0, {});
         }
 
+        if (!release.autoInstall) {
+            auto impl = weak.lock();
+            if (!impl) return;
+            RemoteSnapshot available;
+            {
+                std::lock_guard lock(impl->mutex);
+                impl->state.available = release.version;
+                impl->state.notes = release.notes;
+                impl->state.releaseUrl = release.releaseUrl;
+                impl->state.autoInstall = false;
+                impl->state.phase = RemotePhase::Available;
+                impl->state.progress = 0.0;
+                impl->state.error.clear();
+                available = impl->state;
+            }
+            impl->notify(available);
+            return;
+        }
         if (release.urls.empty()) {
             emitPhase(RemotePhase::Error, 0.0, "No update available.");
             return;

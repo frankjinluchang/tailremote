@@ -143,26 +143,20 @@ void replyEmpty(Res& res, int status) {
     res.set_content("{}", "application/json");
 }
 void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s) {
-    out.set("current", s.current);
-    const char* stateStr = "idle";
-    switch (s.phase) {
-    case updater::RemotePhase::Idle:        stateStr = "idle"; break;
-    case updater::RemotePhase::Available:   stateStr = "available"; break;
-    case updater::RemotePhase::Downloading: stateStr = "downloading"; break;
-    case updater::RemotePhase::Verifying:   stateStr = "verifying"; break;
-    case updater::RemotePhase::Installing:  stateStr = "installing"; break;
-    case updater::RemotePhase::Error:       stateStr = "error"; break;
+    const auto view = updater::describeUpdateStatus(s);
+    out.set("current", view.current);
+    out.set("state", view.state);
+    out.set("autoInstall", view.autoInstall);
+    if (view.hasProgress) {
+        out.set("progress", std::clamp(view.progress, 0.0, 1.0));
     }
-    out.set("state", stateStr);
-    if (s.phase == updater::RemotePhase::Downloading) {
-        out.set("progress", std::clamp(s.progress, 0.0, 1.0));
+    if (!view.error.empty()) {
+        out.set("error", view.error);
     }
-    if (s.phase == updater::RemotePhase::Error && !s.error.empty()) {
-        out.set("error", s.error);
-    }
-    if (s.phase != updater::RemotePhase::Idle && !s.available.empty()) {
-        out.set("available", s.available);
-        if (!s.notes.empty()) out.set("notes", s.notes);
+    if (!view.available.empty()) {
+        out.set("available", view.available);
+        if (!view.notes.empty()) out.set("notes", view.notes);
+        if (!view.releaseUrl.empty()) out.set("releaseUrl", view.releaseUrl);
     }
 }
 
@@ -516,6 +510,17 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         });
     }
     srv.Post("/api/update/install", [&, isDirect](const Req& r, Res& res) {
+        const auto before = updaterMgr.snapshot();
+        if (!before.autoInstall && !before.available.empty()) {
+            std::string msg = "Automatic installation is disabled for this update.";
+            if (!before.releaseUrl.empty())
+                msg += " Download it from the release page: " + before.releaseUrl;
+            auto doc = MutJsonDoc::object();
+            doc.root().set("error", msg)
+                .set("autoInstall", false)
+                .set("releaseUrl", before.releaseUrl);
+            return reply(res, doc, 409);
+        }
         const bool hostLocal = !isDirect && local(r);
         bool relaunchPanel = false;
         unsigned long panelPid = 0;

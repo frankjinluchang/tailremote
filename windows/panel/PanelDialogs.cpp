@@ -473,6 +473,8 @@ void startUpdateCheck(bool manual) {
             if (auto u = root["update"]; u.isObject()) {
                 result->info.version = u.str("available");
                 result->info.notes = u.str("notes");
+                result->info.releaseUrl = u.str("releaseUrl");
+                result->info.autoInstall = u.boolean("autoInstall", true);
             }
         } else if (!hostReachable) {
             *result = tv::updater::checkForUpdates(lang, manual, skipped);
@@ -485,10 +487,28 @@ void startUpdateCheck(bool manual) {
     }).detach();
 }
 
+std::wstring updateReleasePageUrl(const std::string& version) {
+    std::string url = model.updateReleaseUrl;
+    if (!tv::updater::isSafeReleaseUrl(url) && dialogs.activeUpdateInfo)
+        url = dialogs.activeUpdateInfo->releaseUrl;
+    if (!tv::updater::isSafeReleaseUrl(url) && !version.empty())
+        url = tv::updater::forkReleaseUrl(version);
+    return tv::updater::isSafeReleaseUrl(url) ? tv::i18n::toWide(url) : std::wstring{};
+}
+
+bool openUpdateReleasePage(const std::string& version) {
+    const std::wstring url = updateReleasePageUrl(version);
+    if (url.empty()) return false;
+    return (INT_PTR)ShellExecuteW(mainWindow, L"open", url.c_str(), nullptr, nullptr,
+                                  SW_SHOWNORMAL) > 32;
+}
+
 void promptAvailableUpdate() {
     if (dialogs.updatePromptOpen || dialogs.updateApplyBusy || model.updateState != "available")
         return;
     dialogs.updatePromptOpen = true;
+    const bool notifyOnly = !model.updateAutoInstall ||
+                            (dialogs.activeUpdateInfo && !dialogs.activeUpdateInfo->autoInstall);
     const std::string verStr = model.updateAvailable.empty() && dialogs.activeUpdateInfo
                                    ? dialogs.activeUpdateInfo->version
                                    : model.updateAvailable;
@@ -500,7 +520,8 @@ void promptAvailableUpdate() {
     if (!verStr.empty())
         instruction += L" (v" + tv::i18n::toWide(verStr) + L")";
     const std::wstring content = tv::i18n::toWide(notesStr);
-    const std::wstring updateNowLabel = T(tv::i18n::Key::UpdateNowBtn);
+    const std::wstring updateNowLabel =
+        T(notifyOnly ? tv::i18n::Key::UpdateViewReleaseBtn : tv::i18n::Key::UpdateNowBtn);
     const std::wstring updateLaterLabel = T(tv::i18n::Key::UpdateLaterBtn);
 
     constexpr int kBtnUpdateNow = 1001;
@@ -525,14 +546,32 @@ void promptAvailableUpdate() {
     int pressed = 0;
     const HRESULT hr = TaskDialogIndirect(&cfg, &pressed, nullptr, nullptr);
     dialogs.updatePromptOpen = false;
-    if (SUCCEEDED(hr) && pressed == kBtnUpdateNow && mainWindow && IsWindow(mainWindow) &&
-        model.updateState == "available") {
-        startUpdateInstall();
+    if (SUCCEEDED(hr) && pressed == kBtnUpdateNow && mainWindow && IsWindow(mainWindow)) {
+        if (notifyOnly) {
+            if (!openUpdateReleasePage(verStr)) {
+                MessageBoxW(mainWindow, T(tv::i18n::Key::ErrOpenBrowser).c_str(),
+                            appTitle.c_str(), MB_ICONWARNING);
+            }
+        } else if (model.updateState == "available") {
+            startUpdateInstall();
+        }
     }
 }
 
 void startUpdateInstall() {
     if (dialogs.updateApplyBusy) return;
+    const bool notifyOnly = !model.updateAutoInstall ||
+                            (dialogs.activeUpdateInfo && !dialogs.activeUpdateInfo->autoInstall);
+    if (notifyOnly) {
+        const std::string verStr = model.updateAvailable.empty() && dialogs.activeUpdateInfo
+                                       ? dialogs.activeUpdateInfo->version
+                                       : model.updateAvailable;
+        if (!openUpdateReleasePage(verStr)) {
+            MessageBoxW(mainWindow, T(tv::i18n::Key::ErrOpenBrowser).c_str(),
+                        T(tv::i18n::Key::AppTitle).c_str(), MB_ICONWARNING);
+        }
+        return;
+    }
     dialogs.updateApplyBusy = true;
     model.updateState = "downloading";
     model.updateProgress = 0.0;
@@ -606,7 +645,10 @@ void startUpdateInstall() {
             } else if (!offlineInfo) {
                 result->error = refreshed.error.empty() ? "No update available." : refreshed.error;
             }
-            if (offlineInfo && !offlineInfo->urls.empty() && !offlineInfo->sha256.empty()) {
+            if (offlineInfo && !offlineInfo->autoInstall) {
+                result->error =
+                    "Automatic installation is disabled for this update. Open the release page.";
+            } else if (offlineInfo && !offlineInfo->urls.empty() && !offlineInfo->sha256.empty()) {
                 *result = tv::updater::downloadAndApplyUpdate(
                     *offlineInfo, true, pid,
                     [owner](tv::updater::ApplyStage st) {

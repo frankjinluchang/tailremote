@@ -19,6 +19,7 @@
 #include "tr_json.h"
 #include "tr_omarchy.h"
 #include "tr_tailscale.h"
+#include "tr_host_addrs.h"
 #include "mdns/tr_mdns.h"
 #include "transfer/tr_transfer.h"
 #include "tailrtc.h"
@@ -234,6 +235,9 @@ void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d, bool hdr, tr
 void tr_host_request_update_refresh(tr_host_t *host);
 void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
                            const tailhttp_req_t *req, bool is_direct_req);
+void tr_host_write_direct_urls_json(tr_jb_t *jb, const char *tailnet_ipv4,
+                                    const char *const *local_ipv4s, size_t local_ipv4_count,
+                                    uint16_t port);
 void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn);
 void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
                                bool is_direct_req, bool inline_status, const char *extra_headers);

@@ -296,26 +296,34 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         return;
     }
 
-    /* Collect host IPs for ICE answer */
-    char ip_storage[8][64];
-    const char *host_ips[8];
-    size_t ip_count = 0;
+    /* Collect host IPs for ICE answer: tailnet IPv4/IPv6 first (Serve parity),
+     * then LAN IPv4/IPv6. Tailnet-first keeps the primary c=/rtcp candidate
+     * usable over a mesh VPN even when LAN interfaces are enumerated first. */
+    char ip_storage[TR_HOST_MAX_CANDIDATES][64];
+    const char *host_ips[TR_HOST_MAX_CANDIDATES];
+    char tailnet_ipv4[64] = {0};
+    char tailnet_ipv6[64] = {0};
     pthread_mutex_lock(&host->mu);
     bool allow_lan = is_direct_req || host->direct_http || host->cfg.allow_local_offer;
-    if (!is_direct_req) {
-        if (host->ts.ipv4[0]) snprintf(ip_storage[ip_count++], 64, "%s", host->ts.ipv4);
-        if (host->ts.ipv6[0]) snprintf(ip_storage[ip_count++], 64, "%s", host->ts.ipv6);
-    }
+    snprintf(tailnet_ipv4, sizeof(tailnet_ipv4), "%s", host->ts.ipv4);
+    snprintf(tailnet_ipv6, sizeof(tailnet_ipv6), "%s", host->ts.ipv6);
     pthread_mutex_unlock(&host->mu);
+
+    char local_v4[TR_HOST_MAX_CANDIDATES][64];
+    char local_v6[TR_HOST_MAX_CANDIDATES][64];
+    const char *local_v4_ptrs[TR_HOST_MAX_CANDIDATES];
+    const char *local_v6_ptrs[TR_HOST_MAX_CANDIDATES];
+    size_t local_v4_count = 0, local_v6_count = 0;
     if (allow_lan) {
-        char local[8][64];
-        size_t n = tr_tailscale_local_ipv4s(local, 8);
-        for (size_t i = 0; i < n && ip_count < 8; i++) {
-            if (ip_count && !strcmp(local[i], ip_storage[0])) continue;
-            snprintf(ip_storage[ip_count++], 64, "%s", local[i]);
-        }
-        if (!ip_count) strcpy(ip_storage[ip_count++], "127.0.0.1");
+        local_v4_count = tr_tailscale_local_ipv4s(local_v4, TR_HOST_MAX_CANDIDATES);
+        local_v6_count = tr_host_local_ipv6s(local_v6, TR_HOST_MAX_CANDIDATES);
+        for (size_t i = 0; i < local_v4_count; ++i) local_v4_ptrs[i] = local_v4[i];
+        for (size_t i = 0; i < local_v6_count; ++i) local_v6_ptrs[i] = local_v6[i];
     }
+    size_t ip_count = tr_host_select_offer_ips(
+        tailnet_ipv4, tailnet_ipv6, allow_lan,
+        local_v4_ptrs, local_v4_count, local_v6_ptrs, local_v6_count,
+        ip_storage, TR_HOST_MAX_CANDIDATES);
     for (size_t i = 0; i < ip_count; ++i) host_ips[i] = ip_storage[i];
 
     tr_session_t *s = (tr_session_t *)calloc(1, sizeof(*s));

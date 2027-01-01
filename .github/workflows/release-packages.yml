@@ -1,10 +1,11 @@
 name: Release Packages (Unsigned)
 
 # Every push to main produces unsigned, optimized release packages for every
-# supported architecture and uploads them as downloadable Actions artifacts.
-# A fork-tagged commit whose run fully succeeds also publishes a published
-# GitHub Release with those unsigned packages. Signed and notarized releases
-# stay manual in release.yml (never triggered here).
+# supported desktop architecture and uploads them as downloadable Actions
+# artifacts. Fork-tagged commits also build the unsigned Android release APK
+# and, when the run fully succeeds, publish a published GitHub Release with
+# those unsigned packages. Signed and notarized releases stay manual in
+# release.yml (never triggered here).
 on:
   push:
     branches:
@@ -423,15 +424,122 @@ jobs:
             dist/tailremote_*.deb
             dist/SHA256SUMS.txt
 
+  # Build the Android release APK only when this fork-tagged run will publish
+  # a release; untagged pushes keep their desktop-only artifact set.
+  build-android:
+    name: Android release APK (unsigned)
+    needs: meta
+    if: success() && needs.meta.outputs.fork_tag == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache Gradle and Mbed TLS
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            android/.cxx/mbedtls
+          key: android-p0-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android/build.gradle.kts', 'android/app/build.gradle.kts', 'android/scripts/build-mbedtls-android.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h') }}
+          restore-keys: |
+            android-p0-${{ runner.os }}-
+
+      - name: Validate Android release version and compute versionCode
+        id: android_version
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          fork_re='^([0-9]+)\.([0-9]+)\.([0-9]+)-fork\.([0-9]+)$'
+          if [[ ! "$VERSION" =~ $fork_re ]]; then
+            echo "::error::Expected a fork version for the Android release APK, got: ${VERSION}"
+            exit 1
+          fi
+          major=$((10#${BASH_REMATCH[1]}))
+          minor=$((10#${BASH_REMATCH[2]}))
+          patch=$((10#${BASH_REMATCH[3]}))
+          fork=$((10#${BASH_REMATCH[4]}))
+          if (( minor >= 100 || patch >= 100 || fork >= 100 )); then
+            echo "::error::Android versionCode formula requires minor, patch, and fork below 100: ${VERSION}"
+            exit 1
+          fi
+          code=$((major * 1000000 + minor * 10000 + patch * 100 + fork))
+          if (( code <= 2 || code > 2100000000 )); then
+            echo "::error::Computed Android versionCode is out of range or not above the default: ${code}"
+            exit 1
+          fi
+          echo "version_code=${code}" >> "$GITHUB_OUTPUT"
+          echo "Android versionName=${VERSION} versionCode=${code}"
+
+      - name: Build unsigned Android release APK
+        working-directory: android
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ steps.android_version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon :app:assembleRelease \
+            -PtailremoteVersionName="$VERSION" \
+            -PtailremoteVersionCode="$ANDROID_VERSION_CODE" \
+            --stacktrace
+
+      - name: Verify and stage Android unsigned release APK
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          EXPECT_VERSION_NAME: ${{ needs.meta.outputs.version }}
+          EXPECT_VERSION_CODE: ${{ steps.android_version.outputs.version_code }}
+          EXPECT_UNSIGNED: 'true'
+        run: |
+          set -euo pipefail
+          bash tests/android/verify-build.sh "$RUNNER_TEMP/android-release-evidence" release
+          stage="artifacts/release-android"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          asset="TailRemote-${VERSION}-android-unsigned.apk"
+          cp "android/app/build/outputs/apk/release/app-release-unsigned.apk" "$stage/$asset"
+          (
+            cd "$stage"
+            sha256sum "$asset" > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh "$stage"
+
+      - name: Upload Android unsigned release package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-android-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            artifacts/release-android/TailRemote-${{ needs.meta.outputs.version }}-android-unsigned.apk
+            artifacts/release-android/SHA256SUMS.txt
+
   publish:
     name: Publish unsigned GitHub Release
-    needs: [meta, build-macos, build-windows, build-linux-arch, build-linux-deb]
+    needs: [meta, build-macos, build-windows, build-linux-arch, build-linux-deb, build-android]
     if: success() && needs.meta.outputs.fork_tag == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Download macOS arm64 unsigned package
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -468,10 +576,16 @@ jobs:
           name: release-linux-deb-arm64-unsigned
           path: release-artifacts/linux-deb-arm64
 
+      - name: Download Android unsigned package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-android-unsigned
+          path: release-artifacts/android
+
       - name: Verify artifact checksums
         run: |
           set -euo pipefail
-          for name in macos-arm64 macos-x86_64 windows-x64 linux-arch-x86_64 linux-deb-amd64 linux-deb-arm64; do
+          for name in macos-arm64 macos-x86_64 windows-x64 linux-arch-x86_64 linux-deb-amd64 linux-deb-arm64 android; do
             dir="release-artifacts/${name}"
             if [[ ! -f "${dir}/SHA256SUMS.txt" ]]; then
               echo "::error::Missing SHA256SUMS.txt for artifact ${name}"
@@ -487,7 +601,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir -p assets
-          for name in macos-arm64 macos-x86_64 windows-x64 linux-arch-x86_64 linux-deb-amd64 linux-deb-arm64; do
+          for name in macos-arm64 macos-x86_64 windows-x64 linux-arch-x86_64 linux-deb-amd64 linux-deb-arm64 android; do
             for file in "release-artifacts/${name}"/*; do
               base="$(basename "$file")"
               if [[ "$base" == "SHA256SUMS.txt" ]]; then
@@ -509,6 +623,7 @@ jobs:
             "TailRemote-${VERSION}-x86_64.tar.xz"
             "TailRemote-${VERSION}-windows-x64-setup.exe"
             "TailRemote-${VERSION}-windows-x64.zip"
+            "TailRemote-${VERSION}-android-unsigned.apk"
             "tailremote_${VERSION}_amd64.deb"
             "tailremote_${VERSION}_arm64.deb"
           )
@@ -537,6 +652,22 @@ jobs:
           )
           ls -lh assets
 
+      - name: Generate fork update feed
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/generate-latest-json.mjs \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --artifacts-dir assets \
+            --output update-feed/latest.json \
+            --release-url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
+            --auto-install false \
+            --notes "TailRemote fork release v$VERSION (unsigned). See the release page and verify the SHA-256 checksums before installing."
+
       - name: Write unsigned release notes
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -556,13 +687,14 @@ jobs:
           - Commit: ${COMMIT}
           - Workflow run: ${RUN_URL}
 
-          This release is separate from the signed and notarized release path: the manual Release workflow (.github/workflows/release.yml) builds signed packages when signing credentials are configured. Android debug APKs are not included in this release.
+          This release is separate from the signed and notarized release path: the manual Release workflow (.github/workflows/release.yml) builds signed packages when signing credentials are configured. The Android APK is an unsigned release build; Android will reject it until it is signed with your own key. It is not a debug APK and is not included in the update-feed manifest.
 
           ## Assets
 
           - macOS arm64: TailRemote-${VERSION}-arm64.dmg, TailRemote-${VERSION}-arm64.zip, TailRemote-${VERSION}-arm64.tar.xz
           - macOS x86_64: TailRemote-${VERSION}-x86_64.dmg, TailRemote-${VERSION}-x86_64.zip, TailRemote-${VERSION}-x86_64.tar.xz
           - Windows x64: TailRemote-${VERSION}-windows-x64-setup.exe, TailRemote-${VERSION}-windows-x64.zip
+          - Android: TailRemote-${VERSION}-android-unsigned.apk (unsigned release build; must be signed before installation)
           - Linux Arch x86_64: tailremote-${ARCH_PKGVER}-1-x86_64.pkg.tar.zst
           - Linux Debian amd64: tailremote_${VERSION}_amd64.deb
           - Linux Debian arm64: tailremote_${VERSION}_arm64.deb
@@ -575,7 +707,7 @@ jobs:
           - **macOS:** the app and DMG are ad-hoc signed only and are not notarized, so Gatekeeper will warn or block them. To open a package you trust, right-click TailRemote.app and choose Open, or run: xattr -dr com.apple.quarantine TailRemote.app
           - **Windows:** the installer and ZIP are unsigned. SmartScreen may show "Windows protected your PC"; choose More info, then Run anyway only if you trust this build.
           - **Linux:** the packages are unsigned. Check the SHA-256 checksums before installing.
-          - **Android:** no Android debug APK is included in this release.
+          - **Android:** the APK is an unsigned release build, so Android will reject it at install time. Sign it yourself with apksigner and your own keystore before installing; it is not a debug-signed APK.
 
           These artifacts are intended for testing and direct use at your own risk. For a signed, notarized release, use the manual Release workflow instead.
           EOF
@@ -597,3 +729,75 @@ jobs:
               --title "TailRemote ${TAG} (unsigned)" \
               --notes-file release-notes.md
           fi
+
+      - name: Publish fork update feed to gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          pages_dir="$RUNNER_TEMP/fork-feed-pages"
+          existing_feed="$RUNNER_TEMP/existing-fork-feed.json"
+          origin_url="${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          auth_header="http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}"
+          for attempt in 1 2 3; do
+            rm -rf "$pages_dir"
+            git init -q "$pages_dir"
+            git -C "$pages_dir" remote add origin "$origin_url"
+            branch_exists=false
+            if git -C "$pages_dir" -c "$auth_header" ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+              branch_exists=true
+              git -C "$pages_dir" -c "$auth_header" fetch --depth=1 -q origin gh-pages
+              git -C "$pages_dir" checkout -q -B gh-pages FETCH_HEAD
+            else
+              status=$?
+              if [[ $status -ne 2 ]]; then
+                echo "::error::Unable to query gh-pages branch (git ls-remote exited ${status})"
+                exit "$status"
+              fi
+              git -C "$pages_dir" symbolic-ref HEAD refs/heads/gh-pages
+            fi
+
+            rm -f "$existing_feed"
+            if [[ -f "$pages_dir/latest.json" ]]; then
+              cp "$pages_dir/latest.json" "$existing_feed"
+              set +e
+              node scripts/generate-latest-json.mjs \
+                --check-existing-feed "$existing_feed" \
+                --version "$VERSION"
+              guard_status=$?
+              set -e
+              if [[ $guard_status -eq 3 ]]; then
+                echo "::notice::Existing gh-pages fork feed is newer than ${VERSION}; skipping feed publication."
+                exit 0
+              fi
+              if [[ $guard_status -ne 0 ]]; then
+                echo "::error::Existing gh-pages fork feed is invalid; refusing to overwrite it"
+                exit "$guard_status"
+              fi
+            fi
+
+            cp update-feed/latest.json "$pages_dir/latest.json"
+            : > "$pages_dir/.nojekyll"
+            git -C "$pages_dir" add -- latest.json .nojekyll
+            if [[ "$branch_exists" == "true" ]] && git -C "$pages_dir" diff --cached --quiet; then
+              echo "::notice::gh-pages fork feed is unchanged for ${VERSION}; nothing to push."
+              exit 0
+            fi
+            git -C "$pages_dir" \
+              -c user.name='TailRemote Release Bot' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Publish fork update feed v${VERSION}"
+            if git -C "$pages_dir" -c "$auth_header" push -q origin HEAD:refs/heads/gh-pages; then
+              echo "Published fork update feed v${VERSION} to gh-pages."
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              echo "::warning::gh-pages push failed (attempt ${attempt}/3); re-fetching and retrying."
+              sleep $((attempt * 2))
+            fi
+          done
+          echo "::error::Failed to publish fork update feed to gh-pages after 3 attempts"
+          exit 1

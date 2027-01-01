@@ -144,6 +144,14 @@ class TailHTTPContractTest(unittest.TestCase):
         (cls.web / 'index.html').write_bytes(cls.index_bytes)
         (cls.web / 'app.js').write_bytes(b'console.log("tailhttp");')
         (cls.web / 'style.css').write_bytes(b'body { margin: 0; }')
+        cls.i18n_locales = ('zh-Hans', 'zh-Hant', 'ja', 'ko', 'de', 'fr', 'es', 'pt')
+        cls.i18n_dir = cls.web / 'i18n'
+        cls.i18n_dir.mkdir()
+        cls.i18n_packs = {}
+        for lang in cls.i18n_locales:
+            payload = ('{"stage.aria":"fixture:' + lang + '"}').encode()
+            cls.i18n_packs[lang] = payload
+            (cls.i18n_dir / f'{lang}.json').write_bytes(payload)
         (cls.root / 'private.txt').write_bytes(b'TOP_SECRET_OUTSIDE_WEBROOT')
         os.symlink(cls.root / 'private.txt', cls.web / 'escape.txt')
 
@@ -247,6 +255,16 @@ class TailHTTPContractTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(body, self.index_bytes)
         self.assertIn('text/html', hdrs['content-type'])
+
+        # Host-served locale packs live in a nested i18n/ directory, are public
+        # static assets, and ignore the cache-busting query string.
+        for lang in self.i18n_locales:
+            with self.subTest(i18n=lang):
+                st, hdrs, body = self.request(f'/i18n/{lang}.json?v=889493d705d2')
+                self.assertEqual(st, 200)
+                self.assertEqual(body, self.i18n_packs[lang])
+                self.assertIn('application/json', hdrs['content-type'])
+                self.assertEqual(hdrs.get('cache-control'), 'no-cache')
 
     def test_02_concurrent_mixed_requests(self):
         total = 36
@@ -451,6 +469,11 @@ class TailHTTPContractTest(unittest.TestCase):
             '/%2e%2e/private.txt',
             '/%2e%2e%2fprivate.txt',
             '/..%2fprivate.txt',
+            '/i18n/../private.txt',
+            '/i18n/%2e%2e/private.txt',
+            '/i18n/..%2fprivate.txt',
+            '/i18n/..\\private.txt',
+            '/i18n/../../private.txt',
             '/../etc/passwd',
             '/%2e%2e/etc/passwd',
             '/..\\private.txt',
@@ -463,6 +486,11 @@ class TailHTTPContractTest(unittest.TestCase):
                 self.assertIn(st, (400, 403, 404))
                 self.assertNotIn(b'TOP_SECRET_OUTSIDE_WEBROOT', body)
                 self.assertNotIn(b'root:x:', body)
+        for path in ['/i18n/missing.json', '/i18n/unknown.json', '/i18n/zh-Hans.json/extra']:
+            with self.subTest(path=path):
+                st, _, body = self.request(path)
+                self.assertEqual(st, 404)
+                self.assertNotIn(b'TOP_SECRET_OUTSIDE_WEBROOT', body)
 
     def test_07_malformed_http_content_length_and_invalid_hex_chunk(self):
         malformed_raw = [

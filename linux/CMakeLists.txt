@@ -143,6 +143,7 @@ set(TR_WOL_SOURCES
 
 set(TR_DIRECT_SOURCES
   src/host/direct/tr_direct_tls.c
+  src/host/direct/tr_direct_cert_policy.c
   src/host/direct/tr_direct_credentials.c
   src/host/direct/tr_direct_auth.c
   src/host/direct/tr_direct_prompt.c
@@ -177,6 +178,7 @@ set(TR_LINUX_SOURCES
   src/host/tr_host_media.c
   src/host/media/tr_host_startup.c
   src/host/tr_host_offer.c
+  src/host/tr_host_addrs.c
   src/host/tr_host_sessions.c
   src/host/tr_host_transfer.c
   src/host/tr_update.c
@@ -497,6 +499,31 @@ if(BUILD_TESTING)
   )
   add_test(NAME test_tailscale COMMAND test_tailscale)
 
+  add_executable(test_host_addrs
+    tests/test_host_addrs.c
+    src/host/tr_host_addrs.c
+  )
+  target_include_directories(test_host_addrs PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_host_addrs PRIVATE _GNU_SOURCE)
+  target_compile_options(test_host_addrs PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_host_addrs COMMAND test_host_addrs)
+
+  add_executable(test_direct_cert_policy
+    tests/test_direct_cert_policy.c
+    src/host/direct/tr_direct_cert_policy.c
+  )
+  target_include_directories(test_direct_cert_policy PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_direct_cert_policy PRIVATE _GNU_SOURCE)
+  target_compile_options(test_direct_cert_policy PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(test_direct_cert_policy PRIVATE OpenSSL::Crypto)
+  add_test(NAME test_direct_cert_policy COMMAND test_direct_cert_policy)
+
   add_executable(test_serve_error_log
     tests/test_serve_error_log.c
   )
@@ -642,6 +669,7 @@ if(BUILD_TESTING)
   add_executable(test_peers_auth
     tests/test_peers_auth.c
     ${TR_DIRECT_SOURCES}
+    src/host/tr_host_addrs.c
     src/host/tr_host_http.c
     src/host/tr_admin_socket.c
     src/host/tr_host_peers.c

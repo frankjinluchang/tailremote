@@ -62,6 +62,8 @@ struct UpdateManifest: Sendable {
     let notes: String?
     let notesI18n: [String: String]?
     let platforms: [String: PlatformAsset]
+    let releaseUrl: URL?
+    let autoInstall: Bool
 
     init(data: Data) throws {
         let dict = try JSONObject.decode(data)
@@ -85,6 +87,8 @@ struct UpdateManifest: Sendable {
         self.notes = dict["notes"] as? String
         self.notesI18n = dict["notesI18n"] as? [String: String]
         self.platforms = parsedPlatforms
+        self.releaseUrl = UpdateRelease.validatedReleaseURL(dict["releaseUrl"] as? String)
+        self.autoInstall = (dict["autoInstall"] as? Bool) ?? true
     }
 
     func localizedNotes(for langCode: String) -> String {
@@ -108,19 +112,79 @@ struct UpdateRelease: Equatable, Sendable {
     let notes: String
     let urls: [URL]
     let sha256: String
+    let releaseUrl: URL?
+    let autoInstall: Bool
+
+    init(
+        version: String,
+        notes: String,
+        urls: [URL],
+        sha256: String,
+        releaseUrl: URL? = nil,
+        autoInstall: Bool = true
+    ) {
+        self.version = version
+        self.notes = notes
+        self.urls = urls
+        self.sha256 = sha256
+        self.releaseUrl = releaseUrl
+        self.autoInstall = autoInstall
+    }
+
+    static let forkReleaseTagBase = "https://github.com/frankjinluchang/tailremote/releases/tag/"
+
+    static func validatedReleaseURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    static func fallbackReleaseURL(forVersion rawVersion: String) -> URL? {
+        var version = rawVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        if version.hasPrefix("v") || version.hasPrefix("V") {
+            version.removeFirst()
+        }
+        guard !version.isEmpty else { return nil }
+        let allowed = CharacterSet(charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-+_")
+        guard version.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        return URL(string: forkReleaseTagBase + "v" + version)
+    }
+
+    /// Resolves the fork release page for this release, preferring the manifest URL
+    /// and falling back to the fork tag URL (never the upstream site).
+    var resolvedReleaseURL: URL? {
+        if let releaseUrl, let validated = Self.validatedReleaseURL(releaseUrl.absoluteString) {
+            return validated
+        }
+        return Self.fallbackReleaseURL(forVersion: version)
+    }
 }
 
 enum SemVer {
-    static func parseStrict(_ raw: String) -> [Int]? {
+    private struct ParsedVersion {
+        let base: [Int]
+        let forkNumber: Int?
+    }
+
+    private static func parse(_ raw: String) -> ParsedVersion? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
             cleaned.removeFirst()
         }
-        if let suffixStart = cleaned.firstIndex(where: { $0 == "-" || $0 == "+" }) {
-            cleaned = String(cleaned[..<suffixStart])
-        }
         guard !cleaned.isEmpty else { return nil }
-        let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
+        var basePart = cleaned
+        var suffix: String?
+        if let suffixStart = cleaned.firstIndex(where: { $0 == "-" || $0 == "+" }) {
+            basePart = String(cleaned[..<suffixStart])
+            suffix = String(cleaned[suffixStart...])
+        }
+        guard !basePart.isEmpty else { return nil }
+        let parts = basePart.split(separator: ".", omittingEmptySubsequences: false)
         guard !parts.isEmpty else { return nil }
         var numbers: [Int] = []
         numbers.reserveCapacity(parts.count)
@@ -132,17 +196,37 @@ enum SemVer {
             }
             numbers.append(value)
         }
-        return numbers
+        var forkNumber: Int?
+        if let suffix, suffix.hasPrefix("-fork.") {
+            let rawFork = String(suffix.dropFirst("-fork.".count))
+            if !rawFork.isEmpty,
+               rawFork.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+               let value = Int(rawFork), value >= 0 {
+                forkNumber = value
+            }
+        }
+        return ParsedVersion(base: numbers, forkNumber: forkNumber)
+    }
+
+    static func parseStrict(_ raw: String) -> [Int]? {
+        parse(raw)?.base
     }
 
     static func isNewer(_ remote: String, than local: String) -> Bool {
-        guard let r = parseStrict(remote), let l = parseStrict(local) else { return false }
-        let count = max(r.count, l.count)
+        guard let r = parse(remote), let l = parse(local) else { return false }
+        // A fork-tagged running build must never be offered a non-fork (upstream)
+        // version, regardless of its base version.
+        if l.forkNumber != nil && r.forkNumber == nil { return false }
+        let count = max(r.base.count, l.base.count)
         for i in 0..<count {
-            let rv = i < r.count ? r[i] : 0
-            let lv = i < l.count ? l[i] : 0
+            let rv = i < r.base.count ? r.base[i] : 0
+            let lv = i < l.base.count ? l.base[i] : 0
             if rv != lv { return rv > lv }
         }
+        if let rFork = r.forkNumber, let lFork = l.forkNumber {
+            return rFork > lFork
+        }
+        if r.forkNumber != nil && l.forkNumber == nil { return true }
         return false
     }
 }

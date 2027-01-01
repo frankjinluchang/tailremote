@@ -137,6 +137,18 @@ class DebPackagingContractTest(unittest.TestCase):
             self.assertTrue(deb_path.is_file(), f"Expected .deb at {deb_path}")
 
             if has_dpkg_deb:
+                listing = subprocess.run(
+                    ["dpkg-deb", "--contents", str(deb_path)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                for lang in ("zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"):
+                    self.assertIn(
+                        f"usr/share/tailremote/web/i18n/{lang}.json",
+                        listing,
+                        "packaged web assets must ship every host-served locale pack",
+                    )
                 ctrl = subprocess.run(
                     ["dpkg-deb", "--field", str(deb_path)],
                     capture_output=True,

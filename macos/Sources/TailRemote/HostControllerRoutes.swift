@@ -41,10 +41,16 @@ extension HostController {
             media.endViewers(address: req.clientIP)
             return ["viewing": false]
         case ("POST", "/api/update/install"):
-            guard AppUpdater.shared.installAvailableForRemote() else {
+            switch AppUpdater.shared.remoteInstallDecision() {
+            case .start:
+                return ["update": AppUpdater.shared.remoteStatusPayload()]
+            case .noUpdate:
                 throw PlatformError("No update available.", status: 409)
+            case .autoInstallDisabled(let releaseURL):
+                let base = "Automatic installation is disabled for this update. Open the release page to download and verify it manually."
+                let message = releaseURL.map { base + " " + $0.absoluteString } ?? base
+                throw PlatformError(message, status: 409)
             }
-            return ["update": AppUpdater.shared.remoteStatusPayload()]
         case ("DELETE", let p) where p.hasPrefix("/api/sessions/"):
             let sessionID = String(p.dropFirst("/api/sessions/".count))
             try authorizeSessionAccess(req, sessionID: sessionID)

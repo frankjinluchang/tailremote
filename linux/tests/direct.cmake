@@ -77,6 +77,7 @@
     tests/contracts/test_direct_device_persistence.c
     ${TR_DIRECT_SOURCES}
     src/host/tr_host.c
+    src/host/tr_host_addrs.c
     src/tr_settings.c
     src/tr_json.c
   )
@@ -115,7 +116,8 @@
 
   add_executable(test_direct_host tests/contracts/direct_host.c src/host/tr_host_offer.c)
   target_compile_definitions(test_direct_host PRIVATE
-    tr_capture_list_displays=tr_test_displays tr_tailscale_local_ipv4s=tr_test_addresses)
+    tr_capture_list_displays=tr_test_displays tr_tailscale_local_ipv4s=tr_test_addresses
+    tr_host_local_ipv6s=tr_test_ipv6_addresses)
   target_link_libraries(test_direct_host PRIVATE tailremote_core)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

@@ -39,8 +39,15 @@ int tr_test_displays(tr_display_t *out, int cap) {
 
 size_t tr_test_addresses(char ips[][64], size_t cap) {
     assert(cap >= 2);
-    strcpy(ips[0], "100.64.0.1");
-    strcpy(ips[1], "192.168.0.5");
+    strcpy(ips[0], "192.168.0.5");
+    strcpy(ips[1], "100.64.0.1");
+    return 2;
+}
+
+size_t tr_test_ipv6_addresses(char ips[][64], size_t cap) {
+    assert(cap >= 2);
+    strcpy(ips[0], "fd00::5");
+    strcpy(ips[1], "fd7a:115c:a1e0::1");
     return 2;
 }
 
@@ -56,8 +63,17 @@ int main(int argc, char **argv) {
     tr_host_t *h = tr_host_create(&cfg);
     assert(h);
     h->cfg.port = 0;
-    strcpy(h->ts.ipv4, "100.64.0.1");
-    strcpy(h->ts.url, "https://desk.ts.net:7443");
+    const char *env_ipv4 = getenv("TAILREMOTE_TEST_TS_IPV4");
+    const char *env_ipv6 = getenv("TAILREMOTE_TEST_TS_IPV6");
+    const char *env_dns = getenv("TAILREMOTE_TEST_TS_DNS");
+    const char *env_url = getenv("TAILREMOTE_TEST_TS_URL");
+    snprintf(h->ts.ipv4, sizeof(h->ts.ipv4), "%s", env_ipv4 ? env_ipv4 : "100.64.0.1");
+    snprintf(h->ts.ipv6, sizeof(h->ts.ipv6), "%s",
+             env_ipv6 ? env_ipv6 : "fd7a:115c:a1e0::1");
+    snprintf(h->ts.dns, sizeof(h->ts.dns), "%s",
+             env_dns ? env_dns : "desk.tailnet.ts.net");
+    snprintf(h->ts.url, sizeof(h->ts.url), "%s",
+             env_url ? env_url : "https://desk.ts.net:7443");
     h->session_inactive = argc > 1 && !strcmp(argv[1], "inactive");
     h->session_locked = argc > 1 && !strcmp(argv[1], "locked");
     assert(tr_host_start_http(h) == 0);
@@ -65,6 +81,7 @@ int main(int argc, char **argv) {
     if (!cfg.direct_mode && (argc == 1 || strcmp(argv[1], "off"))) {
         h->direct_http = tr_host_start_direct_listener(h, 0);
         assert(h->direct_http);
+        h->direct_port = tailhttp_port(h->direct_http);
     }
     printf("%u %u\n", tailhttp_port(h->http), tailhttp_port(cfg.direct_mode ? h->http : h->direct_http));
     fflush(stdout);

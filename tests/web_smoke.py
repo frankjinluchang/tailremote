@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import functools
 import http.server
+import json
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +68,25 @@ def main() -> int:
         shutil.copytree(WEB_SRC_DIR, web_dir)
         subprocess.run([sys.executable, str(MINIFY_SCRIPT), str(web_dir)], check=True)
 
+        # Host-served locale packs must survive minification so the viewer can
+        # fetch them same-origin without any external web resource.
+        i18n_version = re.search(
+            r"export\s+const\s+I18N_VERSION\s*=\s*['\"]([0-9a-f]+)['\"]",
+            (WEB_SRC_DIR / "i18n.js").read_text(encoding="utf-8"),
+        )
+        if not i18n_version:
+            raise RuntimeError("I18N_VERSION not found in web/i18n.js")
+        for lang in ("zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"):
+            if not (web_dir / "i18n" / f"{lang}.json").is_file():
+                raise RuntimeError(f"Minified web bundle lost host-served i18n pack: i18n/{lang}.json")
+        for staged in web_dir.rglob("*"):
+            if staged.is_file() and staged.suffix.lower() in (".js", ".html", ".json"):
+                if "dl.tailremote.com/i18n" in staged.read_text(encoding="utf-8", errors="ignore"):
+                    raise RuntimeError(
+                        "Minified web asset still references the retired external i18n CDN: "
+                        + str(staged.relative_to(web_dir))
+                    )
+
         status_state = dict(MOCK_STATUS)
         mode_requests: list[tuple[str, dict[str, Any]]] = []
         offer_requests: list[dict[str, Any]] = []
@@ -87,6 +108,25 @@ def main() -> int:
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
 
+        # Exercise the real staged static handler with the loader's cache-busting
+        # query. Query stripping and JSON MIME are part of the host contract.
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(
+                f"http://127.0.0.1:{port}/i18n/zh-Hans.json?v={i18n_version.group(1)}", timeout=5
+            ) as response:
+                served_type = response.headers.get_content_type()
+                served_pack = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            raise RuntimeError(f"Host-served locale pack request failed: {exc}") from exc
+        source_pack = json.loads(
+            (WEB_SRC_DIR / "i18n" / "zh-Hans.json").read_text(encoding="utf-8")
+        )
+        if served_type != "application/json":
+            raise RuntimeError(f"Locale pack served with unexpected media type: {served_type!r}")
+        if served_pack != source_pack:
+            raise RuntimeError("Minified host-served locale pack differs from the source pack")
+
         proc: subprocess.Popen[bytes] | None = None
         cdp: CDPClient | None = None
         try:
@@ -94,6 +134,15 @@ def main() -> int:
             cdp = CDPClient(ws_url, timeout=15.0, handshake_timeout=15.0)
             diag = Diagnostics()
             cdp.on_event(diag.handle_event)
+            network_requests: list[str] = []
+
+            def record_network_request(method: str, params: dict[str, Any]) -> None:
+                if method == "Network.requestWillBeSent":
+                    request_url = str((params.get("request") or {}).get("url") or "")
+                    if request_url:
+                        network_requests.append(request_url)
+
+            cdp.on_event(record_network_request)
 
             target_id = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
             session_id = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
@@ -129,6 +178,24 @@ def main() -> int:
 
             if not booted:
                 raise RuntimeError("Timed out waiting for minified web app to boot and process /api/status")
+
+            # The viewer must need no web resource beyond the host origin.
+            loaded = cdp.evaluate(
+                "performance.getEntriesByType('navigation').map((entry) => entry.name)"
+                " .concat(performance.getEntriesByType('resource').map((entry) => entry.name))",
+                session_id,
+            ) or []
+            origin_prefix = f"http://127.0.0.1:{port}/"
+            external = [
+                request_url
+                for request_url in loaded
+                if not (
+                    str(request_url).startswith(origin_prefix)
+                    or str(request_url).startswith(("data:", "blob:"))
+                )
+            ]
+            if external:
+                raise RuntimeError(f"Viewer loaded resources outside the host origin: {external}")
 
             # Exercise toolbar pin toggle and reveal button, plus stage key/pointer/wheel events
             ui_ok = cdp.evaluate(
@@ -276,6 +343,112 @@ def main() -> int:
             )
             if not panel_ok or not all(panel_ok.values()):
                 raise RuntimeError(f"Panel open regression check failed: {panel_ok!r}")
+
+            # Notify-only update policy (fork feed): View Release opens the fork
+            # release page in a new tab and never POSTs /api/update/install.
+            notify_release_url = "https://github.com/frankjinluchang/tailremote/releases/tag/v1.1.0"
+            notify_requests_before = len(network_requests)
+            status_state["update"] = {
+                "current": "1.0.0",
+                "available": "1.1.0",
+                "state": "available",
+                "autoInstall": False,
+                "releaseUrl": notify_release_url,
+            }
+            cdp.evaluate(
+                """(() => {
+                  window.__notifyOpened = [];
+                  window.__notifyInstallPosts = 0;
+                  window.__notifySavedOpen = window.open;
+                  window.__notifySavedFetch = window.fetch;
+                  window.open = (...args) => { window.__notifyOpened.push(args); return null; };
+                  window.fetch = (input, init) => {
+                    if (String(input).includes('/api/update/install')) window.__notifyInstallPosts += 1;
+                    return window.__notifySavedFetch(input, init);
+                  };
+                  document.getElementById('reconnect').click();
+                })()""",
+                session_id,
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                pill_title = cdp.evaluate(
+                    "(() => { const b = document.getElementById('updateButton');"
+                    " return b && !b.hidden ? b.title : ''; })()",
+                    session_id,
+                )
+                if pill_title == "Update available: v1.1.0":
+                    break
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("Timed out waiting for notify-only update pill")
+            notify_check = cdp.evaluate(
+                """(() => {
+                  const updateButton = document.getElementById('updateButton');
+                  const result = { aria: updateButton.getAttribute('aria-label') };
+                  try {
+                    updateButton.click();
+                    const panel = document.getElementById('panel');
+                    result.open = panel.open;
+                    const action = [...panel.querySelectorAll('button')].find((b) => b.textContent.trim() === 'View Release');
+                    result.installAction = Boolean(
+                      [...panel.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Update Host'),
+                    );
+                    if (action) {
+                      result.action = action.textContent.trim();
+                      result.disabled = action.disabled;
+                      result.openedBeforeClick = window.__notifyOpened.slice();
+                      action.click();
+                    }
+                    result.opened = window.__notifyOpened.slice();
+                    result.installPosts = window.__notifyInstallPosts;
+                    return result;
+                  } finally {
+                    window.open = window.__notifySavedOpen;
+                    window.fetch = window.__notifySavedFetch;
+                    delete window.__notifyOpened;
+                    delete window.__notifyInstallPosts;
+                    delete window.__notifySavedOpen;
+                    delete window.__notifySavedFetch;
+                  }
+                })()""",
+                session_id,
+            )
+            expected_opened = [[notify_release_url, "_blank", "noopener,noreferrer"]]
+            if (
+                not notify_check
+                or not notify_check.get("open")
+                or notify_check.get("action") != "View Release"
+                or notify_check.get("disabled")
+                or notify_check.get("installAction")
+                or notify_check.get("aria") != "Update available"
+                or notify_check.get("openedBeforeClick") != []
+                or notify_check.get("opened") != expected_opened
+                or notify_check.get("installPosts") != 0
+            ):
+                raise RuntimeError(f"Notify-only update policy check failed: {notify_check!r}")
+            notify_requests = network_requests[notify_requests_before:]
+            notify_external = [
+                request_url
+                for request_url in notify_requests
+                if not (
+                    str(request_url).startswith(f"http://127.0.0.1:{port}/")
+                    or str(request_url).startswith(("data:", "blob:"))
+                )
+            ]
+            if notify_external:
+                raise RuntimeError(
+                    f"Available update state made non-host network requests: {notify_external!r}"
+                )
+            update_feed_requests = [
+                request_url
+                for request_url in notify_requests
+                if any(marker in str(request_url) for marker in ("github.com", "github.io", "latest.json"))
+            ]
+            if update_feed_requests:
+                raise RuntimeError(
+                    f"Web viewer contacted the update feed/release URL: {update_feed_requests!r}"
+                )
 
             # Host drops update and displays while Display panel is open -> reload state via reconnect
             status_state["displays"] = []

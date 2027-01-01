@@ -160,6 +160,7 @@ typedef struct {
 
     /* In-app update notification */
     bool update_available;
+    bool update_auto_install; /* manifest autoInstall policy; absent (legacy) means true */
     bool update_sheet_open;
     char update_latest[64];
     char update_notes[512];

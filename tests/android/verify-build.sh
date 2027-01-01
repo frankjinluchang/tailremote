@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# Verify the debug APK produced by android/ and collect build evidence.
+# Verify an APK produced by android/ and collect build evidence.
+#
+# Usage: bash tests/android/verify-build.sh [artifact-dir] [debug|release] [apk-path]
+#   `debug` is the default; `release` selects the unsigned release APK.
+# Optional environment for release verification:
+#   EXPECT_VERSION_NAME, EXPECT_VERSION_CODE, EXPECT_UNSIGNED=true
 #
 # Checks:
+#   - the manifest and classes are packaged
 #   - both ABIs (arm64-v8a, x86_64) ship libtailremote_host.so
-#   - the existing web viewer is packaged as assets (index.html, app.js, i18n)
+#   - the existing web viewer is packaged as assets (including all locale packs)
 #   - every PT_LOAD segment and the GNU_RELRO end are 16 KB page compatible
 #     (NDK r27 with -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
-# Writes artifacts/build/{app-debug.apk,apk-list.txt,readelf-<abi>.txt,build-info.txt}.
+#   - optional expected package/version metadata and unsigned status
+# Writes <artifact-dir>/{<apk basename>,apk-list.txt,readelf-<abi>.txt,build-info.txt};
+# version and signature checks also write badging.txt and apksigner.txt.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,25 +22,69 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck source=../../android/scripts/lib-android.sh
 . "$REPO_ROOT/android/scripts/lib-android.sh"
 
+find_android_build_tool() {
+  local tool="$1" sdk d
+  if command -v "$tool" >/dev/null 2>&1; then
+    command -v "$tool"
+    return 0
+  fi
+  for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+    [ -n "$sdk" ] || continue
+    [ -d "$sdk/build-tools" ] || continue
+    while IFS= read -r d; do
+      if [ -x "$d/$tool" ]; then
+        printf '%s\n' "$d/$tool"
+        return 0
+      fi
+    done < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -Vr)
+  done
+  return 1
+}
+
 ART="${1:-$REPO_ROOT/artifacts/build}"
-APK="$REPO_ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+BUILD_TYPE="${2:-debug}"
+APK="${3:-}"
+case "$BUILD_TYPE" in
+  debug)
+    [ -n "$APK" ] || APK="$REPO_ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
+    ;;
+  release)
+    [ -n "$APK" ] || APK="$REPO_ROOT/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+    ;;
+  *)
+    echo "ERROR: unknown build type '$BUILD_TYPE' (expected debug or release)" >&2
+    exit 1
+    ;;
+esac
 if [ ! -f "$APK" ]; then
-  echo "ERROR: debug APK not found at $APK" >&2
+  echo "ERROR: ${BUILD_TYPE} APK not found at $APK" >&2
   exit 1
 fi
+APK_NAME="$(basename "$APK")"
 mkdir -p "$ART"
-cp "$APK" "$ART/app-debug.apk"
+cp "$APK" "$ART/$APK_NAME"
 unzip -l "$APK" > "$ART/apk-list.txt"
 
 FAIL=0
 for required in \
+  "AndroidManifest.xml" \
+  "classes.dex" \
   "lib/arm64-v8a/libtailremote_host.so" \
   "lib/x86_64/libtailremote_host.so" \
   "assets/index.html" \
   "assets/app.js" \
   "assets/style.css" \
+  "assets/i18n.js" \
+  "assets/panels.js" \
+  "assets/panel-stream.js" \
   "assets/i18n/de.json" \
-  "assets/panel-stream.js"; do
+  "assets/i18n/es.json" \
+  "assets/i18n/fr.json" \
+  "assets/i18n/ja.json" \
+  "assets/i18n/ko.json" \
+  "assets/i18n/pt.json" \
+  "assets/i18n/zh-Hans.json" \
+  "assets/i18n/zh-Hant.json"; do
   if grep -qE "[[:space:]]${required}\$" "$ART/apk-list.txt"; then
     echo "apk ok: $required"
   else
@@ -40,6 +92,77 @@ for required in \
     FAIL=1
   fi
 done
+
+EXPECT_VERSION_NAME="${EXPECT_VERSION_NAME:-}"
+EXPECT_VERSION_CODE="${EXPECT_VERSION_CODE:-}"
+EXPECT_UNSIGNED="${EXPECT_UNSIGNED:-false}"
+
+if [ -n "$EXPECT_VERSION_NAME" ] || [ -n "$EXPECT_VERSION_CODE" ]; then
+  AAPT="$(find_android_build_tool aapt || true)"
+  if [ -z "$AAPT" ]; then
+    AAPT="$(find_android_build_tool aapt2 || true)"
+  fi
+  if [ -z "$AAPT" ]; then
+    echo "ERROR: no Android SDK aapt/aapt2 available for version verification" >&2
+    exit 1
+  fi
+  echo "using aapt: $AAPT"
+  "$AAPT" dump badging "$APK" > "$ART/badging.txt" 2> "$ART/badging.stderr"
+  if python3 - "$ART/badging.txt" "$EXPECT_VERSION_NAME" "$EXPECT_VERSION_CODE" <<'PY'
+import re
+import sys
+
+path, expected_name, expected_code = sys.argv[1:4]
+lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+package_line = next((line for line in lines if line.startswith("package: ")), "")
+match = re.match(
+    r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'",
+    package_line,
+)
+if not match:
+    print(f"apk FAIL: could not parse package/version from badging: {package_line!r}")
+    sys.exit(1)
+name, version_code, version_name = match.groups()
+print(f"apk package={name} versionCode={version_code} versionName={version_name}")
+if name != "dev.tailremote.host":
+    print("apk FAIL: expected package dev.tailremote.host")
+    sys.exit(1)
+if expected_name and version_name != expected_name:
+    print(f"apk FAIL: expected versionName {expected_name!r}, got {version_name!r}")
+    sys.exit(1)
+if expected_code and version_code != expected_code:
+    print(f"apk FAIL: expected versionCode {expected_code!r}, got {version_code!r}")
+    sys.exit(1)
+PY
+  then
+    echo "apk ok: expected package and version metadata"
+  else
+    echo "apk FAIL: package/version metadata mismatch" >&2
+    FAIL=1
+  fi
+  if [ -s "$ART/badging.stderr" ]; then
+    cat "$ART/badging.stderr" >&2
+  fi
+fi
+
+if [ "$EXPECT_UNSIGNED" = "true" ]; then
+  APKSIGNER="$(find_android_build_tool apksigner || true)"
+  if [ -z "$APKSIGNER" ]; then
+    echo "ERROR: no Android SDK apksigner available for unsigned verification" >&2
+    exit 1
+  fi
+  echo "using apksigner: $APKSIGNER"
+  if "$APKSIGNER" verify --verbose "$APK" > "$ART/apksigner.txt" 2>&1; then
+    echo "apk FAIL: expected an unsigned release APK but apksigner verified a signature" >&2
+    FAIL=1
+  elif grep -q 'DOES NOT VERIFY' "$ART/apksigner.txt"; then
+    echo "apk ok: unsigned (apksigner reports DOES NOT VERIFY)"
+  else
+    echo "apk FAIL: apksigner could not determine the APK signature status" >&2
+    cat "$ART/apksigner.txt" >&2 || true
+    FAIL=1
+  fi
+fi
 
 READELF="$(command -v readelf || true)"
 if [ -z "$READELF" ]; then

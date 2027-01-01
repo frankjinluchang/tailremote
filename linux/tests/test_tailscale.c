@@ -11,6 +11,8 @@
 
 extern bool tr_tailscale_is_trusted_dir_stat(const char *dir, const struct stat *st);
 extern bool check_trusted_parent_dirs(const char *path);
+extern bool resolve_trusted_tailscale_bin(char *out, size_t cap);
+extern const char *const *tr_tailscale_test_candidates;
 extern int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_t *out, uint16_t https_port);
 extern int tr_tailscale_serve_start_with_bin(const char *ts_bin, uint16_t local_port,
                                              uint16_t https_port, char *err_out, size_t err_cap);
@@ -139,14 +141,24 @@ static int copy_self_exe(const char *dst_path) {
 }
 
 static int run_multicall_mock(int argc, char **argv) {
-    if (strcmp(argv[0], "tailscale") != 0) {
+    const char *slash = strrchr(argv[0], '/');
+    const char *name = slash ? slash + 1 : argv[0];
+    if (strcmp(name, "tailscaled") == 0) {
+        /* The tailscale Go multicall binary selects daemon behavior from
+         * basename(argv[0]) and rejects CLI subcommands when run as tailscaled. */
+        fprintf(stderr, "tailscaled does not take non-flag arguments:");
+        for (int i = 1; i < argc; ++i) fprintf(stderr, " \"%s\"", argv[i]);
+        fputc('\n', stderr);
+        return 1;
+    }
+    if (strcmp(name, "tailscale") != 0) {
         fprintf(stderr, "unexpected argv[0]: %s\n", argv[0]);
         return 2;
     }
     if (argc >= 3 && strcmp(argv[1], "status") == 0 && strcmp(argv[2], "--json") == 0) {
         printf("{\"BackendState\":\"Running\",\"Self\":{\"HostName\":\"%s\","
                "\"DNSName\":\"nixos-box.tailnet.ts.net.\",\"TailscaleIPs\":[\"100.64.0.42\"]}}\n",
-               argv[0]);
+               name);
         return 0;
     }
     if (argc >= 4 && strcmp(argv[1], "serve") == 0 &&
@@ -165,6 +177,9 @@ static int run_multicall_mock(int argc, char **argv) {
 }
 
 static int test_multicall_argv0_contract(const char *dir) {
+    /* Plain ELF target (not a script): the kernel honors argv[0]="tailscale",
+     * so exec'ing the resolved .../tailscaled path works for normal installs.
+     * The NixOS bash-wrapper layout is covered by test_nixos_wrapper_regression. */
     char target[PATH_MAX];
     char link_path[PATH_MAX];
     char resolved[PATH_MAX];
@@ -195,6 +210,83 @@ static int test_multicall_argv0_contract(const char *dir) {
 
     unlink(link_path);
     unlink(target);
+    return 0;
+}
+
+static int test_nixos_wrapper_regression(const char *dir) {
+    char wrap_dir[PATH_MAX];
+    char wrapper_path[PATH_MAX];
+    char link_path[PATH_MAX];
+    char mock_path[PATH_MAX];
+    char resolved[PATH_MAX];
+    char chosen[PATH_MAX];
+    char script[PATH_MAX * 2];
+
+    CHECK(snprintf(wrap_dir, sizeof(wrap_dir), "%s/nixos_wrap", dir) < (int)sizeof(wrap_dir));
+    CHECK(snprintf(wrapper_path, sizeof(wrapper_path), "%s/tailscaled", wrap_dir) < (int)sizeof(wrapper_path));
+    CHECK(snprintf(link_path, sizeof(link_path), "%s/tailscale", wrap_dir) < (int)sizeof(link_path));
+    CHECK(snprintf(mock_path, sizeof(mock_path), "%s/multicall-mock", wrap_dir) < (int)sizeof(mock_path));
+    CHECK(mkdir(wrap_dir, 0700) == 0);
+
+    /* The mock multicall ELF is this test executable: argv[0] ending in
+     * tailscale behaves like the CLI, argv[0] ending in tailscaled behaves like
+     * the daemon and rejects CLI arguments. */
+    CHECK(copy_self_exe(mock_path) == 0);
+
+    /* Mirrors the nixpkgs Tailscale layout: bin/tailscaled is a bash wrapper
+     * that re-execs the multicall ELF, preserving the path the script was
+     * invoked with as argv[0]. bin/tailscale is a symlink to bin/tailscaled. */
+    CHECK(snprintf(script, sizeof(script),
+                   "#!/usr/bin/env bash\n"
+                   "exec -a \"$0\" '%s' \"$@\"\n",
+                   mock_path) < (int)sizeof(script));
+    CHECK(write_script(wrap_dir, "tailscaled", script, wrapper_path, sizeof(wrapper_path)) == 0);
+    CHECK(symlink("tailscaled", link_path) == 0);
+
+    CHECK(realpath(link_path, resolved) != NULL);
+    CHECK(strcmp(resolved, wrapper_path) == 0);
+
+    /* Old behavior: executing realpath(candidate) loses argv[0]="tailscale" in
+     * the shebang loader, so the wrapper's $0 ends in "tailscaled" and the
+     * multicall rejects "status --json" -> "tailscale is not running". */
+    tr_ts_status_t st = {0};
+    CHECK(tr_tailscale_query_with_bin(wrapper_path, &st, 7443) == -1);
+    CHECK(!st.available);
+    CHECK(strcmp(st.error, "tailscale is not running") == 0);
+
+    /* Fixed behavior: executing the trusted candidate alias keeps $0 ending in
+     * "tailscale", so the multicall runs the CLI and returns status JSON. */
+    CHECK(tr_tailscale_query_with_bin(link_path, &st, 7443) == 0);
+    CHECK(st.available && st.running);
+    CHECK(strcmp(st.hostname, "tailscale") == 0);
+    CHECK(strcmp(st.dns, "nixos-box.tailnet.ts.net") == 0);
+    tr_ts_status_free(&st);
+
+    /* Resolver regression: for the wrapper layout the path returned for
+     * execution must stay the trusted `.../tailscale` alias, not the realpath
+     * `.../tailscaled` (the old code would fail the query below). */
+    const char *const candidates[] = { link_path, NULL };
+    tr_tailscale_test_candidates = candidates;
+    CHECK(resolve_trusted_tailscale_bin(chosen, sizeof(chosen)));
+    CHECK(strcmp(chosen, link_path) == 0);
+    CHECK(tr_tailscale_is_installed());
+
+    /* Public entry points (resolver + query/serve paths used by the host) work
+     * end-to-end against the wrapper layout. */
+    CHECK(tr_tailscale_query(&st, 7443) == 0);
+    CHECK(st.available && st.running);
+    CHECK(strcmp(st.hostname, "tailscale") == 0);
+    tr_ts_status_free(&st);
+    char err[256] = {0};
+    CHECK(tr_tailscale_serve_start(7442, 7443, err, sizeof(err)) == 0);
+    CHECK(tr_tailscale_serve_is_active(7443));
+    CHECK(tr_tailscale_serve_stop(7443) == 0);
+    tr_tailscale_test_candidates = NULL;
+
+    unlink(link_path);
+    unlink(wrapper_path);
+    unlink(mock_path);
+    rmdir(wrap_dir);
     return 0;
 }
 
@@ -289,6 +381,7 @@ int main(int argc, char **argv) {
 
     CHECK(test_trusted_parent_dir_contract(tmpdir) == 0);
     CHECK(test_multicall_argv0_contract(tmpdir) == 0);
+    CHECK(test_nixos_wrapper_regression(tmpdir) == 0);
     CHECK(test_large_tailnet(tmpdir) == 0);
     char path[512];
 

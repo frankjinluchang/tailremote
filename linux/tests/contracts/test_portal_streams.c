@@ -8,7 +8,58 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Stream contract failed at %d\n", __LINE__); exit(1); } } while (0)
 
+static void test_virtual_output_matcher(void) {
+    const char *uuid = "7c1e0b9a-4f1d-4f67-9b8c-0a5c9d2e6f10";
+    const char *gnome_desc = "MetaVendor";
+    const char *gnome_make = "MetaVendor";
+    const char *gnome_model = "Virtual remote monitor";
+
+    /* GNOME/Mutter virtual output: mapping id is a UUID, identity is Meta-N. */
+    CHECK(tr_portal_virtual_match_output(uuid, true, "Meta-0", gnome_desc,
+                                         gnome_make, gnome_model));
+    CHECK(tr_portal_virtual_match_output(NULL, true, "Meta-1", "",
+                                         gnome_make, gnome_model));
+    CHECK(tr_portal_virtual_match_output(uuid, true, "Meta-0", NULL,
+                                         gnome_make, gnome_model));
+
+    /* Inactive session: never match, even when the mapping id equals the id. */
+    CHECK(!tr_portal_virtual_match_output(uuid, false, "Meta-0", gnome_desc,
+                                          gnome_make, gnome_model));
+    CHECK(!tr_portal_virtual_match_output("Meta-0", false, "Meta-0", gnome_desc,
+                                          gnome_make, gnome_model));
+
+    /* Existing mapping-id match still works for KDE/wlroots. */
+    CHECK(tr_portal_virtual_match_output("Virtual-1", true, "Virtual-1",
+                                         "Virtual Output", "KDE",
+                                         "Virtual Output"));
+    CHECK(!tr_portal_virtual_match_output("monitor-a", true, "Virtual-1",
+                                          "Virtual Output", "KDE",
+                                          "Virtual Output"));
+
+    /* Physical and unrelated virtual outputs stay visible. */
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "HDMI-A-1",
+                                          "Dell Inc. U2410", "Dell Inc.",
+                                          "U2410"));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "Virtual-2",
+                                          "Virtual Output", "KDE",
+                                          "Virtual Output"));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "MetaVendor", gnome_desc,
+                                          gnome_make, gnome_model));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "Meta-0", gnome_desc,
+                                          "Dell Inc.", "U2410"));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "Meta-0", gnome_desc,
+                                          gnome_make, "Other monitor"));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "Meta-0",
+                                          "MetaVendor Virtual remote monitor",
+                                          gnome_make, gnome_model));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, "Meta-", gnome_desc,
+                                          gnome_make, gnome_model));
+    CHECK(!tr_portal_virtual_match_output(uuid, true, NULL, gnome_desc,
+                                          gnome_make, gnome_model));
+}
+
 void test_portal_streams(void) {
+    test_virtual_output_matcher();
 #ifdef TAILREMOTE_HAS_SDBUS
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == 0);

@@ -1,4 +1,5 @@
 #include "host/tr_host_internal.h"
+#include "host/direct/tr_direct_cert_policy.h"
 #include "tr_settings.h"
 
 #include <arpa/inet.h>
@@ -15,101 +16,35 @@
 #include <unistd.h>
 
 #define TR_CERT_VALID_SECONDS (397L * 24L * 3600L)
-#define TR_CERT_RENEW_BEFORE ((30L * 24L + 12L) * 3600L)
-#define TR_CERT_MAX_DNS 8
-#define TR_CERT_MAX_IP  16
-
-static bool san_has_entry(X509 *cert) {
-    GENERAL_NAMES *names = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
-    if (!names) return false;
-    bool has = sk_GENERAL_NAME_num(names) > 0;
-    GENERAL_NAMES_free(names);
-    return has;
-}
-
-static bool cert_needs_renewal(X509 *cert) {
-    if (!cert) return true;
-    if (!san_has_entry(cert)) return true;
-    int days = 0, secs = 0;
-    if (ASN1_TIME_diff(&days, &secs, NULL, X509_get0_notAfter(cert)) != 1) return true;
-    if (days < 0) return true;
-    if ((int64_t)days * 86400 + secs < TR_CERT_RENEW_BEFORE) return true;
-    return false;
-}
-
-static void add_dns(char *san, size_t cap, const char **seen, int *nseen, const char *name) {
-    if (!name || !name[0] || *nseen >= TR_CERT_MAX_DNS) return;
-    for (int i = 0; i < *nseen; ++i) {
-        if (strcasecmp(seen[i], name) == 0) return;
-    }
-    size_t len = strlen(san);
-    int n = snprintf(san + len, cap > len ? cap - len : 0, "%sDNS:%s", len ? "," : "", name);
-    if (n > 0 && (size_t)n < (cap > len ? cap - len : 0)) {
-        seen[(*nseen)++] = name;
-    }
-}
-
-static void add_ip(char *san, size_t cap, const char **seen, int *nseen, const char *ip) {
-    if (!ip || !ip[0] || *nseen >= TR_CERT_MAX_IP) return;
-    for (int i = 0; i < *nseen; ++i) {
-        if (strcmp(seen[i], ip) == 0) return;
-    }
-    struct in_addr a4;
-    if (inet_pton(AF_INET, ip, &a4) == 1) {
-        if ((ntohl(a4.s_addr) & 0xFF000000u) == 0x7F000000u && strcmp(ip, "127.0.0.1") != 0) return;
-    } else {
-        struct in6_addr a6;
-        if (inet_pton(AF_INET6, ip, &a6) != 1) return;
-        static const unsigned char lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
-        if (memcmp(a6.s6_addr, lo6, 16) != 0) return;
-    }
-    size_t len = strlen(san);
-    int n = snprintf(san + len, cap > len ? cap - len : 0, "%sIP:%s", len ? "," : "", ip);
-    if (n > 0 && (size_t)n < (cap > len ? cap - len : 0)) {
-        seen[(*nseen)++] = ip;
-    }
-}
 
 static void build_san(tr_host_t *host, char *san, size_t cap) {
-    san[0] = '\0';
-    const char *dns_seen[TR_CERT_MAX_DNS];
-    const char *ip_seen[TR_CERT_MAX_IP];
-    int ndns = 0, nip = 0;
-    add_dns(san, cap, dns_seen, &ndns, "localhost");
-    char hostname[128] = {0};
-    if (gethostname(hostname, sizeof(hostname) - 1) == 0) hostname[sizeof(hostname) - 1] = '\0';
-    static char host_name_buf[128];
-    static char tailnet_dns_buf[128];
-    if (host && host->hostname[0]) add_dns(san, cap, dns_seen, &ndns, host->hostname);
-    if (hostname[0]) {
-        snprintf(host_name_buf, sizeof(host_name_buf), "%s", hostname);
-        add_dns(san, cap, dns_seen, &ndns, host_name_buf);
+    char os_hostname[128] = {0};
+    if (gethostname(os_hostname, sizeof(os_hostname) - 1) == 0) {
+        os_hostname[sizeof(os_hostname) - 1] = '\0';
     }
-    if (host && strncmp(host->ts.url, "https://", 8) == 0) {
-        const char *auth = host->ts.url + 8;
-        const char *end = auth + strcspn(auth, ":/");
-        size_t len = (size_t)(end - auth);
-        if (len > 0 && len < sizeof(tailnet_dns_buf)) {
-            memcpy(tailnet_dns_buf, auth, len);
-            tailnet_dns_buf[len] = '\0';
-            add_dns(san, cap, dns_seen, &ndns, tailnet_dns_buf);
-        }
+    char local4[TR_HOST_MAX_CANDIDATES][64];
+    char local6[TR_HOST_MAX_CANDIDATES][64];
+    const char *local4_ptrs[TR_HOST_MAX_CANDIDATES];
+    const char *local6_ptrs[TR_HOST_MAX_CANDIDATES];
+    size_t n4 = tr_tailscale_local_ipv4s(local4, TR_HOST_MAX_CANDIDATES);
+    size_t n6 = tr_host_local_ipv6s(local6, TR_HOST_MAX_CANDIDATES);
+    for (size_t i = 0; i < n4; ++i) local4_ptrs[i] = local4[i];
+    for (size_t i = 0; i < n6; ++i) local6_ptrs[i] = local6[i];
+
+    tr_host_direct_san_inputs_t in = {0};
+    if (host) {
+        in.tailnet_ipv4 = host->ts.ipv4;
+        in.tailnet_ipv6 = host->ts.ipv6;
+        in.tailnet_dns = host->ts.dns;
+        in.host_name = host->hostname;
+        in.serve_url = host->ts.url;
     }
-    add_ip(san, cap, ip_seen, &nip, "127.0.0.1");
-    char local[8][64];
-    size_t ln = tr_tailscale_local_ipv4s(local, 8);
-    for (size_t i = 0; i < ln; ++i) add_ip(san, cap, ip_seen, &nip, local[i]);
-    struct ifaddrs *ifs = NULL;
-    if (getifaddrs(&ifs) == 0) {
-        for (struct ifaddrs *it = ifs; it; it = it->ifa_next) {
-            if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
-            if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) continue;
-            const struct sockaddr_in *sin = (const struct sockaddr_in *)it->ifa_addr;
-            char ip[64];
-            if (inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) add_ip(san, cap, ip_seen, &nip, ip);
-        }
-        freeifaddrs(ifs);
-    }
+    in.os_hostname = os_hostname[0] ? os_hostname : NULL;
+    in.local_ipv4s = local4_ptrs;
+    in.local_ipv4_count = n4;
+    in.local_ipv6s = local6_ptrs;
+    in.local_ipv6_count = n6;
+    (void)tr_host_direct_build_san(&in, san, cap);
 }
 
 static bool random_serial(X509 *cert) {
@@ -140,7 +75,7 @@ static bool add_extension(X509 *cert, X509V3_CTX *ctx, int nid, const char *valu
     return ok;
 }
 
-static X509 *build_cert(tr_host_t *host, EVP_PKEY *key) {
+static X509 *build_cert(EVP_PKEY *key, const char *san) {
     X509 *cert = X509_new();
     X509_NAME *name = X509_NAME_new();
     if (!cert || !name) {
@@ -151,8 +86,7 @@ static X509 *build_cert(tr_host_t *host, EVP_PKEY *key) {
     X509V3_CTX ctx;
     X509V3_set_ctx_nodb(&ctx);
     X509V3_set_ctx(&ctx, cert, cert, NULL, NULL, 0);
-    char san[1024];
-    build_san(host, san, sizeof(san));
+    bool has_san = san && san[0] != '\0';
     bool ok = X509_set_version(cert, 2) &&
         random_serial(cert) &&
         X509_gmtime_adj(X509_getm_notBefore(cert), -3600L) &&
@@ -164,7 +98,7 @@ static X509 *build_cert(tr_host_t *host, EVP_PKEY *key) {
         add_extension(cert, &ctx, NID_basic_constraints, "critical,CA:FALSE") &&
         add_extension(cert, &ctx, NID_key_usage, "critical,digitalSignature") &&
         add_extension(cert, &ctx, NID_ext_key_usage, "serverAuth") &&
-        (san[0] == '\0' || add_extension(cert, &ctx, NID_subject_alt_name, san)) &&
+        (!has_san || add_extension(cert, &ctx, NID_subject_alt_name, san)) &&
         X509_sign(cert, key, EVP_sha256()) > 0;
     X509_NAME_free(name);
     if (!ok) {
@@ -197,6 +131,8 @@ static bool load_identity(tr_host_t *host, SSL_CTX *ctx, char host_key[44]) {
     if (!tr_settings_file_path(path, sizeof(path), "direct.pem")) return false;
     int lock = tr_settings_lock_acquire(path);
     if (lock < 0) return false;
+    char desired_san[4096];
+    build_san(host, desired_san, sizeof(desired_san));
     EVP_PKEY *key = NULL;
     X509 *cert = NULL;
     bool rewritten = false;
@@ -224,8 +160,8 @@ static bool load_identity(tr_host_t *host, SSL_CTX *ctx, char host_key[44]) {
         X509_free(cert);
         cert = NULL;
     }
-    if (!cert || cert_needs_renewal(cert)) {
-        X509 *next = build_cert(host, key);
+    if (!cert || tr_direct_cert_needs_renewal(cert, desired_san)) {
+        X509 *next = build_cert(key, desired_san);
         if (!next) {
             X509_free(cert);
             EVP_PKEY_free(key);

@@ -40,6 +40,14 @@ static void nap_ms(int ms) {
     nanosleep(&nap, NULL);
 }
 
+static void test_default_feed_url(void) {
+    CHECK(strcmp(TR_UPDATE_DEFAULT_URL,
+                 "https://frankjinluchang.github.io/tailremote/latest.json") == 0);
+    CHECK(strstr(TR_UPDATE_FORK_RELEASE_BASE, "frankjinluchang/tailremote") != NULL);
+    CHECK(strstr(TR_UPDATE_FORK_RELEASE_BASE, "LewisOrton") == NULL);
+    CHECK(strstr(TR_UPDATE_DEFAULT_URL, "updates.tailremote.com") == NULL);
+}
+
 static void test_semver_comparisons(void) {
     /* Strict upgrades */
     CHECK(tr_update_semver_is_newer("2.2.0", "2.1.0"));
@@ -72,6 +80,29 @@ static void test_semver_comparisons(void) {
     CHECK(!tr_update_semver_is_newer("1.9.9", "2.0.0"));
     CHECK(!tr_update_semver_is_newer("2.2.0-rc1", "2.2.0"));
 
+    /* Fork-aware ordering: fork.N > base, numeric N, upstream guard */
+    CHECK(tr_update_semver_is_newer("2.6.1-fork.3", "2.6.1-fork.2"));
+    CHECK(tr_update_semver_is_newer("v2.6.1-fork.3", "v2.6.1-fork.2"));
+    CHECK(tr_update_semver_is_newer("2.6.1-fork.10", "2.6.1-fork.2"));
+    CHECK(tr_update_semver_is_newer("2.6.1-fork.10", "2.6.1-fork.9"));
+    CHECK(tr_update_semver_is_newer("2.6.2-fork.1", "2.6.1-fork.2"));
+    CHECK(tr_update_semver_is_newer("2.6.1-fork.2", "2.6.1"));
+    CHECK(tr_update_semver_is_newer("2.6.1-fork.2", "2.6.1-rc.1"));
+    CHECK(tr_update_semver_is_newer("2.6.2-fork.1", "2.6.1-rc.1"));
+    CHECK(!tr_update_semver_is_newer("2.6.1-fork.2", "2.6.1-fork.2"));
+    CHECK(!tr_update_semver_is_newer("2.6.1-fork.2", "2.6.1-fork.3"));
+    CHECK(!tr_update_semver_is_newer("2.6.1-fork.9", "2.6.1-fork.10"));
+    CHECK(!tr_update_semver_is_newer("2.6.0-fork.99", "2.6.1-fork.2"));
+    /* Upstream (non-fork) versions are never offered to fork builds. */
+    CHECK(!tr_update_semver_is_newer("2.6.1", "2.6.1-fork.2"));
+    CHECK(!tr_update_semver_is_newer("2.6.2", "2.6.1-fork.2"));
+    CHECK(!tr_update_semver_is_newer("3.0.0", "2.6.1-fork.2"));
+    CHECK(!tr_update_semver_is_newer("2.6.1-rc.1", "2.6.1-fork.2"));
+    CHECK(!tr_update_semver_is_newer("2.6.1-fork", "2.6.1-fork.2"));
+    CHECK(!tr_update_semver_is_newer("2.6.1-fork.x", "2.6.1-fork.2"));
+    /* Ordinary SemVer behavior is preserved for non-fork builds. */
+    CHECK(tr_update_semver_is_newer("2.6.2", "2.6.1"));
+
     /* Malformed inputs */
     CHECK(!tr_update_semver_is_newer("", "2.1.0"));
     CHECK(!tr_update_semver_is_newer("2.2.0", ""));
@@ -94,39 +125,45 @@ static void test_semver_comparisons(void) {
 static void test_manifest_parsing(void) {
     tr_update_info_t info;
 
+    /* Fork feed manifest: asset URLs use the fork GitHub release host,
+     * top-level autoInstall:false, and an explicit fork releaseUrl. */
     const char *full_json =
         "{"
         "  \"version\": \"2.2.0\","
+        "  \"releaseUrl\": \"https://github.com/frankjinluchang/tailremote/releases/tag/v2.2.0\","
+        "  \"autoInstall\": false,"
         "  \"notes\": \"Linux update notifications and bug fixes.\","
         "  \"platforms\": {"
         "    \"linux-arch-x86_64\": {"
         "      \"version\": \"2.2.0\","
-        "      \"urls\": [\"https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst\"],"
+        "      \"urls\": [\"https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst\"],"
         "      \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF\""
         "    },"
         "    \"linux-deb-amd64\": {"
         "      \"version\": \"2.2.0\","
-        "      \"urls\": [\"https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote_2.2.0_amd64.deb\"],"
+        "      \"urls\": [\"https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote_2.2.0_amd64.deb\"],"
         "      \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\""
         "    },"
         "    \"linux-deb-arm64\": {"
         "      \"version\": \"2.2.1\","
-        "      \"urls\": [\"https://dl.tailremote.com/releases/v2.2.1/tailremote_2.2.1_arm64.deb\"],"
+        "      \"urls\": [\"https://github.com/frankjinluchang/tailremote/releases/download/v2.2.1/tailremote_2.2.1_arm64.deb\"],"
         "      \"sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
         "    }"
         "  }"
         "}";
     CHECK(tr_update_parse_manifest(full_json, strlen(full_json), "2.1.0", &info));
     CHECK(info.available == true);
+    CHECK(info.auto_install == false);
     CHECK((info.pkg_url[0] != '\0') == (info.sha256[0] != '\0'));
 
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.1.0", "linux-arch-x86_64", &info));
     CHECK(info.available == true);
+    CHECK(info.auto_install == false);
     CHECK(strcmp(info.current, "2.1.0") == 0);
     CHECK(strcmp(info.latest, "2.2.0") == 0);
     CHECK(strcmp(info.notes, "Linux update notifications and bug fixes.") == 0);
-    CHECK(strcmp(info.release_url, "https://github.com/LewisOrton/tailremote/releases/tag/v2.2.0") == 0);
-    CHECK(strcmp(info.pkg_url, "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst") == 0);
+    CHECK(strcmp(info.release_url, "https://github.com/frankjinluchang/tailremote/releases/tag/v2.2.0") == 0);
+    CHECK(strcmp(info.pkg_url, "https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst") == 0);
     CHECK(strcmp(info.sha256, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0);
 
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.1.0", "linux-deb-amd64", &info));
@@ -137,8 +174,9 @@ static void test_manifest_parsing(void) {
 
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.2.0", "linux-deb-arm64", &info));
     CHECK(info.available == true);
+    CHECK(info.auto_install == false);
     CHECK(strcmp(info.latest, "2.2.1") == 0);
-    CHECK(strcmp(info.pkg_url, "https://dl.tailremote.com/releases/v2.2.1/tailremote_2.2.1_arm64.deb") == 0);
+    CHECK(strcmp(info.pkg_url, "https://github.com/frankjinluchang/tailremote/releases/download/v2.2.1/tailremote_2.2.1_arm64.deb") == 0);
 
     /* Up-to-date and downgrade cases */
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.2.0", "linux-arch-x86_64", &info));
@@ -148,11 +186,39 @@ static void test_manifest_parsing(void) {
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.3.0", "linux-arch-x86_64", &info));
     CHECK(info.available == false);
 
-    /* Minimal manifest with custom releaseUrl */
+    /* Fork-tagged ordering and never offer upstream to a fork build */
+    const char *fork_json =
+        "{\"version\":\"2.6.1-fork.10\",\"autoInstall\":false,\"platforms\":{"
+        "\"linux-deb-amd64\":{\"version\":\"2.6.1-fork.10\","
+        "\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.10/tailremote_2.6.1-fork.10_amd64.deb\"],"
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}";
+    CHECK(tr_update_parse_manifest_for_platform(fork_json, strlen(fork_json), "2.6.1-fork.2", "linux-deb-amd64", &info));
+    CHECK(info.available == true);
+    CHECK(info.auto_install == false);
+    CHECK(strcmp(info.latest, "2.6.1-fork.10") == 0);
+    CHECK(strcmp(info.release_url, "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.10") == 0);
+    CHECK(strcmp(info.pkg_url, "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.10/tailremote_2.6.1-fork.10_amd64.deb") == 0);
+
+    CHECK(tr_update_parse_manifest_for_platform(fork_json, strlen(fork_json), "2.6.1-fork.10", "linux-deb-amd64", &info));
+    CHECK(info.available == false);
+
+    const char *upstream_json = "{\"version\":\"2.6.2\",\"platforms\":{}}";
+    CHECK(tr_update_parse_manifest(upstream_json, strlen(upstream_json), "2.6.1-fork.2", &info));
+    CHECK(info.available == false);
+    CHECK(info.auto_install == true);
+    CHECK(strcmp(info.latest, "2.6.2") == 0);
+    CHECK(strcmp(info.release_url, "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.2") == 0);
+
+    const char *same_base_upstream = "{\"version\":\"2.6.1\",\"platforms\":{}}";
+    CHECK(tr_update_parse_manifest(same_base_upstream, strlen(same_base_upstream), "2.6.1-fork.2", &info));
+    CHECK(info.available == false);
+
+    /* Minimal manifest with custom https releaseUrl (legacy policy default true) */
     const char *min_json =
         "{\"version\":\"v2.2.1\",\"releaseUrl\":\"https://tailremote.com/releases/v2.2.1\"}";
     CHECK(tr_update_parse_manifest(min_json, strlen(min_json), "2.1.0", &info));
     CHECK(info.available == true);
+    CHECK(info.auto_install == true);
     CHECK(strcmp(info.latest, "2.2.1") == 0);
     CHECK(strcmp(info.release_url, "https://tailremote.com/releases/v2.2.1") == 0);
 
@@ -164,12 +230,30 @@ static void test_manifest_parsing(void) {
     CHECK(strcmp(info.latest, "2.2.3") == 0);
     CHECK(info.pkg_url[0] == '\0' && info.sha256[0] == '\0');
 
-    /* Unsafe releaseUrl is ignored and falls back to GitHub tag URL */
+    /* Unsafe (non-https) releaseUrl is ignored and falls back to the fork tag URL */
     const char *unsafe_url_json =
         "{\"version\":\"2.2.0\",\"releaseUrl\":\"javascript:alert(1)\"}";
     CHECK(tr_update_parse_manifest(unsafe_url_json, strlen(unsafe_url_json), "2.1.0", &info));
     CHECK(info.available == true);
-    CHECK(strcmp(info.release_url, "https://github.com/LewisOrton/tailremote/releases/tag/v2.2.0") == 0);
+    CHECK(strcmp(info.release_url, "https://github.com/frankjinluchang/tailremote/releases/tag/v2.2.0") == 0);
+
+    const char *http_url_json =
+        "{\"version\":\"2.2.0\",\"releaseUrl\":\"http://example.com/releases/v2.2.0\"}";
+    CHECK(tr_update_parse_manifest(http_url_json, strlen(http_url_json), "2.1.0", &info));
+    CHECK(info.available == true);
+    CHECK(strcmp(info.release_url, "https://github.com/frankjinluchang/tailremote/releases/tag/v2.2.0") == 0);
+
+    /* Asset URLs outside the fork release host are not trusted for install. */
+    const char *untrusted_asset_json =
+        "{\"version\":\"2.6.1-fork.3\",\"autoInstall\":false,\"platforms\":{"
+        "\"linux-deb-amd64\":{\"version\":\"2.6.1-fork.3\","
+        "\"urls\":[\"https://dl.tailremote.com/releases/v2.6.1-fork.3/tailremote_2.6.1-fork.3_amd64.deb\"],"
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}";
+    CHECK(tr_update_parse_manifest_for_platform(untrusted_asset_json, strlen(untrusted_asset_json),
+                                                "2.6.1-fork.2", "linux-deb-amd64", &info));
+    CHECK(info.available == true);
+    CHECK(info.pkg_url[0] == '\0');
+    CHECK(strcmp(info.sha256, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 0);
 
     /* Malformed JSON & invalid manifests */
     CHECK(!tr_update_parse_manifest("", 0, "2.1.0", &info));
@@ -178,22 +262,26 @@ static void test_manifest_parsing(void) {
     CHECK(!tr_update_parse_manifest("{}", 2, "2.1.0", &info));
     CHECK(!tr_update_parse_manifest("{\"version\":123}", 15, "2.1.0", &info));
     CHECK(!tr_update_parse_manifest("{\"version\":\"not-a-ver\"}", 23, "2.1.0", &info));
+    const char *bad_policy_str = "{\"version\":\"2.2.0\",\"autoInstall\":\"no\"}";
+    CHECK(!tr_update_parse_manifest(bad_policy_str, strlen(bad_policy_str), "2.1.0", &info));
+    const char *bad_policy_int = "{\"version\":\"2.2.0\",\"autoInstall\":0}";
+    CHECK(!tr_update_parse_manifest(bad_policy_int, strlen(bad_policy_int), "2.1.0", &info));
 }
 
 static void test_command_formatting(void) {
-    char cmd[768];
+    char cmd[1024];
     const char *good_sha = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
 
     CHECK(tr_update_format_command_for_platform(
         "2.2.0",
-        "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst?download=1",
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst?download=1",
         good_sha,
         "linux-arch-x86_64",
         cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "d=$(mktemp -d)") != NULL);
     CHECK(strstr(cmd, "trap 'rm -rf \"$d\"' EXIT") != NULL);
     CHECK(strstr(cmd, "/tmp/tailremote") == NULL);
-    CHECK(strstr(cmd, "f=\"$d/tailremote-2.2.0-1-x86_64.pkg.tar.zst\"; curl -fsSL -o \"$f\" 'https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst?download=1'") != NULL);
+    CHECK(strstr(cmd, "f=\"$d/tailremote-2.2.0-1-x86_64.pkg.tar.zst\"; curl -fsSL -o \"$f\" 'https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst?download=1'") != NULL);
     CHECK(strstr(cmd, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") != NULL);
     CHECK(strstr(cmd, "sha256sum -c -") != NULL);
     CHECK(strstr(cmd, "sudo pacman -U \"$f\"") != NULL);
@@ -213,15 +301,14 @@ static void test_command_formatting(void) {
         }
     }
 
-    CHECK(!tr_update_is_safe_url("https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/a'b.pkg.tar.zst"));
+    /* Malformed/unsafe asset URL is ignored and the command falls back to the fork release asset. */
+    const char *bad_fork_url =
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/a'b.pkg.tar.zst";
+    CHECK(!tr_update_is_safe_url(bad_fork_url));
     CHECK(tr_update_format_command_for_platform(
-        "2.2.0",
-        "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/a'b.pkg.tar.zst",
-        good_sha,
-        "linux-arch-x86_64",
-        cmd, sizeof(cmd)));
+        "2.2.0", bad_fork_url, good_sha, "linux-arch-x86_64", cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "a'b") == NULL);
-    CHECK(strstr(cmd, "'https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst'") != NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst'") != NULL);
 
     CHECK(tr_update_format_command_for_platform(
         "2.2.0",
@@ -230,7 +317,18 @@ static void test_command_formatting(void) {
         "linux-arch-x86_64",
         cmd, sizeof(cmd)));
     CHECK(strstr(cmd, "evil.example.com") == NULL);
-    CHECK(strstr(cmd, "'https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst'") != NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst'") != NULL);
+
+    /* Upstream GitHub and dl.tailremote.com hosts are no longer trusted. */
+    CHECK(tr_update_format_command_for_platform(
+        "2.4.0",
+        "https://github.com/LewisOrton/tailremote/releases/download/v2.4.0/tailremote_2.4.0_amd64.deb",
+        good_sha,
+        "linux-deb-amd64",
+        cmd, sizeof(cmd)));
+    CHECK(strstr(cmd, "LewisOrton") == NULL);
+    CHECK(strstr(cmd, "f=\"$d/tailremote-2.4.0-amd64.deb\"") != NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.4.0/tailremote_2.4.0_amd64.deb'") != NULL);
 
     CHECK(tr_update_format_command_for_platform(
         "2.4.0",
@@ -242,7 +340,8 @@ static void test_command_formatting(void) {
     CHECK(strstr(cmd, "trap 'rm -rf \"$d\"' EXIT") != NULL);
     CHECK(strstr(cmd, "/tmp/tailremote") == NULL);
     CHECK(strstr(cmd, "f=\"$d/tailremote-2.4.0-amd64.deb\"") != NULL);
-    CHECK(strstr(cmd, "'https://dl.tailremote.com/releases/v2.4.0/tailremote_2.4.0_amd64.deb'") != NULL);
+    CHECK(strstr(cmd, "dl.tailremote.com") == NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.4.0/tailremote_2.4.0_amd64.deb'") != NULL);
     CHECK(strstr(cmd, "sha256sum -c -") != NULL);
     CHECK(strstr(cmd, "sudo apt-get install -y \"$f\"") != NULL);
     CHECK(strstr(cmd, "systemctl --user daemon-reload") != NULL);
@@ -259,7 +358,30 @@ static void test_command_formatting(void) {
     CHECK(strstr(cmd, "d=$(mktemp -d)") != NULL);
     CHECK(strstr(cmd, "/tmp/tailremote") == NULL);
     CHECK(strstr(cmd, "f=\"$d/tailremote-2.4.0-arm64.deb\"") != NULL);
-    CHECK(strstr(cmd, "'https://github.com/LewisOrton/tailremote/releases/download/v2.4.0/tailremote_2.4.0_arm64.deb'") != NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.4.0/tailremote_2.4.0_arm64.deb'") != NULL);
+    CHECK(strstr(cmd, "sudo apt-get install -y \"$f\"") != NULL);
+
+    /* Trusted fork release asset URLs are used verbatim (full fork version in path/filename). */
+    CHECK(tr_update_format_command_for_platform(
+        "2.6.1-fork.2",
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote_2.6.1-fork.2_amd64.deb",
+        good_sha,
+        "linux-deb-amd64",
+        cmd, sizeof(cmd)));
+    CHECK(strstr(cmd, "f=\"$d/tailremote-2.6.1-fork.2-amd64.deb\"") != NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote_2.6.1-fork.2_amd64.deb'") != NULL);
+    CHECK(strstr(cmd, "sudo apt-get install -y \"$f\"") != NULL);
+
+    /* Fallback URLs use the fork repository and Arch's '_' package version. */
+    CHECK(tr_update_format_command_for_platform("2.6.1-fork.2", NULL, good_sha,
+                                                "linux-arch-x86_64", cmd, sizeof(cmd)));
+    CHECK(strstr(cmd, "f=\"$d/tailremote-2.6.1-fork.2-1-x86_64.pkg.tar.zst\"") != NULL);
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote-2.6.1_fork.2-1-x86_64.pkg.tar.zst'") != NULL);
+    CHECK(strstr(cmd, "sudo pacman -U \"$f\"") != NULL);
+
+    CHECK(tr_update_format_command_for_platform("2.6.1-fork.2", NULL, good_sha,
+                                                "linux-deb-amd64", cmd, sizeof(cmd)));
+    CHECK(strstr(cmd, "'https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.2/tailremote_2.6.1-fork.2_amd64.deb'") != NULL);
     CHECK(strstr(cmd, "sudo apt-get install -y \"$f\"") != NULL);
 
     const char *plat = tr_update_platform_key();
@@ -341,17 +463,24 @@ static void write_exec_script(const char *path, const char *body) {
 
 typedef struct {
     int srv_fd;
-    atomic_bool allow_manifest, stop;
+    atomic_bool allow_manifest, stop, notify;
     atomic_int release, req_count;
 } manifest_srv_ctx_t;
 
 static void *manifest_server_thread(void *arg) {
     manifest_srv_ctx_t *ctx = (manifest_srv_ctx_t *)arg;
     static const char kBody[] =
-        "{\"version\":\"9.9.9\",\"notes\":\"Web update test\",\"platforms\":{"
-        "\"linux-arch-x86_64\":{\"version\":\"9.9.9\",\"urls\":[\"https://dl.tailremote.com/releases/v9.9.9/tailremote-9.9.9-1-x86_64.pkg.tar.zst\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
-        "\"linux-deb-amd64\":{\"version\":\"9.9.9\",\"urls\":[\"https://dl.tailremote.com/releases/v9.9.9/tailremote_9.9.9_amd64.deb\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
-        "\"linux-deb-arm64\":{\"version\":\"9.9.9\",\"urls\":[\"https://dl.tailremote.com/releases/v9.9.9/tailremote_9.9.9_arm64.deb\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}";
+        "{\"version\":\"9.9.9-fork.1\",\"notes\":\"Web update test\",\"platforms\":{"
+        "\"linux-arch-x86_64\":{\"version\":\"9.9.9-fork.1\",\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.9-fork.1/tailremote-9.9.9_fork.1-1-x86_64.pkg.tar.zst\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+        "\"linux-deb-amd64\":{\"version\":\"9.9.9-fork.1\",\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.9-fork.1/tailremote_9.9.9-fork.1_amd64.deb\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+        "\"linux-deb-arm64\":{\"version\":\"9.9.9-fork.1\",\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.9-fork.1/tailremote_9.9.9-fork.1_arm64.deb\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}";
+    static const char kNotifyBody[] =
+        "{\"version\":\"9.9.10-fork.1\",\"autoInstall\":false,"
+        "\"releaseUrl\":\"https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.10-fork.1\","
+        "\"notes\":\"Notify update test\",\"platforms\":{"
+        "\"linux-arch-x86_64\":{\"version\":\"9.9.10-fork.1\",\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.10-fork.1/tailremote-9.9.10_fork.1-1-x86_64.pkg.tar.zst\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+        "\"linux-deb-amd64\":{\"version\":\"9.9.10-fork.1\",\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.10-fork.1/tailremote_9.9.10-fork.1_amd64.deb\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+        "\"linux-deb-arm64\":{\"version\":\"9.9.10-fork.1\",\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.10-fork.1/tailremote_9.9.10-fork.1_arm64.deb\"],\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}";
     while (!atomic_load(&ctx->stop)) {
         struct pollfd pfd = { .fd = ctx->srv_fd, .events = POLLIN, .revents = 0 };
         if (poll(&pfd, 1, 50) <= 0) continue;
@@ -375,7 +504,8 @@ static void *manifest_server_thread(void *arg) {
                          release == 231 ? "2.3.1" : "2.4.0", sha, sha, sha);
                 body = advancing_body;
             }
-            char resp[2048];
+            if (atomic_load(&ctx->notify)) body = kNotifyBody;
+            char resp[4096];
             int rn = snprintf(resp, sizeof(resp),
                               "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
@@ -625,6 +755,35 @@ static const char *find_curl_path(char *out, size_t cap) {
     return NULL;
 }
 
+static pid_t spawn_update_http_host(const char *host_bin, uint16_t host_port,
+                                    const char *web_dir, const char *upd_url,
+                                    const char *settings_path, const char *admin_sock,
+                                    const char *bin_dir, const char *tmpdir) {
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)host_port);
+    pid_t pid = fork();
+    if (pid != 0) return pid;
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+        dup2(devnull, STDOUT_FILENO);
+        dup2(devnull, STDERR_FILENO);
+        close(devnull);
+    }
+    setenv("TAILREMOTE_UPDATE_URL", upd_url, 1);
+    setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
+    setenv("TAILREMOTE_ADMIN_SOCKET", admin_sock, 1);
+    setenv("PATH", bin_dir, 1);
+    setenv("XDG_RUNTIME_DIR", tmpdir, 1);
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
+    char *const argv[] = {
+        (char *)host_bin, "up", "--port", port_str,
+        "--no-serve", "--web-dir", (char *)web_dir, NULL
+    };
+    execv(host_bin, argv);
+    _exit(127);
+}
+
 static void test_http_update_contract(const char *host_bin) {
     char curl_path[PATH_MAX];
     if (!find_curl_path(curl_path, sizeof(curl_path))) {
@@ -672,34 +831,13 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(pthread_create(&g_http_cleanup.mth, NULL, manifest_server_thread, &g_http_cleanup.mctx) == 0);
     g_http_cleanup.mth_started = true;
 
-    char port_str[16], upd_url[128], origin[64];
-    snprintf(port_str, sizeof(port_str), "%u", (unsigned)host_port);
+    char upd_url[128], origin[64];
     snprintf(upd_url, sizeof(upd_url), "http://127.0.0.1:%u/latest.json", (unsigned)manifest_port);
     snprintf(origin, sizeof(origin), "http://127.0.0.1:%u", (unsigned)host_port);
 
-    pid_t pid = fork();
-    CHECK(pid >= 0);
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        setenv("TAILREMOTE_UPDATE_URL", upd_url, 1);
-        setenv("TAILREMOTE_SETTINGS_PATH", settings_path, 1);
-        setenv("TAILREMOTE_ADMIN_SOCKET", admin_sock, 1);
-        setenv("PATH", bin_dir, 1);
-        setenv("XDG_RUNTIME_DIR", tmpdir, 1);
-        unsetenv("WAYLAND_DISPLAY");
-        unsetenv("HYPRLAND_INSTANCE_SIGNATURE");
-        char *const argv[] = {
-            (char *)host_bin, "up", "--port", port_str,
-            "--no-serve", "--web-dir", web_dir, NULL
-        };
-        execv(host_bin, argv);
-        _exit(127);
-    }
+    pid_t pid = spawn_update_http_host(host_bin, host_port, web_dir, upd_url,
+                                       settings_path, admin_sock, bin_dir, tmpdir);
+    CHECK(pid > 0);
     g_http_cleanup.host_pid = pid;
 
     char resp[8192];
@@ -731,6 +869,7 @@ static void test_http_update_contract(const char *host_bin) {
     const tr_jv_t *upd = tr_jv_get(root, "update");
     CHECK(upd != NULL && strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "idle") == 0);
     CHECK(tr_jv_get(upd, "available") == NULL);
+    CHECK(tr_jv_bool(tr_jv_get(upd, "autoInstall"), false) == true);
     tr_json_free(root);
 
     CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
@@ -748,9 +887,12 @@ static void test_http_update_contract(const char *host_bin) {
             root = tr_json_parse(body, strlen(body));
             upd = tr_jv_get(root, "update");
             if (upd && strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0) {
-                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.9") == 0);
-                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "latest"), ""), "9.9.9") == 0);
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.9-fork.1") == 0);
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "latest"), ""), "9.9.9-fork.1") == 0);
                 CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "notes"), ""), "Web update test") == 0);
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "releaseUrl"), ""),
+                             "https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.9-fork.1") == 0);
+                CHECK(tr_jv_bool(tr_jv_get(upd, "autoInstall"), false) == true);
                 got_avail = true;
                 tr_json_free(root);
                 break;
@@ -762,91 +904,182 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(got_avail);
     CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 1);
 
-    /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
     if (!tr_update_platform_key()) {
+        /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
         CHECK(admin_req(admin_sock, "POST", "/api/update/install", origin, NULL,
                        resp, sizeof(resp), &body) == 409);
         CHECK(access(marker_path, F_OK) != 0);
-        cleanup_http_contract();
-        return;
-    }
-
-    /* Origin is irrelevant on the OS-authenticated admin channel. */
-    CHECK(admin_req(admin_sock, "POST", "/api/update/install", "http://evil.example", NULL,
-                   resp, sizeof(resp), &body) == 200);
-    root = tr_json_parse(body, strlen(body));
-    CHECK(root != NULL);
-    upd = tr_jv_get(root, "update");
-    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
-    CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), false));
-    tr_json_free(root);
-    bool failed_launch = false;
-    for (int i = 0; i < 100; ++i) {
-        CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+    } else {
+        /* Origin is irrelevant on the OS-authenticated admin channel. */
+        CHECK(admin_req(admin_sock, "POST", "/api/update/install", "http://evil.example", NULL,
                        resp, sizeof(resp), &body) == 200);
         root = tr_json_parse(body, strlen(body));
-        upd = tr_jv_get(root, "update");
-        failed_launch = strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "error") == 0;
-        if (failed_launch) CHECK(tr_jv_str(tr_jv_get(upd, "error"), "")[0]);
-        tr_json_free(root);
-        if (failed_launch) break;
-        nap_ms(20);
-    }
-    CHECK(failed_launch);
-
-    /* Terminal launch success returns 200 with state "available" */
-    CHECK(unlink(fail_path) == 0);
-    CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
-                   resp, sizeof(resp), &body) == 200);
-    root = tr_json_parse(body, strlen(body));
-    CHECK(root != NULL);
-    CHECK(tr_jv_bool(tr_jv_get(root, "ok"), false) == true);
-    CHECK(tr_jv_bool(tr_jv_get(root, "queued"), false) == true);
-    upd = tr_jv_get(root, "update");
-    CHECK(upd != NULL);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.9") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "latest"), ""), "9.9.9") == 0);
-    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
-    CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), false));
-    tr_json_free(root);
-
-    struct stat mst;
-    bool launched = false;
-    for (int i = 0; i < 100; ++i) {
-        if (stat(marker_path, &mst) == 0 && mst.st_size >= 2) {
-            launched = true;
-            break;
-        }
-        nap_ms(10);
-    }
-    CHECK(launched);
-    off_t first_size = mst.st_size;
-    bool ready_after = false;
-    for (int i = 0; i < 100; ++i) {
-        CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
-                       resp, sizeof(resp), &body) == 200);
-        root = tr_json_parse(body, strlen(body));
+        CHECK(root != NULL);
         upd = tr_jv_get(root, "update");
         CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
-        ready_after = !tr_jv_bool(tr_jv_get(upd, "launching"), true);
+        CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), false));
         tr_json_free(root);
-        if (ready_after) break;
-        nap_ms(10);
-    }
-    CHECK(ready_after);
+        bool failed_launch = false;
+        for (int i = 0; i < 100; ++i) {
+            CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                           resp, sizeof(resp), &body) == 200);
+            root = tr_json_parse(body, strlen(body));
+            upd = tr_jv_get(root, "update");
+            failed_launch = strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "error") == 0;
+            if (failed_launch) CHECK(tr_jv_str(tr_jv_get(upd, "error"), "")[0]);
+            tr_json_free(root);
+            if (failed_launch) break;
+            nap_ms(20);
+        }
+        CHECK(failed_launch);
 
-    /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
-    CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
-                   resp, sizeof(resp), &body) == 200);
-    root = tr_json_parse(body, strlen(body));
-    CHECK(root != NULL);
-    CHECK(tr_jv_bool(tr_jv_get(root, "ok"), false) == true);
-    CHECK(tr_jv_bool(tr_jv_get(root, "launched"), true) == false);
-    tr_json_free(root);
-    CHECK(stat(marker_path, &mst) == 0 && mst.st_size == first_size);
+        /* Terminal launch success returns 200 with state "available" */
+        CHECK(unlink(fail_path) == 0);
+        CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
+                       resp, sizeof(resp), &body) == 200);
+        root = tr_json_parse(body, strlen(body));
+        CHECK(root != NULL);
+        CHECK(tr_jv_bool(tr_jv_get(root, "ok"), false) == true);
+        CHECK(tr_jv_bool(tr_jv_get(root, "queued"), false) == true);
+        upd = tr_jv_get(root, "update");
+        CHECK(upd != NULL);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.9-fork.1") == 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "latest"), ""), "9.9.9-fork.1") == 0);
+        CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
+        CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), false));
+        tr_json_free(root);
+
+        struct stat mst;
+        bool launched = false;
+        for (int i = 0; i < 100; ++i) {
+            if (stat(marker_path, &mst) == 0 && mst.st_size >= 2) {
+                launched = true;
+                break;
+            }
+            nap_ms(10);
+        }
+        CHECK(launched);
+        off_t first_size = mst.st_size;
+        bool ready_after = false;
+        for (int i = 0; i < 100; ++i) {
+            CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                           resp, sizeof(resp), &body) == 200);
+            root = tr_json_parse(body, strlen(body));
+            upd = tr_jv_get(root, "update");
+            CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
+            ready_after = !tr_jv_bool(tr_jv_get(upd, "launching"), true);
+            tr_json_free(root);
+            if (ready_after) break;
+            nap_ms(10);
+        }
+        CHECK(ready_after);
+
+        /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
+        CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
+                       resp, sizeof(resp), &body) == 200);
+        root = tr_json_parse(body, strlen(body));
+        CHECK(root != NULL);
+        CHECK(tr_jv_bool(tr_jv_get(root, "ok"), false) == true);
+        CHECK(tr_jv_bool(tr_jv_get(root, "launched"), true) == false);
+        tr_json_free(root);
+        CHECK(stat(marker_path, &mst) == 0 && mst.st_size == first_size);
+
+    }
 
     kill(pid, SIGTERM);
     int wstatus = 0;
+    CHECK(waitpid(pid, &wstatus, 0) == pid);
+    g_http_cleanup.host_pid = 0;
+    CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    /* Notify-only fork feed (autoInstall:false): status exposes available,
+     * latest, notes, releaseUrl and the autoInstall policy; /api/update/install
+     * refuses with 409 and must not fetch, spawn a terminal, or transition
+     * state. */
+    (void)unlink(marker_path);
+    atomic_store(&g_http_cleanup.mctx.allow_manifest, true);
+    atomic_store(&g_http_cleanup.mctx.notify, true);
+    atomic_store(&g_http_cleanup.mctx.release, 0);
+    atomic_store(&g_http_cleanup.mctx.req_count, 0);
+    (void)unlink(admin_sock);
+    uint16_t notify_port = bind_ephemeral_port(NULL);
+    snprintf(origin, sizeof(origin), "http://127.0.0.1:%u", (unsigned)notify_port);
+    pid = spawn_update_http_host(host_bin, notify_port, web_dir, upd_url,
+                                 settings_path, admin_sock, bin_dir, tmpdir);
+    CHECK(pid > 0);
+    g_http_cleanup.host_pid = pid;
+    ready = false;
+    for (int i = 0; i < 200; ++i) {
+        st = admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                       resp, sizeof(resp), &body);
+        if (st == 200) ready = true;
+        if (ready) break;
+        nap_ms(50);
+    }
+    CHECK(ready);
+
+    /* Before any check the legacy default policy (autoInstall=true) is reported. */
+    CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                   resp, sizeof(resp), &body) == 200);
+    root = tr_json_parse(body, strlen(body));
+    CHECK(root != NULL);
+    upd = tr_jv_get(root, "update");
+    CHECK(upd != NULL && strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "idle") == 0);
+    CHECK(tr_jv_bool(tr_jv_get(upd, "autoInstall"), false) == true);
+    tr_json_free(root);
+
+    CHECK(admin_req(admin_sock, "GET", "/api/status?checkUpdate=1", NULL, NULL,
+                    resp, sizeof(resp), &body) == 200);
+    bool got_notify = false;
+    for (int i = 0; i < 80; ++i) {
+        st = admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                       resp, sizeof(resp), &body);
+        if (st == 200 && body) {
+            root = tr_json_parse(body, strlen(body));
+            upd = tr_jv_get(root, "update");
+            if (upd && strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0) {
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.10-fork.1") == 0);
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "latest"), ""), "9.9.10-fork.1") == 0);
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "notes"), ""), "Notify update test") == 0);
+                CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "releaseUrl"), ""),
+                             "https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.10-fork.1") == 0);
+                CHECK(tr_jv_bool(tr_jv_get(upd, "autoInstall"), true) == false);
+                CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), true) == false);
+                got_notify = true;
+                tr_json_free(root);
+                break;
+            }
+            tr_json_free(root);
+        }
+        nap_ms(50);
+    }
+    CHECK(got_notify);
+    CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 1);
+
+    CHECK(admin_req(admin_sock, "POST", "/api/update/install", NULL, NULL,
+                   resp, sizeof(resp), &body) == 409);
+    root = tr_json_parse(body, strlen(body));
+    CHECK(root != NULL);
+    const char *notify_err = tr_jv_str(tr_jv_get(root, "error"), "");
+    CHECK(strstr(notify_err, "disabled") != NULL);
+    CHECK(strstr(notify_err, "https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.10-fork.1") != NULL);
+    tr_json_free(root);
+    nap_ms(350);
+    CHECK(access(marker_path, F_OK) != 0);
+    CHECK(atomic_load(&g_http_cleanup.mctx.req_count) == 1);
+    CHECK(admin_req(admin_sock, "GET", "/api/status", NULL, NULL,
+                   resp, sizeof(resp), &body) == 200);
+    root = tr_json_parse(body, strlen(body));
+    CHECK(root != NULL);
+    upd = tr_jv_get(root, "update");
+    CHECK(upd != NULL);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
+    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.10-fork.1") == 0);
+    CHECK(tr_jv_bool(tr_jv_get(upd, "autoInstall"), true) == false);
+    CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), true) == false);
+    tr_json_free(root);
+
+    kill(pid, SIGTERM);
     CHECK(waitpid(pid, &wstatus, 0) == pid);
     g_http_cleanup.host_pid = 0;
     CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
@@ -897,6 +1130,7 @@ static void test_notes_i18n(void) {
 extern int test_update_platform_contracts(void);
 
 int main(int argc, char **argv) {
+    test_default_feed_url();
     test_semver_comparisons();
     test_manifest_parsing();
     test_notes_i18n();

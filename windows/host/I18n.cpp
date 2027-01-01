@@ -107,7 +107,7 @@ constexpr char kEnBlob[] =
     "TailRemote {version} is currently the latest version.\0"
     "Downloading update…\0"
     "Verifying update…\0"
-    "Installing update…\0" "Update Now\0" "Later\0"
+    "Installing update…\0" "Update Now\0" "View Release\0" "Later\0"
     "Add Virtual Display\0"
     "Remove Virtual Display\0"
     "Install Virtual Display\0"

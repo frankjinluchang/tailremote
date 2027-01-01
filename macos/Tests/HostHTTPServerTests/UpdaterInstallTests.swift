@@ -15,6 +15,40 @@ extension UpdaterMenuTests {
         XCTAssertFalse(SemVer.isNewer("garbage", than: "2.0.0"))
     }
 
+    func testForkAwareSemVerOrderingAndUpstreamGuard() {
+        // Ordinary SemVer ordering for plain versions is unchanged.
+        XCTAssertTrue(SemVer.isNewer("2.6.1", than: "2.6.0"))
+        XCTAssertFalse(SemVer.isNewer("2.6.1", than: "2.6.1"))
+        // Numeric fork ordering (fork.10 > fork.9, not lexicographic).
+        XCTAssertTrue(SemVer.isNewer("2.6.1-fork.3", than: "2.6.1-fork.2"))
+        XCTAssertTrue(SemVer.isNewer("2.6.1-fork.10", than: "2.6.1-fork.9"))
+        XCTAssertTrue(SemVer.isNewer("2.6.1-fork.10", than: "2.6.1-fork.2"))
+        XCTAssertFalse(SemVer.isNewer("2.6.1-fork.2", than: "2.6.1-fork.3"))
+        XCTAssertFalse(SemVer.isNewer("2.6.1-fork.2", than: "2.6.1-fork.2"))
+        // A fork build outranks the plain build of the same base.
+        XCTAssertTrue(SemVer.isNewer("2.6.1-fork.2", than: "2.6.1"))
+        // Base versions are compared before the fork suffix.
+        XCTAssertTrue(SemVer.isNewer("2.6.2-fork.1", than: "2.6.1-fork.2"))
+        XCTAssertFalse(SemVer.isNewer("2.6.1-fork.9", than: "2.6.2-fork.1"))
+        // Guard: a fork-tagged build is never offered a non-fork/upstream version.
+        XCTAssertFalse(SemVer.isNewer("2.6.1", than: "2.6.1-fork.2"))
+        XCTAssertFalse(SemVer.isNewer("2.6.2", than: "2.6.1-fork.2"))
+        XCTAssertFalse(SemVer.isNewer("3.0.0", than: "2.6.1-fork.2"))
+        XCTAssertFalse(SemVer.isNewer("2.6.1-fork.x", than: "2.6.1-fork.2"))
+        XCTAssertFalse(SemVer.isNewer("2.6.1-fork", than: "2.6.1-fork.2"))
+        // Legacy plain build keeps ordinary SemVer behavior for plain remotes.
+        XCTAssertTrue(SemVer.isNewer("2.6.2", than: "2.6.1"))
+        XCTAssertFalse(SemVer.isNewer("2.6.0", than: "2.6.1"))
+    }
+
+    func testDefaultUpdateFeedIsForkGitHubPages() {
+        XCTAssertEqual(
+            AppUpdater.manifestURL.absoluteString,
+            "https://frankjinluchang.github.io/tailremote/latest.json"
+        )
+        XCTAssertFalse(AppUpdater.manifestURL.absoluteString.contains("tailremote.com"))
+    }
+
     func testExecutableSymlinkResolutionAndEqualVersionRejection() async throws {
         let fm = FileManager.default
         let realAppsDir = fixtureRoot.appendingPathComponent("RealApps", isDirectory: true)
@@ -102,7 +136,7 @@ extension UpdaterMenuTests {
         let fakeRelease = UpdateRelease(
             version: "99.0.0",
             notes: "",
-            urls: [URL(string: "https://updates.tailremote.com/downloads/TailRemote-99.0.0.zip")!],
+            urls: [URL(string: "https://github.com/frankjinluchang/tailremote/releases/download/v99.0.0/TailRemote-99.0.0.zip")!],
             sha256: String(repeating: "a", count: 64)
         )
         standaloneUpdater.install(release: fakeRelease)
@@ -368,5 +402,99 @@ extension UpdaterMenuTests {
         XCTAssertEqual(zipProc.terminationStatus, 0, "Expected zip -y to preserve symlink entry")
         let symlinkHex = try sha256Hex(of: symlinkZip)
         XCTAssertThrowsError(try AppUpdater.verifyAndStageUpdate(zipURL: symlinkZip, expectedHex: symlinkHex, installedApp: installed))
+    }
+
+    func testManifestParsesForkPolicyAndReleaseURL() throws {
+        let releasePage = "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.3"
+        let forkPayload: [String: Any] = [
+            "version": "2.6.1-fork.3",
+            "notes": "Fork notes",
+            "releaseUrl": releasePage,
+            "autoInstall": false,
+            "platforms": [
+                "macos-arm64": [
+                    "version": "2.6.1-fork.3",
+                    "urls": ["https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.3/TailRemote-2.6.1-fork.3-arm64.zip"],
+                    "sha256": String(repeating: "a", count: 64),
+                ],
+            ],
+        ]
+        let forkManifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: forkPayload))
+        XCTAssertEqual(forkManifest.version, "2.6.1-fork.3")
+        XCTAssertFalse(forkManifest.autoInstall)
+        XCTAssertEqual(forkManifest.releaseUrl?.absoluteString, releasePage)
+        XCTAssertEqual(forkManifest.platforms["macos-arm64"]?.version, "2.6.1-fork.3")
+
+        // Absent autoInstall means legacy auto-install; non-HTTPS release URLs are ignored.
+        let legacyPayload: [String: Any] = [
+            "version": "2.6.1-fork.4",
+            "releaseUrl": "http://example.invalid/release",
+            "platforms": [
+                "macos": [
+                    "version": "2.6.1-fork.4",
+                    "url": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.4/TailRemote-2.6.1-fork.4.zip",
+                    "sha256": String(repeating: "b", count: 64),
+                ],
+            ],
+        ]
+        let legacyManifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: legacyPayload))
+        XCTAssertTrue(legacyManifest.autoInstall)
+        XCTAssertNil(legacyManifest.releaseUrl)
+        XCTAssertEqual(
+            UpdateRelease.fallbackReleaseURL(forVersion: "2.6.1-fork.4")?.absoluteString,
+            "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.4"
+        )
+    }
+
+    func testForkReleaseSelectionIgnoresUpstreamAndDowngradeCandidates() throws {
+        let installedAppURL = try createAppBundle(
+            at: fixtureRoot.appendingPathComponent("ForkApps/TailRemote.app", isDirectory: true),
+            version: "2.6.1-fork.2"
+        )
+        let installedExecutable = installedAppURL.appendingPathComponent("Contents/MacOS/TailRemote")
+        let installed = try XCTUnwrap(InstalledAppBundle.resolve(executableURL: installedExecutable))
+        XCTAssertEqual(installed.version, "2.6.1-fork.2")
+        let forkUpdater = makeTestUpdater(executableURL: installedExecutable)
+
+        func makeManifest(version: String, autoInstall: Bool? = nil) -> UpdateManifest {
+            var payload: [String: Any] = [
+                "version": version,
+                "notes": "Fork notes",
+                "platforms": [
+                    "macos": [
+                        "version": version,
+                        "url": "https://github.com/frankjinluchang/tailremote/releases/download/v\(version)/TailRemote-\(version).zip",
+                        "sha256": String(repeating: "c", count: 64),
+                    ],
+                ],
+            ]
+            if let autoInstall { payload["autoInstall"] = autoInstall }
+            return try! UpdateManifest(data: JSONSerialization.data(withJSONObject: payload))
+        }
+
+        // Upstream/plain releases and same/older fork builds are never offered.
+        XCTAssertNil(forkUpdater.release(from: makeManifest(version: "2.6.1"), installed: installed))
+        XCTAssertNil(forkUpdater.release(from: makeManifest(version: "2.6.2"), installed: installed))
+        XCTAssertNil(forkUpdater.release(from: makeManifest(version: "2.6.1-fork.2"), installed: installed))
+        XCTAssertNil(forkUpdater.release(from: makeManifest(version: "2.6.1-fork.1"), installed: installed))
+
+        let next = try XCTUnwrap(forkUpdater.release(
+            from: makeManifest(version: "2.6.1-fork.3", autoInstall: false),
+            installed: installed
+        ))
+        XCTAssertEqual(next.version, "2.6.1-fork.3")
+        XCTAssertFalse(next.autoInstall)
+        XCTAssertEqual(
+            next.releaseUrl?.absoluteString,
+            "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.3"
+        )
+        XCTAssertEqual(
+            next.urls.map(\.absoluteString),
+            ["https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.3/TailRemote-2.6.1-fork.3.zip"]
+        )
+
+        let ten = try XCTUnwrap(forkUpdater.release(from: makeManifest(version: "2.6.1-fork.10"), installed: installed))
+        XCTAssertEqual(ten.version, "2.6.1-fork.10")
+        XCTAssertTrue(ten.autoInstall)
     }
 }

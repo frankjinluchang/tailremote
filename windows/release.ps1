@@ -54,9 +54,14 @@ if (!(Test-Path -LiteralPath $exePath)) {
 $expectedVer=($Version -replace '^[vV]','')
 if ($expectedVer -match '^(\d+\.\d+\.\d+)') {
     $numericVer=$Matches[1]
-    $actualVer=(Get-Item -LiteralPath $exePath).VersionInfo.FileVersion
+    $verInfo=(Get-Item -LiteralPath $exePath).VersionInfo
+    $actualVer=$verInfo.FileVersion
     if (-not $actualVer -or ($actualVer -ne $numericVer -and -not $actualVer.StartsWith("$numericVer."))) {
         throw "TailRemote.exe FileVersion mismatch: expected $numericVer, got '$actualVer'"
+    }
+    $actualProduct=$verInfo.ProductVersion
+    if ($actualProduct -ne $expectedVer) {
+        throw "TailRemote.exe ProductVersion mismatch: expected '$expectedVer', got '$actualProduct'"
     }
 }
 

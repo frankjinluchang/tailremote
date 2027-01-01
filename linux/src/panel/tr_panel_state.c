@@ -411,6 +411,8 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st, bool ch
         snprintf(st->update_pkg_url, sizeof(st->update_pkg_url), "%s", upkg ? upkg : "");
         const char *usha = tr_jv_str(tr_jv_get(upd, "sha256"), NULL);
         snprintf(st->update_sha256, sizeof(st->update_sha256), "%s", usha ? usha : "");
+        const tr_jv_t *uauto = tr_jv_get(upd, "autoInstall");
+        st->update_auto_install = tr_jv_is_bool(uauto) ? tr_jv_bool(uauto, true) : true;
     } else {
         st->update_available = false;
         st->update_latest[0] = '\0';
@@ -418,6 +420,7 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st, bool ch
         st->update_release_url[0] = '\0';
         st->update_pkg_url[0] = '\0';
         st->update_sha256[0] = '\0';
+        st->update_auto_install = true;
     }
 
     const tr_jv_t *disps = tr_jv_get(root, "displays");
@@ -801,6 +804,10 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
             changed |= copy_str_changed(dst->update_release_url, sizeof(dst->update_release_url), src->update_release_url);
             changed |= copy_str_changed(dst->update_pkg_url, sizeof(dst->update_pkg_url), src->update_pkg_url);
             changed |= copy_str_changed(dst->update_sha256, sizeof(dst->update_sha256), src->update_sha256);
+            if (dst->update_auto_install != src->update_auto_install) {
+                dst->update_auto_install = src->update_auto_install;
+                changed = true;
+            }
         }
     }
 
@@ -932,11 +939,12 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     const char *preview_upd = getenv("TAILREMOTE_PREVIEW_UPDATE");
     if (preview_upd && preview_upd[0]) {
         st->update_available = true;
+        st->update_auto_install = false;
         snprintf(st->update_latest, sizeof(st->update_latest), "%s", preview_upd);
         snprintf(st->update_notes, sizeof(st->update_notes),
                  "Native Wayland fractional scaling, PipeWire portal capture, and panel visual polish.");
         snprintf(st->update_release_url, sizeof(st->update_release_url),
-                 "https://github.com/LewisOrton/tailremote/releases/tag/v%s", preview_upd);
+                 TR_UPDATE_FORK_RELEASE_BASE "/tag/v%s", preview_upd);
     }
 
     st->share_tab = TR_TAB_TAILSCALE;
@@ -1039,9 +1047,12 @@ void tr_panel_apply_preview_update_sheet(tr_panel_state_t *st, bool force_open) 
     if (!force_open && (!env || !env[0] || env[0] == '0')) return;
     if (!st->update_available) {
         st->update_available = true;
+        st->update_auto_install = false;
         snprintf(st->update_latest, sizeof(st->update_latest), "2.4.0");
         snprintf(st->update_notes, sizeof(st->update_notes),
                  "Native Wayland fractional scaling, PipeWire portal capture, and panel visual polish.");
+        snprintf(st->update_release_url, sizeof(st->update_release_url),
+                 TR_UPDATE_FORK_RELEASE_BASE "/tag/v%s", st->update_latest);
     }
     st->update_sheet_open = true;
 }

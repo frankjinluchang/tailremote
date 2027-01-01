@@ -254,7 +254,7 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
             return 0;
         }
         if (res->updateAvailable) {
-            if (!res->info.urls.empty() && !res->info.sha256.empty()) {
+            if ((!res->info.urls.empty() && !res->info.sha256.empty()) || !res->info.autoInstall) {
                 dialogs.activeUpdateInfo = res->info;
             } else {
                 dialogs.activeUpdateInfo.reset();
@@ -266,6 +266,8 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 model.updateCurrent = res->currentVersion;
                 model.updateAvailable = res->info.version;
                 model.updateNotes = res->info.notes;
+                model.updateReleaseUrl = res->info.releaseUrl;
+                model.updateAutoInstall = res->info.autoInstall;
                 render();
                 if (manual) {
                     promptAvailableUpdate();
@@ -279,6 +281,8 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 model.updateState = "idle";
                 model.updateAvailable.clear();
                 model.updateNotes.clear();
+                model.updateReleaseUrl.clear();
+                model.updateAutoInstall = res->info.autoInstall;
                 render();
             }
             if (manual) {

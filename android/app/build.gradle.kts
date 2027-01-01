@@ -5,6 +5,11 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Optional release-package overrides. Local and Android CI debug builds keep
+// the original defaults unless the release lane passes these Gradle properties.
+val tailremoteVersionName = providers.gradleProperty("tailremoteVersionName")
+val tailremoteVersionCode = providers.gradleProperty("tailremoteVersionCode")
+
 android {
     namespace = "dev.tailremote.host"
     compileSdk = 36
@@ -14,8 +19,8 @@ android {
         applicationId = "dev.tailremote.host"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.0-p1"
+        versionCode = tailremoteVersionCode.orElse("2").get().toInt()
+        versionName = tailremoteVersionName.orElse("0.1.0-p1").get()
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

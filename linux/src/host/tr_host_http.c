@@ -355,6 +355,8 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     uint16_t port = direct_mode
                         ? (host->http ? tailhttp_port(host->http) : host->cfg.port)
                         : (host->direct_port ? host->direct_port : TR_DIRECT_DEFAULT_PORT);
+    char tailnet_ipv4[64];
+    snprintf(tailnet_ipv4, sizeof(tailnet_ipv4), "%s", host->ts.ipv4);
     pthread_mutex_unlock(&host->mu);
 
     pthread_mutex_unlock(&host->direct_ctrl_mu);
@@ -373,11 +375,20 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
         tailhttp_destroy(to_stop);
     }
 
+    char direct_lan4[TR_HOST_MAX_CANDIDATES][64];
+    const char *direct_lan4_ptrs[TR_HOST_MAX_CANDIDATES];
+    size_t direct_lan4_count = tr_tailscale_local_ipv4s(direct_lan4, TR_HOST_MAX_CANDIDATES);
+    for (size_t i = 0; i < direct_lan4_count; ++i) direct_lan4_ptrs[i] = direct_lan4[i];
+
     tr_jb_t jb;
-    tr_jb_init(&jb, 192);
+    tr_jb_init(&jb, 512);
     tr_jb_obj_begin(&jb);
     tr_jb_kv_bool(&jb, "enabled", enabled);
     tr_jb_kv_uint(&jb, "port", port);
+    if (enabled) {
+        tr_host_write_direct_urls_json(&jb, tailnet_ipv4,
+                                       direct_lan4_ptrs, direct_lan4_count, port);
+    }
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
     char *json = tr_jb_take(&jb, &jlen);

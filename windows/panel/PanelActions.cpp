@@ -552,7 +552,8 @@ void activate(int id) {
         if (model.updateState == "available") {
             startUpdateCheck(true);
         } else if (model.updateState == "error") {
-            startUpdateInstall();
+            if (model.updateAutoInstall) startUpdateInstall();
+            else startUpdateCheck(true);
         } else {
             startUpdateCheck(true);
         }

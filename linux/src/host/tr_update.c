@@ -12,6 +12,8 @@ typedef struct {
     int parts[4];
     int count;
     char prerelease[64];
+    bool fork;
+    int fork_n;
 } tr_semver_t;
 
 static inline bool is_ascii_alnum(unsigned char c) {
@@ -82,6 +84,26 @@ static bool parse_semver_strict(const char *raw, tr_semver_t *out,
         memcpy(out->prerelease, raw + dash_pos + 1, pre_len);
         out->prerelease[pre_len] = '\0';
         core_end = dash_pos;
+
+        /* Canonical fork releases end with -fork.<N> (numeric N). Other
+         * prerelease strings keep ordinary SemVer semantics. */
+        if (strncmp(out->prerelease, "fork.", 5) == 0) {
+            const char *digits = out->prerelease + 5;
+            long n = 0;
+            bool fork_ok = digits[0] != '\0';
+            for (const char *d = digits; fork_ok && *d; ++d) {
+                if (*d < '0' || *d > '9') {
+                    fork_ok = false;
+                    break;
+                }
+                n = n * 10 + (long)(*d - '0');
+                if (n > 999999999L) fork_ok = false;
+            }
+            if (fork_ok) {
+                out->fork = true;
+                out->fork_n = (int)n;
+            }
+        }
     }
 
     if (core_end == 0) return false;
@@ -167,10 +189,18 @@ static int compare_prerelease(const char *a, const char *b) {
 }
 
 static int compare_parsed_semver(const tr_semver_t *r, const tr_semver_t *l) {
+    /* A fork-tagged local build must never be offered/replaced by a non-fork
+     * (upstream) version, regardless of the base version. */
+    if (l->fork && !r->fork) return -1;
     for (int i = 0; i < 4; ++i) {
         if (r->parts[i] != l->parts[i]) {
             return r->parts[i] > l->parts[i] ? 1 : -1;
         }
+    }
+    if (r->fork && !l->fork) return 1;
+    if (r->fork && l->fork) {
+        if (r->fork_n == l->fork_n) return 0;
+        return r->fork_n > l->fork_n ? 1 : -1;
     }
     bool r_pre = r->prerelease[0] != '\0';
     bool l_pre = l->prerelease[0] != '\0';
@@ -279,8 +309,19 @@ static bool normalize_sha256_hex(const char *raw, char out[65]) {
 
 static bool is_trusted_pkg_url(const char *url) {
     if (!tr_update_is_safe_url(url) || has_url_traversal(url)) return false;
-    return strncmp(url, "https://github.com/LewisOrton/tailremote/releases/download/", 59) == 0 ||
-           strncmp(url, "https://dl.tailremote.com/releases/", 35) == 0;
+    static const char kPrefix[] =
+        TR_UPDATE_FORK_RELEASE_BASE "/download/";
+    return strncmp(url, kPrefix, sizeof(kPrefix) - 1) == 0;
+}
+
+/* Arch package versions replace '-' with '_' (2.6.1-fork.2 -> 2.6.1_fork.2). */
+static void arch_pkgver(const char *version, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t i = 0;
+    for (; version && version[i] && i + 1 < cap; ++i) {
+        out[i] = version[i] == '-' ? '_' : version[i];
+    }
+    out[i] = '\0';
 }
 
 static bool is_deb_platform(const char *platform_key) {
@@ -438,17 +479,32 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
     snprintf(out->latest, sizeof(out->latest), "%s", norm_ver);
     out->available = current_version && tr_update_semver_is_newer(norm_ver, current_version);
 
+    /* Top-level policy: absent means legacy auto-install; a present non-boolean
+     * value is treated as a malformed manifest. */
+    bool auto_install = true;
+    const tr_jv_t *auto_install_val = tr_jv_get(root, "autoInstall");
+    if (auto_install_val) {
+        if (!tr_jv_is_bool(auto_install_val)) {
+            tr_json_free(root);
+            return false;
+        }
+        auto_install = tr_jv_bool(auto_install_val, true);
+    }
+    out->auto_install = auto_install;
+
     const char *notes = select_localized_notes(root);
     if (notes) {
         snprintf(out->notes, sizeof(out->notes), "%s", notes);
     }
 
+    /* Accept only safe HTTPS release links from the manifest; otherwise fall
+     * back to the fork release tag. Never fall back to the upstream project. */
     const char *rel_url = tr_jv_str(tr_jv_get(root, "releaseUrl"), NULL);
-    if (rel_url && tr_update_is_safe_url(rel_url)) {
+    if (rel_url && strncmp(rel_url, "https://", 8) == 0 && tr_update_is_safe_url(rel_url)) {
         snprintf(out->release_url, sizeof(out->release_url), "%s", rel_url);
     } else {
         snprintf(out->release_url, sizeof(out->release_url),
-                 "https://github.com/LewisOrton/tailremote/releases/tag/v%s", norm_ver);
+                 TR_UPDATE_FORK_RELEASE_BASE "/tag/v%s", norm_ver);
     }
 
     if (tr_jv_is_obj(linux_plat)) {
@@ -463,7 +519,7 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
         const char *sha = tr_jv_str(tr_jv_get(linux_plat, "sha256"), NULL);
         if (!normalize_sha256_hex(sha, out->sha256)) {
             out->sha256[0] = '\0';
-        } else if (tr_update_is_safe_url(pkg)) {
+        } else if (is_trusted_pkg_url(pkg)) {
             snprintf(out->pkg_url, sizeof(out->pkg_url), "%s", pkg);
         }
     }
@@ -509,12 +565,14 @@ bool tr_update_format_command_for_platform(const char *latest_version, const cha
     } else if (is_deb) {
         const char *deb_arch = strcmp(plat, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
         snprintf(url_buf, sizeof(url_buf),
-                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote_%s_%s.deb",
+                 TR_UPDATE_FORK_RELEASE_BASE "/download/v%s/tailremote_%s_%s.deb",
                  norm_ver, norm_ver, deb_arch);
     } else {
+        char arch_ver[64];
+        arch_pkgver(norm_ver, arch_ver, sizeof(arch_ver));
         snprintf(url_buf, sizeof(url_buf),
-                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
-                 norm_ver, norm_ver);
+                 TR_UPDATE_FORK_RELEASE_BASE "/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
+                 norm_ver, arch_ver);
     }
 
     int n = 0;

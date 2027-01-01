@@ -9,10 +9,18 @@
 extern "C" {
 #endif
 
-#define TR_UPDATE_DEFAULT_URL "https://updates.tailremote.com/latest.json"
+#define TR_UPDATE_DEFAULT_URL "https://frankjinluchang.github.io/tailremote/latest.json"
+
+/*
+ * Fork release fallback (used when a manifest omits releaseUrl or supplies an
+ * unsafe one). Never fall back to the upstream project.
+ */
+#define TR_UPDATE_FORK_RELEASE_BASE "https://github.com/frankjinluchang/tailremote/releases"
 
 typedef struct {
     bool available;
+    /* Top-level manifest autoInstall policy; absent means true (legacy auto-install). */
+    bool auto_install;
     char current[64];
     char latest[64];
     char notes[512];
@@ -21,7 +29,13 @@ typedef struct {
     char sha256[65];
 } tr_update_info_t;
 
-/* Strict semver comparison: returns true iff remote and local are valid semver and remote > local. */
+/*
+ * Semver comparison with fork-tag ordering: returns true iff remote and local are
+ * valid versions and remote is newer under the fork-aware rule. A fork-tagged
+ * local version (-fork.N) never considers a non-fork remote newer; fork numbers
+ * compare numerically (fork.10 > fork.9), and a fork version outranks a plain or
+ * prerelease version of the same base.
+ */
 bool tr_update_semver_is_newer(const char *remote, const char *local);
 
 /* Return true if url is a safe http(s) URL without whitespace or shell metacharacters. */

@@ -176,27 +176,55 @@ TR_TS_TESTABLE bool check_trusted_parent_dirs(const char *path) {
     return check_trusted_dir_chain(dir);
 }
 
-static bool resolve_trusted_tailscale_bin(char *out, size_t cap) {
+#ifdef TR_TAILSCALE_TEST_HOOKS
+/* Test-only candidate list override (NULL-terminated). Tests cannot create
+ * root-owned directory chains, so injected candidates skip the ownership and
+ * parent-chain trust checks below while still requiring an existing executable
+ * regular file after realpath(). The production resolver never sees this. */
+const char *const *tr_tailscale_test_candidates = NULL;
+#endif
+
+TR_TS_TESTABLE bool resolve_trusted_tailscale_bin(char *out, size_t cap) {
     static const char *const kCandidates[] = {
         "/usr/bin/tailscale",
         "/usr/local/bin/tailscale",
         "/bin/tailscale",
-        "/run/current-system/sw/bin/tailscale"
+        "/run/current-system/sw/bin/tailscale",
+        NULL
     };
+    const char *const *candidates = kCandidates;
+    bool enforce_trust = true;
+#ifdef TR_TAILSCALE_TEST_HOOKS
+    if (tr_tailscale_test_candidates) {
+        candidates = tr_tailscale_test_candidates;
+        enforce_trust = false;
+    }
+#endif
     if (!out || cap == 0) return false;
-    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
-        const char *cand = kCandidates[i];
+    for (size_t i = 0; candidates[i]; ++i) {
+        const char *cand = candidates[i];
         struct stat cand_st;
         if (lstat(cand, &cand_st) != 0) continue;
-        if (S_ISLNK(cand_st.st_mode) && cand_st.st_uid != 0) continue;
+        if (enforce_trust && S_ISLNK(cand_st.st_mode) && cand_st.st_uid != 0) continue;
         char resolved[PATH_MAX];
         if (!realpath(cand, resolved)) continue;
         struct stat st;
         if (lstat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (st.st_uid != 0 || (st.st_mode & 0022) != 0 || (st.st_mode & 0111) == 0) continue;
+        if (enforce_trust && (st.st_uid != 0 || (st.st_mode & 0022) != 0 || (st.st_mode & 0111) == 0)) continue;
+        if ((st.st_mode & 0111) == 0) continue;
         if (access(resolved, X_OK) != 0) continue;
-        if (!check_trusted_parent_dirs(cand) || !check_trusted_parent_dirs(resolved)) continue;
-        int n = snprintf(out, cap, "%s", resolved);
+        if (enforce_trust && (!check_trusted_parent_dirs(cand) || !check_trusted_parent_dirs(resolved))) continue;
+        /* Execute the trusted candidate path, not the realpath target: on NixOS
+         * /run/current-system/sw/bin/tailscale -> .../bin/tailscale ->
+         * .../bin/tailscaled, where bin/tailscaled is a bash wrapper that
+         * re-execs the Go multicall binary with argv[0]="$0". For a shebang
+         * script the kernel replaces argv[0] with the script path, so exec'ing
+         * the resolved .../bin/tailscaled makes the multicall run as
+         * "tailscaled" and reject CLI arguments (`status --json` exits 1) with
+         * "tailscale is not running" in the host. Executing the candidate keeps
+         * the `tailscale` name in $0. Plain ELF installs are unaffected because
+         * the kernel still honors argv[0]="tailscale". */
+        int n = snprintf(out, cap, "%s", cand);
         if (n > 0 && (size_t)n < cap) return true;
     }
     return false;

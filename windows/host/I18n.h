@@ -80,6 +80,7 @@ enum class Key {
     UpdateVerifying,
     UpdateInstalling,
     UpdateNowBtn,
+    UpdateViewReleaseBtn,
     UpdateLaterBtn,
 
     // Virtual Display UI

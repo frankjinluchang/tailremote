@@ -20,6 +20,7 @@ static void write_update_json(tr_jb_t *jb, const tr_update_info_t *upd, const ch
     tr_jb_kv_str(jb, "state", error && error[0] ? "error" :
                    upd && upd->available && upd->latest[0] ? "available" : "idle");
     tr_jb_kv_bool(jb, "launching", launching);
+    tr_jb_kv_bool(jb, "autoInstall", upd ? upd->auto_install : true);
     if (error && error[0]) tr_jb_kv_str(jb, "error", error);
     if (upd && upd->available && upd->latest[0]) {
         tr_jb_kv_str(jb, "available", upd->latest);
@@ -30,6 +31,22 @@ static void write_update_json(tr_jb_t *jb, const tr_update_info_t *upd, const ch
         if (upd->sha256[0]) tr_jb_kv_str(jb, "sha256", upd->sha256);
     }
     tr_jb_obj_end(jb);
+}
+
+void tr_host_write_direct_urls_json(tr_jb_t *jb, const char *tailnet_ipv4,
+                                    const char *const *local_ipv4s, size_t local_ipv4_count,
+                                    uint16_t port) {
+    char ips[TR_HOST_MAX_CANDIDATES][64];
+    size_t n = tr_host_select_direct_ipv4s(tailnet_ipv4, local_ipv4s, local_ipv4_count,
+                                           ips, TR_HOST_MAX_CANDIDATES);
+    if (n == 0) return;
+    tr_jb_kv_arr_begin(jb, "urls");
+    for (size_t i = 0; i < n; ++i) {
+        char url[300];
+        tr_host_format_direct_share_url(ips[i], port, NULL, url, sizeof(url));
+        tr_jb_str(jb, url);
+    }
+    tr_jb_arr_end(jb);
 }
 
 static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req, size_t *out_len) {
@@ -43,6 +60,13 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
             tr_capture_display_hdr(&displays[i]) && tr_encoder_supports_hdr10();
 
     bool local = tr_host_is_local_request(host, req, is_direct_req);
+    char direct_lan4[TR_HOST_MAX_CANDIDATES][64];
+    const char *direct_lan4_ptrs[TR_HOST_MAX_CANDIDATES];
+    size_t direct_lan4_count = 0;
+    if (local) {
+        direct_lan4_count = tr_tailscale_local_ipv4s(direct_lan4, TR_HOST_MAX_CANDIDATES);
+        for (size_t i = 0; i < direct_lan4_count; ++i) direct_lan4_ptrs[i] = direct_lan4[i];
+    }
     bool hevc = tr_encoder_supports_hevc();
     bool cap_vdisp = tr_capture_supports_virtual_display();
     bool cap_modes = cap_vdisp;
@@ -187,11 +211,18 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_kv_bool(&jb, "enabled", dn_enabled);
         tr_jb_kv_uint(&jb, "port", dn_port);
         if (host->direct_error[0]) tr_jb_kv_str(&jb, "error", host->direct_error);
+        if (dn_enabled) {
+            tr_host_write_direct_urls_json(&jb, host->ts.ipv4,
+                                           direct_lan4_ptrs, direct_lan4_count, dn_port);
+        }
         tr_jb_obj_end(&jb);
     } else if (local && host->cfg.direct_mode) {
+        uint16_t dn_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
         tr_jb_kv_obj_begin(&jb, "direct");
         tr_jb_kv_bool(&jb, "enabled", true);
-        tr_jb_kv_uint(&jb, "port", host->http ? tailhttp_port(host->http) : host->cfg.port);
+        tr_jb_kv_uint(&jb, "port", dn_port);
+        tr_host_write_direct_urls_json(&jb, host->ts.ipv4,
+                                       direct_lan4_ptrs, direct_lan4_count, dn_port);
         tr_jb_obj_end(&jb);
     }
 
@@ -339,39 +370,54 @@ void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
 
 void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn) {
     tr_update_info_t upd;
-    bool already_launched = false;
-    bool launching = false;
-    bool supported = (tr_update_platform_key() != NULL);
-
     pthread_mutex_lock(&host->mu);
-    uint64_t now = tr_host_now_ms();
     upd = host->update;
-    if (upd.available && upd.latest[0] && supported) {
-        if (host->update_launching ||
-            (host->update_launch_ms > 0 &&
-             (now < host->update_launch_ms ||
-              now - host->update_launch_ms < TR_UPDATE_LAUNCH_COOLDOWN_MS))) {
-            already_launched = true;
-        } else {
-            host->update_launching = true;
-            host->update_install_requested = true;
-            host->update_error[0] = '\0';
-        }
-    }
-    launching = host->update_launching;
     pthread_mutex_unlock(&host->mu);
 
     if (!upd.available || !upd.latest[0]) {
         tailhttp_send_error(conn, 409, "No update available.", NULL, false);
         return;
     }
-    if (!supported) {
+    /* Notify-only feed policy: refuse before any terminal spawn, download,
+     * checksum work, package-manager call, or host state transition. */
+    if (!upd.auto_install) {
+        char msg[512];
+        if (upd.release_url[0]) {
+            snprintf(msg, sizeof(msg),
+                     "Automatic installation is disabled for this update. "
+                     "Open the release page to download it: %s",
+                     upd.release_url);
+        } else {
+            snprintf(msg, sizeof(msg),
+                     "Automatic installation is disabled for this update. "
+                     "Open the release page to download it.");
+        }
+        tailhttp_send_error(conn, 409, msg, NULL, false);
+        return;
+    }
+    if (tr_update_platform_key() == NULL) {
         tailhttp_send_error(
             conn, 409,
             "Automatic updates are not available on this system. Download the latest release from GitHub.",
             NULL, false);
         return;
     }
+
+    bool already_launched = false;
+    pthread_mutex_lock(&host->mu);
+    uint64_t now = tr_host_now_ms();
+    if (host->update_launching ||
+        (host->update_launch_ms > 0 &&
+         (now < host->update_launch_ms ||
+          now - host->update_launch_ms < TR_UPDATE_LAUNCH_COOLDOWN_MS))) {
+        already_launched = true;
+    } else {
+        host->update_launching = true;
+        host->update_install_requested = true;
+        host->update_error[0] = '\0';
+    }
+    bool launching = host->update_launching;
+    pthread_mutex_unlock(&host->mu);
 
     if (!already_launched) tr_host_wake_reaper(host);
 

@@ -99,6 +99,7 @@ class AuthSmokeHTTPHandler(SmokeHTTPHandler):
     request_retry_after = "1"
     result_retry_after = "1"
     auth_requests = []
+    i18n_requests = []
     accepted = threading.Event()
     poll_gate = threading.Event()
     poll_seen = threading.Event()
@@ -111,9 +112,10 @@ class AuthSmokeHTTPHandler(SmokeHTTPHandler):
         super().end_headers()
 
     def do_GET(self):
-        if self.path.startswith("/i18n/zh-Hans.json"):
-            pack = Path(__file__).resolve().parents[3] / "web/i18n/zh-Hans.json"
-            return self._send_json(json.loads(pack.read_text()))
+        # Locale packs are ordinary static assets served from the staged web
+        # root, so let the base handler serve them instead of special-casing.
+        if urlsplit(self.path).path.startswith("/i18n/"):
+            type(self).i18n_requests.append(self.path)
         if self.path == "/api/auth-info":
             return self._send_json({
                 "deviceId": "desktop",
@@ -207,6 +209,7 @@ def run_auth_checks(ws_url, url, handler):
     handler.polls = []
     handler.pair_requests = 0
     handler.auth_requests = []
+    handler.i18n_requests = []
     handler.info_methods = ["approval", "credential"]
     handler.code = "KLMNOP"
     handler.expires_in = 60
@@ -219,7 +222,16 @@ def run_auth_checks(ws_url, url, handler):
     session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
     cdp.call("Page.enable", session_id=session)
     diag = Diagnostics()
-    cdp.on_event(diag.handle_event)
+    network_requests = []
+
+    def on_event(method, params):
+        diag.handle_event(method, params)
+        if method == "Network.requestWillBeSent":
+            request_url = str((params.get("request") or {}).get("url") or "")
+            if request_url:
+                network_requests.append(request_url)
+
+    cdp.on_event(on_event)
     cdp.call("Runtime.enable", session_id=session)
     cdp.call("Network.enable", session_id=session)
 
@@ -357,14 +369,32 @@ def run_auth_checks(ws_url, url, handler):
         cdp.call("Emulation.clearDeviceMetricsOverride", session_id=session)
 
         # 2) Language change refreshes status and static labels without resubmitting.
-        assert js("window.__TAILREMOTE_I18N_BASE__ = '/i18n';"
-                  "Object.defineProperty(navigator, 'languages', {configurable: true, value: ['zh-Hans']});"
-                  "dispatchEvent(new Event('languagechange'))")
+        # No test base override: the default host-relative /i18n must be used.
+        assert js("typeof window.__TAILREMOTE_I18N_BASE__ === 'undefined'"), (
+            "test must exercise the default host-relative i18n base"
+        )
+        assert js("Object.defineProperty(navigator, 'languages', {configurable: true, value: ['zh-Hans']});"
+                  "dispatchEvent(new Event('languagechange')); true"), "could not switch browser languages"
         wait_js(
             "document.getElementById('approvalStatus').textContent === '正在等待主机批准…'"
             " && document.getElementById('approvalInstructions').textContent.includes('TailRemote')",
             "approval status did not localize to zh-Hans",
         )
+        wait_py(
+            lambda: any(path.startswith("/i18n/zh-Hans.json") for path in handler.i18n_requests),
+            "locale pack was not fetched from the host",
+        )
+        origin = url.rstrip("/")
+        external = [
+            request_url
+            for request_url in network_requests
+            if not (
+                request_url == origin
+                or request_url.startswith(origin + "/")
+                or request_url.startswith(("about:", "data:", "blob:", "chrome:", "chrome-extension:", "devtools:"))
+            )
+        ]
+        assert not external, f"viewer requested external web resources: {external}"
         capture("approval-zh")
         assert js("delete navigator.languages; dispatchEvent(new Event('languagechange'))")
         wait_js(

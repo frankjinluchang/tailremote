@@ -118,7 +118,8 @@ final class UpdaterMenuTests: XCTestCase {
                 config.protocolClasses = [StubUpdaterURLProtocol.self]
                 return config
             },
-            executableURLProvider: { execURL }
+            executableURLProvider: { execURL },
+            openURL: { _ in true }
         )
         delegate = AppDelegate(updater: updater)
     }
@@ -187,14 +188,18 @@ final class UpdaterMenuTests: XCTestCase {
         return appURL
     }
 
-    func makeTestUpdater(executableURL: URL?) -> AppUpdater {
+    func makeTestUpdater(executableURL: URL?, openedURLs: Locked<[URL]>? = nil) -> AppUpdater {
         AppUpdater(
             makeSessionConfiguration: {
                 let config = URLSessionConfiguration.ephemeral
                 config.protocolClasses = [StubUpdaterURLProtocol.self]
                 return config
             },
-            executableURLProvider: { executableURL }
+            executableURLProvider: { executableURL },
+            openURL: { url in
+                _ = openedURLs?.withLock { $0.append(url) }
+                return true
+            }
         )
     }
 
@@ -226,18 +231,20 @@ final class UpdaterMenuTests: XCTestCase {
         XCTAssertEqual(ditto.terminationStatus, 0, "Expected ditto zip creation to succeed")
     }
 
-    func manifestJSON(version: String) -> Data {
-        let payload: [String: Any] = [
+    func manifestJSON(version: String, autoInstall: Bool? = nil, releaseUrl: String? = nil) -> Data {
+        var payload: [String: Any] = [
             "version": version,
             "notes": "Test release notes",
             "platforms": [
                 "macos": [
                     "version": version,
-                    "url": "https://updates.tailremote.com/downloads/TailRemote-\(version).zip",
+                    "url": "https://github.com/frankjinluchang/tailremote/releases/download/v\(version)/TailRemote-\(version).zip",
                     "sha256": String(repeating: "a", count: 64),
                 ],
             ],
         ]
+        if let autoInstall { payload["autoInstall"] = autoInstall }
+        if let releaseUrl { payload["releaseUrl"] = releaseUrl }
         return try! JSONSerialization.data(withJSONObject: payload)
     }
 
@@ -479,11 +486,12 @@ final class UpdaterMenuTests: XCTestCase {
     }
 
     func testArm64XzOTASelectedOnMacOS14PlusAndFallsBackToZipOnMacOS13() throws {
-        let zipURL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64.zip"
+        let base = "https://github.com/frankjinluchang/tailremote/releases/download/v2.4.0/"
+        let zipURL = base + "TailRemote-2.4.0-arm64.zip"
         let zipSha = String(repeating: "a", count: 64)
-        let xzURL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64.tar.xz"
+        let xzURL = base + "TailRemote-2.4.0-arm64.tar.xz"
         let xzSha = String(repeating: "b", count: 64)
-        let xzArm64URL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64-bcj.tar.xz"
+        let xzArm64URL = base + "TailRemote-2.4.0-arm64-bcj.tar.xz"
         let xzArm64Sha = String(repeating: "c", count: 64)
 
         let arm64OnlyPayload: [String: Any] = [
@@ -535,5 +543,82 @@ final class UpdaterMenuTests: XCTestCase {
         let legacy13 = try XCTUnwrap(updater.release(from: legacyManifest, installed: installed, osVersion: macOS13))
         XCTAssertEqual(legacy13.urls.map(\.absoluteString), [xzURL])
         XCTAssertEqual(legacy13.sha256, xzSha)
+    }
+
+    func testForkNotifyManifestShowsViewReleaseWithoutInstalling() async throws {
+        let installedVersion = "2.6.1-fork.2"
+        let releaseVersion = "2.6.1-fork.3"
+        let releasePage = "https://github.com/frankjinluchang/tailremote/releases/tag/v\(releaseVersion)"
+        let app = try createAppBundle(
+            at: fixtureRoot.appendingPathComponent("NotifyApp/TailRemote.app", isDirectory: true),
+            version: installedVersion
+        )
+        let executable = app.appendingPathComponent("Contents/MacOS/TailRemote")
+        let opened = Locked<[URL]>([])
+        let notifyUpdater = makeTestUpdater(executableURL: executable, openedURLs: opened)
+        let manifestURL = notifyUpdater.manifestEndpoint
+        let manifestData = manifestJSON(version: releaseVersion, autoInstall: false, releaseUrl: releasePage)
+        let requestURLs = Locked<[URL]>([])
+        let downloadCount = Locked(0)
+
+        StubUpdaterURLProtocol.installHandler { request, proto in
+            if let url = request.url { requestURLs.withLock { $0.append(url) } }
+            if request.url == manifestURL {
+                proto.respond(headers: ["Content-Type": "application/json"], data: manifestData)
+                return
+            }
+            downloadCount.withLock { $0 += 1 }
+            proto.respond(status: 404, data: Data())
+        }
+
+        await notifyUpdater.checkForUpdates(manual: false, showAlerts: false)
+        XCTAssertEqual(notifyUpdater.currentVersion, installedVersion)
+        XCTAssertEqual(notifyUpdater.availableRelease?.version, releaseVersion)
+        XCTAssertEqual(notifyUpdater.availableRelease?.autoInstall, false)
+        XCTAssertEqual(notifyUpdater.availableRelease?.releaseUrl?.absoluteString, releasePage)
+
+        let payload = notifyUpdater.remoteStatusPayload()
+        XCTAssertEqual(payload["current"] as? String, installedVersion)
+        XCTAssertEqual(payload["state"] as? String, "available")
+        XCTAssertEqual(payload["available"] as? String, releaseVersion)
+        XCTAssertEqual(payload["releaseUrl"] as? String, releasePage)
+        XCTAssertEqual(payload["autoInstall"] as? Bool, false)
+        XCTAssertEqual(payload["notes"] as? String, "Test release notes")
+
+        // A remote install request must be refused without any download.
+        XCTAssertFalse(notifyUpdater.installAvailableForRemote())
+        XCTAssertEqual(
+            notifyUpdater.remoteInstallDecision(),
+            RemoteInstallDecision.autoInstallDisabled(releaseURL: URL(string: releasePage))
+        )
+        XCTAssertTrue(requestURLs.value.allSatisfy { $0 == manifestURL })
+        XCTAssertEqual(downloadCount.value, 0)
+
+        // Direct install attempts with a notify-only release are no-ops.
+        let notifyRelease = try XCTUnwrap(notifyUpdater.availableRelease)
+        notifyUpdater.install(release: notifyRelease)
+        XCTAssertEqual(notifyUpdater.state, .available(notifyRelease))
+        XCTAssertEqual(downloadCount.value, 0)
+
+        // Manual/Hub trigger shows View Release + Later and opens the fork release page.
+        notifyUpdater.presentAvailableUpdate(notifyRelease)
+        let shown = await waitUntil { NonModalAlert.activeAlert(tag: "update-available") != nil }
+        XCTAssertTrue(shown)
+        let alert = try XCTUnwrap(NonModalAlert.activeAlert(tag: "update-available"))
+        XCTAssertEqual(alert.messageText, AppLanguage.t("update.availableTitle", ["version": releaseVersion]))
+        XCTAssertEqual(alert.informativeText, "Test release notes")
+        XCTAssertEqual(
+            alert.buttons.map(\.title),
+            [AppLanguage.t("update.viewRelease"), AppLanguage.t("update.later")]
+        )
+        XCTAssertTrue(NonModalAlert.clickButton(tag: "update-available", index: 0))
+        let openedRelease = await waitUntil { opened.value.count == 1 }
+        XCTAssertTrue(openedRelease)
+        XCTAssertEqual(opened.value.first?.absoluteString, releasePage)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(notifyUpdater.availableRelease?.version, releaseVersion)
+        XCTAssertEqual(notifyUpdater.state, .available(notifyRelease))
+        XCTAssertEqual(downloadCount.value, 0)
+        XCTAssertTrue(requestURLs.value.allSatisfy { $0 == manifestURL })
     }
 }

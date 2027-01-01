@@ -64,7 +64,8 @@ struct Snapshot {
     std::string deviceType = tv::deviceType();
     std::string skippedUpdateVersion;
     std::string updateState = "idle";
-    std::string updateCurrent, updateAvailable, updateNotes;
+    std::string updateCurrent, updateAvailable, updateNotes, updateReleaseUrl;
+    bool updateAutoInstall = true;
     double updateProgress = 0.0;
     std::vector<std::string> controllingPeerIds;
 };
@@ -177,6 +178,8 @@ inline Snapshot fetch(std::optional<bool> setting) {
         s.updateState = u.str("state", "idle");
         s.updateAvailable = u.str("available");
         s.updateNotes = u.str("notes");
+        s.updateReleaseUrl = u.str("releaseUrl");
+        s.updateAutoInstall = u.boolean("autoInstall", true);
         s.updateProgress = u.num("progress", 0.0);
     }
     s.reachable = true;

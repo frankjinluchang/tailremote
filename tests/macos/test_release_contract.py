@@ -428,7 +428,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertIn('fork_tag="true"', meta)
         self.assertIn('echo "fork_tag=${fork_tag}"', meta)
         self.assertIn(
-            "needs: [meta, build-macos, build-windows, build-linux-arch, build-linux-deb]",
+            "needs: [meta, build-macos, build-windows, build-linux-arch, build-linux-deb, build-android]",
             publish,
         )
         self.assertIn("if: success() && needs.meta.outputs.fork_tag == 'true'", publish)
@@ -463,6 +463,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
             "release-linux-arch-x86_64-unsigned",
             "release-linux-deb-amd64-unsigned",
             "release-linux-deb-arm64-unsigned",
+            "release-android-unsigned",
         ):
             self.assertIn(f"name: {name}", publish)
         self.assertIn("sha256sum -c SHA256SUMS.txt", publish)
@@ -475,6 +476,222 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertNotIn("--prerelease", publish)
         for phrase in ("UNSIGNED", "NOT NOTARIZED", "Gatekeeper", "SmartScreen", "Android", "release.yml"):
             self.assertIn(phrase, publish)
+
+    def test_release_packages_builds_unsigned_android_release_apk(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        job = _extract_job_block(yml, "build-android")
+        publish = _extract_job_block(yml, "publish")
+        compute = _extract_step_block(yml, "Validate Android release version and compute versionCode")
+        build = _extract_step_block(yml, "Build unsigned Android release APK")
+        verify = _extract_step_block(yml, "Verify and stage Android unsigned release APK")
+        upload = _extract_step_block(yml, "Upload Android unsigned release package")
+
+        self.assertIn("needs: meta", job)
+        self.assertIn("if: success() && needs.meta.outputs.fork_tag == 'true'", job)
+        self.assertIn("runs-on: ubuntu-latest", job)
+        self.assertIn("timeout-minutes: 30", job)
+        self.assertIn("persist-credentials: false", job)
+        self.assertIn(
+            "actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3",
+            job,
+        )
+        self.assertIn("java-version: '17'", job)
+        self.assertIn(
+            "actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830",
+            job,
+        )
+        self.assertIn("android/.cxx/mbedtls", job)
+
+        self.assertIn(
+            "major * 1000000 + minor * 10000 + patch * 100 + fork",
+            compute,
+        )
+        self.assertIn("fork >= 100", compute)
+        self.assertIn(":app:assembleRelease", build)
+        self.assertNotIn("assembleDebug", job)
+        self.assertIn("working-directory: android", build)
+        self.assertIn('-PtailremoteVersionName="$VERSION"', build)
+        self.assertIn('-PtailremoteVersionCode="$ANDROID_VERSION_CODE"', build)
+
+        self.assertIn(
+            'bash tests/android/verify-build.sh "$RUNNER_TEMP/android-release-evidence" release',
+            verify,
+        )
+        self.assertIn("EXPECT_VERSION_NAME: ${{ needs.meta.outputs.version }}", verify)
+        self.assertIn(
+            "EXPECT_VERSION_CODE: ${{ steps.android_version.outputs.version_code }}",
+            verify,
+        )
+        self.assertIn("EXPECT_UNSIGNED: 'true'", verify)
+        self.assertIn("android/app/build/outputs/apk/release/app-release-unsigned.apk", verify)
+        self.assertIn('asset="TailRemote-${VERSION}-android-unsigned.apk"', verify)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", verify)
+
+        self.assertIn(
+            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            upload,
+        )
+        self.assertIn("name: release-android-unsigned", upload)
+        self.assertIn(
+            "TailRemote-${{ needs.meta.outputs.version }}-android-unsigned.apk",
+            upload,
+        )
+        self.assertIn("SHA256SUMS.txt", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("retention-days: 14", upload)
+
+        self.assertIn("build-android", publish)
+        self.assertIn("name: release-android-unsigned", publish)
+        self.assertIn("path: release-artifacts/android", publish)
+        self.assertIn(
+            "for name in macos-arm64 macos-x86_64 windows-x64 linux-arch-x86_64 linux-deb-amd64 linux-deb-arm64 android; do",
+            publish,
+        )
+        self.assertIn('"TailRemote-${VERSION}-android-unsigned.apk"', publish)
+        self.assertIn("Android will reject it until it is signed", publish)
+        self.assertNotIn("Android debug APKs are not included", publish)
+
+        # Exercise the real versionCode shell step, not only its text.
+        bash = shutil.which("bash") or "bash"
+        with tempfile.TemporaryDirectory(prefix="tailremote-android-version-") as tmp:
+            output = Path(tmp) / "github_output"
+            for version, expected in (
+                ("2.6.1-fork.3", "2060103"),
+                ("2.6.1-fork.4", "2060104"),
+                ("2.6.1-fork.33", "2060133"),
+                ("2.6.2-fork.1", "2060201"),
+            ):
+                output.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        bash,
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        _extract_step_run(yml, "Validate Android release version and compute versionCode"),
+                    ],
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "VERSION": version,
+                        "GITHUB_OUTPUT": str(output),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(
+                    f"version_code={expected}",
+                    output.read_text(encoding="utf-8"),
+                )
+                self.assertIn(f"Android versionName={version}", proc.stdout)
+
+            output.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    bash,
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    _extract_step_run(yml, "Validate Android release version and compute versionCode"),
+                ],
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "VERSION": "2.6.1-fork.100",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("below 100", proc.stdout + proc.stderr)
+
+    def test_release_packages_publish_generates_and_publishes_fork_update_feed(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        publish = _extract_job_block(yml, "publish")
+        generate = _extract_step_block(yml, "Generate fork update feed")
+        feed = _extract_step_block(yml, "Publish fork update feed to gh-pages")
+
+        self.assertIn(
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            publish,
+        )
+        self.assertIn("persist-credentials: false", publish)
+        self.assertLess(
+            publish.index("name: Checkout repository"),
+            publish.index("name: Download macOS arm64 unsigned package"),
+        )
+
+        markers = [
+            "name: Assemble release assets and combined checksums",
+            "name: Generate fork update feed",
+            "name: Write unsigned release notes",
+            "name: Publish GitHub Release",
+            "name: Publish fork update feed to gh-pages",
+        ]
+        positions = [publish.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+
+        self.assertIn("VERSION: ${{ needs.meta.outputs.version }}", generate)
+        self.assertIn("TAG: ${{ needs.meta.outputs.tag }}", generate)
+        for fragment in (
+            "node scripts/generate-latest-json.mjs",
+            "--version \"$VERSION\"",
+            "--tag \"$TAG\"",
+            "--repo \"$GITHUB_REPOSITORY\"",
+            "--artifacts-dir assets",
+            "--output update-feed/latest.json",
+            "--release-url \"https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG\"",
+            "--auto-install false",
+            "--notes \"TailRemote fork release v$VERSION (unsigned). See the release page and verify the SHA-256 checksums before installing.\"",
+        ):
+            self.assertIn(fragment, generate)
+        for forbidden in ("--r2-base", "dl.tailremote.com", "--auto-install true"):
+            self.assertNotIn(forbidden, generate)
+
+        self.assertIn("GH_TOKEN: ${{ github.token }}", feed)
+        self.assertIn("VERSION: ${{ needs.meta.outputs.version }}", feed)
+        for fragment in (
+            "GIT_TERMINAL_PROMPT=0",
+            "git init -q \"$pages_dir\"",
+            "git -C \"$pages_dir\" remote add origin \"$origin_url\"",
+            "ls-remote --exit-code --heads origin gh-pages",
+            "fetch --depth=1 -q origin gh-pages",
+            "symbolic-ref HEAD refs/heads/gh-pages",
+            'if [[ -f "$pages_dir/latest.json" ]]; then',
+            '--check-existing-feed "$existing_feed"',
+            '--version "$VERSION"',
+            "guard_status -eq 3",
+            "skipping feed publication",
+            "guard_status -ne 0",
+            "refusing to overwrite",
+            "cp update-feed/latest.json \"$pages_dir/latest.json\"",
+            ": > \"$pages_dir/.nojekyll\"",
+            "git -C \"$pages_dir\" add -- latest.json .nojekyll",
+            "git -C \"$pages_dir\" diff --cached --quiet",
+            "nothing to push",
+            "user.name='TailRemote Release Bot'",
+            "user.email='41898282+github-actions[bot]@users.noreply.github.com'",
+            "for attempt in 1 2 3",
+            "attempt ${attempt}/3",
+            "push -q origin HEAD:refs/heads/gh-pages",
+            "Failed to publish fork update feed to gh-pages after 3 attempts",
+        ):
+            self.assertIn(fragment, feed)
+        self.assertIn(
+            "auth_header=\"http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}\"",
+            feed,
+        )
+        self.assertNotIn("credential.helper", feed)
+        self.assertNotIn("remote set-url", feed)
+        self.assertNotIn("x-access-token@", feed)
+        self.assertNotIn("refs/heads/main", feed)
+        self.assertNotIn("git merge", feed)
+        self.assertNotIn("--force", feed)
+        self.assertNotIn("index.html", feed)
+        self.assertNotIn("updates.tailremote.com", yml)
+        self.assertNotIn("dl.tailremote.com", yml)
 
     def test_release_packages_action_pins_are_known_full_commit_shas(self):
         yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
@@ -492,6 +709,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
             "actions/cache",
             "actions/checkout",
             "actions/download-artifact",
+            "actions/setup-java",
             "actions/upload-artifact",
         }
         self.assertEqual({action for action, _ in pins}, expected_actions)

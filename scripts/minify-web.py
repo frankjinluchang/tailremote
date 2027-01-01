@@ -388,25 +388,43 @@ def _check_web_dir(web_dir: str) -> int:
                 expected = re.sub(r"\s+", " ", m.group(0)).replace("( ", "(").replace(" )", ")").replace(", ", ",")
                 assert expected in css_mini, f"style.css lost calc() spacing: {expected!r}"
 
-        # 2. Verify external i18n packs & hash match i18n.js
+        # 2. Verify host-served i18n packs & hash match i18n.js
         rc = _check_i18n_packs(web_dir)
         if rc != 0:
             return rc
 
-        # 3. Verify full pipeline (including esbuild bundling & i18n pack stripping)
+        # 3. Verify full pipeline (including esbuild bundling & i18n pack retention)
         full_dir = os.path.join(td, "full")
         export_dir = os.path.join(td, "i18n-out")
         shutil.copytree(web_dir, full_dir)
         rc = _minify_dir(full_dir, export_i18n_dir=export_dir)
         if rc != 0:
             return rc
-        if os.path.isdir(os.path.join(web_dir, "i18n")):
-            assert not os.path.exists(os.path.join(full_dir, "i18n")), (
-                "Staged web bundle must not retain external i18n/ directory"
+        for lang in I18N_LOCALES:
+            staged = os.path.join(full_dir, "i18n", f"{lang}.json")
+            assert os.path.isfile(staged), (
+                f"Staged web bundle must retain host-served i18n pack: i18n/{lang}.json"
             )
-            for lang in EXTERNAL_I18N_LOCALES:
-                assert os.path.isfile(os.path.join(export_dir, f"{lang}.json")), (
-                    f"Missing exported i18n pack: {lang}.json"
+            with open(staged, "r", encoding="utf-8") as f:
+                staged_pack = json.load(f)
+            assert isinstance(staged_pack, dict) and staged_pack, (
+                f"Staged i18n pack is empty or invalid: i18n/{lang}.json"
+            )
+            with open(os.path.join(web_dir, "i18n", f"{lang}.json"), "r", encoding="utf-8") as f:
+                source_pack = json.load(f)
+            assert set(staged_pack) == set(source_pack), (
+                f"Staged i18n pack key set differs from source: i18n/{lang}.json"
+            )
+            assert os.path.isfile(os.path.join(export_dir, f"{lang}.json")), (
+                f"Missing exported i18n pack: {lang}.json"
+            )
+        for root, _, files in os.walk(full_dir):
+            for name in files:
+                if os.path.splitext(name)[1].lower() not in (".js", ".html", ".json"):
+                    continue
+                text = open(os.path.join(root, name), "r", encoding="utf-8", errors="replace").read()
+                assert "dl.tailremote.com/i18n" not in text, (
+                    f"Staged web asset still references the retired external i18n CDN: {name}"
                 )
         full_index = os.path.join(full_dir, "index.html")
         if os.path.isfile(full_index):
@@ -493,13 +511,14 @@ def _terser_minify(source: bytes) -> bytes:
     return result.stdout
 
 
-EXTERNAL_I18N_LOCALES = ("zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt")
+# Locale packs shipped and served by every host; English is embedded in i18n.js.
+I18N_LOCALES = ("zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt")
 
 
 def _compute_i18n_packs(i18n_dir: str) -> tuple[str, dict[str, bytes]]:
     h = hashlib.sha256()
     packs: dict[str, bytes] = {}
-    for lang in EXTERNAL_I18N_LOCALES:
+    for lang in I18N_LOCALES:
         path = os.path.join(i18n_dir, f"{lang}.json")
         if not os.path.isfile(path):
             raise ValueError(f"Missing i18n locale pack: {path}")
@@ -530,6 +549,12 @@ def _check_i18n_packs(web_dir: str) -> int:
     i18n_dir = os.path.join(web_dir, "i18n")
     i18n_js = os.path.join(web_dir, "i18n.js")
     if not os.path.isdir(i18n_dir):
+        if os.path.isfile(i18n_js):
+            print(
+                f"Error: i18n.js expects host-served locale packs, but {i18n_dir} is missing",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     try:
         expected_hash, _ = _compute_i18n_packs(i18n_dir)
@@ -573,7 +598,15 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
             return 1
         if export_i18n_dir:
             _export_i18n_packs(packs, export_i18n_dir)
-        shutil.rmtree(i18n_dir)
+        # The packs stay in the staged web root: hosts serve /i18n/<lang>.json
+        # same-origin, and missing packs must fail the build (English-only ships
+        # would silently regress every non-English client).
+    elif os.path.isfile(os.path.join(web_dir, "i18n.js")):
+        print(
+            f"Error: i18n.js expects host-served locale packs, but {i18n_dir} is missing",
+            file=sys.stderr,
+        )
+        return 1
 
     bundled_js = False
     removed_js: set[str] = set()

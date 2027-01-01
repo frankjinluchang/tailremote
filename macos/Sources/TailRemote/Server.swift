@@ -584,9 +584,21 @@ actor HostHTTPServer {
         )
     }
 
+    // Locale packs are the only nested static assets. Serve exactly the
+    // host-shipped locale names so the flat-bundle guard below still rejects
+    // arbitrary nested/traversal paths.
+    private static let i18nLocales: Set<String> = ["zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"]
+
     private static func staticResource(for path: String) -> (file: String, mime: String)? {
         if path == "/" || path.hasPrefix("/display/") {
             return ("index.html", "text/html; charset=utf-8")
+        }
+        if path.hasPrefix("/i18n/") {
+            let name = String(path.dropFirst("/i18n/".count))
+            guard name.hasSuffix(".json") else { return nil }
+            let lang = String(name.dropLast(".json".count))
+            guard Self.i18nLocales.contains(lang) else { return nil }
+            return ("i18n/\(lang).json", "application/json")
         }
         // The bundle ships flat, read-only web assets.
         let file = String(path.dropFirst())
@@ -692,6 +704,8 @@ actor HostHTTPServer {
         guard let resource = Self.staticResource(for: request.path) else {
             return .error("Not found.", status: 404)
         }
+        let cacheHeaders: [String: String] = resource.file.hasPrefix("i18n/")
+            ? ["Cache-Control": "no-cache"] : [:]
         let url = webRoot.appendingPathComponent(resource.file)
         if let body = try? await HTTPFileIO.run({ try Data(contentsOf: url) }) {
             if resource.file == "index.html", request.method == "GET", inlineStatus,
@@ -709,7 +723,7 @@ actor HostHTTPServer {
                let inlined = Self.inlineStatusHTML(body, statusJSON: statusResp.body) {
                 return HostResponse(status: 200, type: resource.mime, body: inlined, extraHeaders: ["Cache-Control": "no-store"])
             }
-            return HostResponse(status: 200, type: resource.mime, body: body)
+            return HostResponse(status: 200, type: resource.mime, body: body, extraHeaders: cacheHeaders)
         }
         if resource.file == "icon-180.png", let png = appleTouchIconProvider?() ?? Self.cachedAppleTouchIconPNG {
             return HostResponse(status: 200, type: "image/png", body: png, extraHeaders: [

@@ -462,6 +462,10 @@ ApplyResult downloadAndApplyUpdate(const UpdateInfo& info,
                                    const std::function<void(ApplyStage)>& onStage,
                                    const std::function<void(double)>& onProgress) {
     ApplyResult res;
+    if (!info.autoInstall) {
+        res.error = "Automatic installation is disabled for this update. Open the release page.";
+        return res;
+    }
     if (info.urls.empty() || !detail::isValidSha256Hex(info.sha256)) {
         res.error = "Invalid update metadata";
         return res;

@@ -811,13 +811,41 @@ static void test_update_check(const char *bin, const char *path_nosd, bool have_
     CHECK(strstr(r.out, "Up to date") != NULL);
 
     g_clean.stub.body =
-        "{\"version\":\"9.9.9\","
-        "\"releaseUrl\":\"https://github.com/LewisOrton/tailremote/releases/tag/v9.9.9\"}";
+        "{\"version\":\"9.9.9-fork.1\","
+        "\"releaseUrl\":\"https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.9-fork.1\"}";
     run_cli(bin, a_check, env_live, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "Current:") != NULL);
-    CHECK(strstr(r.out, "Latest:   9.9.9") != NULL);
-    CHECK(strstr(r.out, "Release:  https://github.com/LewisOrton/tailremote/releases/tag/v9.9.9") != NULL);
+    CHECK(strstr(r.out, "Latest:   9.9.9-fork.1") != NULL);
+    CHECK(strstr(r.out, "Release:  https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.9-fork.1") != NULL);
+    CHECK(strstr(r.out, "Command:") == NULL);
+
+    /* Fork feed policy autoInstall:false: check prints the release page and
+     * neither `update --check` nor `update` offers/runs an auto-install command. */
+    g_clean.stub.body =
+        "{\"version\":\"9.9.9-fork.1\",\"autoInstall\":false,"
+        "\"releaseUrl\":\"https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.9-fork.1\","
+        "\"platforms\":{\"linux-deb-amd64\":{\"version\":\"9.9.9-fork.1\","
+        "\"urls\":[\"https://github.com/frankjinluchang/tailremote/releases/download/v9.9.9-fork.1/tailremote_9.9.9-fork.1_amd64.deb\"],"
+        "\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}}}";
+    run_cli(bin, a_check, env_live, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Current:") != NULL);
+    CHECK(strstr(r.out, "Latest:   9.9.9-fork.1") != NULL);
+    CHECK(strstr(r.out, "Release:  https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.9-fork.1") != NULL);
+    CHECK(strstr(r.out, "Command:") == NULL);
+    CHECK(strstr(r.out, "sudo ") == NULL);
+
+    const char *a_update[] = { "update", NULL };
+    run_cli(bin, a_update, env_live, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Update available:") != NULL);
+    CHECK(strstr(r.out, "-> 9.9.9-fork.1") != NULL);
+    CHECK(strstr(r.out, "Release:  https://github.com/frankjinluchang/tailremote/releases/tag/v9.9.9-fork.1") != NULL);
+    CHECK(strstr(r.out, "Automatic installation is disabled") != NULL);
+    CHECK(strstr(r.out, "Updating") == NULL);
+    CHECK(strstr(r.out, "sudo ") == NULL);
+    CHECK(strstr(r.out, "Command:") == NULL);
 }
 
 /* The client refuses a TAILREMOTE_ADMIN_SOCKET override whose parent is not a

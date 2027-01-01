@@ -7,6 +7,7 @@
 #include "I18n.h"
 #include "SettingsStore.h"
 #include "Tailnet.h"
+#include "updater/Updater.h"
 #include "WakeOnLAN.h"
 #include <windows.h>
 #include <shellapi.h>
@@ -170,6 +171,19 @@ int runUpdate() {
         } else {
             std::fprintf(stdout, "Up to date (%s).\n", current.c_str());
         }
+        std::fflush(stdout);
+        return 0;
+    }
+
+    const bool autoInstall = updateObj.boolean("autoInstall", true);
+    if (!autoInstall) {
+        std::string releaseUrl = updateObj.str("releaseUrl");
+        if (!tv::updater::isSafeReleaseUrl(releaseUrl))
+            releaseUrl = tv::updater::forkReleaseUrl(latest);
+        std::fprintf(stdout, "Update available: %s -> %s\n", current.c_str(), latest.c_str());
+        std::fprintf(stdout, "Release: %s\n", releaseUrl.c_str());
+        std::fputs("Automatic installation is disabled. Open the release page to download the update.\n",
+                   stdout);
         std::fflush(stdout);
         return 0;
     }

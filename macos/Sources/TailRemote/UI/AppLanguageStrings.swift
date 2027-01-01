@@ -103,6 +103,7 @@ extension AppLanguage {
     update.upToDateBody
     update.ok
     update.availableTitle
+    update.viewRelease
     update.now
     update.later
     ai.copy
@@ -200,6 +201,7 @@ extension AppLanguage {
         TailRemote {version} is currently the newest version available.
         OK
         Update Available (v{version})
+        View Release
         Update Now
         Later
         Copy for AI
@@ -295,6 +297,7 @@ extension AppLanguage {
         TailRemote {version} 已是当前最新版本。
         好
         发现新版本 (v{version})
+        查看发布页
         立即更新
         稍后
         复制给 AI 排错
@@ -390,6 +393,7 @@ extension AppLanguage {
         TailRemote {version} 已是目前最新版本。
         好
         有新版本可用 (v{version})
+        檢視發佈頁
         立即更新
         稍後
         複製給 AI 診斷
@@ -485,6 +489,7 @@ extension AppLanguage {
         TailRemote {version} は現在最新です。
         OK
         アップデートあり (v{version})
+        リリースを表示
         今すぐアップデート
         後で
         AI 診断用にコピー
@@ -580,6 +585,7 @@ extension AppLanguage {
         현재 최신 버전(TailRemote {version})을 사용 중입니다.
         확인
         업데이트 가능 (v{version})
+        릴리스 페이지 보기
         지금 업데이트
         나중에
         AI용으로 복사
@@ -675,6 +681,7 @@ extension AppLanguage {
         TailRemote {version} ist die neueste Version.
         OK
         Update verfügbar (v{version})
+        Release-Seite öffnen
         Jetzt aktualisieren
         Später
         Für KI kopieren
@@ -770,6 +777,7 @@ extension AppLanguage {
         TailRemote {version} est la dernière version disponible.
         OK
         Mise à jour disponible (v{version})
+        Voir la page de publication
         Mettre à jour
         Plus tard
         Copier pour l’IA
@@ -865,6 +873,7 @@ extension AppLanguage {
         TailRemote {version} es la versión más reciente.
         Aceptar
         Actualización disponible (v{version})
+        Ver página de lanzamiento
         Actualizar ahora
         Más tarde
         Copiar para IA
@@ -960,6 +969,7 @@ extension AppLanguage {
         TailRemote {version} já é a versão mais recente.
         OK
         Atualização disponível (v{version})
+        Ver página de lançamento
         Atualizar agora
         Mais tarde
         Copiar para IA

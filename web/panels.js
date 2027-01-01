@@ -17,6 +17,45 @@ export { formatNetworkPath };
 
 const $ = (id) => document.getElementById(id);
 
+const FORK_RELEASE_TAG_BASE = 'https://github.com/frankjinluchang/tailremote/releases/tag/';
+const RELEASE_URL_HOSTS = new Set(['github.com']);
+
+// A host may expose the release page URL from the update feed. Only open an
+// absolute https GitHub URL: reject script/http/relative/malformed values and
+// never let a host-supplied URL turn the viewer into an open redirect to an
+// arbitrary origin.
+function safeReleaseUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (!value || /[\u0000-\u0020\u007f]/.test(value)) return null;
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+  if (!RELEASE_URL_HOSTS.has(url.hostname)) return null;
+  return value;
+}
+
+function forkReleaseTagUrl(version) {
+  const value = typeof version === 'string' ? version.trim() : '';
+  if (!value || !/^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(value)) return null;
+  return FORK_RELEASE_TAG_BASE + 'v' + value;
+}
+
+function releaseUrlForUpdate(update) {
+  if (!update) return null;
+  const raw = update.releaseUrl;
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    // Absent releaseUrl falls back to the fork tag page for the available
+    // version; never fall back to the upstream repository.
+    return safeReleaseUrl(forkReleaseTagUrl(update.available));
+  }
+  return safeReleaseUrl(raw);
+}
+
 function formatDisplayMeta(d) {
   const scaleText = Number((d.pixelWidth / d.width).toFixed(2)) + '×';
   return `${d.width} × ${d.height} · ${scaleText}`;
@@ -89,6 +128,18 @@ export function installPanels({
   let update = null;
   const updateButton = $('updateButton');
   const busyUpdate = () => ['downloading', 'verifying', 'installing'].includes(update?.state);
+  const notifyOnlyUpdate = () => update?.autoInstall === false;
+
+  function applyUpdateButtonLabels() {
+    const version = update?.available ? String(update.available) : '';
+    if (notifyOnlyUpdate()) {
+      updateButton.title = version ? t('update.availableTitle', { version }) : t('update.availableAria');
+      updateButton.setAttribute('aria-label', t('update.availableAria'));
+    } else {
+      updateButton.title = t('update.buttonTitle', { version });
+      updateButton.setAttribute('aria-label', t('update.buttonAria'));
+    }
+  }
 
   function refreshUpdate(next) {
     update = next;
@@ -97,7 +148,7 @@ export function installPanels({
     updateButton.dataset.state = state;
     const pct = Math.round(Math.min(1, Math.max(0, Number(update?.progress) || 0)) * 100);
     updateButton.style.setProperty('--update-progress', state === 'downloading' ? pct : 30);
-    updateButton.title = t('update.buttonTitle', { version: update?.available || '' });
+    applyUpdateButtonLabels();
     if (panel.open && activeTrigger === updateButton) {
       if (update) renderUpdate();
       else closePanel();
@@ -126,18 +177,32 @@ export function installPanels({
     }
     if (update.state === 'error') card.append(el('div', update.error ? localizeError(update.error) : t('update.failed'), 'updateError'));
     if (!busyUpdate()) {
-      const button = el('button', t('update.action'), 'updatePrimary');
-      button.onclick = async () => {
-        button.disabled = true;
-        try {
-          const result = await api('/api/update/install', 'POST');
-          onHostUpdate(result.update);
-          if (result?.ok && result.update?.state === 'available') closePanel();
-        } catch (error) {
-          onHostUpdate({ ...update, state: 'error', error: error.detail || error.message });
+      if (notifyOnlyUpdate()) {
+        // Notify-only policy: the host's install endpoint refuses work, so the
+        // only action is opening the release page in a new tab/window.
+        const releaseUrl = releaseUrlForUpdate(update);
+        const button = el('button', t('update.viewRelease'), 'updatePrimary');
+        button.disabled = !releaseUrl;
+        if (releaseUrl) {
+          button.onclick = () => {
+            window.open(releaseUrl, '_blank', 'noopener,noreferrer');
+          };
         }
-      };
-      card.append(button);
+        card.append(button);
+      } else {
+        const button = el('button', t('update.action'), 'updatePrimary');
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            const result = await api('/api/update/install', 'POST');
+            onHostUpdate(result.update);
+            if (result?.ok && result.update?.state === 'available') closePanel();
+          } catch (error) {
+            onHostUpdate({ ...update, state: 'error', error: error.detail || error.message });
+          }
+        };
+        card.append(button);
+      }
     }
     content.append(card);
   }
@@ -145,6 +210,9 @@ export function installPanels({
   updateButton.onclick = () => {
     if (update && openPanel(t('update.panelTitle'), updateButton)) renderUpdate();
   };
+  onLanguageChange(() => {
+    if (update) applyUpdateButtonLabels();
+  });
 
   function closePanel() {
     if (!panel.open) return;

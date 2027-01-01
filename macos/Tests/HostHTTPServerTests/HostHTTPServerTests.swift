@@ -48,6 +48,7 @@ final class HostHTTPServerTests: XCTestCase {
     var origin: String { "https://\(authority)" }
     private var serveAuthLines: String { "X-Forwarded-For: 100.64.0.9\r\nCookie: \(serveCookie)\r\n" }
     private let index = Data("<!doctype html><title>HTTP contract fixture</title>".utf8)
+    private let i18nLocales = ["zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"]
 
     override func setUp() async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("TailRemote-contract-\(UUID())")
@@ -60,6 +61,15 @@ final class HostHTTPServerTests: XCTestCase {
         try index.write(to: webRoot.appendingPathComponent("index.html"))
         for file in ["app.js", "approval.js", "style.css", "image.webp", "icon.png", "icon.svg", "app.webmanifest"] {
             try Data("fixture:\(file)".utf8).write(to: webRoot.appendingPathComponent(file))
+        }
+        let i18nDir = webRoot.appendingPathComponent("i18n")
+        try FileManager.default.createDirectory(at: i18nDir, withIntermediateDirectories: true)
+        for lang in i18nLocales {
+            try Data("fixture-i18n:\(lang)".utf8).write(to: i18nDir.appendingPathComponent("\(lang).json"))
+        }
+        // Present on disk but outside the host-shipped allowlist: must stay unreachable.
+        for unlisted in ["en", "xx"] {
+            try Data("fixture-i18n:\(unlisted)".utf8).write(to: i18nDir.appendingPathComponent("\(unlisted).json"))
         }
         let directory = uploads!
         let download = root.appendingPathComponent("download.bin")
@@ -671,7 +681,43 @@ final class HostHTTPServerTests: XCTestCase {
             XCTAssertEqual(head.status, 200)
             XCTAssertTrue(head.body.isEmpty)
         }
-        for path in ["/../Info.plist", "/%2e%2e/Info.plist", "/sub/file.js", "/missing.js"] {
+        for lang in i18nLocales {
+            let path = "/i18n/\(lang).json?v=889493d705d2"
+            let response = try request(path)
+            XCTAssertEqual(response.status, 200, path)
+            XCTAssertEqual(response.headers["content-type"], "application/json", path)
+            XCTAssertEqual(response.headers["cache-control"], "no-cache", path)
+            XCTAssertEqual(response.body, Data("fixture-i18n:\(lang)".utf8), path)
+            let head = try request(path, method: "HEAD")
+            XCTAssertEqual(head.status, 200, path)
+            XCTAssertTrue(head.body.isEmpty, path)
+            // The waiting page loads locale packs before any approval cookie exists.
+            let unapproved = try request(path, headers: ["X-Forwarded-For": "100.64.0.9"], serveAuth: false)
+            XCTAssertEqual(unapproved.status, 200, path)
+            XCTAssertEqual(unapproved.headers["content-type"], "application/json", path)
+            XCTAssertEqual(unapproved.headers["cache-control"], "no-cache", path)
+            XCTAssertEqual(unapproved.body, Data("fixture-i18n:\(lang)".utf8), path)
+        }
+        // Unapproved browsers still receive the viewer shell and its resources...
+        let unapprovedIndex = try request("/", headers: ["X-Forwarded-For": "100.64.0.9"], serveAuth: false)
+        XCTAssertEqual(unapprovedIndex.status, 200)
+        XCTAssertEqual(unapprovedIndex.body, index)
+        let unapprovedJS = try request("/app.js", headers: ["X-Forwarded-For": "100.64.0.9"], serveAuth: false)
+        XCTAssertEqual(unapprovedJS.status, 200)
+        XCTAssertEqual(unapprovedJS.headers["content-type"], "text/javascript")
+        // ...while API data still requires approval.
+        let unapprovedAPI = try request("/api/status", headers: ["X-Forwarded-For": "100.64.0.9"], serveAuth: false)
+        XCTAssertEqual(unapprovedAPI.status, 401)
+        XCTAssertEqual(unapprovedAPI.json["authRequired"] as? Bool, true)
+        for path in [
+            "/../Info.plist", "/%2e%2e/Info.plist", "/sub/file.js", "/missing.js",
+            "/i18n/../Info.plist", "/i18n/%2e%2e/Info.plist", "/i18n/..%2fInfo.plist",
+            "/i18n/zh-Hans.json/../Info.plist", "/i18n/..%2fzh-Hans.json",
+            "/i18n//zh-Hans.json", "/%2e%2e/i18n/zh-Hans.json",
+            "/i18n/en.json", "/i18n/xx.json", "/i18n/missing.json",
+            "/i18n/zh-Hans.json/extra", "/i18n/zh-Hans.json/",
+            "/sub/i18n/zh-Hans.json",
+        ] {
             XCTAssertEqual(try request(path).status, 404, path)
         }
     }

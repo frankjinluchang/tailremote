@@ -3,11 +3,13 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tv::updater {
 
-inline constexpr const wchar_t* kManifestUrl = L"https://updates.tailremote.com/latest.json";
+inline constexpr const wchar_t* kManifestUrl =
+    L"https://frankjinluchang.github.io/tailremote/latest.json";
 
 struct UpdateInfo {
     std::string version;
@@ -15,6 +17,8 @@ struct UpdateInfo {
     std::vector<std::string> urls;
     std::string sha256;
     bool isSetup = false;
+    bool autoInstall = true;
+    std::string releaseUrl;
 };
 
 struct CheckResult {
@@ -52,6 +56,21 @@ struct RemoteSnapshot {
     RemotePhase phase = RemotePhase::Idle;
     double progress = 0.0;
     std::string error;
+    std::string releaseUrl;
+    bool autoInstall = true;
+};
+
+// Pure view of the fields exposed in /api/status.update.
+struct UpdateStatusView {
+    std::string current;
+    std::string state;
+    bool hasProgress = false;
+    double progress = 0.0;
+    std::string error;
+    std::string available;
+    std::string notes;
+    std::string releaseUrl;
+    bool autoInstall = true;
 };
 
 // Thread-safe host update coordinator for Web remote 1-click updates.
@@ -64,6 +83,9 @@ public:
 
     void setOnStateChanged(StateCallback cb);
     RemoteSnapshot snapshot() const;
+
+    // Test/host override for the feed URL; empty uses kManifestUrl.
+    void setManifestUrlOverride(const std::wstring& url);
 
     // Triggers a non-blocking check if not currently checking/installing.
     void checkAsync(const std::string& resolvedLang, const std::string& skippedVersion);
@@ -87,11 +109,23 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-// Reads FILEVERSION from the current executable's version resource (fallback "1.0.0").
+// Reads the full ProductVersion string from the current executable's version
+// resource (fallback to numeric FILEVERSION, then "1.0.0").
 std::string currentVersion();
 
-// Compares two semver strings; returns true if remote > current.
+// Compares two semver strings; returns true if remote > current. Fork-tagged
+// builds only accept newer fork versions (never upstream/non-fork versions) and
+// compare fork.N numerically.
 bool isNewerVersion(const std::string& remote, const std::string& current);
+
+// Maps a RemoteSnapshot to the status fields written by the host.
+UpdateStatusView describeUpdateStatus(const RemoteSnapshot& snapshot);
+
+// Fork release tag URL for a full version (e.g. "2.6.1-fork.3").
+std::string forkReleaseUrl(std::string version);
+
+// Only https:// URLs are accepted for opening a release page.
+bool isSafeReleaseUrl(std::string_view url);
 
 // Returns true if this executable appears to be an installed build (vs portable zip).
 bool isInstalledBuild();
@@ -123,7 +157,7 @@ bool isExecutablePayloadPath(const std::wstring& filePath);
 // Verifies WinVerifyTrust signature and publisher pinning for an update binary.
 bool verifyTrustedUpdateBinary(const std::wstring& filePath, const SignerIdentity& installedSelf);
 
-// Checks https://updates.tailremote.com/latest.json for an update.
+// Checks the fork GitHub Pages manifest for an update.
 CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
                             const std::string& skippedVersion,
                             const std::wstring& manifestUrlOverride = L"");
