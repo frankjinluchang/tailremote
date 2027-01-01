@@ -92,8 +92,7 @@ class MockHostState:
         self.scroll_direction = "natural"
         self.embedded_cursor_posts = 0
         self.scroll_direction_posts = 0
-        self.access_approve_once = 0
-        self.access_approve_trust = 0
+        self.access_approve = 0
         self.access_deny = 0
         self.access_revoke = 0
         self.access_bad_requests = 0
@@ -289,19 +288,15 @@ def start_mock_host(
                 rest = urllib.parse.unquote(path[len("/api/access/pending/"):])
                 if rest.endswith("/approve"):
                     rid = rest[:-len("/approve")]
-                    scope = data.get("scope") if isinstance(data, dict) else None
-                    if scope not in ("once", "persistent"):
+                    if not body.strip() or not isinstance(data, dict) or data:
                         with state.lock:
                             state.access_bad_requests += 1
-                        self._send_json(400, {"error": "scope must be once or persistent"})
+                        self._send_json(400, {"error": "Invalid approval request."})
                         return
                     with state.lock:
                         req = self._pop_pending(rid)
                         if req is None:
                             payload = None
-                        elif scope == "once":
-                            state.access_approve_once += 1
-                            payload = {"ok": True, "scope": "once"}
                         else:
                             dev_id = f"dev-{rid}-trusted"
                             now = int(time.time())
@@ -318,8 +313,8 @@ def start_mock_host(
                                 "activeSessions": 0,
                                 "secure": True,
                             })
-                            state.access_approve_trust += 1
-                            payload = {"ok": True, "scope": "persistent", "deviceId": dev_id}
+                            state.access_approve += 1
+                            payload = {"ok": True, "deviceId": dev_id}
                     if payload is None:
                         self._send_json(404, {"error": "Approval request not found", "code": "not-found"})
                     else:
@@ -1156,9 +1151,13 @@ def verify_panel_previews(
     for line in FIREWALL_TAILSCALE_LINES + FIREWALL_DIRECT_LINES:
         if line.encode("utf-8") not in blob:
             raise RuntimeError(f"Firewall guidance missing from panel binary: {line!r}")
-    for legacy in ("Rotate Token", "Direct Network token rotated", "Auth Token:"):
+    for legacy in ("Rotate Token", "Direct Network token rotated", "Auth Token:",
+                   "Approve once", "Always trust", "Always Trust", "Allow Once",
+                   "Allow once", "Trusting"):
         if legacy.encode("utf-8") in blob:
-            raise RuntimeError(f"Legacy token UI still present in panel binary: {legacy!r}")
+            raise RuntimeError(f"Legacy UI string still present in panel binary: {legacy!r}")
+    if b"Approve\x00" not in blob:
+        raise RuntimeError("Persistent approval label 'Approve' missing from panel binary")
 
     default_png = render_panel_preview(binary, env, home, previews / "default.png")
     default_again = render_panel_preview(binary, env, home, previews / "default-again.png")
@@ -1197,17 +1196,16 @@ def verify_panel_previews(
         raise RuntimeError(f"Access preview has unexpected dimensions: {png_dimensions(access_png)}")
     access_bytes = access_png.read_bytes()
     channels, rows = read_png_rows(access_png)
-    # Approval rows put their three action buttons on the bottom line;
+    # Approval rows put their two action buttons on the bottom line;
     # approved devices put Revoke at the top-right. Verify each control
     # actually renders inside the panel (no clipping / missing labels).
-    once_bright, _, _ = luma_counts(rows, channels, (172, 144, 92, 28), 90.0, 40.0)
-    trust_bright, _, _ = luma_counts(rows, channels, (272, 144, 92, 28), 90.0, 40.0)
+    approve_bright, _, _ = luma_counts(rows, channels, (272, 144, 92, 28), 90.0, 40.0)
     deny_bright, _, _ = luma_counts(rows, channels, (372, 144, 54, 28), 90.0, 40.0)
     revoke_bright, _, _ = luma_counts(rows, channels, (362, 330, 64, 28), 90.0, 40.0)
-    if once_bright < 500 or trust_bright < 80 or deny_bright < 40 or revoke_bright < 40:
+    if approve_bright < 80 or deny_bright < 40 or revoke_bright < 40:
         raise RuntimeError(
             "Access action controls missing/clipped in preview: "
-            f"once={once_bright} trust={trust_bright} deny={deny_bright} revoke={revoke_bright}"
+            f"approve={approve_bright} deny={deny_bright} revoke={revoke_bright}"
         )
 
     def render_access_variant(name: str, extra: dict[str, str]) -> tuple[Path, bytes]:
@@ -1216,19 +1214,19 @@ def verify_panel_previews(
         path = render_panel_preview(binary, env, home, previews / name, base)
         return path, path.read_bytes()
 
-    busy_trust_path, busy_trust_bytes = render_access_variant(
-        "access-busy-trust.png", {"TAILREMOTE_PREVIEW_ACCESS_BUSY": "trust"}
+    busy_approve_path, busy_approve_bytes = render_access_variant(
+        "access-busy-approve.png", {"TAILREMOTE_PREVIEW_ACCESS_BUSY": "approve"}
     )
-    if png_dimensions(busy_trust_path) != (ACCESS_PREVIEW_W, ACCESS_PREVIEW_H):
+    if png_dimensions(busy_approve_path) != (ACCESS_PREVIEW_W, ACCESS_PREVIEW_H):
         raise RuntimeError("Busy Access preview changed panel dimensions")
-    if busy_trust_bytes == access_bytes:
+    if busy_approve_bytes == access_bytes:
         raise RuntimeError("Access busy state did not change the pending-request controls")
     busy_revoke_path, busy_revoke_bytes = render_access_variant(
         "access-busy-revoke.png", {"TAILREMOTE_PREVIEW_ACCESS_BUSY": "revoke"}
     )
     if png_dimensions(busy_revoke_path) != (ACCESS_PREVIEW_W, ACCESS_PREVIEW_H):
         raise RuntimeError("Busy revoke Access preview changed panel dimensions")
-    if busy_revoke_bytes in (access_bytes, busy_trust_bytes):
+    if busy_revoke_bytes in (access_bytes, busy_approve_bytes):
         raise RuntimeError("Access busy revoke state did not render distinctly")
 
     empty_path, empty_bytes = render_access_variant(
@@ -1303,8 +1301,7 @@ def verify_panel_previews(
         "direct_note_bright": direct_note_bright,
         "direct_qr_bright": qr_bright,
         "direct_qr_dark": qr_dark,
-        "access_once_bright": once_bright,
-        "access_trust_bright": trust_bright,
+        "access_approve_bright": approve_bright,
         "access_deny_bright": deny_bright,
         "access_revoke_bright": revoke_bright,
         "update_primary_bright": update_primary_bright,
@@ -1405,8 +1402,13 @@ def main() -> int:
                 f"    L4 PASS: previews={l4['previews']} "
                 f"firewall_note_bright={l4['tailscale_note_bright']}/{l4['direct_note_bright']} "
                 f"direct_qr={l4['direct_qr_bright']}/{l4['direct_qr_dark']} "
-                f"access_buttons={l4['access_once_bright']}/{l4['access_trust_bright']}/"
+                f"access_buttons={l4['access_approve_bright']}/"
                 f"{l4['access_deny_bright']}/{l4['access_revoke_bright']}"
+            )
+        if state.access_bad_requests:
+            raise RuntimeError(
+                "Panel sent invalid admin request(s): "
+                f"{state.access_bad_requests}"
             )
         if state.forbidden_headers:
             raise RuntimeError(

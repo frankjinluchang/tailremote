@@ -176,8 +176,7 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
     session: { sessions: [{ connected: true }, { connected: true }] },
   };
   const phases = {
-    allowOnce: { approval, video },
-    alwaysTrust: { approval, video },
+    approve: { approval, video },
     persistentReload: { approvalSeen: false, video, debug: { ...debug, authDevices: 1 } },
     multiSession: { page1Video: video, page2Video: video, debug },
     rotationLandscape: { page1Video: snap({ video: { width: 1280, height: 576, currentTime: 5, readyState: 4 } }), page2Video: snap({ video: { width: 1280, height: 576, currentTime: 5, readyState: 4 } }), page1Later: snap({ video: { width: 1280, height: 576, currentTime: 6, readyState: 4 } }) },
@@ -190,9 +189,9 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
   const bad = buildViewerAssertionsP1({ codecs: { h264: false }, phases, finalDebug: { ...debug, answerProfileLevelId: '4d001f' } });
   assert.equal(bad.h264ReceiverSupported, false);
   assert.equal(bad.h264AnswerProfileAlignedToSps, false);
-  assert.equal(bad.allowOnceApprovalShown, true);
+  assert.equal(bad.approveApprovalShown, true);
   const leaky = buildViewerAssertionsP1({ codecs: { h264: true }, phases: { ...phases, persistentReload: { approvalSeen: false, video, debug: debug } }, finalDebug: debug });
   assert.equal(leaky.persistentReloadTrusted, true);
-  const noCode = buildViewerAssertionsP1({ codecs: { h264: true }, phases: { ...phases, allowOnce: { approval: snap(), video } }, finalDebug: debug });
-  assert.equal(noCode.allowOnceApprovalShown, false);
+  const noCode = buildViewerAssertionsP1({ codecs: { h264: true }, phases: { ...phases, approve: { approval: snap(), video } }, finalDebug: debug });
+  assert.equal(noCode.approveApprovalShown, false);
 });

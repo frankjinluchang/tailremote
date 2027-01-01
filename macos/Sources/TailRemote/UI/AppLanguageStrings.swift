@@ -124,8 +124,6 @@ extension AppLanguage {
     access.noPending
     access.noDevices
     access.loading
-    access.once
-    access.trust
     access.approve
     access.deny
     access.revoke
@@ -222,8 +220,6 @@ extension AppLanguage {
         No pending requests
         No approved devices
         Loading…
-        Allow Once
-        Always Trust
         Approve
         Deny
         Revoke
@@ -318,8 +314,6 @@ extension AppLanguage {
         暂无待处理请求
         暂无已批准设备
         正在加载…
-        允许一次
-        始终信任
         批准
         拒绝
         撤销
@@ -414,8 +408,6 @@ extension AppLanguage {
         尚無待處理請求
         尚無已核准裝置
         正在載入…
-        允許一次
-        永遠信任
         核准
         拒絕
         撤銷
@@ -510,8 +502,6 @@ extension AppLanguage {
         承認待ちのリクエストはありません
         承認済みのデバイスはありません
         読み込み中…
-        1 回のみ許可
-        常に信頼
         承認
         拒否
         取り消す
@@ -606,8 +596,6 @@ extension AppLanguage {
         대기 중인 요청이 없습니다
         승인된 기기가 없습니다
         불러오는 중…
-        한 번 허용
-        항상 신뢰
         승인
         거부
         해지
@@ -702,8 +690,6 @@ extension AppLanguage {
         Keine ausstehenden Anfragen
         Keine genehmigten Geräte
         Wird geladen…
-        Einmal zulassen
-        Immer vertrauen
         Genehmigen
         Ablehnen
         Widerrufen
@@ -798,8 +784,6 @@ extension AppLanguage {
         Aucune demande en attente
         Aucun appareil approuvé
         Chargement…
-        Autoriser une fois
-        Toujours faire confiance
         Approuver
         Refuser
         Révoquer
@@ -894,8 +878,6 @@ extension AppLanguage {
         No hay solicitudes pendientes
         No hay dispositivos aprobados
         Cargando…
-        Permitir una vez
-        Confiar siempre
         Aprobar
         Denegar
         Revocar
@@ -990,8 +972,6 @@ extension AppLanguage {
         Nenhum pedido pendente
         Nenhum dispositivo aprovado
         Carregando…
-        Permitir uma vez
-        Sempre confiar
         Aprovar
         Negar
         Revogar

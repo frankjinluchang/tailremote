@@ -183,7 +183,6 @@ void layoutAccessButtons(HWND w, int clientW, int clientH, int dpi) {
         place(accessRevokeBtn, actionW);
     } else if (accessPendingSelected()) {
         place(accessApproveBtn, actionW);
-        place(accessOnceBtn, actionW);
         place(accessDenyBtn, actionW);
     }
 }
@@ -202,7 +201,6 @@ void syncAccessButtons(HWND w) {
         EnableWindow(h, enable ? TRUE : FALSE);
     };
     sync(accessApproveBtn, pendingSel, pendingSel && canAct && !atCap);
-    sync(accessOnceBtn, pendingSel, pendingSel && canAct);
     sync(accessDenyBtn, pendingSel, pendingSel && canAct);
     sync(accessRevokeBtn, deviceSel, deviceSel && canAct);
     sync(accessRefreshBtn, true, !dialogs.accessBusy);
@@ -376,7 +374,7 @@ void startAccessAction(int actionId) {
     if (actionId == AccessApprove && accessAtDeviceLimit())
         return;
     std::wstring path;
-    if (actionId == AccessApprove || actionId == AccessOnce || actionId == AccessDeny) {
+    if (actionId == AccessApprove || actionId == AccessDeny) {
         if (!accessPendingSelected()) return;
         const auto &p = dialogs.access.pending[dialogs.accessSelected];
         if (!isValidAccessId(p.id)) return;
@@ -397,9 +395,8 @@ void startAccessAction(int actionId) {
     dialogs.accessBusy = true;
     dialogs.accessActing = true;
     syncAccessButtons(owner);
-    const std::string body = actionId == AccessApprove ? R"({"scope":"persistent"})"
-                             : actionId == AccessOnce  ? R"({"scope":"once"})"
-                                                       : "{}";
+    // Access actions carry an empty JSON object; approval is always persistent.
+    const std::string body = "{}";
     std::thread([main, path, body] {
         auto result = std::make_unique<AccessActionResult>();
         std::string err;
@@ -510,12 +507,11 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                    GetModuleHandleW(nullptr), nullptr);
         };
         dialogs.accessApproveBtn = createButton(AccessApprove, tv::i18n::Key::AccessApprove);
-        dialogs.accessOnceBtn = createButton(AccessOnce, tv::i18n::Key::AccessOnce);
         dialogs.accessDenyBtn = createButton(AccessDeny, tv::i18n::Key::AccessDeny);
         dialogs.accessRevokeBtn = createButton(AccessRevoke, tv::i18n::Key::AccessRevoke);
         dialogs.accessCloseBtn = createButton(AccessClose, tv::i18n::Key::AccessClose);
         dialogs.accessRefreshBtn = createButton(AccessRefresh, tv::i18n::Key::AccessRefresh);
-        for (HWND h : {dialogs.accessApproveBtn, dialogs.accessOnceBtn, dialogs.accessDenyBtn, dialogs.accessRevokeBtn,
+        for (HWND h : {dialogs.accessApproveBtn, dialogs.accessDenyBtn, dialogs.accessRevokeBtn,
                        dialogs.accessCloseBtn, dialogs.accessRefreshBtn}) {
             if (h) SetWindowSubclass(h, hoverProc, 1, 0);
         }
@@ -592,7 +588,7 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             accessBeginFetch();
             return 0;
         }
-        if (id == AccessApprove || id == AccessOnce || id == AccessDeny || id == AccessRevoke) {
+        if (id == AccessApprove || id == AccessDeny || id == AccessRevoke) {
             startAccessAction(id);
             return 0;
         }
@@ -608,7 +604,6 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         if (dialogs.accessWindow == w)
             dialogs.accessWindow = nullptr;
         dialogs.accessApproveBtn = nullptr;
-        dialogs.accessOnceBtn = nullptr;
         dialogs.accessDenyBtn = nullptr;
         dialogs.accessRevokeBtn = nullptr;
         dialogs.accessCloseBtn = nullptr;

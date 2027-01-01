@@ -166,8 +166,7 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
         if (row.y + row.h - scroll_y < l->body_viewport.y ||
             row.y - scroll_y > l->host_options.y) continue;
 
-        bool row_hot = ((hovered.kind == TR_HIT_ACCESS_APPROVE_ONCE ||
-                         hovered.kind == TR_HIT_ACCESS_APPROVE_TRUST ||
+        bool row_hot = ((hovered.kind == TR_HIT_ACCESS_APPROVE ||
                          hovered.kind == TR_HIT_ACCESS_DENY) &&
                         hovered.peer_index == (int)i);
         if (row_hot) {
@@ -242,23 +241,17 @@ static void access_draw_pending_rows(const tr_gfx_t *g, cairo_t *cr, const tr_la
         tr_panel_draw_text_box(g, cr, timing, text_x, row.y + 43.0, text_w, 15.0,
                                &f_sub, pal->fg_muted);
 
-        tr_rect_t once = tr_panel_access_approve_once_btn_rect(&row);
-        tr_rect_t trust = tr_panel_access_approve_trust_btn_rect(&row);
+        tr_rect_t approve = tr_panel_access_approve_btn_rect(&row);
         tr_rect_t deny = tr_panel_access_deny_btn_rect(&row);
         bool busy_here = any_busy && strcmp(st->access_busy_id, rec->id) == 0;
-        bool once_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE_ONCE && hovered.peer_index == (int)i;
-        bool once_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE_ONCE && pressed.peer_index == (int)i;
-        bool trust_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE_TRUST && hovered.peer_index == (int)i;
-        bool trust_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE_TRUST && pressed.peer_index == (int)i;
+        bool approve_hot = ready && hovered.kind == TR_HIT_ACCESS_APPROVE && hovered.peer_index == (int)i;
+        bool approve_prs = ready && pressed.kind == TR_HIT_ACCESS_APPROVE && pressed.peer_index == (int)i;
         bool deny_hot = ready && hovered.kind == TR_HIT_ACCESS_DENY && hovered.peer_index == (int)i;
         bool deny_prs = ready && pressed.kind == TR_HIT_ACCESS_DENY && pressed.peer_index == (int)i;
-        bool once_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE_ONCE;
-        bool trust_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE_TRUST;
+        bool approve_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_APPROVE;
         bool deny_busy = busy_here && st->access_busy_kind == TR_ACCESS_ACT_DENY;
-        access_draw_btn(g, cr, once, once_busy ? "Approving" : "Approve once", TR_ACCESS_BTN_PRIMARY,
-                        !ready, once_hot, once_prs, &f_pbtn, pal);
-        access_draw_btn(g, cr, trust, trust_busy ? "Trusting" : "Always trust", TR_ACCESS_BTN_SECONDARY,
-                        !ready, trust_hot, trust_prs, &f_pbtn, pal);
+        access_draw_btn(g, cr, approve, approve_busy ? "Approving" : "Approve", TR_ACCESS_BTN_PRIMARY,
+                        !ready, approve_hot, approve_prs, &f_pbtn, pal);
         access_draw_btn(g, cr, deny, deny_busy ? "Denying" : "Deny", TR_ACCESS_BTN_SECONDARY,
                         !ready, deny_hot, deny_prs, &f_pbtn, pal);
     }

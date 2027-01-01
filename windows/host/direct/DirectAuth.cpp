@@ -79,10 +79,9 @@ bool extractSessionCookie(const Req& req, std::string& out) {
     return false;
 }
 
-std::string sessionCookieHeader(const std::string& cookie, bool persistent) {
-    std::string out = "tr_sess=" + cookie + "; Path=/; HttpOnly; SameSite=Strict; Secure";
-    if (persistent) out += "; Max-Age=" + std::to_string(kAuthCookieMaxAge);
-    return out;
+std::string sessionCookieHeader(const std::string& cookie) {
+    return "tr_sess=" + cookie + "; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=" +
+           std::to_string(kAuthCookieMaxAge);
 }
 
 std::string clearSessionCookieHeader() {
@@ -281,18 +280,6 @@ int countPendingForIpLocked(const DirectAuth& auth, AuthTransport transport, con
 
 void ensureGrantCapacityLocked(DirectAuth& auth) {
     if (auth.grants.size() < size_t(kAuthMaxGrants)) return;
-    for (auto it = auth.grants.begin(); it != auth.grants.end(); ++it) {
-        if (it->second.once && it->second.sessionId.empty()) {
-            auth.grants.erase(it);
-            return;
-        }
-    }
-    for (auto it = auth.grants.begin(); it != auth.grants.end(); ++it) {
-        if (it->second.once) {
-            auth.grants.erase(it);
-            return;
-        }
-    }
     if (!auth.grants.empty()) auth.grants.erase(auth.grants.begin());
 }
 
@@ -380,12 +367,7 @@ const DirectAuth::Pending* promptCandidateLocked(const HostState& state, Clock::
     return nullptr;
 }
 
-int approvePendingLocked(HostState& state, DirectAuth::Pending& p, std::string_view scope) {
-    if (scope == "once") {
-        p.decision = DirectAuth::Decision::Once;
-        return 0;
-    }
-    if (scope != "persistent") return 3;
+int approvePendingLocked(HostState& state, DirectAuth::Pending& p) {
     if (countDevicesLocked(state.auth) >= size_t(kAuthMaxDevices)) return 1;
     auto id = settings::generateLocalKey();
     auto cookie = settings::generateLocalKey();
@@ -430,7 +412,7 @@ int approvePendingLocked(HostState& state, DirectAuth::Pending& p, std::string_v
 }
 
 bool issueSessionLocked(HostState& state, const Req& r, Res& res, AuthTransport transport,
-                        const std::string& credentialId, bool once, bool persistent,
+                        const std::string& credentialId,
                         const std::string& cookieIn = {}) {
     std::string cookie = cookieIn.empty() ? settings::generateLocalKey() : cookieIn;
     if (!settings::isValidLocalKey(cookie)) return false;
@@ -441,10 +423,9 @@ bool issueSessionLocked(HostState& state, const Req& r, Res& res, AuthTransport 
     grant.credentialId = credentialId;
     grant.transport = transport;
     grant.ip = sourceIp(r, transport);
-    grant.once = once;
     grant.secure = true;
     state.auth.grants[key] = std::move(grant);
-    res.set_header("Set-Cookie", sessionCookieHeader(cookie, persistent));
+    res.set_header("Set-Cookie", sessionCookieHeader(cookie));
     return true;
 }
 
@@ -490,7 +471,6 @@ bool authenticateCookieLocked(HostState& state, Req& r, AuthTransport transport,
     grant.credentialId = device->id;
     grant.transport = transport;
     grant.ip = sourceIp(r, transport);
-    grant.once = false;
     grant.secure = true;
     state.auth.grants[key] = std::move(grant);
     touchDeviceLocked(state, *device);
@@ -652,21 +632,6 @@ void DirectAuth::resetTransport(AuthTransport transport) {
     }
 }
 
-bool DirectAuth::bind(const std::string& owner, const std::string& sessionId) {
-    auto it = grants.find(owner);
-    if (it == grants.end()) return false;
-    auto& grant = it->second;
-    if (!grant.once) return true;
-    if (!grant.sessionId.empty()) return false;
-    grant.sessionId = sessionId;
-    return true;
-}
-
-void DirectAuth::end(const std::string& owner, const std::string& sessionId) {
-    auto it = grants.find(owner);
-    if (it != grants.end() && it->second.once && it->second.sessionId == sessionId) grants.erase(it);
-}
-
 bool authorizedLocked(const HostState& state, const Req& req) {
     if (req.authorizationId.empty()) return false;
     auto it = state.auth.grants.find(req.authorizationId);
@@ -712,13 +677,6 @@ bool authGateRequest(HostState& state, Req& r, Res& res, AuthTransport transport
             }
             replyAuthError(res, "Authentication required.", 401, 0, !invalidCookieReason.empty());
             return true;
-        }
-        if (r.method == "POST" && r.path == "/api/offer") {
-            auto it = state.auth.grants.find(r.authorizationId);
-            if (it != state.auth.grants.end() && it->second.once && !it->second.sessionId.empty()) {
-                replyError(res, "Approval already used.", 403);
-                return true;
-            }
         }
     }
     (void)secure;
@@ -879,17 +837,6 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
             auth.pending.erase(auth.pending.begin() + foundIndex);
             return;
         }
-        if (pending.decision == DirectAuth::Decision::Once) {
-            if (!issueSessionLocked(state, r, res, transport, {}, true, false)) {
-                return replyError(res, "Session creation failed.", 500);
-            }
-            auto doc = MutJsonDoc::object();
-            doc.root().set("ok", true).set("scope", "once");
-            wipePending(pending);
-            auth.pending.erase(auth.pending.begin() + foundIndex);
-            clearRateEventsLocked(state.authFailures, key);
-            return sendNoStoreJson(res, doc, 200);
-        }
         if (pending.decision == DirectAuth::Decision::Persistent) {
             auto* device = findDeviceByIdLocked(auth, pending.deviceId);
             if (!device) {
@@ -899,13 +846,13 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
             auto secret = pending.secret;
             const auto deviceId = pending.deviceId;
             const bool sendCredential = pending.platform != "web" && pending.secure;
-            if (!issueSessionLocked(state, r, res, transport, deviceId, false, true, cookie)) {
+            if (!issueSessionLocked(state, r, res, transport, deviceId, cookie)) {
                 wipeString(cookie);
                 wipeString(secret);
                 return replyError(res, "Session creation failed.", 500);
             }
             auto doc = MutJsonDoc::object();
-            doc.root().set("ok", true).set("scope", "persistent");
+            doc.root().set("ok", true);
             if (sendCredential) {
                 doc.root().set("credentialId", deviceId).set("credential", secret);
             }
@@ -952,7 +899,7 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
         }
         clearRateEventsLocked(state.authFailures, key);
         touchDeviceLocked(state, *device);
-        if (!issueSessionLocked(state, r, res, transport, device->id, false, true)) {
+        if (!issueSessionLocked(state, r, res, transport, device->id)) {
             return replyError(res, "Session creation failed.", 500);
         }
         auto doc = MutJsonDoc::object();
@@ -986,7 +933,7 @@ void registerPairPromptRoute(http::Server& srv, HostState& state) {
             prompt.root().set("request", candidate->request)
                 .set("name", candidate->name).set("platform", candidate->platform)
                 .set("ip", candidate->ip).set("code", candidate->code)
-                .set("allowTrust", countDevicesLocked(auth) < size_t(kAuthMaxDevices));
+                .set("allowApprove", countDevicesLocked(auth) < size_t(kAuthMaxDevices));
             res.set_header("Referrer-Policy", "no-referrer");
             return sendNoStoreJson(res, prompt, 200);
         }
@@ -1003,15 +950,14 @@ void registerPairPromptRoute(http::Server& srv, HostState& state) {
             addDeniedLocked(state, pending->transport, pending->ip);
             return sendNoStoreEmpty(res, 200);
         }
-        if (decision == "once" || decision == "persistent") {
-            const int result = approvePendingLocked(state, *pending, decision);
+        if (decision == "persistent") {
+            const int result = approvePendingLocked(state, *pending);
             if (result == 1) {
                 auto err = MutJsonDoc::object();
                 err.root().set("error", "Device limit reached.").set("code", "device-limit");
                 return sendNoStoreJson(res, err, 409);
             }
             if (result == 2) return replyError(res, "Could not save credential.", 500);
-            if (result == 3) return replyError(res, "Invalid decision.", 400);
             return sendNoStoreEmpty(res, 200);
         }
         return replyError(res, "Invalid decision.", 400);
@@ -1064,11 +1010,8 @@ void registerAccessRoutes(http::Server& srv, HostState& state) {
         if (!localAdminAllowed(state, r, res)) return;
         if (!adminBodyAllowed(r, res)) return;
         auto bodyDoc = JsonDoc::parse(r.body);
-        if (!bodyDoc.isObject() || !strictObjectKeys(bodyDoc.root(), {"scope"}))
+        if (!bodyDoc.isObject() || !strictObjectKeys(bodyDoc.root(), {}))
             return replyError(res, "Invalid approval request.", 400);
-        const auto scope = bodyDoc.root().str("scope");
-        if (scope != "once" && scope != "persistent")
-            return replyError(res, "Invalid approval scope.", 400);
         std::lock_guard lock(state.mutex);
         reapLocked(state);
         auto& auth = state.auth;
@@ -1085,17 +1028,15 @@ void registerAccessRoutes(http::Server& srv, HostState& state) {
         }
         if (pending->decision != DirectAuth::Decision::Pending)
             return replyError(res, "Pending request already decided.", 409);
-        const int result = approvePendingLocked(state, *pending, scope);
+        const int result = approvePendingLocked(state, *pending);
         if (result == 1) {
             auto err = MutJsonDoc::object();
             err.root().set("error", "Device limit reached.").set("code", "device-limit");
             return sendNoStoreJson(res, err, 409);
         }
         if (result == 2) return replyError(res, "Could not save credential.", 500);
-        if (result == 3) return replyError(res, "Invalid approval scope.", 400);
         auto doc = MutJsonDoc::object();
-        doc.root().set("ok", true).set("scope", scope);
-        if (scope == "persistent") doc.root().set("deviceId", pending->deviceId);
+        doc.root().set("ok", true).set("deviceId", pending->deviceId);
         sendNoStoreJson(res, doc, 200);
     });
 

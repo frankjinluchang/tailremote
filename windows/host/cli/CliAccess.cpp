@@ -30,7 +30,7 @@ void accessUsage(FILE* stream) {
         "  list                              List pending requests and approved devices\n"
         "  pending                           List pending approval requests\n"
         "  devices                           List approved devices\n"
-        "  approve <id|code> [--once]        Approve a pending request (Trust by default)\n"
+        "  approve <id|code>                 Approve a pending request\n"
         "  deny <id|code>                    Deny a pending request\n"
         "  revoke <device-id>                Revoke an approved device and close its sessions\n"
         "  device add --label <text> --unattended --cookie-out <path>\n"
@@ -362,7 +362,7 @@ bool findPendingToken(JsonVal state, const std::string& arg, std::string& idOut,
     return false;
 }
 
-int cmdApproveDeny(int port, const std::string& arg, bool approve, bool once, bool json) {
+int cmdApproveDeny(int port, const std::string& arg, bool approve, bool json) {
     if (arg.empty()) return fail("Missing pending request id or code.");
     if (arg.size() >= 128) return fail("Invalid pending request id or code.");
     JsonDoc state;
@@ -374,17 +374,15 @@ int cmdApproveDeny(int port, const std::string& arg, bool approve, bool once, bo
     if (!isSafeId(id)) return fail("Invalid pending request id.");
     const std::string path =
         "/api/access/pending/" + id + "/" + (approve ? "approve" : "deny");
-    const std::string body = approve
-        ? (once ? R"({"scope":"once"})" : R"({"scope":"persistent"})")
-        : R"({})";
     CliHttpResponse resp;
-    if (!apiCall(port, "POST", path, body, resp)) return 1;
+    if (!apiCall(port, "POST", path, "{}", resp)) return 1;
     if (json) {
         printJsonBody(resp.body);
     } else if (approve) {
-        const char* scope = once ? "once" : "persistent";
-        if (!code.empty()) std::printf("Approved pending request %s (code %s, scope %s).\n", id.c_str(), code.c_str(), scope);
-        else std::printf("Approved pending request %s (scope %s).\n", id.c_str(), scope);
+        if (!code.empty())
+            std::printf("Approved pending request %s (code %s).\n", id.c_str(), code.c_str());
+        else
+            std::printf("Approved pending request %s.\n", id.c_str());
     } else {
         if (!code.empty()) std::printf("Denied pending request %s (code %s).\n", id.c_str(), code.c_str());
         else std::printf("Denied pending request %s.\n", id.c_str());
@@ -695,15 +693,13 @@ int runAccess(const std::vector<std::string>& args) {
     if (action == "approve" || action == "deny") {
         std::string token;
         bool json = false;
-        bool once = false;
         for (size_t i = 1; i < rest.size(); ++i) {
             if (rest[i] == "--json") json = true;
-            else if (rest[i] == "--once" && action == "approve") once = true;
             else if (token.empty()) token = rest[i];
             else return fail("Unknown option for access command.");
         }
         if (token.empty()) return fail("Missing pending request id or code.");
-        return cmdApproveDeny(port, token, action == "approve", once, json);
+        return cmdApproveDeny(port, token, action == "approve", json);
     }
     if (action == "revoke") {
         std::string id;

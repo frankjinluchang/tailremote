@@ -14,9 +14,11 @@ import java.util.Locale
 
 /**
  * In-app approval screen: shows pending browser connection requests (viewer name,
- * platform, source IP, 6-letter pairing code) with Allow once / Always trust / Deny.
- * Auto-refreshes while resumed; Always trust is gated by device auth (debug harness bypass
- * only). The pairing code is shown ONLY here and in the debug logcat; the notification is
+ * platform, source IP, 6-letter pairing code) with Approve / Deny. Approve grants
+ * persistent trust, so the browser can reconnect without asking again. Auto-refreshes
+ * while resumed; Approve is gated by device auth (debug harness bypass only). A device
+ * with no secure lock screen proceeds without device auth and shows an inline note.
+ * The pairing code is shown ONLY here and in the debug logcat; the notification is
  * generic and never contains it. FLAG_SECURE + obscured-touch filtering come from
  * [AdminActivity].
  */
@@ -25,6 +27,7 @@ class ApprovalActivity : AdminActivity() {
     private lateinit var listView: LinearLayout
     private lateinit var emptyView: TextView
     private lateinit var noticeView: TextView
+    private lateinit var lockNoteView: TextView
     private lateinit var countView: TextView
     private var snapshot: List<PendingView> = emptyList()
     private var errorText = ""
@@ -67,6 +70,11 @@ class ApprovalActivity : AdminActivity() {
         root.addView(label("A browser needs your permission to connect to this phone.", 14f, MUTED).apply {
             setPadding(0, dp(4), 0, 0)
         })
+        root.addView(label("Approve trusts this browser and lets it reconnect without asking again; Deny declines this request.", 14f, MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+        lockNoteView = label("", 14f, MUTED).apply { setPadding(0, dp(8), 0, 0) }
+        root.addView(lockNoteView)
         noticeView = label("", 14f, MUTED).apply { setPadding(0, dp(8), 0, 0) }
         root.addView(noticeView)
         countView = label("", 13f, MUTED).apply { setPadding(0, dp(8), 0, 0) }
@@ -102,6 +110,11 @@ class ApprovalActivity : AdminActivity() {
             else -> ""
         }
         noticeView.setTextColor(if (errorText.isNotEmpty()) ERROR_COLOR else MUTED)
+        lockNoteView.text = if (noDeviceLock() && views.isNotEmpty()) {
+            "No screen lock set: approving without device authentication."
+        } else {
+            ""
+        }
         countView.text = if (sharing) "${views.size} pending" else ""
         emptyView.visibility = if (views.isEmpty()) View.VISIBLE else View.GONE
     }
@@ -140,20 +153,13 @@ class ApprovalActivity : AdminActivity() {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(12), 0, 0)
             }
-            val allowOnce = button("Allow once", ACCENT).apply {
-                setOnClickListener { allowOnce(p) }
-            }
-            val always = button("Always trust", 0xFF1F6F54.toInt()).apply {
-                setOnClickListener { allowAlways(p) }
+            val approve = button("Approve", 0xFF1F6F54.toInt()).apply {
+                setOnClickListener { approve(p) }
             }
             val deny = button("Deny", STOP_COLOR).apply {
                 setOnClickListener { denyPending(p) }
             }
-            row.addView(allowOnce, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(4)
-            })
-            row.addView(always, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
+            row.addView(approve, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             })
             row.addView(deny, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -172,22 +178,9 @@ class ApprovalActivity : AdminActivity() {
         setPadding(dp(4), dp(8), dp(4), dp(8))
     }
 
-    private fun allowOnce(p: PendingView) {
-        val svc = HostRuntime.service ?: return
-        if (svc.approveOnce(p.request)) {
-            adminLog("ui_approve_once code=${p.code} platform=${p.platform}")
-            errorText = ""
-            refresh()
-            finishIfEmpty()
-        } else {
-            errorText = "That request is no longer pending."
-            refresh()
-        }
-    }
-
-    private fun allowAlways(p: PendingView) {
+    private fun approve(p: PendingView) {
         requestDeviceAuth(
-            "Trust \"${p.name}\" without asking again",
+            "Approve \"${p.name}\" to let it reconnect without asking again",
             { message ->
                 errorText = message
                 refresh()
@@ -197,7 +190,7 @@ class ApprovalActivity : AdminActivity() {
             val svc = HostRuntime.service ?: return@requestDeviceAuth
             val r = svc.approvePersistent(p.request)
             if (r.ok) {
-                adminLog("ui_approve_always code=${p.code} device=${r.deviceId}")
+                adminLog("ui_approve code=${p.code} device=${r.deviceId}")
                 errorText = ""
             } else {
                 errorText = r.error ?: "Could not approve."

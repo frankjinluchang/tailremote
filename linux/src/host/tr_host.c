@@ -97,7 +97,6 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s) {
     if (!host || !s) return false;
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         if (host->sessions[i] == s) {
-            if (s->authenticated) tr_auth_end_locked(host, s->owner, s->id);
             host->sessions[i] = NULL;
             atomic_store(&s->tearing_down, true);
             atomic_store(&s->connected, false);

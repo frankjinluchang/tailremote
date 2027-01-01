@@ -62,7 +62,6 @@ struct HostState {
     updater::RemoteManager updaterMgr;
     SessionMap sessions;
     SessionMap::iterator endSession(SessionMap::iterator i) {
-        auth.end(i->second.owner, i->first);
         return sessions.erase(i);
     }
     bool restorePending = false;

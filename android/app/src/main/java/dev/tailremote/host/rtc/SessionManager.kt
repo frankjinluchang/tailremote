@@ -31,10 +31,9 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * tailrtc callbacks arrive on its I/O thread and never take `lock`, never use a handle and
  * never call destroy; a disconnected session is reaped ~[reapDelayMs] later on a private
- * single-thread executor (outside the callback thread). AuthState (whose lock is taken
- * while calling [onSessionEnded]) only ever reads the volatile owner snapshot via
- * [isOwnerActive], and [onSessionEnded] is always invoked after `lock` is released, so the
- * only lock order is SessionManager lock -> AuthState lock.
+ * single-thread executor (outside the callback thread). [onSessionEnded] is always invoked
+ * after `lock` is released, so callbacks never re-enter this class's lock; HostService does
+ * not pass a production callback now that approval no longer ties grants to sessions.
  */
 class SessionManager private constructor(
     private val keyframeRequester: () -> Unit,
@@ -173,25 +172,12 @@ class SessionManager private constructor(
         }
     }
 
-    override fun createSession(offerSdp: String, ownerGrantId: String, replaceSid: String?): JSONObject {
+    override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
         var newSessionId = ""
         synchronized(lock) {
             // Sharing has stopped and this manager was discarded: never create a handle
             // after endAll (otherwise the new session would survive Stop sharing).
             if (ended) throw SessionBusyException("Sharing is not running.")
-            // A single-use grant may replace its own bound session (reload before DELETE).
-            val replaced = if (replaceSid != null) {
-                sessions[replaceSid]?.takeIf { it.ownerGrantId == ownerGrantId }
-            } else {
-                null
-            }
-            if (replaced != null) {
-                removeLocked(replaced)
-                // Already under `lock`: free the old handle under the same lock every
-                // handle operation holds.
-                destroySessionLocked(replaced)
-                HostLog.stage("session_replaced old=${replaced.id} owner=$ownerGrantId")
-            }
             val limit = maxOf(1, maxSessions())
             if (sessions.size >= limit) {
                 throw SessionBusyException()
@@ -311,10 +297,6 @@ class SessionManager private constructor(
         sessions[sessionId]?.ownerGrantId == ownerGrantId
     }
 
-    override fun currentSessionIdForOwner(ownerGrantId: String): String? = synchronized(lock) {
-        sessions.values.lastOrNull { it.ownerGrantId == ownerGrantId }?.id
-    }
-
     override fun endSessionsForOwner(ownerGrantId: String): Int {
         val removed = synchronized(lock) {
             val list = sessions.values.filter { it.ownerGrantId == ownerGrantId }
@@ -374,11 +356,11 @@ class SessionManager private constructor(
      *
      * Deliberately does NOT send the viewer "display-configuration-changed": the existing
      * web viewer treats that message as "re-select the display from /api/status", which for
-     * a touch viewer changes the offer max size (portrait vs landscape), forces a full
-     * reconnect (DELETE + new offer) and would end a single-use grant and re-prompt for
-     * approval on every rotation. Instead the host keeps the session and the WebRTC track's
-     * resolution change reaches the viewer's video element directly; /api/status already
-     * reports the new display width/height for the next metadata refresh.
+     * a touch viewer changes the offer max size (portrait vs landscape) and forces a full
+     * reconnect (DELETE + new offer) on every rotation. Instead the host keeps the session
+     * and the WebRTC track's resolution change reaches the viewer's video element directly;
+     * /api/status already reports the new display width/height for the next metadata
+     * refresh.
      */
     fun notifyDisplayChanged() {
         val count = synchronized(lock) {

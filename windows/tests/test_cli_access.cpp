@@ -413,8 +413,11 @@ int main() {
         CHECK(err.find(kToken) == std::string::npos);
     }
 
-    // 8. approve resolves a display code locally and sends only the pending id.
+    // 8. approve resolves a display code locally, sends only the pending id,
+    // and sends an empty approval body.
     {
+        CHECK(i18n::tr("en", i18n::Key::PairApprove) == L"Approve");
+        CHECK(i18n::tr("en", i18n::Key::AccessApprove) == L"Approve");
         state.accessBody =
             "{\"enabled\":true,\"pending\":[{\"id\":\"" + kDeviceId +
             "\",\"code\":\"ABCXYZ\",\"name\":\"Phone\",\"platform\":\"iOS\","
@@ -423,36 +426,50 @@ int main() {
         state.listRequests = 0;
         state.actionRequests = 0;
         state.actionStatus = 200;
-        state.actionBody = "{\"ok\":true,\"scope\":\"once\"}";
+        state.actionBody = "{\"ok\":true,\"deviceId\":\"" + kDeviceId + "\"}";
         std::string out, err;
         const int code = run({"tailremote", "access", "--port", std::to_string(port),
-                              "approve", "abcxyz", "--once", "--json"}, out, err);
+                              "approve", "abcxyz", "--json"}, out, err);
         CHECK(code == 0);
         CHECK(state.listRequests == 1);
         CHECK(state.actionRequests == 1);
         CHECK(state.lastActionPath == "/api/access/pending/" + kDeviceId + "/approve");
-        CHECK(state.lastActionBody == "{\"scope\":\"once\"}");
+        CHECK(state.lastActionBody == "{}");
         CHECK(state.lastActionOrigin.empty());
         JsonDoc doc = JsonDoc::parse(out);
-        CHECK(doc.isObject() && doc.root().str("scope") == "once");
+        CHECK(doc.isObject() && doc.root().boolean("ok", false) &&
+              doc.root().str("deviceId") == kDeviceId);
+        CHECK(!doc.root().contains("scope"));
         CHECK(out.find("ABCXYZ") == std::string::npos);
         CHECK(err.empty());
+
+        // The removed once option is not accepted by the CLI.
+        state.listRequests = 0;
+        state.actionRequests = 0;
+        out.clear();
+        err.clear();
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "approve", "abcxyz", "--once", "--json"}, out, err) != 0);
+        CHECK(state.listRequests == 0);
+        CHECK(state.actionRequests == 0);
+        CHECK(err.find("Unknown option for access command.") != std::string::npos);
     }
 
-    // 9. Approve by full id (persistent default), deny, revoke, and list JSON.
+    // 9. Approve by full id, deny, revoke, and list JSON.
     {
         state.listRequests = 0;
         state.actionRequests = 0;
         state.actionStatus = 200;
-        state.actionBody = "{\"ok\":true,\"scope\":\"persistent\"}";
+        state.actionBody = "{\"ok\":true,\"deviceId\":\"" + kDeviceId + "\"}";
         std::string out, err;
         int code = run({"tailremote", "access", "--port", std::to_string(port),
                         "approve", kDeviceId}, out, err);
         CHECK(code == 0);
         CHECK(state.actionRequests == 1);
         CHECK(state.lastActionPath == "/api/access/pending/" + kDeviceId + "/approve");
-        CHECK(state.lastActionBody == "{\"scope\":\"persistent\"}");
-        CHECK(out.find("scope persistent") != std::string::npos);
+        CHECK(state.lastActionBody == "{}");
+        CHECK(out.find("Approved pending request " + kDeviceId) != std::string::npos);
+        CHECK(out.find("scope") == std::string::npos);
         CHECK(err.empty());
 
         state.actionRequests = 0;

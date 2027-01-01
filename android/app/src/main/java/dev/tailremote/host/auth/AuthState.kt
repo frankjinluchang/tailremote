@@ -46,7 +46,7 @@ data class RevokeResult(
 )
 
 sealed class AuthCheck {
-    data class Allowed(val grantId: String, val once: Boolean, val deviceId: String?) : AuthCheck()
+    data class Allowed(val grantId: String, val deviceId: String?) : AuthCheck()
     object Denied : AuthCheck()
     object Unauthorized : AuthCheck()
 }
@@ -54,8 +54,14 @@ sealed class AuthCheck {
 /**
  * In-app approval + device trust state machine, ported from the desktop Direct auth module
  * (`linux/src/host/direct/tr_direct_auth.c`): pending requests, 6-letter display codes,
- * single-use vs persistent ("Always trust") grants, SHA-256-hashed cookie storage, denied
- * IPs, per-IP failure tracking and pair-request rate limiting.
+ * persistent ("Approve") grants, SHA-256-hashed cookie storage, denied IPs, per-IP failure
+ * tracking and pair-request rate limiting.
+ *
+ * Every approval grants persistent trust. There is no single-use/once scope, no
+ * session-bound grant and no separate "approve once" decision: a pending request is
+ * either approved persistently (trusted device + cookie) or denied. The debug-only
+ * autoApprove hook (gated by HostService on BuildConfig.DEBUG) uses the same persistent
+ * device/cookie path. The Android app has no network admin routes.
  *
  * Pure Kotlin (no Android imports) so every rule is exercised by JVM unit tests. All public
  * methods are thread-safe; state is serialized on [lock].
@@ -64,6 +70,7 @@ class AuthState(
     private val hostKey: String,
     val deviceId: String,
     private val store: DeviceStore,
+    /** Debug-only harness hook (gated by HostService on BuildConfig.DEBUG); approves persistently. */
     private val autoApprove: () -> Boolean = { false },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val random: SecureRandom = SecureRandom(),
@@ -85,9 +92,8 @@ class AuthState(
         const val COOKIE_NAME = "tr_sess"
         const val CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"
         private const val PVOID = 0
-        private const val PONCE = 1
-        private const val PPERSISTENT = 2
-        private const val PDENY = 3
+        private const val PPERSISTENT = 1
+        private const val PDENY = 2
         private val HEX64 = Regex("^[0-9a-f]{64}$")
         private const val HEX = "0123456789abcdef"
     }
@@ -111,11 +117,8 @@ class AuthState(
         val id: String,
         val cookie: String,
         val deviceId: String?,
-        val once: Boolean,
         val secure: Boolean
-    ) {
-        var sid: String = ""
-    }
+    )
 
     private class FailEntry(var windowStart: Long, var fails: Int = 0)
     private class RateEntry(var windowStart: Long, var count: Int = 0)
@@ -127,7 +130,6 @@ class AuthState(
     private val denied = LinkedHashSet<String>()
     private val fails = LinkedHashMap<String, FailEntry>()
     private val rates = LinkedHashMap<String, RateEntry>()
-    private val offerPending = HashSet<String>()
 
     init {
         val loaded = try {
@@ -174,11 +176,18 @@ class AuthState(
             val code = generateCodeLocked() ?: return ApiOutcome(500, err("Internal error."))
             val now = clockMs()
             val p = Pending(request, code, name, platform, peerIp, secure, now, now + PENDING_TTL_MS)
-            val auto = autoApprove()
-            if (auto) p.decision = PONCE
             pending[request] = p
             rateAllowLocked(peerIp, consume = true)
+            val auto = autoApprove()
             log("pair_request request=$request code=$code name=$name platform=$platform autoApprove=$auto peer=$peerIp")
+            if (auto) {
+                // Debug P0 harness only: use the normal persistent device/cookie path. If the
+                // device cap or store save fails, leave the request pending (never ephemeral).
+                val approved = createPersistentLocked(p)
+                if (!approved.ok) {
+                    log("pair_request_auto_failed request=$request error=${approved.error}")
+                }
+            }
             val out = JSONObject()
                 .put("request", request)
                 .put("expiresIn", (PENDING_TTL_MS / 1000L).toInt())
@@ -219,34 +228,21 @@ class AuthState(
                     match.cookie = ""
                     return deniedOutcome(clearCookie = true)
                 }
-                PONCE -> {
-                    val cookie = randomHex(32)
-                    val g = Grant(randomHex(16), cookie, null, once = true, secure = secure)
-                    if (!addGrantLocked(g)) return ApiOutcome(500, err("Internal error."))
-                    pending.remove(match.id)
-                    att.fails = 0
-                    log("pair_approved request=${match.id} code=${match.code} name=${match.name} peer=$peerIp scope=once")
-                    return ApiOutcome(
-                        200,
-                        JSONObject().put("ok", true).put("scope", "once"),
-                        listOf("Set-Cookie" to cookieHeader(cookie, persistent = false))
-                    )
-                }
                 PPERSISTENT -> {
                     val cookie = match.cookie
                     val devId = match.deviceId
                     if (cookie.isEmpty() || devId.isEmpty()) return ApiOutcome(500, err("Internal error."))
                     if (devices.none { it.id == devId }) return ApiOutcome(500, err("Internal error."))
-                    val g = Grant(randomHex(16), cookie, devId, once = false, secure = secure)
+                    val g = Grant(randomHex(16), cookie, devId, secure = secure)
                     if (!addGrantLocked(g)) return ApiOutcome(500, err("Internal error."))
                     pending.remove(match.id)
                     match.cookie = ""
                     att.fails = 0
-                    log("pair_approved request=${match.id} code=${match.code} name=${match.name} peer=$peerIp scope=persistent")
+                    log("pair_approved request=${match.id} code=${match.code} name=${match.name} peer=$peerIp")
                     return ApiOutcome(
                         200,
-                        JSONObject().put("ok", true).put("scope", "persistent"),
-                        listOf("Set-Cookie" to cookieHeader(cookie, persistent = true))
+                        JSONObject().put("ok", true),
+                        listOf("Set-Cookie" to cookieHeader(cookie))
                     )
                 }
                 else -> return ApiOutcome(500, err("Internal error."))
@@ -256,8 +252,8 @@ class AuthState(
 
     /**
      * Validate `tr_sess` cookie. Returns [AuthCheck.Allowed] with the grant identity used to
-     * bind sessions, or Unauthorized. First checks in-memory grants (once + persistent),
-     * then the persisted device digests (creating a grant, desktop parity).
+     * own sessions, or Unauthorized. First checks in-memory grants, then the persisted
+     * device digests (creating a persistent grant, desktop parity).
      */
     fun authenticate(cookieHeader: String?, peerIp: String, secure: Boolean): AuthCheck {
         synchronized(lock) {
@@ -275,81 +271,30 @@ class AuthState(
                     }
                     touchDeviceLocked(did)
                 }
-                return AuthCheck.Allowed(existing.id, existing.once, existing.deviceId)
+                return AuthCheck.Allowed(existing.id, existing.deviceId)
             }
             val digest = sha256Hex(cookie)
             val dev = devices.firstOrNull { it.cookieSha256 == digest } ?: return AuthCheck.Unauthorized
             if (dev.secure && !secure) return AuthCheck.Unauthorized
-            val g = Grant(randomHex(16), cookie, dev.id, once = false, secure = secure)
+            val g = Grant(randomHex(16), cookie, dev.id, secure = secure)
             if (!addGrantLocked(g)) return AuthCheck.Unauthorized
             touchDeviceLocked(dev.id)
             log("cookie_grant device=${dev.id} grant=${g.id} peer=$peerIp")
-            return AuthCheck.Allowed(g.id, false, dev.id)
+            return AuthCheck.Allowed(g.id, dev.id)
         }
     }
 
     fun isDenied(peerIp: String): Boolean = synchronized(lock) { isDeniedLocked(peerIp) }
 
-    // ------------------------------------------------------------------ session binding
+    // ------------------------------------------------------------------ session liveness
 
     /**
-     * Reserve the right to create a session for a grant. Single-use grants allow at most one
-     * session (and one in-flight offer) at a time; persistent grants are unlimited up to the
-     * host session policy. Returns false when the client must be re-approved.
+     * True while [grantId] still exists. The router calls this after creating a session for
+     * an authenticated offer: a device revoke may have removed the grant while the session
+     * was being negotiated, in which case the just-created session must be torn down.
      */
-    fun reserveOffer(grantId: String, replaceSid: String? = null): Boolean {
-        synchronized(lock) {
-            val g = grants.firstOrNull { it.id == grantId } ?: return false
-            if (!g.once) return true
-            // A single-use grant may replace its own currently bound session (viewer reload
-            // before its DELETE lands), but never run a second concurrent session.
-            if (g.sid.isNotEmpty() && g.sid != replaceSid) return false
-            if (offerPending.contains(grantId)) return false
-            offerPending.add(grantId)
-            return true
-        }
-    }
-
-    /**
-     * Bind an in-flight offer's new session to its grant. Returns false when the grant no
-     * longer exists: it was revoked, or a single-use grant ended because its old session
-     * was deleted/reaped while this offer was negotiating. The caller MUST then tear down
-     * the just-created session (`SessionManager.deleteSession`) and deny the response.
-     *
-     * This check closes the revoke/end TOCTOU: a revoke that removes the grant before this
-     * call makes bind return false (the caller deletes the new session); a revoke after
-     * this call returns true happens before HostService calls `endSessionsForOwner`, which
-     * then sees the already-added session and removes it. Lock order stays AuthState-local:
-     * the caller invokes this without holding the SessionManager lock.
-     */
-    fun bindSession(grantId: String, sessionId: String): Boolean {
-        synchronized(lock) {
-            offerPending.remove(grantId)
-            val g = grants.firstOrNull { it.id == grantId } ?: return false
-            if (g.once) g.sid = sessionId
-            return true
-        }
-    }
-
-    fun releaseOffer(grantId: String) {
-        synchronized(lock) {
-            offerPending.remove(grantId)
-        }
-    }
-
-    /** Called when a session ends; removes a single-use grant bound to that session. */
-    fun endSession(grantId: String, sessionId: String) {
-        synchronized(lock) {
-            offerPending.remove(grantId)
-            val it = grants.iterator()
-            while (it.hasNext()) {
-                val g = it.next()
-                if (g.once && g.id == grantId && g.sid == sessionId) {
-                    it.remove()
-                    return
-                }
-            }
-        }
+    fun isGrantActive(grantId: String): Boolean = synchronized(lock) {
+        grants.any { it.id == grantId }
     }
 
     // ------------------------------------------------------------------ in-app decisions
@@ -375,51 +320,49 @@ class AuthState(
 
     fun deviceCount(): Int = synchronized(lock) { devices.size }
 
-    fun approveOnce(request: String): Boolean {
-        synchronized(lock) {
-            reapLocked()
-            val p = pending[request] ?: return false
-            if (p.decision != PVOID) return false
-            p.decision = PONCE
-            log("pair_decision request=$request decision=once code=${p.code} name=${p.name}")
-            return true
-        }
-    }
-
     fun approvePersistent(request: String): ApproveResult {
         synchronized(lock) {
             reapLocked()
             val p = pending[request] ?: return ApproveResult(false, "Request expired.")
-            if (p.decision != PVOID) return ApproveResult(false, "Request already decided.")
-            if (devices.size >= MAX_DEVICES) {
-                return ApproveResult(false, "Device limit reached (${MAX_DEVICES}).")
-            }
-            val now = clockMs()
-            val devId = randomHex(16)
-            val rawCookie = randomHex(32)
-            val digest = sha256Hex(rawCookie)
-            val dev = DeviceRecord(
-                id = devId,
-                name = p.name,
-                platform = p.platform,
-                cookieSha256 = digest,
-                transport = "direct",
-                ip = p.ip,
-                createdAt = now,
-                lastSeen = now,
-                secure = p.secure
-            )
-            devices.add(dev)
-            if (!persistLocked()) {
-                devices.remove(dev)
-                return ApproveResult(false, "Could not save trusted device.")
-            }
-            p.decision = PPERSISTENT
-            p.cookie = rawCookie
-            p.deviceId = devId
-            log("pair_decision request=$request decision=always code=${p.code} name=${p.name} device=$devId")
-            return ApproveResult(true, null, devId)
+            return createPersistentLocked(p)
         }
+    }
+
+    /**
+     * Persistent approval helper shared by the in-app Approve action and the debug-only
+     * autoApprove hook. Caller holds [lock] and has reaped expired pending requests. On a
+     * device cap or store save failure the pending request is left untouched.
+     */
+    private fun createPersistentLocked(p: Pending): ApproveResult {
+        if (p.decision != PVOID) return ApproveResult(false, "Request already decided.")
+        if (devices.size >= MAX_DEVICES) {
+            return ApproveResult(false, "Device limit reached (${MAX_DEVICES}).")
+        }
+        val now = clockMs()
+        val devId = randomHex(16)
+        val rawCookie = randomHex(32)
+        val digest = sha256Hex(rawCookie)
+        val dev = DeviceRecord(
+            id = devId,
+            name = p.name,
+            platform = p.platform,
+            cookieSha256 = digest,
+            transport = "direct",
+            ip = p.ip,
+            createdAt = now,
+            lastSeen = now,
+            secure = p.secure
+        )
+        devices.add(dev)
+        if (!persistLocked()) {
+            devices.remove(dev)
+            return ApproveResult(false, "Could not save trusted device.")
+        }
+        p.decision = PPERSISTENT
+        p.cookie = rawCookie
+        p.deviceId = devId
+        log("pair_decision request=${p.id} decision=persistent code=${p.code} name=${p.name} device=$devId")
+        return ApproveResult(true, null, devId)
     }
 
     fun deny(request: String): Boolean {
@@ -542,8 +485,6 @@ class AuthState(
     }
 
     private fun grantInUseLocked(g: Grant): Boolean {
-        if (g.once && g.sid.isNotEmpty()) return true
-        if (offerPending.contains(g.id)) return true
         return try {
             grantInUse(g.id)
         } catch (_: Throwable) {
@@ -594,10 +535,8 @@ class AuthState(
         return null
     }
 
-    private fun cookieHeader(cookie: String, persistent: Boolean): String {
-        val maxAge = if (persistent) "; Max-Age=$COOKIE_MAX_AGE" else ""
-        return "$COOKIE_NAME=$cookie; Path=/; HttpOnly; SameSite=Strict$maxAge; Secure"
-    }
+    private fun cookieHeader(cookie: String): String =
+        "$COOKIE_NAME=$cookie; Path=/; HttpOnly; SameSite=Strict; Max-Age=$COOKIE_MAX_AGE; Secure"
 
     private fun clearCookieHeader(): String =
         "$COOKIE_NAME=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"

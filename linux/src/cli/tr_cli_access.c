@@ -28,7 +28,7 @@ static void access_usage(FILE *stream) {
             "  pending                           List pending approval requests\n"
             "  devices                           List approved devices\n"
             "  approve <id|code>                 Approve a pending request (id or display code)\n"
-            "      [--once]                      Allow once; default is persistent (Always Trust)\n"
+            "                                    and trust the device persistently\n"
             "  deny <id|code>                    Deny a pending request (id or display code)\n"
             "  revoke <device-id>                Revoke an approved device and close its sessions\n"
             "  device add --label <text> --unattended --cookie-out <path>\n"
@@ -377,7 +377,7 @@ static bool find_pending_token(const tr_jv_t *state, const char *arg, char *id_o
     return false;
 }
 
-static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool once, bool json) {
+static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool json) {
     if (!arg || !arg[0]) return tr_cli_fail("Missing pending request id or code.");
     if (strlen(arg) >= 128) return tr_cli_fail("Invalid pending request id or code.");
     tr_jv_t *state = NULL;
@@ -398,7 +398,7 @@ static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool o
     size_t body_len = 0;
     char *req_body = NULL;
     if (approve) {
-        req_body = once ? strdup("{\"scope\":\"once\"}") : strdup("{\"scope\":\"persistent\"}");
+        req_body = strdup("{}");
         if (!req_body) return tr_cli_fail("Out of memory.");
     }
     bool ok = access_api_call(port, "POST", path, req_body, &status, &body, &body_len);
@@ -411,11 +411,9 @@ static int cmd_approve_deny(uint16_t port, const char *arg, bool approve, bool o
         print_json_body(body, body_len);
     } else if (approve) {
         if (code[0]) {
-            printf("Approved pending request %s (code %s; %s).\n", id, code,
-                   once ? "allow once" : "always trust");
+            printf("Approved pending request %s (code %s).\n", id, code);
         } else {
-            printf("Approved pending request %s (%s).\n", id,
-                   once ? "allow once" : "always trust");
+            printf("Approved pending request %s.\n", id);
         }
     } else {
         if (code[0]) printf("Denied pending request %s (code %s).\n", id, code);
@@ -813,13 +811,11 @@ int tr_cli_cmd_access(int argc, char **argv) {
     if (strcmp(action, "approve") == 0 || strcmp(action, "deny") == 0) {
         if (restc < 1) return tr_cli_fail("Missing pending request id or code.");
         bool json = false;
-        bool once = false;
         for (int i = 1; i < restc; ++i) {
             if (strcmp(rest[i], "--json") == 0) json = true;
-            else if (strcmp(rest[i], "--once") == 0 && strcmp(action, "approve") == 0) once = true;
             else return tr_cli_fail("Unknown option for access command.");
         }
-        return cmd_approve_deny(port, rest[0], strcmp(action, "approve") == 0, once, json);
+        return cmd_approve_deny(port, rest[0], strcmp(action, "approve") == 0, json);
     }
 
     if (strcmp(action, "revoke") == 0) {

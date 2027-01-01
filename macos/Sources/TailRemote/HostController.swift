@@ -253,11 +253,11 @@ final class HostController {
         return await server.accessPendingCount()
     }
 
-    func approveAccess(pendingID: String, scope: AccessScope) async -> Result<AccessDevice?, AccessAdminError> {
+    func approveAccess(pendingID: String) async -> Result<AccessDevice, AccessAdminError> {
         guard let server else {
             return .failure(AccessAdminError(status: 409, message: "Device approval is unavailable."))
         }
-        return await server.approveAccess(pendingID: pendingID, scope: scope)
+        return await server.approveAccess(pendingID: pendingID)
     }
 
     func denyAccess(pendingID: String) async -> Result<Void, AccessAdminError> {

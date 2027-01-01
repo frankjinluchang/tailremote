@@ -878,10 +878,19 @@ class DirectTransportTest(unittest.TestCase):
                 self.assertEqual([row['id'] for row in pending], [handle['request']])
 
                 # Admin actions need no Origin header on the AF_UNIX socket.
-                approved = self.admin_call(
-                    'POST', f"/api/access/pending/{handle['request']}/approve",
-                    {'scope': 'persistent'})[0]
-                self.assertTrue(json.loads(approved)['ok'])
+                approve_path = f"/api/access/pending/{handle['request']}/approve"
+                for bad in (None, [], {'scope': 'once'}, {'scope': 'persistent'}):
+                    rejected, _ = self.admin_call(
+                        'POST', approve_path, bad, status=400)
+                    self.assertEqual(json.loads(rejected),
+                                     {'error': 'Invalid approval request.'})
+                pending = json.loads(self.admin_call('GET', '/api/access')[0])['pending']
+                self.assertEqual([row['id'] for row in pending], [handle['request']])
+                approved = json.loads(self.admin_call('POST', approve_path, {})[0])
+                self.assertEqual(set(approved), {'ok', 'deviceId'})
+                self.assertTrue(approved['ok'])
+                self.assertNotIn('scope', approved)
+                self.assertRegex(approved['deviceId'], '^[0-9a-f]{32}$')
                 # Hostile browser/proxy headers are ignored on the admin socket.
                 cursor = self.admin_call(
                     'POST', '/api/embedded-cursor', {'enabled': True},
@@ -891,7 +900,10 @@ class DirectTransportTest(unittest.TestCase):
                 result, rh = self.call(port, 'POST', '/api/pair-result',
                                        {'request': handle['request']})
                 result = json.loads(result)
-                self.assertEqual(result['scope'], 'persistent')
+                self.assertEqual(set(result), {'ok', 'credentialId', 'credential'})
+                self.assertTrue(result['ok'])
+                self.assertNotIn('scope', result)
+                self.assertEqual(result['credentialId'], approved['deviceId'])
                 self.assertRegex(result['credentialId'], '^[0-9a-f]{32}$')
                 self.assertRegex(result['credential'], '^[0-9a-f]{64}$')
                 self.assertRegex(rh['set-cookie'],

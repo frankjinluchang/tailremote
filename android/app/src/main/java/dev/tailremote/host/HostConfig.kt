@@ -18,7 +18,11 @@ object HostConfig {
     @Volatile var tailnetOnly: Boolean = false
 
     // ---- debug harness overrides ----
-    /** Auto-approve pair requests. Honoured only when BuildConfig.DEBUG (set by instrumentation only). */
+    /**
+     * Auto-approve pair requests for the debug P0 harness. Honoured only when
+     * BuildConfig.DEBUG (set by instrumentation only). It uses the normal persistent
+     * device/cookie approval path; the release approval UI only requests persistent trust.
+     */
     @Volatile var autoApprove: Boolean = false
     @Volatile var relayGuestPort: Int = 0
     @Volatile var relayBrowserPort: Int = 0
@@ -27,7 +31,7 @@ object HostConfig {
     @Volatile var timeoutSec: Int = 180
     /** True when the debug harness owns the config (product UI must not overwrite it). */
     @Volatile var harnessActive: Boolean = false
-    /** Debug harness only: skip the system device-auth prompt for Always trust / revoke. */
+    /** Debug harness only: skip the system device-auth prompt for Approve / revoke. */
     @Volatile var deviceAuthBypass: Boolean = false
 
     /** Emulator-only UDP relay harness: engine talks to relayGuestPort, browser to relayBrowserPort. */

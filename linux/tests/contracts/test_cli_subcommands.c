@@ -340,6 +340,9 @@ static void test_help_and_unknown(const char *bin) {
     for (size_t i = 0; i < sizeof(k_help_tokens) / sizeof(k_help_tokens[0]); ++i) {
         CHECK(strstr(r.out, k_help_tokens[i]) != NULL);
     }
+    CHECK(strstr(r.out, "--once") == NULL);
+    CHECK(strstr(r.out, "Always Trust") == NULL);
+    CHECK(strstr(r.out, "Allow once") == NULL);
 
     const char *a_help2[] = { "help", NULL };
     run_cli(bin, a_help2, NULL, &r);
@@ -350,6 +353,12 @@ static void test_help_and_unknown(const char *bin) {
     CHECK(r.exit_code == 2);
     CHECK(strstr(r.err, "Unknown command: no-such-command") != NULL);
     CHECK(strstr(r.out, "Usage:") != NULL);
+
+    /* One-time approval was removed; the CLI only approves persistently. */
+    const char *a_once[] = { "access", "approve", "ABCDEF", "--once", NULL };
+    run_cli(bin, a_once, NULL, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Unknown option for access command.") != NULL);
 }
 
 static void test_direct_offline(const char *bin, const char *settings_path, const char *path_nosd) {
@@ -449,7 +458,10 @@ static void test_direct_offline(const char *bin, const char *settings_path, cons
     run_cli(bin, a_acc_help, env, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "tailremote access") != NULL);
-    CHECK(strstr(r.out, "--once") != NULL);
+    CHECK(strstr(r.out, "approve <id|code>") != NULL);
+    CHECK(strstr(r.out, "--once") == NULL);
+    CHECK(strstr(r.out, "Allow once") == NULL);
+    CHECK(strstr(r.out, "Always Trust") == NULL);
 }
 
 static void test_direct_live_and_stop_up(const char *bin, const char *settings_path,

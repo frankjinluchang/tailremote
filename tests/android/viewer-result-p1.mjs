@@ -175,10 +175,8 @@ export function buildViewerAssertionsP1({ codecs, phases, finalDebug }) {
   const denied = p.denied || {};
   return {
     h264ReceiverSupported: codecs && codecs.h264 === true,
-    allowOnceApprovalShown: approvalVisible(p.allowOnce && p.allowOnce.approval),
-    allowOnceVideoRendered: videoReady(p.allowOnce && p.allowOnce.video),
-    alwaysTrustApprovalShown: approvalVisible(p.alwaysTrust && p.alwaysTrust.approval),
-    alwaysTrustVideoRendered: videoReady(p.alwaysTrust && p.alwaysTrust.video),
+    approveApprovalShown: approvalVisible(p.approve && p.approve.approval),
+    approveVideoRendered: videoReady(p.approve && p.approve.video),
     persistentReloadNoApproval: p.persistentReload && p.persistentReload.approvalSeen === false && videoReady(p.persistentReload.video),
     persistentReloadTrusted: debugTrustedDevices(p.persistentReload && p.persistentReload.debug) === 1,
     multiSessionTwoVideos: videoReady(multi.page1Video) && videoReady(multi.page2Video),

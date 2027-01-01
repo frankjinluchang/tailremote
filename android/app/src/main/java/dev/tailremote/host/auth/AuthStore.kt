@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/** A browser that was approved with "Always trust". Only the SHA-256 of its cookie is stored. */
+/** A browser approved with persistent trust ("Approve"). Only the SHA-256 of its cookie is stored. */
 data class DeviceRecord(
     val id: String,
     val name: String,

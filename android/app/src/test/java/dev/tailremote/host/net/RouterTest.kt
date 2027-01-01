@@ -11,7 +11,6 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,15 +30,12 @@ class RouterTest {
         var busy = false
         var failOffer = false
         var createCalls = 0
-        var lastReplaceSid: String? = null
-        /** Test hook run after reserveOffer and before the new session is inserted. */
+        /** Test hook run after authentication and before the new session is inserted. */
         var onCreate: ((ownerGrantId: String) -> Unit)? = null
 
-        override fun createSession(offerSdp: String, ownerGrantId: String, replaceSid: String?): JSONObject {
+        override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
             createCalls++
-            lastReplaceSid = replaceSid
             onCreate?.invoke(ownerGrantId)
-            if (replaceSid != null && sessions[replaceSid] == ownerGrantId) sessions.remove(replaceSid)
             if (busy) throw SessionBusyException()
             if (failOffer) throw IllegalStateException("bad offer")
             val id = (next++).toString(16).padStart(32, '0')
@@ -57,9 +53,6 @@ class RouterTest {
 
         override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean =
             sessions[sessionId] == ownerGrantId
-
-        override fun currentSessionIdForOwner(ownerGrantId: String): String? =
-            sessions.entries.firstOrNull { it.value == ownerGrantId }?.key
 
         override fun endSessionsForOwner(ownerGrantId: String): Int {
             val ids = sessions.filter { it.value == ownerGrantId }.keys.toList()
@@ -171,17 +164,6 @@ class RouterTest {
         return "tr_sess=" + sc.substringAfter("tr_sess=").substringBefore(";")
     }
 
-    private fun onceCookie(fx: Fixture, peer: String = ip): String {
-        val r = pairRequest(fx, peer)
-        assertEquals(202, r.status)
-        val request = body(r).getString("request")
-        assertTrue(fx.auth.approveOnce(request))
-        val res = pairResult(fx, request, peer)
-        assertEquals(200, res.status)
-        assertEquals("once", body(res).getString("scope"))
-        return cookieFrom(res)
-    }
-
     private fun trustCookie(fx: Fixture, peer: String = ip, name: String = "Chrome"): String {
         val r = pairRequest(fx, peer, name)
         assertEquals(202, r.status)
@@ -189,7 +171,10 @@ class RouterTest {
         assertTrue(fx.auth.approvePersistent(request).ok)
         val res = pairResult(fx, request, peer)
         assertEquals(200, res.status)
-        assertEquals("persistent", body(res).getString("scope"))
+        assertTrue(body(res).getBoolean("ok"))
+        assertFalse("pair-result must not advertise a scope", body(res).has("scope"))
+        val sc = res.headers.first { it.first == "Set-Cookie" }.second
+        assertTrue(sc.contains("Max-Age=31536000"))
         return cookieFrom(res)
     }
 
@@ -274,10 +259,10 @@ class RouterTest {
         assertEquals(401, unknown.status)
     }
 
-    // ---------------------------------------------------------------- approval + once
+    // ---------------------------------------------------------------- approval
 
     @Test
-    fun approvalFlowOnceGrantAndSessionLifecycle() {
+    fun approvalFlowPersistentGrantAndSessionLifecycle() {
         val fx = fixture()
         val pr = pairRequest(fx, name = "Chrome on Linux")
         assertEquals(202, pr.status)
@@ -289,20 +274,22 @@ class RouterTest {
         assertEquals("pending", body(pending).getString("status"))
         assertEquals(1, fx.auth.pendingCount())
 
-        assertTrue(fx.auth.approveOnce(request))
+        assertTrue(fx.auth.approvePersistent(request).ok)
         val approved = pairResult(fx, request)
         assertEquals(200, approved.status)
-        assertEquals("once", body(approved).getString("scope"))
+        assertTrue(body(approved).getBoolean("ok"))
+        assertFalse("pair-result must not advertise a scope", body(approved).has("scope"))
         val sc = approved.headers.first { it.first == "Set-Cookie" }.second
         assertTrue(sc.contains("Path=/"))
         assertTrue(sc.contains("HttpOnly"))
         assertTrue(sc.contains("SameSite=Strict"))
         assertTrue(sc.contains("Secure"))
-        assertFalse(sc.contains("Max-Age"))
+        assertTrue(sc.contains("Max-Age=31536000"))
         val cookie = cookieFrom(approved)
         // Cookie value is a 64-hex random token, never the request handle or a device id.
         assertTrue(cookie.removePrefix("tr_sess=").matches(Regex("^[0-9a-f]{64}$")))
         assertEquals(0, fx.auth.pendingCount())
+        assertEquals(1, fx.auth.deviceCount())
 
         val status = fx.router.handle(req("GET", "/api/status", cookie = cookie))
         assertEquals(200, status.status)
@@ -334,61 +321,16 @@ class RouterTest {
         assertTrue(body(del).getBoolean("ok"))
         assertTrue(fx.sessions.sessions.isEmpty())
 
-        // Deleting the session ends the single-use grant: the old cookie is dead.
-        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
-        assertEquals(401, offer(fx, cookie).status)
-        // A reload therefore needs a fresh (auto-approved only in debug harness) approval.
-        val again = pairRequest(fx)
-        assertEquals(202, again.status)
-        val request2 = body(again).getString("request")
-        assertTrue(fx.auth.approveOnce(request2))
-        val res2 = pairResult(fx, request2)
-        assertEquals(200, res2.status)
-        assertTrue(offer(fx, cookieFrom(res2)).status == 200)
-    }
-
-    @Test
-    fun onceGrantReloadWithoutDeleteReplacesItsOwnSession() {
-        val fx = fixture()
-        val cookie = onceCookie(fx)
-        val first = offer(fx, cookie)
-        assertEquals(200, first.status)
-        val sid1 = body(first).getString("sessionID")
-        // Reload where the old page's DELETE has not reached the host yet: the same
-        // single-use cookie may replace its own session (never a second concurrent one).
+        // Deleting the session does not remove persistent trust: the same browser may
+        // reconnect and open another session without asking to be approved again.
+        assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
         val second = offer(fx, cookie)
         assertEquals(200, second.status)
         val sid2 = body(second).getString("sessionID")
-        assertTrue(sid1 != sid2)
+        assertTrue(sid2 != sid)
         assertEquals(1, fx.sessions.sessions.size)
-        assertEquals(sid2, fx.sessions.sessions.keys.single())
-        // A late DELETE for the old session is rejected (404) and must not end the new
-        // session or kill the grant now bound to it.
-        val lateDelete = fx.router.handle(req("DELETE", "/api/sessions/$sid1", cookie = cookie, headers = sameOrigin))
-        assertEquals(404, lateDelete.status)
-        assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
-        assertEquals(200, fx.router.handle(req("POST", "/api/sessions/$sid2/stream", cookie = cookie, headers = sameOrigin)).status)
-        // The new session can still be deleted by its owner, which ends the once grant.
-        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid2", cookie = cookie, headers = sameOrigin)).status)
-        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
-    }
-
-    @Test
-    fun failedOnceReloadEndsStaleGrantAndOldSession() {
-        val fx = fixture()
-        val cookie = onceCookie(fx)
-        val first = offer(fx, cookie)
-        assertEquals(200, first.status)
-        val sid1 = body(first).getString("sessionID")
-        // Reload negotiation fails after the old session was already replaced: the
-        // single-use grant must not remain bound to the dead session.
-        fx.sessions.failOffer = true
-        assertEquals(400, offer(fx, cookie).status)
-        assertTrue(fx.sessions.sessions.isEmpty())
-        assertEquals(401, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
-        assertEquals(401, offer(fx, cookie).status)
-        // A late DELETE for the old session is unauthenticated now (grant ended) and harmless.
-        assertEquals(401, fx.router.handle(req("DELETE", "/api/sessions/$sid1", cookie = cookie, headers = sameOrigin)).status)
+        assertEquals(owner, fx.sessions.sessions[sid2])
+        assertEquals(1, fx.auth.deviceCount())
     }
 
     @Test
@@ -398,14 +340,13 @@ class RouterTest {
         assertEquals(200, offer(fx, cookie).status)
         assertEquals(200, offer(fx, cookie).status)
         assertEquals(2, fx.sessions.sessions.size)
-        assertNull(fx.sessions.lastReplaceSid)
     }
 
     @Test
     fun persistentDeviceSurvivesRouterRestartAndAllowsMultipleSessions() {
         val store = MemoryStore()
         val fx = fixture(store = store)
-        val cookie = trustCookie(fx, name = "Always trust browser")
+        val cookie = trustCookie(fx, name = "Approved browser")
         val a = offer(fx, cookie)
         assertEquals(200, a.status)
         val b = offer(fx, cookie)
@@ -438,9 +379,10 @@ class RouterTest {
         val cookie = trustCookie(fx)
         val deviceId = fx.auth.deviceViews().single().id
         var revoked: RevokeResult? = null
-        // Recreate the verifier's race: authenticate + reserveOffer succeed, then the host
-        // revoke removes the grant and runs endSessionsForOwner while the offer still has
-        // not inserted its new session; createSession then adds one for the removed grant.
+        // Recreate the verifier's race: authenticate succeeds, then the host revoke removes
+        // the grant and runs endSessionsForOwner before the offer inserts its new session;
+        // createSession then adds one for the removed grant and the post-create liveness
+        // check must tear it down.
         fx.sessions.onCreate = { grantId ->
             revoked = fx.auth.revokeDevice(deviceId)
             fx.sessions.endSessionsForOwner(grantId)
@@ -500,7 +442,7 @@ class RouterTest {
         assertEquals(404, fx.router.handle(req("GET", "/api/sessions/$sid/bogus", cookie = cookieA)).status)
         assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/" + "0".repeat(32), cookie = cookieA, headers = sameOrigin)).status)
         assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/bad%2Fid", cookie = cookieA, headers = sameOrigin)).status)
-        // Owner delete works once, then the session is gone.
+        // Owner delete succeeds, then the session is gone.
         assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sameOrigin)).status)
         assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sameOrigin)).status)
         assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookieA)).status)
@@ -561,13 +503,12 @@ class RouterTest {
         val getStatus = fx.router.handle(req("GET", "/api/status", cookie = cookie, headers = mapOf("origin" to "https://evil.example")))
         assertEquals(200, getStatus.status)
 
-        // A failed CSRF check must not consume the single-use offer reservation; this
-        // fixture is persistent, so verify with a fresh single-use grant instead.
+        // A failed CSRF check must not create a session; the same trusted cookie can retry.
         val fx2 = fixture()
-        val once = onceCookie(fx2)
-        assertEquals(403, offer(fx2, once, headers = mapOf("origin" to "https://evil.example")).status)
+        val cookie2 = trustCookie(fx2)
+        assertEquals(403, offer(fx2, cookie2, headers = mapOf("origin" to "https://evil.example")).status)
         assertEquals(0, fx2.sessions.createCalls)
-        assertEquals(200, offer(fx2, once).status)
+        assertEquals(200, offer(fx2, cookie2).status)
         assertEquals(1, fx2.sessions.createCalls)
     }
 
@@ -604,7 +545,7 @@ class RouterTest {
     // ---------------------------------------------------------------- offer validation / errors
 
     @Test
-    fun offerValidationBusyAndSingleUseRelease() {
+    fun offerValidationBusyAndFailedNegotiationRetry() {
         val fx = fixture()
         val cookie = trustCookie(fx)
         val badBodies = listOf(
@@ -651,24 +592,6 @@ class RouterTest {
         assertEquals("SDP offer negotiation failed.", body(failed).getString("error"))
         fx.sessions.failOffer = false
         assertEquals(200, offer(fx, cookie).status)
-
-        // A single-use grant that hits a failed offer is released for a retry (no 403).
-        val fx2 = fixture()
-        val once = onceCookie(fx2)
-        fx2.sessions.failOffer = true
-        assertEquals(400, offer(fx2, once).status)
-        fx2.sessions.failOffer = false
-        assertEquals(200, offer(fx2, once).status)
-        // A later offer from the same single-use cookie replaces its own session rather than
-        // opening a second concurrent one (single-session P1a; AuthState forbids a null replace).
-        assertEquals(200, offer(fx2, once).status)
-
-        val fx3 = fixture()
-        val once3 = onceCookie(fx3)
-        fx3.sessions.busy = true
-        assertEquals(409, offer(fx3, once3).status)
-        fx3.sessions.busy = false
-        assertEquals(200, offer(fx3, once3).status)
     }
 
     // ---------------------------------------------------------------- misc / debug

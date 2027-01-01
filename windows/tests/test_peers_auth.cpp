@@ -230,7 +230,7 @@ int main() {
         }
         auto rApprove = adminFixture.request(
             "POST", "/api/access/pending/" + pairDoc.root().str("request") + "/approve",
-            {{"Content-Type", "application/json"}}, R"({"scope":"persistent"})");
+            {{"Content-Type", "application/json"}}, "{}");
         if (rApprove.status != 200) {
             std::fprintf(stderr, "FAIL: approve status=%d body=%s\n", rApprove.status, rApprove.body.c_str());
             rc = 1;
@@ -284,7 +284,7 @@ int main() {
         }
         auto rSelfApprove = adminFixture.request(
             "POST", "/api/access/pending/" + selfPairDoc.root().str("request") + "/approve",
-            {{"Content-Type", "application/json"}}, R"({"scope":"once"})");
+            {{"Content-Type", "application/json"}}, "{}");
         if (rSelfApprove.status != 200) {
             std::fprintf(stderr, "FAIL: host-own Serve approve status=%d body=%s\n",
                          rSelfApprove.status, rSelfApprove.body.c_str());

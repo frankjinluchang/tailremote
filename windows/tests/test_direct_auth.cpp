@@ -306,11 +306,10 @@ int main() {
     CHECK(prompt.status == 200);
     auto promptDoc = JsonDoc::parse(prompt.body);
     CHECK(promptDoc && promptDoc.root().str("code") == pair1.code);
-    CHECK(promptDoc.root().boolean("allowTrust", false));
+    CHECK(promptDoc.root().boolean("allowApprove", false));
     auto pendingResult = lan.send("POST", "/api/pair-result", pair1.reply.body);
     CHECK(pendingResult.status == 202);
-    auto approved = localAdmin("POST", "/api/access/pending/" + pair1.request + "/approve",
-                               "{\"scope\":\"persistent\"}");
+    auto approved = localAdmin("POST", "/api/access/pending/" + pair1.request + "/approve", "{}");
     CHECK(approved.status == 200);
     auto approvedDoc = JsonDoc::parse(approved.body);
     CHECK(approvedDoc && approvedDoc.root().boolean("ok", false));
@@ -319,7 +318,8 @@ int main() {
     auto persistResult = lan.send("POST", "/api/pair-result", pair1.reply.body);
     CHECK(persistResult.status == 200);
     auto persistDoc = JsonDoc::parse(persistResult.body);
-    CHECK(persistDoc && persistDoc.root().str("scope") == "persistent");
+    CHECK(persistDoc && persistDoc.root().boolean("ok", false));
+    CHECK(!persistDoc.root().contains("scope"));
     const std::string credential = persistDoc.root().str("credential");
     CHECK(persistDoc.root().str("credentialId") == deviceId);
     CHECK(isHex64(credential));
@@ -363,52 +363,108 @@ int main() {
     CHECK(headerValue(credentialLogin, "Set-Cookie").find("; Secure") != std::string::npos);
     CHECK(lan.send("GET", "/api/control-state", {}, credentialCookie).status == 200);
 
-    // 4. Once approval: session cookie has no Max-Age, no credential is exposed, one session only.
+    // 4. Approval bodies are empty objects only; legacy scope fields and empty,
+    // non-object or unknown-field bodies are rejected without changing pending.
     auto pair2 = startPair(lan, "Browser <b>", "web");
     CHECK(pair2.reply.status == 202);
-    auto onceApproved = localAdmin("POST", "/api/access/pending/" + pair2.request + "/approve",
-                                   "{\"scope\":\"once\"}");
-    CHECK(onceApproved.status == 200);
-    auto onceResult = lan.send("POST", "/api/pair-result", pair2.reply.body);
-    CHECK(onceResult.status == 200);
-    auto onceDoc = JsonDoc::parse(onceResult.body);
-    CHECK(onceDoc && onceDoc.root().str("scope") == "once");
-    CHECK(!onceDoc.root().contains("credential"));
-    CHECK(!onceDoc.root().contains("credentialId"));
-    const std::string onceSetCookie = headerValue(onceResult, "Set-Cookie");
-    const std::string onceCookie = sessionCookie(onceResult);
-    CHECK(onceCookie.rfind("tr_sess=", 0) == 0);
-    CHECK(onceSetCookie.find("; Secure") != std::string::npos);
-    CHECK(onceSetCookie.find("Max-Age") == std::string::npos);
-    CHECK(lan.send("GET", "/api/control-state", {}, onceCookie).status == 200);
+    const size_t devicesBefore = state.auth.trusted.size();
+    for (const char* scope : {"once", "persistent"}) {
+        auto rejected = localAdmin("POST", "/api/access/pending/" + pair2.request + "/approve",
+                                   std::string("{\"scope\":\"") + scope + "\"}");
+        CHECK(rejected.status == 400);
+        auto rejectedDoc = JsonDoc::parse(rejected.body);
+        CHECK(rejectedDoc && rejectedDoc.root().str("error") == "Invalid approval request.");
+    }
+    for (const char* badBody : {"", "[]", "{\"unexpected\":true}"}) {
+        auto rejected = localAdmin("POST", "/api/access/pending/" + pair2.request + "/approve",
+                                   badBody);
+        CHECK(rejected.status == 400);
+        auto rejectedDoc = JsonDoc::parse(rejected.body);
+        CHECK(rejectedDoc && rejectedDoc.root().str("error") == "Invalid approval request.");
+    }
+    CHECK(state.auth.trusted.size() == devicesBefore);
+    auto stillPending = lan.send("POST", "/api/pair-result", pair2.reply.body);
+    CHECK(stillPending.status == 202);
 
-    // 5. Offers: once grant binds to a single session and is consumed when that session ends.
+    // The tray prompt accepts only persistent/deny/unavailable decisions.
+    auto prompt2 = localAdmin("POST", "/api/pair-prompt", "{\"pid\":1}");
+    CHECK(prompt2.status == 200);
+    auto prompt2Doc = JsonDoc::parse(prompt2.body);
+    CHECK(prompt2Doc && prompt2Doc.root().boolean("allowApprove", false));
+    auto rejectedDecision = localAdmin("POST", "/api/pair-prompt",
+                                       "{\"pid\":1,\"request\":\"" + pair2.request +
+                                       "\",\"decision\":\"once\"}");
+    CHECK(rejectedDecision.status == 400);
+    auto rejectedDecisionDoc = JsonDoc::parse(rejectedDecision.body);
+    CHECK(rejectedDecisionDoc && rejectedDecisionDoc.root().str("error") == "Invalid decision.");
+    CHECK(lan.send("POST", "/api/pair-result", pair2.reply.body).status == 202);
+
+    // The valid empty body approves persistently with a persistent cookie and
+    // no scope or credential fields for a browser client.
+    auto pair2Approved = localAdmin("POST", "/api/access/pending/" + pair2.request + "/approve",
+                                   "{}");
+    CHECK(pair2Approved.status == 200);
+    auto pair2ApprovedDoc = JsonDoc::parse(pair2Approved.body);
+    CHECK(pair2ApprovedDoc && pair2ApprovedDoc.root().boolean("ok", false));
+    CHECK(!pair2ApprovedDoc.root().contains("scope"));
+    const std::string pair2DeviceId = pair2ApprovedDoc.root().str("deviceId");
+    CHECK(isHex64(pair2DeviceId));
+    auto pair2Result = lan.send("POST", "/api/pair-result", pair2.reply.body);
+    CHECK(pair2Result.status == 200);
+    auto pair2Doc = JsonDoc::parse(pair2Result.body);
+    CHECK(pair2Doc && pair2Doc.root().boolean("ok", false));
+    CHECK(!pair2Doc.root().contains("scope") && !pair2Doc.root().contains("credential") &&
+          !pair2Doc.root().contains("credentialId"));
+    const std::string pair2SetCookie = headerValue(pair2Result, "Set-Cookie");
+    CHECK(pair2SetCookie.find("; Max-Age=31536000") != std::string::npos);
+    const std::string pair2Cookie = sessionCookie(pair2Result);
+    CHECK(lan.send("GET", "/api/control-state", {}, pair2Cookie).status == 200);
+    CHECK(localAdmin("POST", "/api/access/devices/" + pair2DeviceId + "/revoke", "{}").status == 200);
+    CHECK(lan.send("GET", "/api/control-state", {}, pair2Cookie).status == 401);
+
+    // 5. Persistent grants are not bound to one session: repeated offers and
+    // session teardown keep the grant usable while session ownership isolates grants.
     const auto interfaces = listDirectInterfaces();
     if (!interfaces.empty()) {
         const auto body = offer();
-        HttpReply a, b;
-        std::thread first([&] { a = lan.send("POST", "/api/offer", body, onceCookie); });
-        b = lan.send("POST", "/api/offer", body, onceCookie);
-        first.join();
-        if (a.status == 403) std::swap(a, b);
-        if (a.status != 200) std::fprintf(stderr, "offer %d %s\n", a.status, a.body.c_str());
-        CHECK(a.status == 200 && b.status == 403);
-        auto offerDoc = JsonDoc::parse(a.body);
-        CHECK(offerDoc);
-        const std::string session = "/api/sessions/" + offerDoc.root().str("sessionID");
-        CHECK(lan.send("POST", "/api/offer", body, onceCookie).status == 403);
-        CHECK(lan.send("DELETE", session, {}, onceCookie).status == 200);
-        CHECK(lan.send("POST", "/api/offer", body, onceCookie).status == 401);
+        auto firstOffer = lan.send("POST", "/api/offer", body, cookiePersist);
+        CHECK(firstOffer.status == 200);
+        auto firstOfferDoc = JsonDoc::parse(firstOffer.body);
+        CHECK(firstOfferDoc);
+        const std::string firstSession = "/api/sessions/" + firstOfferDoc.root().str("sessionID");
 
-        auto persistentOffer = lan.send("POST", "/api/offer", body, cookiePersist);
-        CHECK(persistentOffer.status == 200);
-        auto pDoc = JsonDoc::parse(persistentOffer.body);
-        CHECK(pDoc);
-        const std::string pSession = "/api/sessions/" + pDoc.root().str("sessionID");
-        // A second device grant cannot operate on another grant's session.
-        CHECK(lan.send("DELETE", session, {}, credentialCookie).status == 404);
-        CHECK(lan.send("GET", pSession + "/stats", {}, credentialCookie).status == 404);
-        CHECK(lan.send("GET", pSession + "/stats", {}, cookiePersist).status == 200);
+        auto repeatOffer = lan.send("POST", "/api/offer", body, cookiePersist);
+        CHECK(repeatOffer.status == 200);
+        auto repeatOfferDoc = JsonDoc::parse(repeatOffer.body);
+        CHECK(repeatOfferDoc);
+        const std::string repeatSession = "/api/sessions/" + repeatOfferDoc.root().str("sessionID");
+        CHECK(repeatSession != firstSession);
+
+        auto credentialOffer = lan.send("POST", "/api/offer", body, credentialCookie);
+        CHECK(credentialOffer.status == 200);
+        auto credentialOfferDoc = JsonDoc::parse(credentialOffer.body);
+        CHECK(credentialOfferDoc);
+        const std::string credentialSession =
+            "/api/sessions/" + credentialOfferDoc.root().str("sessionID");
+
+        // A grant cannot delete or inspect another grant's session.
+        CHECK(lan.send("DELETE", credentialSession, {}, cookiePersist).status == 404);
+        CHECK(lan.send("GET", credentialSession + "/stats", {}, cookiePersist).status == 404);
+        CHECK(lan.send("GET", firstSession + "/stats", {}, credentialCookie).status == 404);
+        CHECK(lan.send("GET", credentialSession + "/stats", {}, credentialCookie).status == 200);
+        CHECK(lan.send("GET", firstSession + "/stats", {}, cookiePersist).status == 200);
+
+        // Closing a session does not end its persistent grant.
+        CHECK(lan.send("DELETE", credentialSession, {}, credentialCookie).status == 200);
+        CHECK(lan.send("GET", "/api/control-state", {}, credentialCookie).status == 200);
+        auto reoffer = lan.send("POST", "/api/offer", body, credentialCookie);
+        CHECK(reoffer.status == 200);
+        auto reofferDoc = JsonDoc::parse(reoffer.body);
+        CHECK(reofferDoc);
+        const std::string reofferSession = "/api/sessions/" + reofferDoc.root().str("sessionID");
+        CHECK(lan.send("DELETE", reofferSession, {}, credentialCookie).status == 200);
+        CHECK(lan.send("DELETE", repeatSession, {}, cookiePersist).status == 200);
+        CHECK(lan.send("GET", "/api/control-state", {}, cookiePersist).status == 200);
     } else {
         std::fprintf(stderr, "SKIP: no non-loopback interface for Direct offer checks\n");
     }
@@ -516,7 +572,7 @@ int main() {
     const std::string serveRequest = servePairDoc.root().str("request");
     CHECK(isCode(servePairDoc.root().str("code")));
     auto serveApproved = serveAdmin("POST", "/api/access/pending/" + serveRequest + "/approve",
-                                    "{\"scope\":\"persistent\"}");
+                                    "{}");
     CHECK(serveApproved.status == 200);
     auto serveResult = serveSend("POST", "/api/pair-result", servePair.body);
     CHECK(serveResult.status == 200);

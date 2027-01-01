@@ -261,11 +261,8 @@ final class HubViewController: NSViewController {
             self.model.setDirectPort(port, completion: done)
         }
 
-        accessView.onApproveOnce = { [weak self] id in
-            self?.model.approveAccess(pendingID: id, scope: .once)
-        }
-        accessView.onApproveTrust = { [weak self] id in
-            self?.model.approveAccess(pendingID: id, scope: .persistent)
+        accessView.onApprove = { [weak self] id in
+            self?.model.approveAccess(pendingID: id)
         }
         accessView.onDeny = { [weak self] id in
             self?.model.denyAccess(pendingID: id)

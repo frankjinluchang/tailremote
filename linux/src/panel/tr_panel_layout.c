@@ -598,9 +598,8 @@ tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, doub
     return access_row_rect(&l->access_devices_card, idx, (double)TR_ACCESS_ROW_H, scroll_y);
 }
 
-/* Pending-row actions sit on a dedicated bottom line: Approve once,
- * Always trust, Deny (right-aligned), keeping the request details readable
- * above them. */
+/* Pending-row actions sit on a dedicated bottom line: Approve and Deny
+ * (right-aligned), keeping the request details readable above them. */
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row) {
     tr_rect_t r = {
         row->x + row->w - ((double)TR_CARD_PAD - 1.0) - (double)TR_ACCESS_DENY_W,
@@ -611,23 +610,12 @@ tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row) {
     return r;
 }
 
-tr_rect_t tr_panel_access_approve_trust_btn_rect(const tr_rect_t *row) {
+tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row) {
     tr_rect_t deny = tr_panel_access_deny_btn_rect(row);
     tr_rect_t r = {
-        deny.x - 6.0 - (double)TR_ACCESS_APPROVE_TRUST_W,
+        deny.x - 6.0 - (double)TR_ACCESS_APPROVE_W,
         deny.y,
-        (double)TR_ACCESS_APPROVE_TRUST_W,
-        (double)TR_ACCESS_BTN_H
-    };
-    return r;
-}
-
-tr_rect_t tr_panel_access_approve_once_btn_rect(const tr_rect_t *row) {
-    tr_rect_t trust = tr_panel_access_approve_trust_btn_rect(row);
-    tr_rect_t r = {
-        trust.x - 6.0 - (double)TR_ACCESS_APPROVE_ONCE_W,
-        trust.y,
-        (double)TR_ACCESS_APPROVE_ONCE_W,
+        (double)TR_ACCESS_APPROVE_W,
         (double)TR_ACCESS_BTN_H
     };
     return r;
@@ -775,10 +763,8 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
                 if (!rect_contains(row, x, y)) continue;
                 h.peer_index = (int)i;
-                if (ready && rect_contains(tr_panel_access_approve_once_btn_rect(&row), x, y)) {
-                    h.kind = TR_HIT_ACCESS_APPROVE_ONCE;
-                } else if (ready && rect_contains(tr_panel_access_approve_trust_btn_rect(&row), x, y)) {
-                    h.kind = TR_HIT_ACCESS_APPROVE_TRUST;
+                if (ready && rect_contains(tr_panel_access_approve_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_APPROVE;
                 } else if (ready && rect_contains(tr_panel_access_deny_btn_rect(&row), x, y)) {
                     h.kind = TR_HIT_ACCESS_DENY;
                 }
@@ -867,8 +853,7 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
                             ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
             for (size_t i = 0; i < pn; ++i) {
                 tr_rect_t row = tr_panel_access_pending_row_rect(l, i, 0.0);
-                TARGET(TR_HIT_ACCESS_APPROVE_ONCE, tr_panel_access_approve_once_btn_rect(&row), true, (int)i);
-                TARGET(TR_HIT_ACCESS_APPROVE_TRUST, tr_panel_access_approve_trust_btn_rect(&row), true, (int)i);
+                TARGET(TR_HIT_ACCESS_APPROVE, tr_panel_access_approve_btn_rect(&row), true, (int)i);
                 TARGET(TR_HIT_ACCESS_DENY, tr_panel_access_deny_btn_rect(&row), true, (int)i);
             }
             size_t dn = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES

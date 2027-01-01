@@ -258,9 +258,11 @@ final class MediaEngine {
                 maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
                 preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil,
                 authorization: DirectAuthorization? = nil, allowLAN: Bool = false, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
+        if let authorization, !authorization.active {
+            throw PlatformError("Direct access expired.", status: 401)
+        }
         let id = UUID().uuidString
         let transport = try backend.makeSession()
-        try authorization?.bind(id)
         let capture = MediaCapture(transport: transport)
         #if !TAILREMOTE_RELEASE_APP
         if trace, FrameTrace.directory != nil {
@@ -440,7 +442,6 @@ final class MediaEngine {
 
     func close(sessionID: String) {
         let removed = sessions.removeValue(forKey: sessionID)
-        removed?.authorization?.end(sessionID)
         removed?.shutdown()
         updateActivity()
         if removed != nil && sessions.isEmpty {

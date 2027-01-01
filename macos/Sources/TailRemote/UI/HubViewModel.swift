@@ -424,13 +424,13 @@ final class HubViewModel {
         }
     }
 
-    func approveAccess(pendingID: String, scope: AccessScope) {
+    func approveAccess(pendingID: String) {
         guard accessBusyID == nil else { return }
         accessBusyID = pendingID
         accessError = nil
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.host.approveAccess(pendingID: pendingID, scope: scope)
+            let result = await self.host.approveAccess(pendingID: pendingID)
             await self.finishAccessAction(result)
         }
     }

@@ -34,7 +34,7 @@ filename downloads; missing tokens; stalled downloads, independent connection
 progress and file release; static MIME types, HEAD lengths and traversal; Host,
 Origin, forwarding and Funnel checks; HTTPS-only Direct bootstrap (plaintext
 rejection and TLS pinning), approval via pair-request/pair-result with persistent
-and one-time cookies, denial, credential login, cookie attributes, unattended
+cookies, denial, credential login, cookie attributes, unattended
 device provisioning, the AF_UNIX admin-channel-only `/api/access` API and TCP route
 separation, rate limiting, configuration hot swap, rollback and disable; API size
 boundaries and malformed
@@ -50,7 +50,8 @@ request boundaries. The fixture uses a loopback Direct listener. It cannot exerc
 the production SYSTEM tailscaled peer check.
 
 Additional Windows unit tests run under CTest: `test_direct_auth` (Direct
-TLS-only gate, approval queue, once/persistent/deny/revoke, credential exchange,
+TLS-only gate, approval queue, persistent/deny/revoke plus legacy scope rejection,
+credential exchange,
 unattended cookie Max-Age, Serve gate), `test_host_access` (v1 store is not
 imported, v2 store, TLS SAN/reissue and certificate content/expiry-triggered
 renewal, local admin contract and limits, pending TTL/reap and undelivered-device

@@ -35,8 +35,8 @@ import java.net.Socket
  * Drives the PRODUCT flow on the phone, with no auto-approve and no test pattern:
  *   Start sharing (product button) -> system consent once -> in-app ApprovalActivity
  *   (FLAG_SECURE / obscured-touch filter / pairing code / generic notification) ->
- *   Allow once -> viewer reload replaces its own session without approval ->
- *   Always trust (debug-only device-auth bypass) -> persistent reload auto-connects ->
+ *   Approve (persistent trust; debug-only device-auth bypass; only Approve/Deny actions) ->
+ *   persistent reload auto-connects without approval ->
  *   second viewer page (concurrent sessions) -> rotation while streaming ->
  *   trusted devices UI + revoke (bypass) -> denied request (in-app Deny) ->
  *   TLS identity survives a Stop/Start sharing restart (stable hostKey) ->
@@ -554,6 +554,25 @@ class P1Instrumentation : Instrumentation() {
         o.put("pending", pendingJson(p))
         // The UI must not expose the raw pairing request handle.
         o.put("requestHandleNotShown", texts.none { it.contains(p.request) })
+        // Product approval UI must offer only the persistent Approve action (plus Deny).
+        val labels = texts.map { it.trim() }
+        val actionTexts = labels.filter {
+            it == "Approve" || it == "Deny" ||
+                it.equals("Allow once", ignoreCase = true) ||
+                it.equals("Always trust", ignoreCase = true)
+        }
+        val approveShown = labels.count { it == "Approve" } == 1
+        val denyShown = labels.count { it == "Deny" } == 1
+        val legacyOnceShown = labels.any { it.equals("Allow once", ignoreCase = true) }
+        val legacyAlwaysTrustShown = labels.any { it.equals("Always trust", ignoreCase = true) }
+        o.put("actionTexts", JSONArray(actionTexts))
+        o.put("approveButtonShown", approveShown)
+        o.put("denyButtonShown", denyShown)
+        o.put("legacyAllowOnceShown", legacyOnceShown)
+        o.put("legacyAlwaysTrustShown", legacyAlwaysTrustShown)
+        o.put("onlyApproveAction", approveShown && denyShown && !legacyOnceShown && !legacyAlwaysTrustShown)
+        o.put("autoApprove", HostConfig.autoApprove && BuildConfig.DEBUG)
+        o.put("noLockNoteShown", labels.any { it.contains("No screen lock set:", ignoreCase = true) })
         return o
     }
 
@@ -795,76 +814,54 @@ class P1Instrumentation : Instrumentation() {
                 "STAGE p1_sharing_ready hostKey=$firstHostKey capture=${HostStats.captureWidth}x${HostStats.captureHeight} consent=$consentBeforeRestart"
             )
 
-            // ---- Phase 1: Allow once (real in-app approval UI) ----
+            // ---- Phase 1: Approve (real in-app approval UI; persistent trust) ----
             if (!waitUntil(120000) { pendingCount() >= 1 }) {
-                throw IllegalStateException("viewer approval request did not arrive (phase allowOnce)")
+                throw IllegalStateException("viewer approval request did not arrive (phase approve)")
             }
             val p1 = pendingFirst() ?: throw IllegalStateException("pending request missing")
-            Log.i(TAG, "STAGE p1_pending phase=allowOnce code=${p1.code} name=${p1.name} platform=${p1.platform}")
+            Log.i(TAG, "STAGE p1_pending phase=approve code=${p1.code} name=${p1.name} platform=${p1.platform}")
             if (!openApprovalUi(automation)) throw IllegalStateException("ApprovalActivity did not open")
             val ui1 = inspectApprovalUi(automation, p1)
-            evidence.put("approvalUiAllowOnce", ui1)
-            evidence.put("notificationAllowOnce", inspectNotification(p1.code, p1.name, 8000))
-            Log.i(TAG, "STAGE p1_approval_ui phase=allowOnce $ui1")
+            evidence.put("approvalUiApprove", ui1)
+            evidence.put("notificationApprove", inspectNotification(p1.code, p1.name, 8000))
+            Log.i(TAG, "STAGE p1_approval_ui phase=approve $ui1")
             // Let the browser render the pairing code overlay before the host decides
             // (the viewer's pair-result poll is ~1.2 s); evidence must show the code was
             // displayed to the user.
             sleep(2200)
-            if (!clickText(automation, "Allow once", 8000) { it.trim().equals("Allow once", ignoreCase = true) }) {
-                throw IllegalStateException("Allow once button not found")
-            }
-            waitUntil(8000) { pendingCount() == 0 }
-            waitUntil(6000) { HostRuntime.approvalActivity == null }
-            if (!waitUntil(90000) { HostStats.offerCount >= 1 && HostStats.streamingCount() >= 1 && liveConnectedCount() >= 1 }) {
-                throw IllegalStateException("viewer did not connect after Allow once (offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} connected=${liveConnectedCount()})")
-            }
-            val allowOnceState = JSONObject()
-                .put("pendingAfter", pendingCount())
-                .put("trustedDevicesAfter", HostStats.trustedDeviceCount)
-                .put("approvalActivityClosed", HostRuntime.approvalActivity == null)
-                .put("offers", HostStats.offerCount)
-                .put("streaming", HostStats.streamingCount())
-                .put("liveSessions", liveSessionCount())
-                .put("connectedSessions", liveConnectedCount())
-            evidence.put("allowOnce", allowOnceState)
-            Log.i(TAG, "STAGE p1_phase allow_once_done $allowOnceState")
-
-            // ---- Phase 2: Always trust (viewer cleared its single-use cookie; real UI; debug harness bypasses device auth) ----
-            if (!waitUntil(120000) { pendingCount() >= 1 }) {
-                throw IllegalStateException("viewer approval request did not arrive (phase alwaysTrust)")
-            }
-            val p2 = pendingFirst() ?: throw IllegalStateException("pending request missing (alwaysTrust)")
-            Log.i(TAG, "STAGE p1_pending phase=alwaysTrust code=${p2.code} name=${p2.name} platform=${p2.platform}")
-            if (!openApprovalUi(automation)) throw IllegalStateException("ApprovalActivity did not open (alwaysTrust)")
-            val ui2 = inspectApprovalUi(automation, p2)
-            evidence.put("approvalUiAlwaysTrust", ui2)
-            evidence.put("notificationAlwaysTrust", inspectNotification(p2.code, p2.name, 8000))
-            Log.i(TAG, "STAGE p1_approval_ui phase=alwaysTrust $ui2")
-            sleep(2200)
-            if (!clickText(automation, "Always trust", 8000) { it.trim().equals("Always trust", ignoreCase = true) }) {
-                throw IllegalStateException("Always trust button not found")
+            if (!clickText(automation, "Approve", 8000) { it.trim().equals("Approve", ignoreCase = true) }) {
+                throw IllegalStateException("Approve button not found")
             }
             if (!waitUntil(10000) { pendingCount() == 0 }) {
-                throw IllegalStateException("pending not cleared after Always trust (error=${HostStats.lastError})")
+                throw IllegalStateException("pending not cleared after Approve (error=${HostStats.lastError})")
             }
             waitUntil(6000) { HostRuntime.approvalActivity == null }
             if (!waitUntil(12000) { HostStats.trustedDeviceCount >= 1 && deviceViewsCount() >= 1 }) {
-                throw IllegalStateException("trusted device not created (count=${HostStats.trustedDeviceCount})")
+                throw IllegalStateException("trusted device not created after Approve (count=${HostStats.trustedDeviceCount})")
+            }
+            if (!waitUntil(90000) { HostStats.offerCount >= 1 && HostStats.streamingCount() >= 1 && liveConnectedCount() >= 1 }) {
+                throw IllegalStateException("viewer did not connect after Approve (offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} connected=${liveConnectedCount()})")
             }
             val storeFile = File(targetContext.filesDir, "auth/devices.json")
-            val alwaysState = JSONObject()
+            val approveState = JSONObject()
                 .put("pendingAfter", pendingCount())
+                .put("trustedDevicesAfter", HostStats.trustedDeviceCount)
                 .put("trustedDeviceCount", HostStats.trustedDeviceCount)
                 .put("deviceViews", deviceViewsCount())
                 .put("deviceStoreExists", storeFile.exists())
                 .put("deviceStoreBytes", if (storeFile.exists()) storeFile.length() else 0L)
                 .put("deviceAuthBypass", HostConfig.deviceAuthBypass && BuildConfig.DEBUG)
+                .put("autoApprove", HostConfig.autoApprove && BuildConfig.DEBUG)
                 .put("approvalActivityClosed", HostRuntime.approvalActivity == null)
-            evidence.put("alwaysTrust", alwaysState)
-            Log.i(TAG, "STAGE p1_phase always_trust_done $alwaysState")
+                .put("offers", HostStats.offerCount)
+                .put("streaming", HostStats.streamingCount())
+                .put("liveSessions", liveSessionCount())
+                .put("connectedSessions", liveConnectedCount())
+            evidence.put("approve", approveState)
+            Log.i(TAG, "STAGE p1_phase approve_done $approveState")
 
-            // ---- Phase 3: persistent-cookie reload auto-connects without a new approval ----
-            if (!waitUntil(150000) { HostStats.offerCount >= 3 && HostStats.streamingCount() >= 3 }) {
+            // ---- Phase 2: persistent-cookie reload auto-connects without a new approval ----
+            if (!waitUntil(150000) { HostStats.offerCount >= 2 && HostStats.streamingCount() >= 2 }) {
                 throw IllegalStateException("persistent reload did not auto-connect (offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()})")
             }
             sleep(1000)
@@ -879,10 +876,15 @@ class P1Instrumentation : Instrumentation() {
             )
             Log.i(TAG, "STAGE p1_phase persistent_reload_done offers=${HostStats.offerCount} streaming=${HostStats.streamingCount()} pending=${pendingCount()}")
 
-            // ---- Phase 5: second viewer client (isolated browser context) -> concurrent multi-session ----
+            // ---- Phase 3: second viewer client (isolated browser context) -> concurrent multi-session ----
+            // The viewer can be driven fast enough that the second client's offer is already
+            // counted when we get here. Never wait for "one more offer" after a baseline that
+            // might already include it: three total offers (first approved session, persistent
+            // reload, isolated second client) plus two live connected sessions is the absolute
+            // minimum for this phase.
             val offersAtMulti = HostStats.offerCount
             if (!waitUntil(120000) {
-                    HostStats.offerCount >= offersAtMulti + 1 && liveSessionCount() >= 2 && liveConnectedCount() >= 2
+                    HostStats.offerCount >= 3 && liveSessionCount() >= 2 && liveConnectedCount() >= 2
                 }
             ) {
                 val live = liveSessions()
@@ -920,7 +922,7 @@ class P1Instrumentation : Instrumentation() {
             evidence.put("multiSession", multi)
             Log.i(TAG, "STAGE p1_phase multi_session_done $multi")
 
-            // ---- Phase 6: rotation while both sessions stream (runner rotates the device) ----
+            // ---- Phase 4: rotation while both sessions stream (runner rotates the device) ----
             val framesBeforeRotation = HostStats.framesSent
             val keyframesBeforeRotation = HostStats.keyframesSent
             val offersBeforeRotation = HostStats.offerCount
@@ -982,7 +984,7 @@ class P1Instrumentation : Instrumentation() {
             evidence.put("rotation", JSONObject().put("captureWidthBefore", capturePerRotation.optInt("captureWidthBefore", 0)).put("captureHeightBefore", capturePerRotation.optInt("captureHeightBefore", 0)).put("details", rotation))
             Log.i(TAG, "STAGE p1_rotation done $rotation")
 
-            // ---- Phase 7: trusted devices UI + revoke ----
+            // ---- Phase 5: trusted devices UI + revoke ----
             if (!openDevicesUi(automation)) throw IllegalStateException("DevicesActivity did not open")
             val devicesUi = inspectDevicesUi(automation)
             evidence.put("devicesUi", devicesUi)
@@ -1020,7 +1022,7 @@ class P1Instrumentation : Instrumentation() {
             waitUntil(6000) { HostRuntime.devicesActivity == null }
             waitUntil(5000) { HostRuntime.activityResumed }
 
-            // ---- Phase 8: denied request (viewer reloads with the revoked cookie) ----
+            // ---- Phase 6: denied request (viewer reloads with the revoked cookie) ----
             if (!waitUntil(120000) { pendingCount() >= 1 }) {
                 throw IllegalStateException("viewer approval request did not arrive after revoke")
             }
@@ -1063,7 +1065,7 @@ class P1Instrumentation : Instrumentation() {
             // Give the viewer time to see the denied message, screenshot and fetch /p0/debug.
             sleep(14000)
 
-            // ---- Phase 9: TLS identity survives Stop -> Start (stable hostKey) ----
+            // ---- Phase 7: TLS identity survives Stop -> Start (stable hostKey) ----
             // The approval screen has already auto-finished; home is in front. Do NOT send
             // BACK here: BACK on the launcher activity would background/finish it.
             waitUntil(4000) { HostRuntime.activityResumed }
@@ -1095,7 +1097,7 @@ class P1Instrumentation : Instrumentation() {
             )
             Log.i(TAG, "STAGE p1_tls_restart first=$firstHostKey second=$secondHostKey stable=${firstHostKey == secondHostKey}")
 
-            // ---- Phase 10: Settings screen (FLAG_SECURE) ----
+            // ---- Phase 8: Settings screen (FLAG_SECURE) ----
             if (!openSettingsUi(automation)) throw IllegalStateException("SettingsActivity did not open")
             waitUntil(1500) { HostStats.settingsUiSecure }
             val settingsUi = inspectSettingsUi()
@@ -1106,12 +1108,10 @@ class P1Instrumentation : Instrumentation() {
 
             // ---- assertions (main-flow snapshot + restart result) ----
             val s = statsBeforeRestart
-            val allowUi = evidence.optJSONObject("approvalUiAllowOnce") ?: JSONObject()
-            val trustUi = evidence.optJSONObject("approvalUiAlwaysTrust") ?: JSONObject()
+            val approveUi = evidence.optJSONObject("approvalUiApprove") ?: JSONObject()
             val denyUi = evidence.optJSONObject("approvalUiDeny") ?: JSONObject()
-            val notif = evidence.optJSONObject("notificationAllowOnce") ?: JSONObject()
-            val allow = evidence.optJSONObject("allowOnce") ?: JSONObject()
-            val trust = evidence.optJSONObject("alwaysTrust") ?: JSONObject()
+            val notif = evidence.optJSONObject("notificationApprove") ?: JSONObject()
+            val approved = evidence.optJSONObject("approve") ?: JSONObject()
             val persistent = evidence.optJSONObject("persistentReload") ?: JSONObject()
             val multiEv = evidence.optJSONObject("multiSession") ?: JSONObject()
             val rotEv = evidence.optJSONObject("rotation")?.optJSONObject("details") ?: JSONObject()
@@ -1177,22 +1177,46 @@ class P1Instrumentation : Instrumentation() {
             assertions.put("consentOnceInMainFlow", consentBeforeRestart == 1)
             assertions.put("projectionStarted", startsBeforeRestart >= 1)
             assertions.put("noProjectionStopInMainFlow", stopsBeforeRestart == 0)
-            assertions.put("allowOnceApproved", allow.optInt("pendingAfter", -1) == 0)
-            assertions.put("allowOnceCreatedNoTrustedDevice", allow.optInt("trustedDevicesAfter", -1) == 0)
-            assertions.put("allowOnceUiClosed", allow.optBoolean("approvalActivityClosed", false))
-            assertions.put("allowOnceSessionStreamed", allow.optInt("offers", 0) >= 1 && allow.optInt("streaming", 0) >= 1 && allow.optInt("connectedSessions", 0) >= 1)
-            assertions.put("alwaysTrustCreatedDevice", trust.optInt("trustedDeviceCount", 0) >= 1 && trust.optInt("deviceViews", 0) >= 1)
-            assertions.put("alwaysTrustDeviceStorePersisted", trust.optBoolean("deviceStoreExists", false) && trust.optLong("deviceStoreBytes", 0) > 10)
-            assertions.put("deviceAuthBypassDebugHarnessOnly", trust.optBoolean("deviceAuthBypass", false))
+            val approvalUis = listOf(approveUi, denyUi)
+            assertions.put(
+                "approvalUiOnlyApprove",
+                approvalUis.all {
+                    it.optBoolean("onlyApproveAction", false) &&
+                        !it.optBoolean("legacyAllowOnceShown", true) &&
+                        !it.optBoolean("legacyAlwaysTrustShown", true)
+                }
+            )
+            assertions.put(
+                "approvalNotAutoApproved",
+                approvalUis.all {
+                    it.optInt("pendingCount", 0) >= 1 && !it.optBoolean("autoApprove", true)
+                }
+            )
+            assertions.put("approveClearedPending", approved.optInt("pendingAfter", -1) == 0)
+            assertions.put(
+                "approveCreatedTrustedDevice",
+                approved.optInt("trustedDeviceCount", 0) >= 1 && approved.optInt("deviceViews", 0) >= 1
+            )
+            assertions.put(
+                "approveDeviceStorePersisted",
+                approved.optBoolean("deviceStoreExists", false) && approved.optLong("deviceStoreBytes", 0) > 10
+            )
+            assertions.put("approveUiClosed", approved.optBoolean("approvalActivityClosed", false))
+            assertions.put(
+                "approveSessionStreamed",
+                approved.optInt("offers", 0) >= 1 && approved.optInt("streaming", 0) >= 1 &&
+                    approved.optInt("connectedSessions", 0) >= 1
+            )
+            assertions.put("deviceAuthBypassDebugHarnessOnly", approved.optBoolean("deviceAuthBypass", false))
             assertions.put(
                 "persistentReloadAutoConnect",
-                persistent.optInt("offers", 0) >= 3 && persistent.optInt("streaming", 0) >= 3 &&
+                persistent.optInt("offers", 0) >= 2 && persistent.optInt("streaming", 0) >= 2 &&
                     persistent.optInt("pending", -1) == 0 && persistent.optInt("trustedDevices", 0) == 1
             )
             assertions.put(
                 "multiSessionConcurrent",
                 multiEv.optInt("liveSessions", 0) >= 2 && multiEv.optInt("connectedSessions", 0) >= 2 &&
-                    multiEv.optInt("offers", 0) >= 4
+                    multiEv.optInt("offers", 0) >= 3
             )
             val multiSlotArr = multiEv.optJSONArray("relaySlots")
             val multiDistinctSlots = if (multiSlotArr == null) {
@@ -1201,24 +1225,23 @@ class P1Instrumentation : Instrumentation() {
                 (0 until multiSlotArr.length()).map { multiSlotArr.optInt(it, -1) }.filter { it >= 0 }.toSet().size
             }
             assertions.put("multiSessionTwoRelaySlots", !HostConfig.relayMode || multiDistinctSlots >= 2)
-            assertions.put("approvalUiSecureFlag", allowUi.optBoolean("secureFlag", false) && trustUi.optBoolean("secureFlag", false) && denyUi.optBoolean("secureFlag", false))
-            assertions.put("approvalUiStatsSecure", allowUi.optBoolean("statsSecure", false) && trustUi.optBoolean("statsSecure", false) && denyUi.optBoolean("statsSecure", false))
+            assertions.put("approvalUiSecureFlag", approveUi.optBoolean("secureFlag", false) && denyUi.optBoolean("secureFlag", false))
+            assertions.put("approvalUiStatsSecure", approveUi.optBoolean("statsSecure", false) && denyUi.optBoolean("statsSecure", false))
             assertions.put(
                 "approvalUiObscuredTouchFilter",
-                allowUi.optBoolean("obscuredFilter", false) && trustUi.optBoolean("obscuredFilter", false) &&
-                    denyUi.optBoolean("obscuredFilter", false)
+                approveUi.optBoolean("obscuredFilter", false) && denyUi.optBoolean("obscuredFilter", false)
             )
             assertions.put(
                 "approvalUiObscuredTouchStats",
-                allowUi.optBoolean("statsObscuredFilter", false) && trustUi.optBoolean("statsObscuredFilter", false)
+                approveUi.optBoolean("statsObscuredFilter", false) && denyUi.optBoolean("statsObscuredFilter", false)
             )
-            assertions.put("approvalUiAdminResumed", allowUi.optBoolean("adminUiResumed", false) && trustUi.optBoolean("adminUiResumed", false))
+            assertions.put("approvalUiAdminResumed", approveUi.optBoolean("adminUiResumed", false) && denyUi.optBoolean("adminUiResumed", false))
             assertions.put(
                 "approvalCodeShownInUi",
-                allowUi.optBoolean("codeShown", false) && trustUi.optBoolean("codeShown", false) &&
-                    denyUi.optBoolean("codeShown", false) && allowUi.optBoolean("codeSixLetters", false)
+                approveUi.optBoolean("codeShown", false) &&
+                    denyUi.optBoolean("codeShown", false) && approveUi.optBoolean("codeSixLetters", false)
             )
-            assertions.put("approvalUiHidesRawRequest", allowUi.optBoolean("requestHandleNotShown", false) && trustUi.optBoolean("requestHandleNotShown", false))
+            assertions.put("approvalUiHidesRawRequest", approveUi.optBoolean("requestHandleNotShown", false) && denyUi.optBoolean("requestHandleNotShown", false))
             assertions.put("notificationGenericAndPrivate", notif.optBoolean("seen", false) && notif.optBoolean("generic", false) && !notif.optBoolean("leaksCodeOrName", true))
             assertions.put(
                 "rotationHandled",

@@ -191,7 +191,8 @@ final class UnifiedAuthTests: XCTestCase {
         let device = try XCTUnwrap(info.json["deviceId"] as? String)
         let trusted = try await pair(.persistent)
         XCTAssertEqual(trusted.status, 200)
-        XCTAssertEqual(trusted.json["scope"] as? String, "persistent")
+        XCTAssertEqual(trusted.json["ok"] as? Bool, true)
+        XCTAssertNil(trusted.json["scope"])
         let id = try XCTUnwrap(trusted.json["credentialId"] as? String)
         let secret = try XCTUnwrap(trusted.json["credential"] as? String)
         XCTAssertEqual(secret.count, 64)
@@ -231,20 +232,71 @@ final class UnifiedAuthTests: XCTestCase {
         XCTAssertEqual(expired.status, 401)
     }
 
-    func testOnceApprovalCookieIsShortLivedAndRetiredCodeIs404() async throws {
+    func testAdminApproveRequiresEmptyObjectAndPairResultHasNoScope() async throws {
         try await start()
-        let result = try await pair(.once)
-        XCTAssertEqual(result.status, 200)
-        XCTAssertEqual(result.json["scope"] as? String, "once")
-        XCTAssertNil(result.json["credential"])
-        let cookie = try result.sessionCookie()
-        XCTAssertEqual(result.headers["set-cookie"], cookie + "; Path=/; HttpOnly; SameSite=Strict; Secure")
+        let requested = try await call("pair-request", client, tls: true)
+        XCTAssertEqual(requested.status, 202)
+        let handle = try XCTUnwrap(requested.json["request"] as? String)
+        let pending = try await call("pair-result", ["request": handle], tls: true)
+        XCTAssertEqual(pending.status, 202)
+
+        let approvePath = "/api/access/pending/\(handle)/approve"
+        let instance = try XCTUnwrap(server)
+        let adminValue = await instance.adminSocketURL
+        let adminURL = try XCTUnwrap(adminValue)
+        let invalidBodies: [(String, Data)] = [
+            ("empty body", Data()),
+            ("non-object JSON", Data("[]".utf8)),
+            ("legacy once scope", Data("{\"scope\":\"once\"}".utf8)),
+            ("legacy persistent scope", Data("{\"scope\":\"persistent\"}".utf8)),
+            ("unknown key", Data("{\"unexpected\":true}".utf8))
+        ]
+        for (label, body) in invalidBodies {
+            let response = try AdminHTTPClient.request(
+                method: "POST",
+                path: approvePath,
+                body: body,
+                timeout: 5,
+                socketPath: adminURL.path
+            )
+            XCTAssertEqual(response.status, 400, label)
+            let payload = try JSONSerialization.jsonObject(with: response.body) as? [String: Any]
+            XCTAssertEqual(payload?["error"] as? String, "Invalid approval request.", label)
+        }
+        let stillPending = try await call("pair-result", ["request": handle], tls: true)
+        XCTAssertEqual(stillPending.status, 202)
+        let before = await server.accessSnapshot()
+        XCTAssertTrue(before.devices.isEmpty)
+        XCTAssertEqual(before.pending.count, 1)
+
+        let approved = try await call("access/pending/\(handle)/approve", [:], local: true)
+        XCTAssertEqual(approved.status, 200)
+        XCTAssertEqual(approved.json["ok"] as? Bool, true)
+        XCTAssertNil(approved.json["scope"])
+        let deviceID = try XCTUnwrap(approved.json["deviceId"] as? String)
+        XCTAssertFalse(deviceID.isEmpty)
+
+        let decided = try await call("pair-result", ["request": handle], tls: true)
+        XCTAssertEqual(decided.status, 200)
+        XCTAssertEqual(decided.json["ok"] as? Bool, true)
+        XCTAssertNil(decided.json["scope"])
+        XCTAssertEqual(decided.json["credentialId"] as? String, deviceID)
+        let secret = try XCTUnwrap(decided.json["credential"] as? String)
+        XCTAssertEqual(secret.count, 64)
+        let cookie = try decided.sessionCookie()
+        XCTAssertEqual(
+            decided.headers["set-cookie"],
+            cookie + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure"
+        )
+        let authenticated = try await call("device", tls: true, cookie: cookie)
+        XCTAssertEqual(authenticated.status, 200)
+        let replay = try await call("pair-result", ["request": handle], tls: true)
+        XCTAssertEqual(replay.status, 410)
+
         let gone = try await call("/T/A3K9M7", tls: true)
         XCTAssertEqual(gone.status, 404)
         let lower = try await call("/t/A3K9M7", tls: true)
         XCTAssertEqual(lower.status, 404)
-        let authenticated = try await call("device", tls: true, cookie: cookie)
-        XCTAssertEqual(authenticated.status, 200)
     }
 
     func testDenyBlocksSourceAndDoesNotCreateDevice() async throws {

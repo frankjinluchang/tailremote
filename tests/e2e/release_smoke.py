@@ -489,7 +489,7 @@ def _approve_pending_browser(
             admin_socket,
             f"/api/access/pending/{request_id}/approve",
             method="POST",
-            body={"scope": "once"},
+            body={},
         )
         return row
     raise RuntimeError(

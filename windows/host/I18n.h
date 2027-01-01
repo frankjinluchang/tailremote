@@ -19,8 +19,7 @@ enum class Key {
     PairTitle,
     PairContent,
     PairCode,
-    PairOnce,
-    PairTrust,
+    PairApprove,
     PairDeny,
 
     // Panel header & status
@@ -160,7 +159,6 @@ enum class Key {
     AccessPendingEmpty,
     AccessDevicesEmpty,
     AccessApprove,
-    AccessOnce,
     AccessDeny,
     AccessRevoke,
     AccessRefresh,

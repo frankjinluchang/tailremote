@@ -337,8 +337,9 @@ final class TSAccessTUNTests: XCTestCase {
         XCTAssertTrue(joined.contains("macOS"))
         XCTAssertTrue(joined.contains("100.64.0.9"))
         XCTAssertTrue(joined.contains("192.168.1.20"))
-        XCTAssertTrue(labels.contains(lang.t("access.once")))
-        XCTAssertTrue(labels.contains(lang.t("access.trust")))
+        XCTAssertTrue(labels.contains(lang.t("access.approve")))
+        XCTAssertFalse(labels.contains("Allow Once"))
+        XCTAssertFalse(labels.contains("Always Trust"))
         XCTAssertTrue(labels.contains(lang.t("access.deny")))
         XCTAssertTrue(labels.contains(lang.t("access.revoke")))
         XCTAssertTrue(joined.contains(lang.t("access.unattended")))
@@ -358,5 +359,24 @@ final class TSAccessTUNTests: XCTestCase {
         XCTAssertTrue(emptyLabels.contains(lang.t("access.noPending")))
         XCTAssertTrue(emptyLabels.contains(lang.t("access.noDevices")))
         XCTAssertTrue(emptyLabels.contains("Device limit reached."))
+    }
+
+    @MainActor
+    func testApprovalLabelsAreApproveOnlyAcrossLocales() {
+        let codes = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"]
+        for code in codes {
+            let table = AppLanguage.strings[code] ?? [:]
+            XCTAssertNotNil(table["access.approve"], code)
+            XCTAssertNotNil(table["pair.approve"], code)
+            XCTAssertNil(table["access.once"], code)
+            XCTAssertNil(table["access.trust"], code)
+            XCTAssertNil(table["pair.once"], code)
+            XCTAssertNil(table["pair.trust"], code)
+            for key in AppLanguage.pairKeys {
+                XCTAssertNotNil(table[key], "\(code) missing \(key)")
+            }
+        }
+        XCTAssertEqual(AppLanguage.strings["en"]?["access.approve"], "Approve")
+        XCTAssertEqual(AppLanguage.strings["en"]?["pair.approve"], "Approve")
     }
 }

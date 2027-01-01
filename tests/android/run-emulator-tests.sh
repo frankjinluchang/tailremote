@@ -166,6 +166,9 @@ INSTALL_RC=$?
 if [ "$INSTALL_RC" -ne 0 ] || ! grep -q 'Success' "$ART/adb-install.log"; then
   fail_step "adb install failed (rc=$INSTALL_RC)"; cat "$ART/adb-install.log" >&2
 fi
+# P0 autoApprove now persists a trusted device; clear app data so repeated local runs
+# start from a fresh store and do not accumulate toward the 64-device cap.
+"${ADB[@]}" shell pm clear dev.tailremote.host >/dev/null 2>&1 || true
 "${ADB[@]}" shell svc power stayon true >/dev/null 2>&1 || true
 "${ADB[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 "${ADB[@]}" shell wm dismiss-keyguard >/dev/null 2>&1 || true

@@ -7,14 +7,17 @@
 #      PRODUCT flow on the phone (no auto-approve, no test pattern): idle trusted-device
 #      management from the app-private store (no service/listener), Start sharing, system
 #      consent once, in-app ApprovalActivity (FLAG_SECURE + obscured-touch filter + pairing
-#      code), Allow once, Always trust, trusted devices revoke, Deny, TLS identity restart,
+#      code), Approve (persistent trust), trusted devices revoke, Deny, TLS identity restart,
 #      Settings
 #   4. starts headless Chrome on the runner and drives the real web viewer through CDP:
-#      pairing-code overlay -> video (Allow once), cookie-clear -> overlay -> video (Always
-#      trust), persistent reload auto-connect, second tab multi-session, rotation while
-#      streaming, revoke -> overlay -> denied message + /api/auth-info 403
+#      pairing-code overlay -> video (Approve), persistent reload auto-connect, second
+#      isolated-context client multi-session, rotation while streaming, revoke -> overlay ->
+#      denied message + /api/auth-info 403
 #   5. collects results, screenshots, logcat, dumpsys notification and computes a pass/fail
 #      summary
+#
+# Optional: ANDROID_P1_LOCAL_PORT (default 17444) selects the host port forwarded to the
+# emulator's HTTPS 7444. Use a free port when another local emulator/test owns 17444.
 #
 # Artifacts: artifacts/android-p1/. Exit code 1 if any native test or E2E assertion fails.
 set -u -o pipefail
@@ -33,6 +36,11 @@ ADB=(adb)
 if [ -n "${ANDROID_SERIAL:-}" ]; then
   ADB=(adb -s "$ANDROID_SERIAL")
 fi
+P1_SERIAL="${ANDROID_SERIAL:-}"
+if [ -z "$P1_SERIAL" ]; then
+  P1_SERIAL="$("${ADB[@]}" get-serialno 2>/dev/null | tr -d '\r' || true)"
+fi
+LOCAL_HTTP_PORT="${ANDROID_P1_LOCAL_PORT:-17444}"
 
 FAIL=0
 INSTR_PID=""
@@ -50,7 +58,7 @@ fail_step() { echo "STEP FAILED: $*" >&2; FAIL=1; }
 
 cleanup() {
   set +e
-  if [ "$FORWARD_SET" = "1" ]; then "${ADB[@]}" forward --remove tcp:17444 >/dev/null 2>&1; fi
+  if [ "$FORWARD_SET" = "1" ]; then "${ADB[@]}" forward --remove tcp:"$LOCAL_HTTP_PORT" >/dev/null 2>&1; fi
   "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
   for pid in "$VIEWER_PID" "$ROTATE_PID" "$CHROME_PID" "$RELAY_PID" "$RELAY_PID2" "$LOG_PID" "$INSTR_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -216,13 +224,18 @@ timeout 900 "${ADB[@]}" shell am instrument -w -r \
   dev.tailremote.host/dev.tailremote.host.P1Instrumentation > "$ART/instrument.log" 2>&1 &
 INSTR_PID=$!
 
-"${ADB[@]}" forward tcp:17444 tcp:7444 > "$ART/adb-forward.log" 2>&1
+"${ADB[@]}" forward tcp:"$LOCAL_HTTP_PORT" tcp:7444 > "$ART/adb-forward.log" 2>&1
+FORWARD_LINE="$("${ADB[@]}" forward --list 2>/dev/null | tr -d '\r' | grep -E "tcp:${LOCAL_HTTP_PORT} tcp:7444" || true)"
+if [ "$FORWARD_LINE" != "${P1_SERIAL} tcp:${LOCAL_HTTP_PORT} tcp:7444" ]; then
+  fail_step "host port ${LOCAL_HTTP_PORT} is not forwarded to ${P1_SERIAL:-the test device} (adb forward --list: ${FORWARD_LINE:-none}); set ANDROID_P1_LOCAL_PORT to a free port"
+  exit 1
+fi
 FORWARD_SET=1
 
 # Wait for the HTTPS server to answer 401 on /api/status (unauthenticated).
 HTTP_CODE=""
 for i in $(seq 1 150); do
-  HTTP_CODE="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 https://127.0.0.1:17444/api/status 2>/dev/null || true)"
+  HTTP_CODE="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 "https://127.0.0.1:${LOCAL_HTTP_PORT}/api/status" 2>/dev/null || true)"
   if [ "$HTTP_CODE" = "401" ]; then break; fi
   if [ $((i % 10)) -eq 0 ]; then say "waiting for HTTPS (status=${HTTP_CODE:-none})"; fi
   if ! kill -0 "$INSTR_PID" 2>/dev/null; then say "instrumentation exited before HTTPS was ready"; break; fi
@@ -280,9 +293,9 @@ else
       say "starting viewer P1 E2E in the background"
       timeout 780 node "$REPO_ROOT/tests/android/viewer-e2e-p1.mjs" \
         --cdp 9222 \
-        --url https://127.0.0.1:17444/ \
+        --url "https://127.0.0.1:${LOCAL_HTTP_PORT}/" \
         --out "$ART/viewer" \
-        --debug-url https://127.0.0.1:17444/p0/debug > "$ART/viewer-e2e.log" 2>&1 &
+        --debug-url "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" > "$ART/viewer-e2e.log" 2>&1 &
       VIEWER_PID=$!
 
       # Rotation coordinator: once the viewer has both pages streaming and is waiting
@@ -307,7 +320,7 @@ else
           "${ADB[@]}" shell settings put system user_rotation 1 >/dev/null 2>&1 || true
           resizes=0
           for i in $(seq 1 45); do
-            resizes="$(curl -sk --max-time 3 https://127.0.0.1:17444/p0/debug 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
+            resizes="$(curl -sk --max-time 3 "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
             if [ "${resizes:-0}" -ge 1 ]; then break; fi
             sleep 1
           done
@@ -316,7 +329,7 @@ else
           say "rotation: back to portrait (user_rotation 0)"
           "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
           for i in $(seq 1 45); do
-            resizes="$(curl -sk --max-time 3 https://127.0.0.1:17444/p0/debug 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
+            resizes="$(curl -sk --max-time 3 "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
             if [ "${resizes:-0}" -ge 2 ]; then break; fi
             sleep 1
           done
@@ -468,8 +481,7 @@ for k, v in (res_obj.get('assertions') or {}).items():
 device_evidence = res_obj.get('evidence') if isinstance(res_obj.get('evidence'), dict) else {}
 expected_device_evidence = [
     'idleAccess', 'idleDevices', 'idleRevoke', 'launch', 'startViaUi', 'sharingReady',
-    'approvalUiAllowOnce', 'notificationAllowOnce',
-    'allowOnce', 'approvalUiAlwaysTrust', 'notificationAlwaysTrust', 'alwaysTrust',
+    'approvalUiApprove', 'notificationApprove', 'approve',
     'persistentReload', 'multiSession', 'rotationLandscape', 'rotation', 'devicesUi',
     'revoke', 'approvalUiDeny', 'deny', 'tlsRestart', 'settingsUi', 'h264', 'assertions',
 ]
@@ -483,8 +495,8 @@ if missing_device or res_obj.get('failure'):
 check('device.consent_requests_once', stats.get('consentRequests') == 1, stats.get('consentRequests'))
 check('device.projection_starts', (stats.get('projectionStarts') or 0) >= 1, stats.get('projectionStarts'))
 check('device.no_unexpected_projection_stop', stats.get('projectionStops') == 0, stats.get('projectionStops'))
-check('device.offers_main_flow', (stats.get('offerCount') or 0) >= 4, stats.get('offerCount'))
-check('device.streaming_sessions', len(stats.get('streamingSessionIds') or []) >= 4, len(stats.get('streamingSessionIds') or []))
+check('device.offers_main_flow', (stats.get('offerCount') or 0) >= 3, stats.get('offerCount'))
+check('device.streaming_sessions', len(stats.get('streamingSessionIds') or []) >= 3, len(stats.get('streamingSessionIds') or []))
 check('device.rotation_resizes', (stats.get('captureResizes') or 0) >= 2, stats.get('captureResizes'))
 check('device.capture_still_active', stats.get('captureActive') is True)
 check('device.keyframes_sent', (stats.get('keyframesSent') or 0) > 0, stats.get('keyframesSent'))
@@ -504,7 +516,7 @@ check('logcat.device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass', s
 check('logcat.idle_device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)) >= 1, len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)))
 tls_lines = re.findall(r'STAGE tls_identity [^\n]*', stage_log)
 check('logcat.tls_identity_two_starts', len(tls_lines) >= 2 and any('keyReused=true' in l for l in tls_lines[1:]), f"starts={len(tls_lines)}")
-check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve_once', r'STAGE ui_approve_always', r'STAGE ui_deny', r'STAGE ui_revoke_device']))
+check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve code=', r'STAGE ui_deny', r'STAGE ui_revoke_device']))
 check('logcat.p1_result_ready_ok', 'P1_RESULT_READY ok=true' in stage_log or 'P1_RESULT_READY ok=true' in logcat)
 check('logcat.no_flow_failed', 'STAGE p1_flow_failed' not in stage_log and 'STAGE flow_failed' not in stage_log)
 
@@ -519,8 +531,8 @@ check('viewer.no_errors', not viewer_errors, json.dumps(viewer_errors)[:700] if 
 for k, v in vassert.items():
     check(f'viewer.{k}', v is True)
 expected_viewer_phases = [
-    'allowOnce', 'alwaysTrust', 'persistentReload', 'multiSession', 'rotationLandscape',
-    'rotationPortrait', 'revokeApproval', 'denied',
+    'approve', 'persistentReload', 'multiSession', 'rotationLandscape', 'rotationPortrait',
+    'revokeApproval', 'denied',
 ]
 completed_viewer = [p for p in expected_viewer_phases if p in vphases]
 missing_viewer = [p for p in expected_viewer_phases if p not in vphases]
@@ -529,8 +541,8 @@ check('viewer.flow_phases_complete', len(missing_viewer) == 0,
 lines.append(f'  viewer.completed_phases={",".join(completed_viewer)}')
 if missing_viewer or viewer_errors:
     lines.append(f'  viewer.aborted: missing={",".join(missing_viewer)} errors={json.dumps(viewer_errors)[:700]}')
-for name in ['viewer-approval-once.png', 'viewer-once.png', 'viewer-approval-always.png', 'viewer-always.png',
-             'viewer-persistent.png', 'viewer-multisession.png', 'viewer-rotation-landscape.png',
+for name in ['viewer-approval-approve.png', 'viewer-approved.png', 'viewer-persistent.png',
+             'viewer-multisession.png', 'viewer-rotation-landscape.png',
              'viewer-rotation-portrait.png', 'viewer-approval-denied.png', 'viewer-denied.png']:
     shot = os.path.join(art, 'viewer', name)
     check(f'viewer.screenshot_{name}', os.path.isfile(shot) and os.path.getsize(shot) > 5000,
@@ -542,8 +554,8 @@ check('artifacts.tls_store_exists', 'identity.json' in open(os.path.join(art, 'a
 
 lines.append('')
 lines.append('P1 evidence:')
-for section in ['approvalUiAllowOnce', 'approvalUiAlwaysTrust', 'approvalUiDeny', 'notificationAllowOnce', 'allowOnce',
-                'alwaysTrust', 'persistentReload', 'multiSession', 'rotation', 'devicesUi', 'revoke', 'deny', 'tlsRestart', 'settingsUi', 'h264']:
+for section in ['approvalUiApprove', 'approvalUiDeny', 'notificationApprove', 'approve',
+                'persistentReload', 'multiSession', 'rotation', 'devicesUi', 'revoke', 'deny', 'tlsRestart', 'settingsUi', 'h264']:
     ev = (res.get('evidence') or {}).get(section) if isinstance(res, dict) else None
     if ev is not None:
         lines.append(f'  {section}={json.dumps(ev)}')

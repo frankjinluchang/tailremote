@@ -207,8 +207,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
                                req->peer_ip))) {
         direct_revoked = true;
     }
-    bool used = req->auth_id[0] && !direct_revoked && !tr_auth_can_offer_locked(host, owner);
-    if (!is_stopping && !direct_revoked && !used) {
+    if (!is_stopping && !direct_revoked) {
         int sess_slot = -1;
         int pend_slot = -1;
         bool replaceable = false;
@@ -240,9 +239,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 
     if (is_stopping || direct_revoked || !has_slot) {
         tr_json_free(body);
-        if (used) {
-            tailhttp_send_error(conn, 403, "Approval already used.", NULL, false);
-        } else if (direct_revoked) {
+        if (direct_revoked) {
             tailhttp_send_error(conn, 401, "Approval revoked.", NULL, false);
         } else {
             tailhttp_send_error(conn, is_stopping ? 503 : 429,
@@ -478,7 +475,6 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
                 }
                 s->startup_started = true;
                 host->sessions[i] = s;
-                if (s->authenticated) tr_auth_bind_locked(host, owner, s->id);
                 tr_vdisp_on_session_attached(&host->vdisp, s->display_id);
                 published = true;
                 tr_host_refresh_idle_inhibit_locked(host);

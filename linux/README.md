@@ -17,7 +17,7 @@ Native C11 Wayland host with PipeWire audio, Wayland/portal capture and input, h
 
 Enable HTTPS Certificates in your [Tailscale Admin Console](https://login.tailscale.com/admin/dns) (or switch TailRemote to **LAN / VPN** mode), then run `tailremote status` or open the Hub UI (`tailremote`) to connect.
 
-Browser access over Tailscale Serve, in **LAN / VPN** mode, and on headless Direct mode is **approval-only**. Each browser must be approved once from the Hub's **Access** tab or with `tailremote access`. Opening a Serve or Direct Network URL shows a waiting page with a display-only six-letter pairing code; the host shows the same pending request and code, and approving it grants access. The Direct share URL and QR code contain only the HTTPS origin (`https://<ip>:<port>/`), never an access token. The retired shared token and its surfaces (`?token=`, `/T/` and `/t/` links, `tr_auth`, token export/rotation) are rejected and do not authenticate. Legacy `access.json` state, `tr_device` cookies, and previously trusted devices are not migrated: re-approve browsers and re-provision unattended devices. Use LAN / VPN mode only on a trusted private network or inside an encrypted VPN.
+Browser access over Tailscale Serve, in **LAN / VPN** mode, and on headless Direct mode is **approval-only**. Each browser must be approved from the Hub's **Access** tab, the desktop prompt, or `tailremote access`; approval is always persistent: the only approval action is **Approve**, which trusts the device until it is revoked. There is no one-time approval option. Opening a Serve or Direct Network URL shows a waiting page with a display-only six-letter pairing code; the host shows the same pending request and code, and approving it grants access. The Direct share URL and QR code contain only the HTTPS origin (`https://<ip>:<port>/`), never an access token. The retired shared token and its surfaces (`?token=`, `/T/` and `/t/` links, `tr_auth`, token export/rotation) are rejected and do not authenticate. Legacy `access.json` state, `tr_device` cookies, and previously trusted devices are not migrated: re-approve browsers and re-provision unattended devices. Use LAN / VPN mode only on a trusted private network or inside an encrypted VPN.
 
 On the Linux host, a browser running on the host itself can open this node's own Tailscale Serve URL. It follows the same flow as any other tailnet browser: it gets the waiting page and pairing code, has no access to data routes until approved, and appears as a pending request in the Hub's **Access** tab. Approve it there (matching the pairing code) or with `tailremote access approve <id|code>` to turn it into an approved device; it can be revoked at any time.
 
@@ -32,7 +32,6 @@ tailremote up --direct --web-dir /usr/share/tailremote/web
 tailremote status
 tailremote access pending                 # requests show a pairing code
 tailremote access approve <id|code>       # resolves codes client-side
-tailremote access approve <id|code> --once
 tailremote access deny <id|code>
 tailremote access devices
 tailremote access revoke <device-id>

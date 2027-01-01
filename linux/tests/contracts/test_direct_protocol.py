@@ -25,8 +25,6 @@ TAILNET = {"Host": "desk.ts.net:7443", "X-Forwarded-For": "100.64.0.2"}
 CLEAR_COOKIE = "tr_sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
 PERSISTENT_COOKIE = re.compile(
     r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure$")
-ONCE_COOKIE = re.compile(
-    r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Secure$")
 OFFER_SDP = "\r\n".join([
     "v=0", "o=- 6003 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0",
     "m=video 9 UDP/TLS/RTP/SAVPF 104", "c=IN IP4 127.0.0.1",
@@ -224,7 +222,8 @@ class DirectProtocol(unittest.TestCase):
     def approve_device(self, *, tls=False, tailnet=False):
         handle = self.pair_request(tls=tls, tailnet=tailnet)
         data, headers = self.prompt_decide(handle, "y", tls=tls, tailnet=tailnet)
-        self.assertEqual(data["scope"], "persistent")
+        self.assertIs(data.get("ok"), True)
+        self.assertNotIn("scope", data)
         return self.session(headers.get("set-cookie"))
 
     def make_offer(self, *, tls=False, tailnet=False, cookie, client_id="probe"):
@@ -322,7 +321,8 @@ class DirectProtocol(unittest.TestCase):
             self.assertEqual(pending_res, {"status": "pending"})
 
             data, headers = self.prompt_decide(handle, "y", tls=True)
-            self.assertEqual(data["scope"], "persistent")
+            self.assertIs(data.get("ok"), True)
+            self.assertNotIn("scope", data)
             self.assertRegex(data["credentialId"], r"^[0-9a-f]{32}$")
             self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
             cred_id = data["credentialId"]
@@ -385,6 +385,8 @@ class DirectProtocol(unittest.TestCase):
         with self.host():
             handle = self.pair_request(tls=True)
             data, headers = self.prompt_decide(handle, "y", tls=True)
+            self.assertIs(data.get("ok"), True)
+            self.assertNotIn("scope", data)
             cred_id = data["credentialId"]
             secret = data["credential"]
             cookie = self.session(headers.get("set-cookie"))
@@ -405,22 +407,42 @@ class DirectProtocol(unittest.TestCase):
                                     "credential": secret}, tls=True, status=401)
             self.assertFalse(stored.exists())
 
-    def test_once_flow_and_restart(self):
+    def test_admin_approve_requires_empty_object(self):
         with self.host():
             handle = self.pair_request(tls=True)
-            data, headers = self.prompt_decide(handle, "o", tls=True)
-            self.assertEqual(data, {"ok": True, "scope": "once"})
-            self.assertNotIn("credential", data)
+            approve_path = f"/api/access/pending/{handle['request']}/approve"
+            for body in (None, [], {"scope": "once"}, {"scope": "persistent"},
+                         {"anything": True}):
+                _, error, _ = self.admin_call("POST", approve_path, body, status=400)
+                self.assertEqual(error, {"error": "Invalid approval request."})
+                # Rejection is atomic: pending stays queued and no device exists.
+                _, access, _ = self.admin_call("GET", "/api/access")
+                self.assertEqual([row["id"] for row in access["pending"]],
+                                 [handle["request"]])
+                self.assertEqual(access["devices"], [])
+                self.assertFalse(list(self.root.glob("trusted-*")))
+                self.call("/api/pair-result", {"request": handle["request"]},
+                          tls=True, status=202)
+
+            _, approved, _ = self.admin_call("POST", approve_path, {})
+            self.assertEqual(set(approved), {"ok", "deviceId"})
+            self.assertIs(approved["ok"], True)
+            self.assertRegex(approved["deviceId"], r"^[0-9a-f]{32}$")
+            data, headers = self.wait_result(handle, tls=True)
+            self.assertEqual(set(data), {"ok", "credentialId", "credential"})
+            self.assertIs(data["ok"], True)
+            self.assertNotIn("scope", data)
+            self.assertEqual(data["credentialId"], approved["deviceId"])
+            self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
             set_cookie = headers.get("set-cookie")
-            self.assertIsNotNone(ONCE_COOKIE.match(set_cookie or ""), set_cookie)
+            self.assertIsNotNone(PERSISTENT_COOKIE.match(set_cookie or ""), set_cookie)
             cookie = self.session(set_cookie)
-            self.assertFalse(list(self.root.glob("trusted-*")))
             self.call("/api/device", tls=True, cookie=cookie)
             self.call("/api/access", tls=True, cookie=cookie, status=404)
             # A token-shaped cookie never authenticates.
             self.call("/api/device", tls=True, cookie="tr_sess=A3K9M7", status=401)
         with self.host():
-            self.call("/api/device", tls=True, cookie=cookie, status=401)
+            self.call("/api/device", tls=True, cookie=cookie)
 
     def test_deny_flow(self):
         with self.host():
@@ -454,7 +476,7 @@ class DirectProtocol(unittest.TestCase):
             handle = self.pair_request(tailnet=True,
                                        device={"name": "Chrome", "platform": "web"})
             data, headers = self.prompt_decide(handle, "y", tailnet=True)
-            self.assertEqual(data, {"ok": True, "scope": "persistent"})
+            self.assertEqual(data, {"ok": True})
             self.assertNotIn("credential", data)
             set_cookie = headers.get("set-cookie")
             match = PERSISTENT_COOKIE.match(set_cookie or "")
@@ -502,13 +524,17 @@ class DirectProtocol(unittest.TestCase):
                 self.assertIn("createdAt", row)
                 self.assertIn("expiresAt", row)
 
-            # Approve by lowercase code, once.
+            # Approve by lowercase code; approval is always persistent.
             first = pending[0]
-            res = self.cli(["access", "approve", first["code"].lower(), "--once",
-                            "--json"])
-            self.assertEqual(json.loads(res.stdout), {"ok": True, "scope": "once"})
+            res = self.cli(["access", "approve", first["code"].lower(), "--json"])
+            first_approval = json.loads(res.stdout)
+            self.assertEqual(set(first_approval), {"ok", "deviceId"})
+            self.assertIs(first_approval["ok"], True)
+            self.assertRegex(first_approval["deviceId"], r"^[0-9a-f]{32}$")
             data, _ = self.wait_result(requests[0], tls=True, source="127.0.0.9")
-            self.assertEqual(data, {"ok": True, "scope": "once"})
+            self.assertIs(data.get("ok"), True)
+            self.assertNotIn("scope", data)
+            self.assertEqual(data["credentialId"], first_approval["deviceId"])
             self.assertEqual(len(self.pending_json()["pending"]), 4)
 
             # A second pending stays pending until decided.
@@ -527,14 +553,17 @@ class DirectProtocol(unittest.TestCase):
             self.assertEqual(headers.get("set-cookie"), CLEAR_COOKIE)
             self.assertEqual(len(self.pending_json()["pending"]), 3)
 
-            # Approve by id, default persistent.
+            # Approve by id (persistent).
             res = self.cli(["access", "approve", fifth["request"], "--json"])
             approved = json.loads(res.stdout)
-            self.assertEqual(approved["scope"], "persistent")
+            self.assertEqual(set(approved), {"ok", "deviceId"})
+            self.assertIs(approved["ok"], True)
             self.assertRegex(approved["deviceId"], r"^[0-9a-f]{32}$")
             data, headers = self.wait_result(fifth, tls=True,
                                              source="127.0.0.10")
-            self.assertEqual(data["scope"], "persistent")
+            self.assertIs(data.get("ok"), True)
+            self.assertNotIn("scope", data)
+            self.assertEqual(data["credentialId"], approved["deviceId"])
             self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
             self.assertIsNotNone(PERSISTENT_COOKIE.match(headers.get("set-cookie") or ""))
             self.assertEqual(len(self.pending_json()["pending"]), 2)
@@ -559,8 +588,10 @@ class DirectProtocol(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 res = self.cli(["access", "deny", bad], check=False)
                 self.assertNotEqual(res.returncode, 0)
-            res = self.cli(["access", "approve", pending[0]["id"], "--bogus"], check=False)
-            self.assertNotEqual(res.returncode, 0)
+            for opt in ("--once", "--bogus"):
+                res = self.cli(["access", "approve", pending[0]["id"], opt], check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Unknown option", res.stderr)
 
     def test_validation_and_rate_limits(self):
         with self.host():
@@ -627,7 +658,8 @@ class DirectProtocol(unittest.TestCase):
                 res = self.cli(["access", "approve", handle["code"]])
                 self.assertIn("Approved pending request", res.stdout)
                 data, headers = self.wait_result(handle, tls=True)
-                self.assertEqual(data["scope"], "persistent")
+                self.assertIs(data.get("ok"), True)
+                self.assertNotIn("scope", data)
                 self.assertRegex(data["credential"], r"^[0-9a-f]{64}$")
                 cookie = self.session(headers.get("set-cookie"))
                 self.call("/api/device", tls=True, cookie=cookie)
@@ -700,13 +732,26 @@ class DirectProtocol(unittest.TestCase):
             self.assertEqual(status["scrollDirection"], "traditional")
 
             handle = self.pair_request(tls=True)
-            res = self.cli(["access", "approve", handle["code"], "--once"])
-            self.assertIn("Approved pending request", res.stdout)
+            approve_path = f"/api/access/pending/{handle['request']}/approve"
+            # Legacy scope requests are rejected without changing pending state.
+            _, rejected, _ = self.admin_call(
+                "POST", approve_path, {"scope": "once"}, status=400)
+            self.assertEqual(rejected, {"error": "Invalid approval request."})
+            _, pending_rows, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual([row["id"] for row in pending_rows["pending"]],
+                             [handle["request"]])
+            _, approved, _ = self.admin_call("POST", approve_path, {})
+            self.assertEqual(set(approved), {"ok", "deviceId"})
+            self.assertIs(approved["ok"], True)
+            self.assertRegex(approved["deviceId"], r"^[0-9a-f]{32}$")
             data, headers = self.wait_result(handle, tls=True)
-            self.assertEqual(data, {"ok": True, "scope": "once"})
-            self.assertIsNotNone(ONCE_COOKIE.match(headers.get("set-cookie") or ""))
-            once_cookie = self.session(headers.get("set-cookie"))
-            self.call("/api/device", tls=True, cookie=once_cookie)
+            self.assertEqual(set(data), {"ok", "credentialId", "credential"})
+            self.assertIs(data["ok"], True)
+            self.assertNotIn("scope", data)
+            self.assertEqual(data["credentialId"], approved["deviceId"])
+            self.assertIsNotNone(PERSISTENT_COOKIE.match(headers.get("set-cookie") or ""))
+            approved_cookie = self.session(headers.get("set-cookie"))
+            self.call("/api/device", tls=True, cookie=approved_cookie)
 
             self.call("/T/ABCDEF", tls=True, status=404)
             self.admin_call("GET", "/T/ABCDEF", status=404)
@@ -715,14 +760,13 @@ class DirectProtocol(unittest.TestCase):
             self.assertEqual(self.admin_sock.stat().st_mode & 0o777, 0o600)
             self.assertFalse((self.root / "local.key").exists())
 
-        # Restart in Direct mode: identity persists, unattended cookie restores,
-        # once cookie does not.
+        # Restart in Direct mode: identity and all approved cookies persist.
         with self.host("direct"):
             _, info2, _ = self.call("/api/auth-info", tls=True)
             self.assertEqual(info2["deviceId"], info["deviceId"])
             self.assertEqual(info2["hostKey"], info["hostKey"])
             self.call("/api/device", tls=True, cookie=cookie2)
-            self.call("/api/device", tls=True, cookie=once_cookie, status=401)
+            self.call("/api/device", tls=True, cookie=approved_cookie)
 
     def test_unattended_device_add_and_admin_aliases(self):
         with self.host():

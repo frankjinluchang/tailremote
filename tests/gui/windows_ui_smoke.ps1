@@ -855,6 +855,18 @@ try {
         if ($a -ne [IntPtr]::Zero -and [WinGuiHarness]::IsWindowVisible($a)) { return $a }
         return $null
     }
+    # The Access dialog exposes only the persistent Approve action; the removed
+    # once option must not be present as a button.
+    $approveButton = [WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', 'Approve')
+    $denyButton = [WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', 'Deny')
+    if ($approveButton -eq [IntPtr]::Zero -or $denyButton -eq [IntPtr]::Zero) {
+        throw "Access dialog is missing its Approve or Deny button"
+    }
+    foreach ($removed in @('Allow Once', 'Always Trust')) {
+        if ([WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', $removed) -ne [IntPtr]::Zero) {
+            throw "Access dialog still exposes removed option '$removed'"
+        }
+    }
     [void][WinGuiHarness]::PingWindow($accessDialog, 2000)
     [void][WinGuiHarness]::PostMessageW($accessDialog, [WinGuiHarness]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
     Wait-Until -Label 'TailRemote.AccessDialog close' -TimeoutMs 2500 -Condition {

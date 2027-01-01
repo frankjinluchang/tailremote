@@ -73,13 +73,11 @@ struct Tray {
             content += L"\n\n";
             content += i18n::format(i18n::tr(lang, Key::PairCode), L"{code}", code);
         }
-        const auto once = i18n::tr(lang, Key::PairOnce);
-        const auto trust = i18n::tr(lang, Key::PairTrust);
+        const auto approve = i18n::tr(lang, Key::PairApprove);
         const auto deny = i18n::tr(lang, Key::PairDeny);
-        const bool allowTrust = prompt.boolean("allowTrust", true);
+        const bool allowApprove = prompt.boolean("allowApprove", true);
         std::vector<TASKDIALOG_BUTTON> buttons;
-        buttons.push_back({102, once.c_str()});
-        if (allowTrust) buttons.push_back({101, trust.c_str()});
+        if (allowApprove) buttons.push_back({101, approve.c_str()});
         buttons.push_back({103, deny.c_str()});
         TASKDIALOGCONFIG config{sizeof(config)};
         config.dwFlags = TDF_USE_COMMAND_LINKS | TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION;
@@ -94,7 +92,7 @@ struct Tray {
         int choice = 0;
         TaskDialogIndirect(&config, &choice, nullptr, nullptr);
         if (!quitting && !autoClosed) {
-            exchange(choice == 101 ? "persistent" : choice == 102 ? "once" :
+            exchange(choice == 101 ? "persistent" :
                      choice == 103 ? "deny" : "unavailable");
         }
     }

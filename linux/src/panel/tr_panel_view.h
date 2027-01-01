@@ -191,13 +191,12 @@ enum {
     TR_PEER_ROW_H      = 56,
     TR_PEER_ACTION_W   = TR_QR_SIZE,
     TR_PEER_ACTION_H   = 28,
-    TR_ACCESS_PENDING_ROW_H = 96, /* name, code line, timing, and 3 actions */
+    TR_ACCESS_PENDING_ROW_H = 96, /* name, code line, timing, and 2 actions */
     TR_ACCESS_ROW_H         = 92,
     TR_ACCESS_PAD_Y         = 4,
     TR_ACCESS_EMPTY_H       = 64,
     TR_ACCESS_BTN_H         = 28,
-    TR_ACCESS_APPROVE_ONCE_W = 92,
-    TR_ACCESS_APPROVE_TRUST_W = 92,
+    TR_ACCESS_APPROVE_W     = 92,
     TR_ACCESS_DENY_W         = 54,
     TR_ACCESS_REVOKE_W       = 64,
 };
@@ -234,8 +233,7 @@ typedef enum {
     TR_HIT_PEER_ACTION, /* peer_index >= 0 */
     TR_HIT_PEER_NAME,   /* peer_index >= 0 */
     TR_HIT_PEER_ROW,    /* peer_index >= 0 */
-    TR_HIT_ACCESS_APPROVE_ONCE,  /* peer_index = pending index */
-    TR_HIT_ACCESS_APPROVE_TRUST, /* peer_index = pending index */
+    TR_HIT_ACCESS_APPROVE,       /* peer_index = pending index */
     TR_HIT_ACCESS_DENY,          /* peer_index = pending index */
     TR_HIT_ACCESS_REVOKE,        /* peer_index = device index */
     TR_HIT_UPDATE_SHEET_BACKDROP,
@@ -325,8 +323,7 @@ tr_rect_t tr_panel_peer_action_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn);
 tr_rect_t tr_panel_access_pending_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
-tr_rect_t tr_panel_access_approve_once_btn_rect(const tr_rect_t *row);
-tr_rect_t tr_panel_access_approve_trust_btn_rect(const tr_rect_t *row);
+tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row);
 double tr_panel_max_content_scroll(const tr_layout_t *l);

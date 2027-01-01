@@ -6,8 +6,7 @@ import AppKit
 final class HubAccessView {
     let content = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 9)
 
-    var onApproveOnce: ((String) -> Void)?
-    var onApproveTrust: ((String) -> Void)?
+    var onApprove: ((String) -> Void)?
     var onDeny: ((String) -> Void)?
     var onRevoke: ((String) -> Void)?
 
@@ -139,17 +138,11 @@ final class HubAccessView {
         }
         let metaLabel = makeMetaLabel(metaText)
 
-        let onceButton = ModernButton(
-            variant: .secondary,
-            compact: true,
-            title: lang.t("access.once"),
-            onClick: { [weak self] in self?.onApproveOnce?(item.id) }
-        )
-        let trustButton = ModernButton(
+        let approveButton = ModernButton(
             variant: .primary,
             compact: true,
-            title: lang.t("access.trust"),
-            onClick: { [weak self] in self?.onApproveTrust?(item.id) }
+            title: lang.t("access.approve"),
+            onClick: { [weak self] in self?.onApprove?(item.id) }
         )
         let denyButton = ModernButton(
             variant: .secondary,
@@ -159,16 +152,10 @@ final class HubAccessView {
         )
 
         let atDeviceLimit = state.accessDevices.count >= state.accessMaxDevices
-        onceButton.isEnabled = !busy
-        trustButton.isEnabled = !busy && !atDeviceLimit
+        approveButton.isEnabled = !busy && !atDeviceLimit
         denyButton.isEnabled = !busy
-        if atDeviceLimit {
-            trustButton.toolTip = lang.t("access.deviceLimit")
-        } else {
-            trustButton.toolTip = lang.t("access.approve")
-        }
-        onceButton.customAccessibilityLabel = lang.t("access.once") + " " + titleText
-        trustButton.customAccessibilityLabel = lang.t("access.trust") + " " + titleText
+        approveButton.toolTip = atDeviceLimit ? lang.t("access.deviceLimit") : lang.t("access.approve")
+        approveButton.customAccessibilityLabel = lang.t("access.approve") + " " + titleText
         denyButton.customAccessibilityLabel = lang.t("access.deny") + " " + titleText
 
         let titleStack = HubTheme.makeStack(
@@ -184,7 +171,7 @@ final class HubAccessView {
             spacing: 10
         )
         let buttonsRow = HubTheme.makeStack(
-            [HubTheme.makeSpacer(), onceButton, trustButton, denyButton],
+            [HubTheme.makeSpacer(), approveButton, denyButton],
             orientation: .horizontal,
             alignment: .centerY,
             spacing: 6

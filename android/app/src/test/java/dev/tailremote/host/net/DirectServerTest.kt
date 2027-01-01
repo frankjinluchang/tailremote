@@ -36,7 +36,7 @@ class DirectServerTest {
 
     private class Sessions : SessionApi {
         val map = LinkedHashMap<String, String>()
-        override fun createSession(offerSdp: String, ownerGrantId: String, replaceSid: String?): JSONObject {
+        override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
             val id = "s".padEnd(32, '0')
             map[id] = ownerGrantId
             return JSONObject().put("sessionID", id).put("sdp", "v=0\r\n")
@@ -44,8 +44,6 @@ class DirectServerTest {
         override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean =
             if (map[sessionId] == ownerGrantId) { map.remove(sessionId); true } else false
         override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean = map[sessionId] == ownerGrantId
-        override fun currentSessionIdForOwner(ownerGrantId: String): String? =
-            map.entries.firstOrNull { it.value == ownerGrantId }?.key
         override fun endSessionsForOwner(ownerGrantId: String): Int {
             val n = map.count { it.value == ownerGrantId }
             map.entries.removeAll { it.value == ownerGrantId }
@@ -174,11 +172,14 @@ class DirectServerTest {
                 "POST /api/pair-result HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nContent-Length: ${pairResBody.length}\r\n\r\n$pairResBody"
             )
             assertEquals(200, status(pairRes))
-            assertEquals("once", JSONObject(body(pairRes)).getString("scope"))
+            val pairResJson = JSONObject(body(pairRes))
+            assertTrue(pairResJson.getBoolean("ok"))
+            assertFalse("pair-result must not advertise a scope", pairResJson.has("scope"))
             val setCookie = header(pairRes, "Set-Cookie")!!
             assertTrue(setCookie.contains("HttpOnly"))
             assertTrue(setCookie.contains("SameSite=Strict"))
             assertTrue(setCookie.contains("Secure"))
+            assertTrue(setCookie.contains("Max-Age=31536000"))
             val cookie = "tr_sess=" + setCookie.removePrefix("tr_sess=").substringBefore(";")
 
             // Authenticated status + offer + stream + delete.
@@ -204,8 +205,14 @@ class DirectServerTest {
                 "DELETE /api/sessions/$sid HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nCookie: $cookie\r\n\r\n"
             )
             assertEquals(200, status(del))
-            // The single-use grant ended with its session.
-            assertEquals(401, status(exchange(port, "GET /api/status HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n")))
+            // Persistent trust survives session deletion: the same cookie can reconnect.
+            assertEquals(200, status(exchange(port, "GET /api/status HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n\r\n")))
+            val reconnect = exchange(
+                port,
+                "POST /api/offer HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nCookie: $cookie\r\n" +
+                    "Content-Length: ${offerBody.length}\r\n\r\n$offerBody"
+            )
+            assertEquals(200, status(reconnect))
 
             // Debug endpoint is served unauthenticated when enabled.
             val dbg = exchange(port, "GET /p0/debug HTTP/1.1\r\nHost: $host\r\n\r\n")

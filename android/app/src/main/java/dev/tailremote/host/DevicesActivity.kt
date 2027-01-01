@@ -18,7 +18,8 @@ import java.util.Locale
 
 /**
  * Trusted browsers (persistent devices). Each row shows what the host knows about the
- * device and offers Revoke, gated by device auth and a confirmation dialog. A revoke that
+ * device and offers Revoke, gated by device auth and a confirmation dialog. A device with
+ * no secure lock screen revokes without device auth and shows an inline note. A revoke that
  * could not be persisted (device store write failure) is reported explicitly: the grant is
  * gone for this sharing period but would return after a restart.
  *
@@ -33,6 +34,7 @@ class DevicesActivity : AdminActivity() {
     private lateinit var listView: LinearLayout
     private lateinit var emptyView: TextView
     private lateinit var noticeView: TextView
+    private lateinit var lockNoteView: TextView
     private var snapshot: List<DeviceView> = emptyList()
     private var notice = ""
     private var noticeIsError = false
@@ -76,6 +78,8 @@ class DevicesActivity : AdminActivity() {
         root.addView(label("Browsers that can reconnect without asking again.", 14f, MUTED).apply {
             setPadding(0, dp(4), 0, 0)
         })
+        lockNoteView = label("", 14f, MUTED).apply { setPadding(0, dp(10), 0, 0) }
+        root.addView(lockNoteView)
         noticeView = label("", 14f, MUTED).apply { setPadding(0, dp(10), 0, 0) }
         root.addView(noticeView)
         emptyView = label("No trusted devices.", 15f, MUTED).apply { setPadding(0, dp(20), 0, 0) }
@@ -108,6 +112,11 @@ class DevicesActivity : AdminActivity() {
             else -> ""
         }
         noticeView.setTextColor(if (notice.isNotEmpty() && noticeIsError) ERROR_COLOR else MUTED)
+        lockNoteView.text = if (noDeviceLock()) {
+            "No screen lock set: revoking without device authentication."
+        } else {
+            ""
+        }
         emptyView.visibility = if (views.isEmpty()) View.VISIBLE else View.GONE
     }
 

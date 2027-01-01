@@ -23,7 +23,7 @@ import dev.tailremote.host.auth.AuthLog
  * FLAG_SECURE keeps their contents out of screenshots, recents and the MediaProjection
  * capture; touch events flagged as coming from an overlay are rejected (tapjacking);
  * while any admin screen is resumed HostRuntime.adminUiResumed is true so P2 remote input
- * can be gated. Device-auth gating for Always trust / revoke lives here too.
+ * can be gated. Device-auth gating for Approve / revoke lives here too.
  *
  * These activities are non-exported; the only authority for approval/trust/revoke is the
  * phone UI (no network admin routes exist).
@@ -76,6 +76,21 @@ abstract class AdminActivity : Activity() {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
+    /** Resolve the current device-auth path (bypass, no lock, required, or unavailable). */
+    protected fun deviceAuthMode(): DeviceAuthPolicy.Mode {
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        return DeviceAuthPolicy.mode(
+            debugBuild = BuildConfig.DEBUG,
+            harnessActive = HostConfig.harnessActive,
+            bypassRequested = HostConfig.deviceAuthBypass,
+            keyguardAvailable = keyguard != null,
+            deviceSecure = keyguard?.isDeviceSecure == true
+        )
+    }
+
+    /** True for a real no-lock device, not when the debug harness bypasses the prompt. */
+    protected fun noDeviceLock(): Boolean = deviceAuthMode() == DeviceAuthPolicy.Mode.NO_DEVICE_LOCK
+
     protected fun requestDeviceAuth(reason: String, onResult: (Boolean) -> Unit) {
         requestDeviceAuth(reason, { message -> onDeviceAuthUnavailable(message) }, onResult)
     }
@@ -83,9 +98,10 @@ abstract class AdminActivity : Activity() {
     /**
      * Confirm it's the device owner before a persistent trust or a revoke. The debug
      * instrumentation harness may bypass via [DeviceAuthPolicy] (debug build + harness flag
-     * only). Without a secure lock screen (no device credential) no prompt is possible:
-     * [onUnavailable] receives an inline message and [onResult] is called with false, so
-     * callers keep the pending request and never store a trusted grant without auth.
+     * only). A device with no secure lock screen cannot show a prompt, so the action
+     * proceeds without device authentication and the admin screen shows an inline note.
+     * If the keyguard cannot be queried, [onUnavailable] receives a message and [onResult]
+     * is called with false (fail-closed).
      *
      * API 30+ uses BiometricPrompt with strong biometric or device credential. A custom
      * negative button is intentionally not set: when DEVICE_CREDENTIAL is allowed the system
@@ -98,15 +114,30 @@ abstract class AdminActivity : Activity() {
         onResult: (Boolean) -> Unit
     ) {
         if (authInFlight) return
-        if (DeviceAuthPolicy.bypassAllowed(BuildConfig.DEBUG, HostConfig.harnessActive, HostConfig.deviceAuthBypass)) {
-            HostLog.stage("device_auth_bypass reason=$reason")
-            onResult(true)
-            return
+        when (deviceAuthMode()) {
+            DeviceAuthPolicy.Mode.BYPASSED -> {
+                HostLog.stage("device_auth_bypass reason=$reason")
+                onResult(true)
+                return
+            }
+            DeviceAuthPolicy.Mode.NO_DEVICE_LOCK -> {
+                HostLog.stage("device_auth_skipped reason=no_device_credential")
+                onResult(true)
+                return
+            }
+            DeviceAuthPolicy.Mode.UNAVAILABLE -> {
+                HostLog.warn("STAGE device_auth_unavailable reason=keyguard_unavailable")
+                onUnavailable("Device authentication is unavailable on this device.")
+                onResult(false)
+                return
+            }
+            DeviceAuthPolicy.Mode.REQUIRED -> Unit
         }
         val keyguard = getSystemService(KeyguardManager::class.java)
-        if (keyguard == null || !keyguard.isDeviceSecure) {
-            HostLog.warn("STAGE device_auth_unavailable reason=no_device_credential")
-            onUnavailable("Set a screen lock to use this action.")
+        if (keyguard == null) {
+            // The mode above already checked availability; this is defensive only.
+            HostLog.warn("STAGE device_auth_unavailable reason=keyguard_unavailable")
+            onUnavailable("Device authentication is unavailable on this device.")
             onResult(false)
             return
         }
@@ -150,7 +181,7 @@ abstract class AdminActivity : Activity() {
         }
         if (intent == null) {
             HostLog.warn("STAGE device_auth_unavailable reason=no_credential_intent")
-            onUnavailable("Set a screen lock to use this action.")
+            onUnavailable("Device authentication is unavailable right now.")
             onResult(false)
             return
         }

@@ -21,10 +21,9 @@ typedef enum {
 
 typedef enum {
     TR_ACCESS_ACT_NONE = 0,
-    TR_ACCESS_ACT_APPROVE_ONCE = 1,
-    TR_ACCESS_ACT_APPROVE_TRUST = 2,
-    TR_ACCESS_ACT_DENY = 3,
-    TR_ACCESS_ACT_REVOKE = 4,
+    TR_ACCESS_ACT_APPROVE = 1,
+    TR_ACCESS_ACT_DENY = 2,
+    TR_ACCESS_ACT_REVOKE = 3,
 } tr_access_action_t;
 
 typedef struct {

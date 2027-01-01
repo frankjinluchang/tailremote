@@ -414,18 +414,17 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
         if (p->state.share_tab == TR_TAB_ACCESS && p->state.access_enabled) {
             uint64_t pn = p->state.access_pending_count;
             uint64_t dn = p->state.access_device_count;
-            uint64_t pick = fuzz_next(rng) % (pn * 3U + dn + 1U);
+            uint64_t pick = fuzz_next(rng) % (pn * 2U + dn + 1U);
             p->scroll_y = 0.0;
-            if (pn > 0 && pick < pn * 3U) {
-                size_t idx = (size_t)(pick / 3U);
+            if (pn > 0 && pick < pn * 2U) {
+                size_t idx = (size_t)(pick / 2U);
                 tr_rect_t row = tr_panel_access_pending_row_rect(&p->layout, idx, 0.0);
-                unsigned which = (unsigned)(pick % 3U);
-                tr_rect_t btn = which == 0 ? tr_panel_access_approve_once_btn_rect(&row)
-                              : which == 1 ? tr_panel_access_approve_trust_btn_rect(&row)
+                unsigned which = (unsigned)(pick % 2U);
+                tr_rect_t btn = which == 0 ? tr_panel_access_approve_btn_rect(&row)
                                            : tr_panel_access_deny_btn_rect(&row);
                 fuzz_click_rect(p, btn);
-            } else if (dn > 0 && pick >= pn * 3U && pick < pn * 3U + dn) {
-                size_t idx = (size_t)(pick - pn * 3U);
+            } else if (dn > 0 && pick >= pn * 2U && pick < pn * 2U + dn) {
+                size_t idx = (size_t)(pick - pn * 2U);
                 tr_rect_t row = tr_panel_access_device_row_rect(&p->layout, idx, 0.0);
                 fuzz_click_rect(p, tr_panel_access_revoke_btn_rect(&row));
             }

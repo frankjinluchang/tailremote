@@ -111,35 +111,27 @@ class Router(
             if (audio != null && audio != JSONObject.NULL && audio !is Boolean) {
                 return json(400, err("Invalid audio flag."))
             }
-            // A single-use grant may replace its own bound session on reload; persistent
-            // grants open concurrent sessions up to the host policy limit.
-            val replaceSid = if (grant.once) sessions.currentSessionIdForOwner(grant.grantId) else null
-            if (!auth.reserveOffer(grant.grantId, replaceSid)) return json(403, err("Approval required."))
+            // Every approval grants persistent trust: offers simply open another session up
+            // to the host policy limit. The offer has already been authenticated above.
             return try {
-                val answer = sessions.createSession(sdp, grant.grantId, replaceSid)
+                val answer = sessions.createSession(sdp, grant.grantId)
                 val sessionId = answer.optString("sessionID", "")
-                if (!auth.bindSession(grant.grantId, sessionId)) {
-                    // The grant was revoked (or its single-use session ended) while
-                    // createSession was in flight. Do not leave a session owned by a dead
-                    // grant: remove it, which also notifies onSessionEnded, and deny.
-                    // A revoke that happens after bindSession returns true is covered by
-                    // HostService.revokeDeviceFromUi -> endSessionsForOwner, which sees
-                    // the already-added session.
+                if (!auth.isGrantActive(grant.grantId)) {
+                    // The device was revoked while this offer was being negotiated. Do not
+                    // leave a session owned by a dead grant: remove it, which also releases
+                    // its native/relay resources, and deny. A revoke after this check
+                    // returns true is covered by HostService.revokeDeviceFromUi ->
+                    // endSessionsForOwner, which sees the already-added session.
                     sessions.deleteSession(sessionId, grant.grantId)
                     json(403, err("Approval required."))
                 } else if (!sessions.ownsSession(sessionId, grant.grantId)) {
-                    // The session ended between createSession and bind (revoke-after-bind,
-                    // stop sharing/endAll, or a reap); there is nothing to reply to.
+                    // The session ended between createSession and the liveness check
+                    // (stop sharing/endAll, or a reap); there is nothing to reply to.
                     json(403, err("Approval required."))
                 } else {
                     json(200, answer)
                 }
             } catch (t: Throwable) {
-                auth.releaseOffer(grant.grantId)
-                // A failed reload negotiation already ended the single-use grant's own old
-                // session in SessionManager; end the grant too so it is not left bound to a
-                // dead session (finding I).
-                if (replaceSid != null && replaceSid.isNotEmpty()) auth.endSession(grant.grantId, replaceSid)
                 if (t is SessionBusyException) json(409, err("Host is busy.")) else json(400, err("SDP offer negotiation failed."))
             }
         }
@@ -150,8 +142,7 @@ class Router(
             if (!sessions.ownsSession(sid, grant.grantId)) return json(404, err("Unknown session."))
             if (sub.isEmpty()) {
                 if (method != "DELETE") return methodNotAllowed("DELETE")
-                val ok = sessions.deleteSession(sid, grant.grantId)
-                if (ok) auth.endSession(grant.grantId, sid)
+                sessions.deleteSession(sid, grant.grantId)
                 return json(200, JSONObject().put("ok", true))
             }
             return when (sub) {

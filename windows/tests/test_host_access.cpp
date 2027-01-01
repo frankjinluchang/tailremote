@@ -162,22 +162,9 @@ int testStoreAndIdentity() {
         CHECK(loaded.trusted[0].browserDigest == c.browserDigest);
     }
 
-    // 4. Once grants bind once and end closes them; resetTransport keeps other transports.
+    // 4. Transport reset clears only that transport's grants; pending state stays.
     {
         DirectAuth auth;
-        DirectAuth::Grant once;
-        once.once = true;
-        once.credentialId = "dev";
-        once.transport = AuthTransport::Direct;
-        auth.grants["owner"] = once;
-        CHECK(auth.bind("owner", "session-1"));
-        CHECK(!auth.bind("owner", "session-1"));
-        CHECK(!auth.bind("owner", "session-2"));
-        auth.end("owner", "session-2");
-        CHECK(auth.grants.contains("owner"));
-        auth.end("owner", "session-1");
-        CHECK(!auth.grants.contains("owner"));
-
         DirectAuth::Grant direct, serve;
         direct.transport = AuthTransport::Direct;
         serve.transport = AuthTransport::Serve;
@@ -372,37 +359,56 @@ int testAdminContract() {
     const std::string approvePath = "/api/access/pending/" + p1 + "/approve";
     // Admin routes do not exist on the TCP Serve listener, even with a
     // same-origin request or the retired key header.
-    auto tcpApprove = unauthenticatedPost(approvePath, "{\"scope\":\"once\"}");
+    auto tcpApprove = unauthenticatedPost(approvePath, "{}");
     CHECK(tcpApprove.status == 404 || tcpApprove.status == 403);
     auto tcpApproveKey = rawRequest(port, "POST", approvePath, state.localHost,
                                     {{"Content-Type", "application/json"},
                                      {"Origin", "http://" + state.localHost},
                                      {"X-TailRemote-Local", "deadbeef"}},
-                                    "{\"scope\":\"once\"}");
+                                    "{}");
     CHECK(tcpApproveKey.status == 404 || tcpApproveKey.status == 403);
-    auto onceApproved = admin("POST", approvePath, "{\"scope\":\"once\"}");
-    CHECK(onceApproved.status == 200);
-    auto onceDoc = JsonDoc::parse(onceApproved.body);
-    CHECK(onceDoc && onceDoc.root().boolean("ok", false) && onceDoc.root().str("scope") == "once");
+    // Approval accepts only an empty JSON object; legacy scope fields, empty
+    // bodies and non-objects are rejected without touching the pending request.
+    for (const char* badBody : {"{\"scope\":\"once\"}", "{\"scope\":\"persistent\"}",
+                                "{\"unexpected\":true}", "[]", ""}) {
+        auto rejected = admin("POST", approvePath, badBody);
+        CHECK(rejected.status == 400);
+        auto rejectedDoc = JsonDoc::parse(rejected.body);
+        CHECK(rejectedDoc && rejectedDoc.root().str("error") == "Invalid approval request.");
+    }
     CHECK(state.auth.trusted.empty());
-    auto onceResult = rawRequest(port, "POST", "/api/pair-result", state.localHost,
-                                 {{"Content-Type", "application/json"}},
-                                 "{\"request\":\"" + p1 + "\"}");
-    CHECK(onceResult.status == 200);
-    auto onceResultDoc = JsonDoc::parse(onceResult.body);
-    CHECK(onceResultDoc && onceResultDoc.root().str("scope") == "once");
-    const std::string onceCookie = headerValue(onceResult, "Set-Cookie");
-    CHECK(onceCookie.find("tr_sess=") == 0);
-    CHECK(onceCookie.find("; Secure") != std::string::npos);
-    CHECK(onceCookie.find("Max-Age") == std::string::npos);
-    CHECK(sessionCookie(onceResult).rfind("tr_sess=", 0) == 0);
+    auto stillPending = rawRequest(port, "POST", "/api/pair-result", state.localHost,
+                                   {{"Content-Type", "application/json"}},
+                                   "{\"request\":\"" + p1 + "\"}");
+    CHECK(stillPending.status == 202);
+    auto firstApproved = admin("POST", approvePath, "{}");
+    CHECK(firstApproved.status == 200);
+    auto firstApprovedDoc = JsonDoc::parse(firstApproved.body);
+    CHECK(firstApprovedDoc && firstApprovedDoc.root().boolean("ok", false));
+    CHECK(!firstApprovedDoc.root().contains("scope"));
+    const std::string firstDeviceId = firstApprovedDoc.root().str("deviceId");
+    CHECK(settings::isValidLocalKey(firstDeviceId));
+    auto firstResult = rawRequest(port, "POST", "/api/pair-result", state.localHost,
+                                  {{"Content-Type", "application/json"}},
+                                  "{\"request\":\"" + p1 + "\"}");
+    CHECK(firstResult.status == 200);
+    auto firstResultDoc = JsonDoc::parse(firstResult.body);
+    CHECK(firstResultDoc && firstResultDoc.root().boolean("ok", false));
+    CHECK(!firstResultDoc.root().contains("scope") &&
+          !firstResultDoc.root().contains("credential") &&
+          !firstResultDoc.root().contains("credentialId"));
+    const std::string firstCookie = headerValue(firstResult, "Set-Cookie");
+    CHECK(firstCookie.rfind("tr_sess=", 0) == 0);
+    CHECK(firstCookie.find("; Secure") != std::string::npos);
+    CHECK(firstCookie.find("; Max-Age=31536000") != std::string::npos);
+    CHECK(sessionCookie(firstResult).rfind("tr_sess=", 0) == 0);
+    CHECK(admin("POST", "/api/access/devices/" + firstDeviceId + "/revoke", "{}").status == 200);
 
     // 2. Persistent approval creates a device; pair-result sets Max-Age and a credential
     // for native platforms.
     const std::string p2 = settings::generateLocalKey();
     state.auth.pending.push_back(makePending(p2, "DEFGHJ", "Laptop", "Windows"));
-    auto persistentApproved = admin("POST", "/api/access/pending/" + p2 + "/approve",
-                                    "{\"scope\":\"persistent\"}");
+    auto persistentApproved = admin("POST", "/api/access/pending/" + p2 + "/approve", "{}");
     CHECK(persistentApproved.status == 200);
     auto persistentDoc = JsonDoc::parse(persistentApproved.body);
     CHECK(persistentDoc && settings::isValidLocalKey(persistentDoc.root().str("deviceId")));
@@ -413,7 +419,8 @@ int testAdminContract() {
                                        "{\"request\":\"" + p2 + "\"}");
     CHECK(persistentResult.status == 200);
     auto persistentResultDoc = JsonDoc::parse(persistentResult.body);
-    CHECK(persistentResultDoc && persistentResultDoc.root().str("scope") == "persistent");
+    CHECK(persistentResultDoc && persistentResultDoc.root().boolean("ok", false));
+    CHECK(!persistentResultDoc.root().contains("scope"));
     CHECK(persistentResultDoc.root().str("credentialId") == deviceId);
     CHECK(settings::isValidLocalKey(persistentResultDoc.root().str("credential")));
     const std::string persistentCookie = headerValue(persistentResult, "Set-Cookie");
@@ -439,8 +446,8 @@ int testAdminContract() {
                 "{\"label\":\"Bad\",\"unattended\":false}").status == 400);
     CHECK(admin("POST", "/api/access/devices", "{\"unattended\":true}").status == 400);
 
-    // 4. At the 64-device cap device creation returns 409 and the prompt can still
-    // approve once/deny but hides Always Trust.
+    // 4. At the 64-device cap device creation returns 409 and the prompt hides
+    // Approve (allowApprove=false), leaving Deny available in the Windows tray.
     while (state.auth.trusted.size() < size_t(kAuthMaxDevices)) {
         DirectAuth::Credential c;
         c.id = settings::generateLocalKey();
@@ -462,11 +469,10 @@ int testAdminContract() {
     auto promptDoc = JsonDoc::parse(prompt.body);
     CHECK(promptDoc && promptDoc.root().str("request") == p3);
     CHECK(promptDoc.root().str("code") == "KLMNPQ");
-    CHECK(!promptDoc.root().boolean("allowTrust", true));
-    // The panel's Trust button calls this approve route; at the cap it must fail
-    // with the device-limit error while Once/Deny remain usable.
-    auto capApprove = admin("POST", "/api/access/pending/" + p3 + "/approve",
-                            "{\"scope\":\"persistent\"}");
+    CHECK(!promptDoc.root().boolean("allowApprove", true));
+    // The panel's Approve button calls this approve route; at the cap it must
+    // fail with the device-limit error and leave the pending request undecided.
+    auto capApprove = admin("POST", "/api/access/pending/" + p3 + "/approve", "{}");
     CHECK(capApprove.status == 409);
     auto capApproveDoc = JsonDoc::parse(capApprove.body);
     CHECK(capApproveDoc && capApproveDoc.root().str("code") == "device-limit");
@@ -537,8 +543,7 @@ int testAdminContract() {
         // Approve persistently so a device is created, then let the undelivered
         // pending expire; reaping must remove the pending and roll back the device.
         const size_t devicesBefore = state.auth.trusted.size();
-        auto approved = admin("POST", "/api/access/pending/" + p5 + "/approve",
-                              "{\"scope\":\"persistent\"}");
+        auto approved = admin("POST", "/api/access/pending/" + p5 + "/approve", "{}");
         CHECK(approved.status == 200);
         CHECK(state.auth.trusted.size() == devicesBefore + 1);
         CHECK(state.auth.pending.size() == 2);

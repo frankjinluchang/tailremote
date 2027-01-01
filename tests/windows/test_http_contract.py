@@ -618,13 +618,12 @@ class HTTPContract(unittest.TestCase):
         scheme = "https" if tls else "http"
         headers["Origin"] = f"{scheme}://127.0.0.1:{p}"
         return self.request("/api/" + path, "POST", headers, json.dumps(data).encode(), p, tls=tls)
-    def session(self, response, persistent=False):
+    def session(self, response):
         self.assertEqual(response[0], 200, response)
         header = response[1]['set-cookie']
         parts = header.split('; ')
         self.assertRegex(parts[0], r'^tr_sess=[a-f0-9]{64}$')
-        expected = ['Path=/', 'HttpOnly', 'SameSite=Strict', 'Secure']
-        if persistent: expected.append('Max-Age=31536000')
+        expected = ['Path=/', 'HttpOnly', 'SameSite=Strict', 'Secure', 'Max-Age=31536000']
         self.assertEqual(parts[1:], expected)
         return {'Cookie': parts[0]}
     def tray(self, **fields):
@@ -651,11 +650,15 @@ class HTTPContract(unittest.TestCase):
         return pending
     def pair_result(self, p, request, tls=True):
         return self.api(p, 'pair-result', {'request': request}, tls)
-    def approve(self, request, scope='persistent'):
-        result = self.post('/api/access/pending/' + request + '/approve',
-                           json.dumps({'scope': scope}).encode())
+    def approve(self, request):
+        result = self.post('/api/access/pending/' + request + '/approve', b'{}')
         self.assertEqual(result[0], 200, result)
-        return json.loads(result[2])
+        data = json.loads(result[2])
+        self.assertTrue(data.get('ok'), result)
+        self.assertIn('deviceId', data)
+        self.assertNotIn('scope', data)
+        self.assertRegex(data['deviceId'], r'^[a-f0-9]{64}$')
+        return data
     def deny(self, request):
         result = self.post('/api/access/pending/' + request + '/deny', b'{}')
         self.assertEqual(result[0], 200, result)
@@ -670,13 +673,13 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.pair_result(p, pending['request'], tls)[0], 202)
         prompt = json.loads(self.tray()[2])
         self.assertEqual(prompt, dict(client, ip='127.0.0.1', request=pending['request'],
-                                      code=pending['code'], allowTrust=True))
+                                      code=pending['code'], allowApprove=True))
         self.assertEqual(self.tray(decision=decision, request=pending['request'])[0], 200)
         return self.pair_result(p, pending['request'], tls)
-    def pair_admin(self, p, platform='Windows', name='Kitchen iPad', scope='persistent', tls=True):
+    def pair_admin(self, p, platform='Windows', name='Kitchen iPad', tls=True):
         client = {'name': name, 'platform': platform}
         pending = self.pair_request(p, client, tls)
-        self.approve(pending['request'], scope)
+        self.approve(pending['request'])
         return self.pair_result(p, pending['request'], tls)
     def test_direct_tls_identity_and_restart(self):
         p, _ = self.enable()
@@ -703,8 +706,8 @@ class HTTPContract(unittest.TestCase):
             wire.send(self.header('/api/auth-info', port=p) * 2)
             for _ in range(2): self.assertEqual(json.loads(wire.response()[2]), info)
         result = self.pair_admin(p, platform='web', name='Browser')
-        self.assertEqual(json.loads(result[2]), {'ok': True, 'scope': 'persistent'})
-        cookie = self.session(result, persistent=True)
+        self.assertEqual(json.loads(result[2]), {'ok': True})
+        cookie = self.session(result)
         self.assertEqual(self.request('/api/device', headers=cookie, port=p, tls=True)[0], 200)
         data = payload(131073)
         self.upload('tls.bin', data, port=p, tls=True, headers=dict(cookie, Origin=f'https://127.0.0.1:{p}'))
@@ -722,14 +725,14 @@ class HTTPContract(unittest.TestCase):
     def test_pair_persistent_revoke_and_restart(self):
         p, _ = self.enable()
         browser_result = self.pair_admin(p, platform='web', name='Browser')
-        self.assertEqual(json.loads(browser_result[2]), {'ok': True, 'scope': 'persistent'})
-        browser = self.session(browser_result, persistent=True)
+        self.assertEqual(json.loads(browser_result[2]), {'ok': True})
+        browser = self.session(browser_result)
         secure = self.pair_admin(p, platform='Windows', name='Laptop')
         data = json.loads(secure[2])
-        self.assertEqual(data['scope'], 'persistent')
+        self.assertEqual(set(data), {'ok', 'credential', 'credentialId'})
         self.assertRegex(data['credential'], r'^[a-f0-9]{64}$')
         self.assertRegex(data['credentialId'], r'^[a-f0-9]{64}$')
-        native = self.session(secure, persistent=True)
+        native = self.session(secure)
         store = (self.root/'trusted.json').read_text()
         self.assertNotIn(data['credential'], store)
         self.assertIn(hashlib.sha256(data['credential'].encode()).hexdigest(), store)
@@ -743,7 +746,7 @@ class HTTPContract(unittest.TestCase):
         creds = json.loads(self.admin('/api/direct/credentials')[2])
         self.assertEqual(len(creds), 2)
         self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
-        new = self.session(self.api(p, 'auth', auth, True), persistent=True)
+        new = self.session(self.api(p, 'auth', auth, True))
         self.assertNotEqual(new, native)
         path = '/api/access/devices/' + auth['id'] + '/revoke'
         self.assertEqual(self.request(path, 'POST', dict(new, Origin=f'https://127.0.0.1:{p}'), b'{}',
@@ -752,21 +755,47 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.request('/api/device', headers=new, port=p, tls=True)[0], 401)
         self.assertEqual(self.api(p, 'auth', auth, True)[0], 401)
         self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
-    def test_pair_once_and_unavailable(self):
+    def test_pair_prompt_and_legacy_scope_rejected(self):
         p, _ = self.enable()
-        unavailable = self.pair(p, decision='unavailable', platform='web', name='Waiting')
-        self.assertEqual(unavailable[0], 202, unavailable)
-        self.assertEqual(json.loads(unavailable[2]), {'status': 'pending'})
-        for platform in ('web', 'Windows'):
-            r = self.pair_admin(p, platform=platform, scope='once')
-            self.assertEqual(r[0], 200, r)
-            self.assertEqual(json.loads(r[2]), {'scope': 'once', 'ok': True})
-            cookie = self.session(r, persistent=False)
-            self.assertEqual(self.request('/api/device', headers=cookie, port=p, tls=True)[0], 200)
-        self.assertFalse((self.root/'trusted.json').exists())
+        pending = self.pair_request(p, {'name': 'Waiting', 'platform': 'web'})
+        self.assertEqual(self.pair_result(p, pending['request'])[0], 202)
+        prompt = self.tray()
+        self.assertEqual(prompt[0], 200, prompt)
+        prompt_body = json.loads(prompt[2])
+        self.assertEqual(prompt_body['request'], pending['request'])
+        self.assertTrue(prompt_body['allowApprove'])
+
+        # The prompt accepts only persistent/deny/unavailable decisions.
+        rejected = self.tray(decision='once', request=pending['request'])
+        self.assertEqual(rejected[0], 400, rejected)
+        self.assertEqual(json.loads(rejected[2]), {'error': 'Invalid decision.'})
+        self.assertEqual(self.pair_result(p, pending['request'])[0], 202)
+
+        # unavailable dismisses the prompt but leaves the request pending.
+        self.assertEqual(self.tray(decision='unavailable', request=pending['request'])[0], 200)
+        self.assertEqual(self.pair_result(p, pending['request'])[0], 202)
+
+        # Legacy scope fields, empty/non-object and unknown-key approval bodies
+        # are rejected without modifying the pending request.
+        for body in (b'', b'[]', b'{"unexpected":true}', b'{"scope":"once"}',
+                     b'{"scope":"persistent"}'):
+            with self.subTest(approval_body=body):
+                r = self.post('/api/access/pending/' + pending['request'] + '/approve', body)
+                self.assertEqual(r[0], 400, (body, r))
+                self.assertEqual(json.loads(r[2]), {'error': 'Invalid approval request.'})
+                self.assertEqual(self.pair_result(p, pending['request'])[0], 202)
+
+        # The empty approval body succeeds with a persistent cookie and no scope.
+        data = self.approve(pending['request'])
+        self.assertRegex(data['deviceId'], r'^[a-f0-9]{64}$')
+        approved = self.pair_result(p, pending['request'])
+        self.assertEqual(approved[0], 200, approved)
+        self.assertEqual(json.loads(approved[2]), {'ok': True})
+        cookie = self.session(approved)
+        self.assertEqual(self.request('/api/device', headers=cookie, port=p, tls=True)[0], 200)
     def test_deny_until_restart(self):
         p, _ = self.enable()
-        browser = self.session(self.pair_admin(p, platform='web', name='Browser'), persistent=True)
+        browser = self.session(self.pair_admin(p, platform='web', name='Browser'))
         denied = self.pair(p, decision='deny', platform='web', name='Blocked')
         self.assertEqual(denied[0], 403, denied)
         self.assertTrue(json.loads(denied[2])['denied'])
@@ -783,16 +812,16 @@ class HTTPContract(unittest.TestCase):
         fresh = self.api(p, 'pair-request', {'name': 'Fresh', 'platform': 'web'}, True)
         self.assertEqual(fresh[0], 202)
         pending = json.loads(fresh[2])
-        self.approve(pending['request'], 'once')
+        self.approve(pending['request'])
         self.assertEqual(self.pair_result(p, pending['request'])[0], 200)
     def test_viewer_takeover_across_grants(self):
         port, _ = self.enable()
         paired = self.pair_admin(port, platform='Windows', name='Laptop')
         data = json.loads(paired[2])
-        self.session(paired, persistent=True)
+        self.session(paired)
         auth = {'method': 'credential', 'id': data['credentialId'], 'credential': data['credential']}
-        a = self.session(self.api(port, 'auth', auth, True), persistent=True)
-        b = self.session(self.api(port, 'auth', auth, True), persistent=True)
+        a = self.session(self.api(port, 'auth', auth, True))
+        b = self.session(self.api(port, 'auth', auth, True))
         self.assertNotEqual(a, b)
         def status():
             return json.loads(self.admin('/api/status')[2])
@@ -845,7 +874,7 @@ class HTTPContract(unittest.TestCase):
         self.assertTrue(body['authRequired']); self.assertTrue(body['approvalRequired'])
         for cookie in ('tr_direct=0123456789abcdef0123456789abcdef', 'tr_sess=wrong'):
             self.assertEqual(self.request('/api/device', headers={'Cookie': cookie}, port=p, tls=True)[0], 401)
-        cookie = self.session(self.pair_admin(p, platform='web', name='Browser'), persistent=True)
+        cookie = self.session(self.pair_admin(p, platform='web', name='Browser'))
         r = self.request('/api/status', headers={'Cookie': 'other=a; ' + cookie['Cookie'],
                                                  'X-Forwarded-For': '203.0.113.5'}, port=p, tls=True)
         self.assertEqual(r[0], 200)
@@ -856,7 +885,7 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.request(headers={'Tailscale-Funnel-Request': 'true'}, port=p, tls=True)[0], 403)
     def test_direct_file_auth_origin(self):
         p, _ = self.enable()
-        cookie = self.session(self.pair_admin(p, platform='web', name='Browser'), persistent=True)
+        cookie = self.session(self.pair_admin(p, platform='web', name='Browser'))
         origin = f'https://127.0.0.1:{p}'
         b = payload(32768); (self.files/'文件 café.png').write_bytes(b)
         for path, method in [('/api/files/upload', 'POST'), ('/api/files/download?token=known', 'GET')]:
@@ -872,7 +901,7 @@ class HTTPContract(unittest.TestCase):
         paired = self.pair_admin(p, platform='Windows', name='Laptop')
         data = json.loads(paired[2])
         auth = {'method': 'credential', 'id': data['credentialId'], 'credential': data['credential']}
-        cookie = self.session(self.api(p, 'auth', auth, True), persistent=True)
+        cookie = self.session(self.api(p, 'auth', auth, True))
         for t in ['wrong', '']:
             self.assertEqual(self.request('/api/device', headers={'Cookie': 'tr_sess=' + t}, port=p, tls=True)[0], 401)
         # The retired rotateToken field is ignored, and cannot invalidate a live session.
@@ -884,14 +913,14 @@ class HTTPContract(unittest.TestCase):
         self.wait_direct(q)
         # Disabling Direct clears its transport grants; the device remains and can re-authenticate.
         self.assertEqual(self.request('/api/device', headers=cookie, port=q, tls=True)[0], 401)
-        fresh = self.session(self.api(q, 'auth', auth, True), persistent=True)
+        fresh = self.session(self.api(q, 'auth', auth, True))
         self.assertEqual(self.request('/api/device', headers=fresh, port=q, tls=True)[0], 200)
     def test_direct_rate_limit_peer_ip(self):
         p, _ = self.enable()
         paired = self.pair_admin(p, platform='web', name='Browser')
-        cookie = self.session(paired, persistent=True)
+        cookie = self.session(paired)
         paths = self.pair_request(p, {'name': 'Laptop', 'platform': 'Windows'})
-        self.approve(paths['request'], 'persistent')
+        self.approve(paths['request'])
         native = self.pair_result(p, paths['request'])
         self.assertEqual(native[0], 200)
         data = json.loads(native[2])
@@ -913,7 +942,7 @@ class HTTPContract(unittest.TestCase):
         paired = self.pair_admin(p, platform='Windows', name='Laptop')
         data = json.loads(paired[2])
         cookie = self.session(self.api(p, 'auth', {'method': 'credential', 'id': data['credentialId'],
-                                                   'credential': data['credential']}, True), persistent=True)
+                                                   'credential': data['credential']}, True))
         q = unused_port(); self.direct(q)
         self.wait_direct(q)
         with self.assertRaises(OSError): socket.create_connection(('127.0.0.1', p), timeout=1)
@@ -996,7 +1025,7 @@ class HTTPContract(unittest.TestCase):
                 self.assert_rejected(c, status)
     def test_expect_rejection_without_body(self):
         port, _ = self.enable()
-        cookie = self.session(self.pair_admin(port, platform='web', name='Browser'), persistent=True)
+        cookie = self.session(self.pair_admin(port, platform='web', name='Browser'))
         for path, headers, status in [
             ('/api/files/upload', {'Origin': f'https://127.0.0.1:{port}'}, 401),
             ('/api/files/upload', dict(cookie, Origin='https://wrong.test'), 403),

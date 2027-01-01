@@ -148,8 +148,7 @@ class HostService : Service() {
 
         val sessionMgr = SessionManager(
             keyframeRequester = { capture?.requestKeyframe() },
-            bitrateSetter = { bps -> capture?.setBitrate(bps) },
-            onSessionEnded = { gid, sid -> auth?.endSession(gid, sid) }
+            bitrateSetter = { bps -> capture?.setBitrate(bps) }
         )
         sessions = sessionMgr
         val cap = CaptureController(
@@ -205,6 +204,8 @@ class HostService : Service() {
                     hostKey = id.hostKey,
                     deviceId = deviceId,
                     store = DeviceStores.open(filesDir),
+                    // Debug P0 harness only; auto-approval uses the normal persistent
+                    // device/cookie path and is not reachable from release builds.
                     autoApprove = { HostConfig.autoApprove && BuildConfig.DEBUG },
                     grantInUse = { gid -> sessionMgr.isOwnerActive(gid) },
                     log = { msg -> HostLog.stage(if (BuildConfig.DEBUG) msg else AuthLog.redact(msg)) }
@@ -344,8 +345,6 @@ class HostService : Service() {
     } catch (_: Throwable) {
         emptyList()
     }
-
-    fun approveOnce(request: String): Boolean = auth?.approveOnce(request) ?: false
 
     fun approvePersistent(request: String): ApproveResult =
         auth?.approvePersistent(request) ?: ApproveResult(false, "Sharing is not running.")

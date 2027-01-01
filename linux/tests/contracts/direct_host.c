@@ -18,17 +18,16 @@ bool tr_tailscale_is_trusted_loopback_proxy(const char *ip, uint16_t peer, uint1
 
 bool tr_prompt_available(void) { return true; }
 
-pid_t tr_prompt_open(const char *name, const char *ip, const char *code, bool allow_trust) {
+pid_t tr_prompt_open(const char *name, const char *ip, const char *code) {
     (void)name;
     (void)ip;
-    (void)allow_trust;
     (void)code;
     pid_t pid = fork();
     if (pid) return pid;
     closefrom(3);
     char c;
     if (read(STDIN_FILENO, &c, 1) != 1) _exit(1);
-    _exit(c == 'y' ? TR_PROMPT_TRUST : c == 'o' ? TR_PROMPT_ONCE : c == 'n' ? TR_PROMPT_DENY : 1);
+    _exit(c == 'y' ? TR_PROMPT_TRUST : c == 'n' ? TR_PROMPT_DENY : 1);
 }
 
 int tr_test_displays(tr_display_t *out, int cap) {

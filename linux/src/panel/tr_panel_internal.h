@@ -133,7 +133,7 @@ typedef struct {
     uint64_t refresh_start_gen;
     tr_panel_state_t *refresh_result;
 
-    /* Async device-approval action worker (approve once/trust / deny / revoke) */
+    /* Async device-approval action worker (approve / deny / revoke) */
     pthread_t access_thread;
     pthread_mutex_t access_mu;
     bool access_mu_init;

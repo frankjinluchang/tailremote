@@ -80,7 +80,6 @@ enum PortPopID { PortEdit = 151, PortApply = 152 };
 enum VddID { VddInstall = 301, VddCancel = 302 };
 enum AccessID {
     AccessApprove = 401,
-    AccessOnce = 402,
     AccessDeny = 403,
     AccessRevoke = 404,
     AccessClose = 405,
@@ -142,7 +141,7 @@ struct DialogState {
     HWND vddWindow = nullptr, vddStatusLbl = nullptr, vddInstallBtn = nullptr, vddCancelBtn = nullptr;
     bool vddBusy = false;
 
-    HWND accessWindow = nullptr, accessApproveBtn = nullptr, accessOnceBtn = nullptr,
+    HWND accessWindow = nullptr, accessApproveBtn = nullptr,
          accessDenyBtn = nullptr, accessRevokeBtn = nullptr, accessCloseBtn = nullptr,
          accessRefreshBtn = nullptr;
     bool accessBusy = false, accessActing = false, accessLoaded = false, accessError = false;

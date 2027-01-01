@@ -149,7 +149,7 @@ class SessionManagerHandleLockingTest {
     )
 
     private fun createSession(manager: SessionManager): String =
-        manager.createSession(OFFER, GRANT, null).getString("sessionID")
+        manager.createSession(OFFER, GRANT).getString("sessionID")
 
     /**
      * Blocks inside nativeStats, starts a concurrent deleteSession, and asserts the delete
@@ -283,7 +283,7 @@ class SessionManagerHandleLockingTest {
         // the discarded manager must not create a handle/session after the stop.
         var rejected = false
         try {
-            manager.createSession(OFFER, GRANT, null)
+            manager.createSession(OFFER, GRANT)
         } catch (e: SessionBusyException) {
             rejected = true
         }

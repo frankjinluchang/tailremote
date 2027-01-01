@@ -27,11 +27,8 @@ enum DirectCookie {
     static let name = "tr_sess"
     static let maxAge = 31_536_000
 
-    static func header(token: String, persistent: Bool, secure: Bool = true) -> String {
-        var value = "\(name)=\(token); Path=/; HttpOnly; SameSite=Strict"
-        if persistent { value += "; Max-Age=\(maxAge)" }
-        if secure { value += "; Secure" }
-        return value
+    static func header(token: String) -> String {
+        "\(name)=\(token); \(persistentAttributes)"
     }
 
     static let clear = "\(name)=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
@@ -260,11 +257,6 @@ struct AccessSnapshot: Equatable, Sendable {
     }
 }
 
-enum AccessScope: String, Sendable {
-    case once
-    case persistent
-}
-
 struct AccessAdminError: Error, LocalizedError, Equatable, Sendable {
     let status: Int
     let code: String?
@@ -308,47 +300,29 @@ struct UnattendedAccessDevice: Equatable, Sendable {
 final class DirectAuthorization: Sendable {
     let id = UUID()
     let credentialID: String?
-    let once: Bool
     let secure: Bool
     let transport: AuthTransport
     let sourceIP: String?
 
     private struct State {
         var active = true
-        var sessionID: String?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     init(
         credentialID: String? = nil,
-        once: Bool = false,
         secure: Bool = true,
         transport: AuthTransport = .direct,
         sourceIP: String? = nil
     ) {
         self.credentialID = credentialID
-        self.once = once
         self.secure = secure
         self.transport = transport
         self.sourceIP = sourceIP
     }
 
     var active: Bool { state.withLock { $0.active } }
-    var isBound: Bool { state.withLock { $0.sessionID != nil } }
     func invalidate() { state.withLock { $0.active = false } }
-
-    func bind(_ sessionID: String) throws {
-        try state.withLock {
-            guard $0.active else { throw PlatformError("Direct access expired.", status: 401) }
-            guard once else { return }
-            guard $0.sessionID == nil else { throw PlatformError("Already connected.", status: 403) }
-            $0.sessionID = sessionID
-        }
-    }
-
-    func end(_ sessionID: String) {
-        if once { state.withLock { if $0.sessionID == sessionID { $0.active = false } } }
-    }
 }
 
 struct DirectCredentials: Sendable {
@@ -527,7 +501,8 @@ struct PairPeer: Sendable {
     }
 }
 
-enum PairChoice: Sendable { case persistent, once, deny, unavailable }
+/// The native prompt returns `.persistent`, `.deny`, or `.unavailable`.
+enum PairChoice: Sendable { case persistent, deny, unavailable }
 
 struct PairPrompt: Sendable {
     let available: @Sendable () -> Bool
@@ -536,7 +511,6 @@ struct PairPrompt: Sendable {
 
 enum AuthDecision: Equatable, Sendable {
     case pending
-    case once
     case persistent
     case deny
 }
@@ -688,7 +662,7 @@ struct DirectAuth {
     // signature for symmetry with the other queue queries.
     func pendingCount(transport: AuthTransport, ip: String, now: Date = Date()) -> Int {
         pending.values.filter {
-            ($0.decision == .pending || $0.decision == .once || $0.decision == .persistent)
+            ($0.decision == .pending || $0.decision == .persistent)
                 && $0.transport == transport && $0.ip == ip
         }.count
     }
@@ -698,7 +672,7 @@ struct DirectAuth {
     // paths before this is checked.
     func activePendingCount(now: Date = Date()) -> Int {
         pending.values.filter {
-            ($0.decision == .pending || $0.decision == .once || $0.decision == .persistent) && $0.expiresAt > now
+            ($0.decision == .pending || $0.decision == .persistent) && $0.expiresAt > now
         }.count
     }
 
@@ -716,7 +690,7 @@ struct DirectAuth {
 
     func uniquePairingCode() -> String? {
         let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ")
-        let activeCodes = Set(pending.values.filter { $0.decision == .pending || $0.decision == .once || $0.decision == .persistent }.map(\.code))
+        let activeCodes = Set(pending.values.filter { $0.decision == .pending || $0.decision == .persistent }.map(\.code))
         for _ in 0..<64 {
             var code = ""
             for _ in 0..<6 {
@@ -738,7 +712,7 @@ struct DirectAuth {
         }
         let key = Self.sessionKey(hash: DirectSecret.hash(token), transport: grant.transport)
         sessions[key] = grant
-        return DirectCookie.header(token: token, persistent: !grant.once)
+        return DirectCookie.header(token: token)
     }
 
     static func sessionKey(hash: String, transport: AuthTransport) -> String {

@@ -11,9 +11,9 @@ extension PairPrompt {
               session[kCGSessionLoginDoneKey] as? Bool == true,
               session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
         return true
-    }, show: { peer, code, allowTrust in
+    }, show: { peer, code, allowApprove in
         let approval = DirectApproval()
-        return await approval.present(peer, code: code, allowTrust: allowTrust)
+        return await approval.present(peer, code: code, allowApprove: allowApprove)
     })
 }
 
@@ -21,18 +21,19 @@ extension PairPrompt {
 private final class DirectApproval: NSObject {
     private let alert = NSAlert()
     private var reply: CheckedContinuation<PairChoice, Never>?
-    private var allowTrust = false
 
-    func present(_ peer: PairPeer, code: String, allowTrust: Bool) async -> PairChoice {
+    func present(_ peer: PairPeer, code: String, allowApprove: Bool) async -> PairChoice {
         guard PairPrompt.system.available(), NSApp != nil, !NSScreen.screens.isEmpty else { return .unavailable }
-        self.allowTrust = allowTrust
         alert.icon = NSApp.applicationIconImage
         alert.messageText = AppLanguage.t("pair.title", ["name": peer.name])
         alert.informativeText = AppLanguage.t("pair.body", ["ip": peer.ip, "code": code])
-        let onceButton = alert.addButton(withTitle: AppLanguage.t("pair.once"))
-        onceButton.keyEquivalent = "\r"
-        if allowTrust {
-            alert.addButton(withTitle: AppLanguage.t("pair.trust"))
+        let approveButton = alert.addButton(withTitle: AppLanguage.t("pair.approve"))
+        approveButton.isEnabled = allowApprove
+        if allowApprove {
+            approveButton.keyEquivalent = "\r"
+        } else {
+            alert.informativeText += "\n" + AppLanguage.t("access.deviceLimit")
+            approveButton.toolTip = AppLanguage.t("access.deviceLimit")
         }
         let denyButton = alert.addButton(withTitle: AppLanguage.t("pair.deny"))
         denyButton.hasDestructiveAction = true
@@ -43,7 +44,7 @@ private final class DirectApproval: NSObject {
         }
         alert.layout()
         let window = alert.window
-        window.defaultButtonCell = onceButton.cell as? NSButtonCell
+        window.defaultButtonCell = allowApprove ? approveButton.cell as? NSButtonCell : nil
         window.level = .floating
         window.center()
         NSApp.activate(ignoringOtherApps: true)
@@ -74,7 +75,7 @@ private final class DirectApproval: NSObject {
 
     @objc private func selectChoice(_ sender: NSButton) {
         guard let index = alert.buttons.firstIndex(of: sender) else { return }
-        let choices: [PairChoice] = allowTrust ? [.once, .persistent, .deny] : [.once, .deny]
+        let choices: [PairChoice] = [.persistent, .deny]
         finish(index < choices.count && PairPrompt.system.available() ? choices[index] : .unavailable)
     }
 }

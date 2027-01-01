@@ -11,7 +11,7 @@ object AuthLog {
     private val CODE = Regex("\\bcode=[A-Z]{6}\\b")
     private val SERIAL = Regex("\\bid=[0-9a-fA-F]{16,}\\b")
     private val DEVICE = Regex("\\bdevice=[0-9a-fA-F]{16,}")
-    private val NAME = Regex("\\bname=.*?(?= (?:platform|peer|autoApprove|decision|code|request|device|scope|persisted|grants)=|$)")
+    private val NAME = Regex("\\bname=.*?(?= (?:platform|peer|autoApprove|decision|code|request|device|persisted|grants)=|$)")
 
     fun redact(message: String): String {
         var out = REQUEST.replace(message, "request=<redacted>")

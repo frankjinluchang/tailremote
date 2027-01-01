@@ -11,9 +11,7 @@
 #include <unistd.h>
 
 int tr_prompt_dialog(int argc, char **argv) {
-    if (argc != 2 && argc < 5) return 1;
-    bool allow_trust = true;
-    if (argc >= 6 && strcmp(argv[5], "--no-trust") == 0) allow_trust = false;
+    if (argc != 2 && argc != 5) return 1;
     alarm(argc == 2 ? 3 : 60);
     void *gtk = dlopen("libgtk-3.so.0", RTLD_NOW | RTLD_LOCAL);
     if (!gtk) return 1;
@@ -31,18 +29,14 @@ int tr_prompt_dialog(int argc, char **argv) {
     if (!init || !create || !title || !position || !details || !buttons || !button ||
         !style || !add_class || !show || !run || !init(NULL, NULL)) return 1;
     if (argc == 2) return 0;
-    void *dialog = create(NULL, 0, 2, 0, "Allow \"%s\" to control this computer?", argv[2]);
+    void *dialog = create(NULL, 0, 2, 0, "Approve \"%s\" to control this computer?", argv[2]);
     title(dialog, "TailRemote");
     position(dialog, 1);
-    details(dialog, "IP: %s\nPairing code: %s\nDenying blocks this IP until TailRemote restarts.",
+    details(dialog, "IP: %s\nPairing code: %s\nApproving trusts this device until it is revoked.\n"
+            "Denying blocks this IP until TailRemote restarts.",
             argv[3], argv[4]);
-    if (allow_trust) {
-        buttons(dialog, "Allow Once", TR_PROMPT_ONCE, "Always Trust", TR_PROMPT_TRUST,
-                "Deny", TR_PROMPT_DENY, NULL);
-    } else {
-        buttons(dialog, "Allow Once", TR_PROMPT_ONCE, "Deny", TR_PROMPT_DENY, NULL);
-    }
-    add_class(style(button(dialog, TR_PROMPT_ONCE)), "suggested-action");
+    buttons(dialog, "Approve", TR_PROMPT_TRUST, "Deny", TR_PROMPT_DENY, NULL);
+    add_class(style(button(dialog, TR_PROMPT_TRUST)), "suggested-action");
     add_class(style(button(dialog, TR_PROMPT_DENY)), "destructive-action");
     show(dialog);
     if (write(STDOUT_FILENO, "1", 1) != 1) return 1;
@@ -85,11 +79,10 @@ static bool prompt_ready(int fd) {
     }
 }
 
-pid_t tr_prompt_open(const char *name, const char *ip, const char *code, bool allow_trust) {
+pid_t tr_prompt_open(const char *name, const char *ip, const char *code) {
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) return -1;
-    char *args[] = { "tailremote", "--pair-dialog", (char *)name, (char *)ip, (char *)code,
-                     allow_trust ? NULL : "--no-trust", NULL };
+    char *args[] = { "tailremote", "--pair-dialog", (char *)name, (char *)ip, (char *)code, NULL };
     pid_t pid = launch(args, fds[1]);
     close(fds[1]);
     if (pid > 0 && !prompt_ready(fds[0])) {

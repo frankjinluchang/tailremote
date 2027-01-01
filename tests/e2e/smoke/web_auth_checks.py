@@ -167,7 +167,7 @@ class AuthSmokeHTTPHandler(SmokeHTTPHandler):
             try:
                 if status == 200:
                     self.issue_cookie = True
-                    return self._send_json({"ok": True, "scope": "once"})
+                    return self._send_json({"ok": True})
                 if status == 202:
                     return self._send_json({"status": "pending"}, 202)
                 if status == 429:

@@ -10,7 +10,7 @@
 
 struct tr_session;
 
-enum { TR_PROMPT_DENY = 10, TR_PROMPT_ONCE, TR_PROMPT_TRUST };
+enum { TR_PROMPT_DENY = 10, TR_PROMPT_TRUST };
 
 typedef enum {
     TR_AUTH_TRANSPORT_SERVE = 0,
@@ -31,7 +31,6 @@ typedef enum {
 
 typedef enum {
     TR_AUTH_DECISION_PENDING = 0,
-    TR_AUTH_DECISION_ONCE,
     TR_AUTH_DECISION_PERSISTENT,
     TR_AUTH_DECISION_DENY,
 } tr_auth_decision_t;
@@ -88,7 +87,7 @@ typedef struct {
 
 int tr_prompt_dialog(int argc, char **argv);
 bool tr_prompt_available(void);
-pid_t tr_prompt_open(const char *name, const char *ip, const char *code, bool allow_trust);
+pid_t tr_prompt_open(const char *name, const char *ip, const char *code);
 
 bool tr_direct_tls_init(tr_host_t *host);
 void tr_direct_destroy(tr_host_t *host);
@@ -100,9 +99,6 @@ bool tr_auth_poll_locked(tr_host_t *host);
 void tr_auth_reap_locked(tr_host_t *host);
 bool tr_auth_valid_locked(tr_host_t *host, const char *id, tr_auth_transport_t transport,
                           const char *ip);
-bool tr_auth_can_offer_locked(tr_host_t *host, const char *id);
-void tr_auth_bind_locked(tr_host_t *host, const char *id, const char *sid);
-void tr_auth_end_locked(tr_host_t *host, const char *id, const char *sid);
 void tr_auth_reset_transport_locked(tr_host_t *host, tr_auth_transport_t transport);
 
 /* Local admin helper used by tr_host_http.c. Handles /api/access* and the
@@ -112,12 +108,6 @@ void tr_host_handle_access_admin(tr_host_t *host, tailhttp_conn_t *conn,
 int tr_auth_revoke_device_locked(tr_host_t *host, const char *id,
                                  struct tr_session **to_close, int max_close);
 bool tr_auth_counts_locked(tr_host_t *host, size_t *pending_out, size_t *devices_out);
-
-/* Compatibility wrappers retained for host/session code. */
-bool tr_direct_valid_locked(tr_host_t *host, const char *id, const char *ip);
-bool tr_direct_can_offer_locked(tr_host_t *host, const char *id);
-void tr_direct_bind_locked(tr_host_t *host, const char *id, const char *sid);
-void tr_direct_end_locked(tr_host_t *host, const char *id, const char *sid);
 
 /* Credentials / device store (v2 JSON files trusted-<id>, 0600). */
 bool tr_credential_store_device(const tr_auth_device_t *dev);

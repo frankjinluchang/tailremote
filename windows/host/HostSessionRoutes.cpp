@@ -240,9 +240,6 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             } else if (!hostLocal && !authorizedLocked(state, r)) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
-            } else if (!hostLocal && !state.auth.bind(owner, key)) {
-                rejectStatus = 403;
-                rejectMsg = "Approval already used.";
             } else {
                 sessions.emplace(key, Active{owner, clientId, hostIPs, isDirect, session, clientIp, clientIp});
                 idleSince.reset();

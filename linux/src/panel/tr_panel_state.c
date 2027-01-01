@@ -1008,11 +1008,8 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
         if (preview_access_busy && preview_access_busy[0]) {
             tr_access_action_t busy_kind = TR_ACCESS_ACT_NONE;
             const char *busy_id = NULL;
-            if (strcmp(preview_access_busy, "approve_once") == 0 && st->access_pending_count > 0) {
-                busy_kind = TR_ACCESS_ACT_APPROVE_ONCE;
-                busy_id = st->access_pending[0].id;
-            } else if (strcmp(preview_access_busy, "trust") == 0 && st->access_pending_count > 0) {
-                busy_kind = TR_ACCESS_ACT_APPROVE_TRUST;
+            if (strcmp(preview_access_busy, "approve") == 0 && st->access_pending_count > 0) {
+                busy_kind = TR_ACCESS_ACT_APPROVE;
                 busy_id = st->access_pending[0].id;
             } else if (strcmp(preview_access_busy, "deny") == 0 && st->access_pending_count > 0) {
                 busy_kind = TR_ACCESS_ACT_DENY;

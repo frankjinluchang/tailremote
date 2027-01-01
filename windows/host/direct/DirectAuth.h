@@ -38,12 +38,12 @@ struct DirectAuth {
         int64_t lastSeenPersisted = 0;
     };
     struct Grant {
-        std::string credentialId, sessionId;
+        std::string credentialId;
         AuthTransport transport = AuthTransport::Serve;
         std::string ip;
-        bool once = false, secure = true;
+        bool secure = true;
     };
-    enum class Decision { Pending, Once, Persistent, Deny };
+    enum class Decision { Pending, Persistent, Deny };
     struct Pending {
         std::string request, ip, name, platform, code, login;
         std::string cookie, secret, deviceId;
@@ -66,8 +66,6 @@ struct DirectAuth {
 
     bool load(const std::wstring& dir);
     bool save() const;
-    bool bind(const std::string& owner, const std::string& sessionId);
-    void end(const std::string& owner, const std::string& sessionId);
     void resetSessions();
     void resetTransport(AuthTransport transport);
 };

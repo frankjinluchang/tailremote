@@ -18,11 +18,9 @@ typedef struct tr_grant {
     char cookie[65];
     char id[33];
     char credential_id[65];
-    bool once;
     bool tls;
     tr_auth_transport_t transport;
     char ip[64];
-    char sid[40];
 } grant_t;
 
 typedef struct {
@@ -117,7 +115,6 @@ static grant_t *find_grant_by_cookie(const tr_host_t *h, const char *cookie) {
 }
 
 static bool grant_in_use(const tr_host_t *h, const grant_t *g) {
-    if (g->sid[0]) return true;
     for (int i = 0; i < TR_MAX_SESSIONS; i++) {
         const pending_offer_t *offer = &h->pending_offers_list[i];
         if (offer->active && !strcmp(offer->owner, g->id)) return true;
@@ -252,7 +249,7 @@ static bool expired_now(const tr_auth_pending_t *p, int64_t now) {
     return p->active && now >= p->expires_at;
 }
 
-static int decide_pending_locked(tr_host_t *h, tr_auth_pending_t *p, bool persistent);
+static int decide_pending_locked(tr_host_t *h, tr_auth_pending_t *p);
 static void decide_deny_locked(tr_host_t *h, tr_auth_pending_t *p);
 
 static void reap_locked(tr_host_t *h) {
@@ -269,10 +266,8 @@ static void reap_locked(tr_host_t *h) {
 }
 
 static void apply_prompt_decision_locked(tr_host_t *h, tr_auth_pending_t *p, int code) {
-    if (code == TR_PROMPT_ONCE) {
-        p->decision = TR_AUTH_DECISION_ONCE;
-    } else if (code == TR_PROMPT_TRUST) {
-        if (decide_pending_locked(h, p, true) != 0) {
+    if (code == TR_PROMPT_TRUST) {
+        if (decide_pending_locked(h, p) != 0) {
             p->decision = TR_AUTH_DECISION_DENY;
             add_denied_locked(h, p->transport, p->ip);
         }
@@ -290,6 +285,10 @@ static bool any_prompt_active_locked(const tr_host_t *h) {
 /* Must hold h->mu. May drop/reacquire the lock around spawning the prompt. */
 static void schedule_prompt_locked(tr_host_t *h) {
     if (!available(h) || any_prompt_active_locked(h)) return;
+    /* The prompt's only approval action is persistent trust. When the device
+     * limit is reached, leave requests pending for the Hub/CLI to handle
+     * after an approved device is revoked instead of offering a failing action. */
+    if (tr_credential_count() >= TR_AUTH_MAX_DEVICES) return;
     int best = -1;
     int64_t best_created = INT64_MAX;
     for (int i = 0; i < TR_AUTH_MAX_PENDING; ++i) {
@@ -304,9 +303,8 @@ static void schedule_prompt_locked(tr_host_t *h) {
     snprintf(ip, sizeof(ip), "%s", p->ip);
     snprintf(code, sizeof(code), "%s", p->code);
     snprintf(id, sizeof(id), "%s", p->id);
-    bool allow_trust = tr_credential_count() < TR_AUTH_MAX_DEVICES;
     pthread_mutex_unlock(&h->mu);
-    pid_t pid = tr_prompt_open(name, ip, code, allow_trust);
+    pid_t pid = tr_prompt_open(name, ip, code);
     pthread_mutex_lock(&h->mu);
     if (pid > 0) {
         tr_auth_pending_t *cur = &h->pending[best];
@@ -408,52 +406,6 @@ bool tr_auth_valid_locked(tr_host_t *h, const char *id, tr_auth_transport_t tran
     return true;
 }
 
-bool tr_direct_valid_locked(tr_host_t *h, const char *id, const char *ip) {
-    return tr_auth_valid_locked(h, id, TR_AUTH_TRANSPORT_DIRECT, ip);
-}
-
-bool tr_auth_can_offer_locked(tr_host_t *h, const char *id) {
-    grant_t *g = find_grant(h, id);
-    if (!g) return false;
-    if (!g->once) return true;
-    if (g->sid[0]) return false;
-    for (int i = 0; i < TR_MAX_SESSIONS; i++)
-        if (h->pending_offers_list[i].active &&
-            !strcmp(h->pending_offers_list[i].owner, id)) return false;
-    return true;
-}
-
-bool tr_direct_can_offer_locked(tr_host_t *h, const char *id) {
-    return tr_auth_can_offer_locked(h, id);
-}
-
-void tr_auth_bind_locked(tr_host_t *h, const char *id, const char *sid) {
-    grant_t *g = find_grant(h, id);
-    if (g && g->once) snprintf(g->sid, sizeof(g->sid), "%s", sid);
-}
-
-void tr_direct_bind_locked(tr_host_t *h, const char *id, const char *sid) {
-    tr_auth_bind_locked(h, id, sid);
-}
-
-void tr_auth_end_locked(tr_host_t *h, const char *id, const char *sid) {
-    grant_t **it = (grant_t **)&h->grants;
-    while (*it) {
-        grant_t *g = *it;
-        if (g->once && !strcmp(g->id, id) && !strcmp(g->sid, sid)) {
-            *it = g->next;
-            wipe(g, sizeof(*g));
-            free(g);
-            return;
-        }
-        it = &g->next;
-    }
-}
-
-void tr_direct_end_locked(tr_host_t *h, const char *id, const char *sid) {
-    tr_auth_end_locked(h, id, sid);
-}
-
 /* ---- device decisions ---- */
 
 static bool generate_code_locked(tr_host_t *h, char out[7]) {
@@ -473,15 +425,10 @@ static bool generate_code_locked(tr_host_t *h, char out[7]) {
     return false;
 }
 
-/* Returns 0 ok, -1 store failure, -2 device limit. */
-static int decide_pending_locked(tr_host_t *h, tr_auth_pending_t *p, bool persistent) {
+/* Returns 0 ok, -1 store failure, -2 device limit. Approval is always persistent. */
+static int decide_pending_locked(tr_host_t *h, tr_auth_pending_t *p) {
     (void)h;
     if (p->prompt_pid > 0) close_prompt_pid(&p->prompt_pid);
-    if (!persistent) {
-        p->decision = TR_AUTH_DECISION_ONCE;
-        wipe(p->secret, sizeof(p->secret));
-        return 0;
-    }
     if (tr_credential_count() >= TR_AUTH_MAX_DEVICES) return -2;
     tr_auth_device_t dev;
     memset(&dev, 0, sizeof(dev));
@@ -698,14 +645,12 @@ static int start_pending_locked(tr_host_t *h, const tailhttp_req_t *req,
     return 202;
 }
 
-static bool add_cookie_grant_locked(tr_host_t *h, grant_t *g, bool once, bool persistent,
-                                    response_t *res) {
+/* Every browser session cookie is persistent. */
+static bool add_cookie_grant_locked(tr_host_t *h, grant_t *g, response_t *res) {
     if (!add_grant_locked(h, g)) return false;
-    const char *max_age = persistent ? "; Max-Age=31536000" : "";
     snprintf(res->headers, sizeof(res->headers),
-             "Set-Cookie: tr_sess=%s; Path=/; HttpOnly; SameSite=Strict%s; Secure\r\n",
-             g->cookie, max_age);
-    (void)once;
+             "Set-Cookie: tr_sess=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d; Secure\r\n",
+             g->cookie, TR_AUTH_COOKIE_MAX_AGE);
     return true;
 }
 
@@ -744,20 +689,6 @@ static int pair_result_locked(tr_host_t *h, const tailhttp_req_t *req,
     g->transport = transport;
     g->tls = secure;
     snprintf(g->ip, sizeof(g->ip), "%s", ip);
-    if (match->decision == TR_AUTH_DECISION_ONCE) {
-        if (!tr_host_generate_random_hex(g->cookie, 32)) {
-            wipe(g, sizeof(*g)); free(g); return 500;
-        }
-        g->once = true;
-        strcpy(res->json, "{\"ok\":true,\"scope\":\"once\"}");
-        if (!add_cookie_grant_locked(h, g, true, false, res)) {
-            wipe(g, sizeof(*g)); free(g); return 500;
-        }
-        wipe_pending(match);
-        attempts(h, transport, ip)->fails = 0;
-        return 200;
-    }
-    /* PERSISTENT */
     if (!is_hex64(match->cookie) || !match->device_id[0]) {
         wipe(g, sizeof(*g)); free(g); return 500;
     }
@@ -766,12 +697,12 @@ static int pair_result_locked(tr_host_t *h, const tailhttp_req_t *req,
     bool native = strcmp(match->platform, "web") != 0 && is_hex64(match->secret);
     if (native) {
         snprintf(res->json, sizeof(res->json),
-                 "{\"ok\":true,\"scope\":\"persistent\",\"credentialId\":\"%s\",\"credential\":\"%s\"}",
+                 "{\"ok\":true,\"credentialId\":\"%s\",\"credential\":\"%s\"}",
                  match->device_id, match->secret);
     } else {
-        strcpy(res->json, "{\"ok\":true,\"scope\":\"persistent\"}");
+        strcpy(res->json, "{\"ok\":true}");
     }
-    if (!add_cookie_grant_locked(h, g, false, true, res)) {
+    if (!add_cookie_grant_locked(h, g, res)) {
         wipe(g, sizeof(*g)); free(g); return 500;
     }
     wipe_pending(match);
@@ -809,7 +740,7 @@ static int credential_login_locked(tr_host_t *h, const tailhttp_req_t *req,
     snprintf(g->ip, sizeof(g->ip), "%s", ip);
     snprintf(g->credential_id, sizeof(g->credential_id), "%s", dev.id);
     strcpy(res->json, "{\"ok\":true}");
-    if (!add_cookie_grant_locked(h, g, false, true, res)) {
+    if (!add_cookie_grant_locked(h, g, res)) {
         wipe(g, sizeof(*g)); free(g); return 500;
     }
     (void)update_device_last_seen_locked(&dev);
@@ -916,15 +847,9 @@ bool tr_auth_authorize(tr_host_t *h, tailhttp_conn_t *conn, tailhttp_req_t *req,
     if (status == 0 && !allow) {
         grant_t *g = NULL;
         if (authenticate_locked(h, req, transport, secure, ip, &g)) {
-            if (!strcmp(req->method, "POST") && !strcmp(req->path, "/api/offer") &&
-                !tr_auth_can_offer_locked(h, g->id)) {
-                status = 403;
-                strcpy(res.json, "{\"error\":\"Approval required.\"}");
-            } else {
-                snprintf(req->auth_id, sizeof(req->auth_id), "%s", g->id);
-                if (gen && transport == TR_AUTH_TRANSPORT_DIRECT) *gen = h->direct_auth_gen;
-                allow = true;
-            }
+            snprintf(req->auth_id, sizeof(req->auth_id), "%s", g->id);
+            if (gen && transport == TR_AUTH_TRANSPORT_DIRECT) *gen = h->direct_auth_gen;
+            allow = true;
         } else if (!strncmp(req->path, "/api/", 5)) {
             if (is_denied(h, transport, ip)) status = denied_response(&res);
             else status = 401;
@@ -1252,24 +1177,16 @@ void tr_host_handle_access_admin(tr_host_t *h, tailhttp_conn_t *conn,
         }
         tr_jv_t *body = NULL;
         if (approve) {
-            if (!parse_json_body(req, &body, false)) {
-                tailhttp_send_error(conn, 400, "Expected JSON body {\"scope\":\"once\"|\"persistent\"}.", NULL, false);
-                return;
-            }
-            static const char *const allowed[] = {"scope"};
-            const char *scope = tr_jv_str(tr_jv_get(body, "scope"), "");
-            if (!json_has_only_keys(body, allowed, 1) ||
-                (strcmp(scope, "once") != 0 && strcmp(scope, "persistent") != 0)) {
+            if (!parse_json_body(req, &body, false) ||
+                !json_has_only_keys(body, NULL, 0)) {
                 tr_json_free(body);
-                tailhttp_send_error(conn, 400, "Expected JSON body {\"scope\":\"once\"|\"persistent\"}.", NULL, false);
+                tailhttp_send_error(conn, 400, "Invalid approval request.", NULL, false);
                 return;
             }
         } else if (!parse_json_body(req, &body, true)) {
             tailhttp_send_error(conn, 400, "Bad request.", NULL, false);
             return;
         }
-        const char *scope = approve ? tr_jv_str(tr_jv_get(body, "scope"), "") : "";
-        bool persistent = approve && strcmp(scope, "persistent") == 0;
         pthread_mutex_lock(&h->mu);
         tr_auth_poll_locked(h);
         tr_auth_pending_t *p = find_pending_id_locked(h, id);
@@ -1285,13 +1202,10 @@ void tr_host_handle_access_admin(tr_host_t *h, tailhttp_conn_t *conn,
             status = 200;
             strcpy(json, "{\"ok\":true}");
         } else {
-            int rc = decide_pending_locked(h, p, persistent);
+            int rc = decide_pending_locked(h, p);
             if (rc == 0) {
                 status = 200;
-                if (persistent)
-                    snprintf(json, sizeof(json), "{\"ok\":true,\"scope\":\"persistent\",\"deviceId\":\"%s\"}", p->device_id);
-                else
-                    strcpy(json, "{\"ok\":true,\"scope\":\"once\"}");
+                snprintf(json, sizeof(json), "{\"ok\":true,\"deviceId\":\"%s\"}", p->device_id);
             } else if (rc == -2) {
                 status = 409;
                 strcpy(json, "{\"error\":\"Device limit reached.\",\"code\":\"device-limit\"}");

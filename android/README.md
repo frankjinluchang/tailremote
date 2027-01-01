@@ -7,14 +7,15 @@ Android emulator:
   that `tailrtc` + Mbed TLS cross-compile for Android and that
   `MediaProjection` → `VirtualDisplay` → `MediaCodec` H.264 → JNI → `tailrtc` → browser
   `RTCPeerConnection` delivers the phone screen to the existing `web/` viewer over a
-  Direct HTTPS server. It uses an explicit debug `autoApprove` hook and the blue test
-  pattern.
+  Direct HTTPS server. It uses an explicit debug `autoApprove` hook (the normal persistent
+  device/cookie approval path) and the blue test pattern.
 - **P1 product flow** (`.github/workflows/android-p1.yml`, `P1Instrumentation`): the
   product shell — Start/Stop sharing, the real approval state machine with the in-app
   approval screen (6-letter pairing code), trusted devices (persistent browsers) and
   revoke, settings, notification, `FLAG_SECURE`/obscured-touch protection, device-auth
-  gating (with a debug-only harness bypass), trusted-device management while sharing is
-  stopped, multi-session (up to 4 concurrent viewer sessions, 409 when full),
+  gating (secure-lock prompt, direct no-lock path, and a debug-only harness bypass),
+  trusted-device management while sharing is stopped, multi-session (up to 4 concurrent
+  viewer sessions, 409 when full),
   rotation/resize while streaming, H.264 SPS/SDP profile-level alignment when the
   negotiated profile matches the encoder SPS, and a persistent Keystore-wrapped TLS
   identity (stable `hostKey`). No auto-approve, no test pattern.
@@ -41,18 +42,28 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
 
 1. **Real approval UI** (`ApprovalActivity`, non-exported): pending browser requests with
    viewer name, platform, IP, expiry and the 6-letter display-only pairing code;
-   Allow once / Always trust / Deny. The approval screen is `FLAG_SECURE` (no
+   **Approve** / **Deny**. Approve grants persistent trust, so the browser can reconnect
+   without asking again; there is no one-time approval action. The approval screen is `FLAG_SECURE` (no
    screenshots/recents/MediaProjection capture) and rejects touches flagged as coming
-   from an overlay (`filterTouchesWhenObscured` + `AdminUi` flag check). Always trust
-   requires device auth (`BiometricPrompt` with strong biometric or device credential on
-   API 30+, keyguard confirm-credential on API 29), with a bypass that is only honoured
-   in debug builds with the harness flag (`DeviceAuthPolicy`). The `USE_BIOMETRIC`
-   permission is declared; without a secure lock screen Always trust shows an inline
-   "Set a screen lock to use this action." message, keeps the pending request, and never
-   stores a trusted grant.
+   from an overlay (`filterTouchesWhenObscured` + `AdminUi` flag check). Approve requires
+   device auth on a device with a secure lock screen (`BiometricPrompt` with strong
+   biometric or device credential on API 30+, keyguard confirm-credential on API 29),
+   with a bypass that is only honoured in debug builds with the harness flag
+   (`DeviceAuthPolicy`). The `USE_BIOMETRIC` permission is declared. On a device with no
+   secure lock screen there is no prompt, so Approve proceeds directly and stores the
+   trusted device; the screen shows an inline "No screen lock set: approving without
+   device authentication." note. Revoke follows the same no-lock policy.
+
+   Approval is always persistent: `AuthState` has no single-use decision or session-bound
+   grant, the pair-result API returns `{"ok":true}` with the persistent cookie, and the
+   debug-only `autoApprove` hook used by P0 goes through the same persistent device/cookie
+   path. There is no `once` scope in the backend.
 2. **Trusted devices UI** (`DevicesActivity`): lists trusted browsers (name, platform, IP,
-   trusted/last-seen times); Revoke is device-auth gated, confirms, persists the removal,
-   ends every session owned by that device's grants, and surfaces a persistence failure.
+   trusted/last-seen times); Revoke requires device auth on a secure-lock device, or
+   proceeds directly with an inline "No screen lock set: revoking without device
+   authentication." note when no secure lock is set. Revoke confirms, persists the
+   removal, ends every session owned by that device's grants, and surfaces a persistence
+   failure.
    While sharing is running with initialized auth it uses the service path; while sharing
    is stopped (no `HostService` or HTTP listener) it reads and revokes the app-private
    device store directly, and during service startup/teardown it is read-only. Main
@@ -100,15 +111,17 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
    characters in header values (HTAB allowed), enforces a total per-request deadline
    (15 s → 408); TLS protocol/cipher restriction fails closed (`start()` returns false,
    binds nothing); `revokeDevice` reports persistence failure; denied pending entries do
-   not occupy the approval queue; a failed single-use reload negotiation ends the stale
-   grant; `DirectServer.start()` after `stop()` is rejected; debug extras
+   not occupy the approval queue; a failed offer negotiation returns 409/400 and can be
+   retried; a post-create grant-liveness check tears down a session whose device was
+   revoked while the offer was negotiated; `DirectServer.start()` after `stop()` is
+   rejected; debug extras
    (`p0_autostart`/`p0_test_pattern`) are gated on `BuildConfig.DEBUG`.
 10. **P1 CI proof**: `P1Instrumentation` drives the real phone UI; `viewer-e2e-p1.mjs`
     drives the real web viewer; `run-emulator-tests-p1.sh` coordinates rotation and
     combines device + viewer evidence; `android-p1.yml` mirrors the P0 JDK 17 pins and
     runner setup. Before starting sharing, P1 seeds one trusted-device fixture and proves
     idle count/Manage/Review gating, idle DevicesActivity listing and device-auth-gated
-    revoke, an emptied store, and no service or HTTP listener. `android-p0.yml` is
+    revoke (debug bypass), an emptied store, and no service or HTTP listener. `android-p0.yml` is
     unchanged and stays green.
 
 ## Layout
@@ -157,7 +170,8 @@ bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.
 The JVM unit tests (93) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
-debug-only device-auth bypass policy, plus shared store-only device management
+device-auth policy (debug-only bypass, no-lock direct path, secure-lock requirement, and
+fail-closed unknown keyguard), plus shared store-only device management
 (`DeviceAdminTest`: validation/dedup/ordering, targeted revoke, idempotent missing id,
 write failure) and the `USE_BIOMETRIC` manifest declaration (`ManifestPermissionsTest`).
 No private release signing material is committed:
@@ -190,18 +204,18 @@ capture) then:
 2. the runner starts headless Chrome and `viewer-e2e-p1.mjs` (in the background) and a
    rotation coordinator that watches the viewer log (`P1_PHASE rotation_ready`) and
    `/p0/debug`;
-3. viewer: fresh browser → approval overlay/code → host taps **Allow once** → video;
-   clear cookies + reload → overlay/code → host taps **Always trust** → video; persistent
-   reload → auto-connect, no overlay; second tab → two concurrent sessions; both videos
-   rotate to landscape and back (runner drives `settings put system user_rotation 1/0`)
-   while continuing to play; close second tab → host revokes via the trusted-devices UI →
+3. viewer: fresh browser → approval overlay/code → host taps **Approve** → video and a
+   persisted trusted device; reload with the persistent cookie → auto-connect, no overlay;
+   second isolated-context client → two concurrent sessions; both videos rotate to
+   landscape and back (runner drives `settings put system user_rotation 1/0`) while
+   continuing to play; close second client → host revokes via the trusted-devices UI →
    reload → approval overlay → host taps **Deny** → denied message and `/api/auth-info`
    403 `denied:true`;
 4. instrument then verifies the TLS identity across a product **Stop** → **Start sharing**
    restart (same `hostKey`, log `keyReused=true`, one new consent) and opens the Settings
    screen (`FLAG_SECURE`);
 5. collects `p1-results.json` (including `idleAccess`/`idleDevices`/`idleRevoke`),
-   `viewer/viewer-result.json`, 10 viewer screenshots,
+   `viewer/viewer-result.json`, 8 viewer screenshots,
    logcat, `dumpsys notification/media_projection/services`, app files listing, and
    computes `summary.txt` (exit 1 on any failed assertion, native test, missing artifact,
    or missing log marker).
@@ -211,8 +225,10 @@ runner/`summary.txt` cross-checks them against `viewer-result.json` and device l
 markers (`profile_aligned ... aligned=true`, `capture_resized` ×2,
 `device_auth_bypass` ×2 plus `device_auth_bypass reason=Revoke "Idle Firefox"` for the
 idle phase, `tls_identity ... keyReused=true` on the second start,
-`ui_approve_once`/`ui_approve_always`/`ui_deny`/`ui_revoke_device` (idle revoke logs
-`idle=true`), `P1_RESULT_READY ok=true`).
+`ui_approve`/`ui_deny`/`ui_revoke_device` (idle revoke logs `idle=true`),
+`P1_RESULT_READY ok=true`). The approval evidence must show only Approve and Deny (no
+legacy action labels), and the request must still be pending with `autoApprove=false`
+before the host taps Approve.
 
 ## Security model (P1)
 
@@ -227,15 +243,18 @@ idle phase, `tls_identity ... keyReused=true` on the second start,
   handles, viewer names and device/grant ids are redacted from logs in release builds.
 - The approval notification never contains the code or viewer name, and sets a generic
   lockscreen `publicVersion` with `VISIBILITY_PRIVATE`.
-- Always trust and revoke require device auth (strong biometric or device credential).
-  The bypass (`DeviceAuthPolicy`) requires `BuildConfig.DEBUG && harnessActive &&
-  deviceAuthBypass` and is only set by `P1Instrumentation`. Without a secure lock screen
-  there is no prompt and no persistent grant; the UI shows an inline message and the
-  pending request stays. `AndroidManifest.xml` declares `USE_BIOMETRIC` so the release
-  `BiometricPrompt` path does not throw.
+- Approve and revoke require device auth on a secure-lock device (strong biometric or
+  device credential). The bypass (`DeviceAuthPolicy`) requires `BuildConfig.DEBUG &&
+  harnessActive && deviceAuthBypass` and is only set by `P1Instrumentation`. Without a
+  secure lock screen there is no prompt, so Approve and Revoke proceed directly without
+  device auth and the UI shows an inline no-screen-lock note; an unqueryable keyguard
+  fails closed. `AndroidManifest.xml` declares `USE_BIOMETRIC` so the release
+  `BiometricPrompt` path does not throw. The debug-only P0 `autoApprove` hook remains for
+  the test harness, but it uses the same persistent device/cookie path as the release
+  Android approval UI and `HostService`; there is no `once` scope.
 - Trusted-device management while sharing is stopped reads and revokes the same
   app-private `files/auth/devices.json` store directly, with the same validation, dedup,
-  ordering and device-auth gate as the live auth state. It starts no `HostService`, HTTP
+  ordering and device-auth rules as the live auth state. It starts no `HostService`, HTTP
   listener, capture or new endpoint; Review approvals remains gated, and the service path
   is authoritative whenever its auth state is initialized.
 - HTTPS: TLS 1.2+ only, ECDSA/ECDHE-GCM suite intersection, restrictions fail closed,
@@ -250,8 +269,8 @@ idle phase, `tls_identity ... keyReused=true` on the second start,
   per-IP block for the sharing period; rotation on API 29-33 uses the display-listener
   fallback, which is not exercised by the API 35 CI (API 34+ uses
   `onCapturedContentResize`); the debug harness does not test the biometric prompt
-  itself, only the device-auth gate/bypass policy (no-lock and locked-prompt behavior is
-  checked manually on the emulator).
+  itself (P1 uses the debug bypass); the no-lock direct path and the locked prompt are
+  checked manually on the emulator.
 
 ## Not shipped yet (P2/P3)
 

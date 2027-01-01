@@ -86,8 +86,8 @@ enum TailRemoteCLI {
           tailremote access list [--json]    List pending approvals and approved devices
           tailremote access pending [--json] List pending approval requests
           tailremote access devices [--json] List approved devices
-          tailremote access approve <id|code> [--once] [--json]
-                                             Approve a pending request (default Always Trust)
+          tailremote access approve <id|code> [--json]
+                                             Approve a pending request
           tailremote access deny <id|code> [--json]
                                              Deny a pending request
           tailremote access revoke <id> [--json]
@@ -452,23 +452,20 @@ enum TailRemoteCLI {
 
     // MARK: - Access administration
 
-    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--once] [--json] | deny <id|code> [--json] | revoke <device-id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
+    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--json] | deny <id|code> [--json] | revoke <device-id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
     private static let deviceAddUsageLine = "Usage: tailremote access device add --label <text> --unattended --cookie-out <path> [--json]"
 
     private struct AccessFlags {
         var json = false
-        var once = false
         var positional: [String] = []
         var valid = true
     }
 
-    private static func parseAccessFlags(_ args: [String], allowOnce: Bool = false) -> AccessFlags {
+    private static func parseAccessFlags(_ args: [String]) -> AccessFlags {
         var flags = AccessFlags()
         for arg in args {
             if arg == "--json" {
                 flags.json = true
-            } else if arg == "--once", allowOnce {
-                flags.once = true
             } else if arg.hasPrefix("-") {
                 flags.valid = false
             } else {
@@ -630,7 +627,7 @@ enum TailRemoteCLI {
 
     @inline(never)
     private static func runAccessDecision(_ args: [String], approve: Bool) -> Int32 {
-        let flags = parseAccessFlags(args, allowOnce: approve)
+        let flags = parseAccessFlags(args)
         guard flags.valid, flags.positional.count == 1 else {
             return failC(accessUsageLine)
         }
@@ -661,10 +658,9 @@ enum TailRemoteCLI {
         guard let pendingID = resolvedID, AccessValidation.isLowercaseHex(pendingID, count: 64) else {
             return fail("Could not resolve the pending request.")
         }
-        let scope = approve ? (flags.once ? "once" : "persistent") : ""
         let action = approve ? "approve" : "deny"
         let path = "/api/access/pending/" + pendingID + "/" + action
-        let body: Data? = approve ? Data(("{\"scope\":\"" + scope + "\"}").utf8) : nil
+        let body: Data? = approve ? Data("{}".utf8) : nil
         switch localRequest(method: "POST", path: path, body: body) {
         case .notRunning:
             return fail(notRunningMsg)
@@ -680,9 +676,9 @@ enum TailRemoteCLI {
             if approve {
                 let object = parseJSON(data)
                 if let deviceID = rawStr(object, "deviceId"), !deviceID.isEmpty {
-                    out("Approved device: " + deviceID + " (scope: " + scope + ")")
+                    out("Approved device: " + deviceID)
                 } else {
-                    out("Approved request (scope: " + scope + ").")
+                    out("Approved request.")
                 }
             } else {
                 out("Denied request.")

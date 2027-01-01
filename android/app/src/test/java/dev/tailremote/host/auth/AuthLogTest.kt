@@ -27,13 +27,13 @@ class AuthLogTest {
 
     @Test
     fun redactsDeviceAndGrantIdsButKeepsCountsAndDecisions() {
-        val raw = "pair_decision request=$request decision=always code=$code name=Pixel 8 device=$device"
+        val raw = "pair_decision request=$request decision=persistent code=$code name=Pixel 8 device=$device"
         val out = AuthLog.redact(raw)
         assertFalse(out.contains(request))
         assertFalse(out.contains(code))
         assertFalse(out.contains(device))
         assertFalse(out.contains("Pixel 8"))
-        assertTrue(out.contains("decision=always"))
+        assertTrue(out.contains("decision=persistent"))
         assertTrue(out.contains("device=<redacted>"))
 
         val revoke = "device_revoked id=$device grants=3 persisted=false"
@@ -44,7 +44,7 @@ class AuthLogTest {
     @Test
     fun redactsAtEndOfLineAndDoesNotTouchShortOrUnrelatedText() {
         assertEquals("pair_decision request=<redacted> decision=deny code=<redacted> name=<redacted>", AuthLog.redact("pair_decision request=$request decision=deny code=$code name=Bob"))
-        assertEquals("ui_approve_once code=<redacted> platform=web", AuthLog.redact("ui_approve_once code=$code platform=web"))
+        assertEquals("ui_approve code=<redacted> device=<redacted>", AuthLog.redact("ui_approve code=$code device=$device"))
         // Short ids and unrelated messages are preserved.
         assertEquals("device_revoked id=abc grants=0 persisted=true", AuthLog.redact("device_revoked id=abc grants=0 persisted=true"))
         assertEquals("http_ready port=7444", AuthLog.redact("http_ready port=7444"))

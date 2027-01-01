@@ -121,9 +121,6 @@ extension HostHTTPServer {
                 auth.rememberLastSeen(credentialID: credentialID)
                 credentials.updateLastSeen(id: credentialID)
             }
-            if method == "POST", path == "/api/offer", grant.once, grant.isBound {
-                return .respond(.error("Already connected.", status: 403))
-            }
             return .allowed(grant)
         }
 
@@ -173,7 +170,6 @@ extension HostHTTPServer {
         if let device = credentials.device(cookieHash: hash), device.secure, secure {
             let grant = DirectAuthorization(
                 credentialID: device.id,
-                once: false,
                 secure: true,
                 transport: transport,
                 sourceIP: ip
@@ -264,22 +260,6 @@ extension HostHTTPServer {
                 extraFields: ["denied": true],
                 extraHeaders: ["Set-Cookie": DirectCookie.clear]
             )
-        case .once:
-            let token = DirectSecret.generate()
-            let grant = DirectAuthorization(
-                credentialID: nil,
-                once: true,
-                secure: true,
-                transport: transport,
-                sourceIP: ip
-            )
-            let cookie = auth.issue(grant, token: token)
-            removePending(handle)
-            clearAuthFailures(transport: transport, ip: ip)
-            return try .json(
-                ["ok": true, "scope": "once"],
-                extraHeaders: ["Set-Cookie": cookie]
-            )
         case .persistent:
             guard let deviceID = record.deviceID, let token = record.cookie,
                   credentials.device(id: deviceID) != nil else {
@@ -288,13 +268,12 @@ extension HostHTTPServer {
             }
             let grant = DirectAuthorization(
                 credentialID: deviceID,
-                once: false,
                 secure: true,
                 transport: transport,
                 sourceIP: ip
             )
             let cookie = auth.issue(grant, token: token)
-            var payload: [String: Any] = ["ok": true, "scope": "persistent"]
+            var payload: [String: Any] = ["ok": true]
             if record.platform != "web", let secret = record.secret, !secret.isEmpty {
                 payload["credentialId"] = deviceID
                 payload["credential"] = secret
@@ -336,7 +315,6 @@ extension HostHTTPServer {
         clearAuthFailures(transport: transport, ip: ip)
         let grant = DirectAuthorization(
             credentialID: device.id,
-            once: false,
             secure: true,
             transport: transport,
             sourceIP: ip
@@ -358,10 +336,10 @@ extension HostHTTPServer {
         let pendingID = record.id
         let peer = PairPeer(name: record.name, platform: record.platform, ip: record.ip)
         let code = record.code
-        let allowTrust = credentials.count < AccessLimits.standard.maxDevices
+        let allowApprove = credentials.count < AccessLimits.standard.maxDevices
         auth.promptPendingID = pendingID
         auth.promptTask = Task { [weak self] in
-            let choice = await prompt.show(peer, code, allowTrust)
+            let choice = await prompt.show(peer, code, allowApprove)
             guard !Task.isCancelled else { return }
             await self?.applyPromptChoice(pendingID: pendingID, choice: choice)
         }
@@ -380,10 +358,8 @@ extension HostHTTPServer {
         switch choice {
         case .unavailable:
             break
-        case .once:
-            _ = await approveAccess(pendingID: pendingID, scope: .once)
         case .persistent:
-            _ = await approveAccess(pendingID: pendingID, scope: .persistent)
+            _ = await approveAccess(pendingID: pendingID)
         case .deny:
             _ = await denyAccess(pendingID: pendingID)
         }
@@ -432,7 +408,8 @@ extension HostHTTPServer {
         return auth.pendingSnapshot().count
     }
 
-    func approveAccess(pendingID: String, scope: AccessScope) async -> Result<AccessDevice?, AccessAdminError> {
+    /// Applies an operator approval, always creating a persistent trusted device.
+    func approveAccess(pendingID: String) async -> Result<AccessDevice, AccessAdminError> {
         reapAuth()
         guard let record = auth.pending[pendingID], record.expiresAt > Date() else {
             return .failure(AccessAdminError(status: 404, message: "Unknown approval request."))
@@ -441,43 +418,37 @@ extension HostHTTPServer {
             return .failure(AccessAdminError(status: 409, message: "Approval request was already decided."))
         }
         cancelPrompt(pendingID: pendingID)
-        switch scope {
-        case .once:
-            auth.pending[pendingID]?.decision = .once
-            return .success(nil)
-        case .persistent:
-            guard credentials.count < AccessLimits.standard.maxDevices else {
-                return .failure(AccessAdminError(
-                    status: 409,
-                    code: "device-limit",
-                    message: "Device limit reached."
-                ))
-            }
-            let cookie = DirectSecret.generate()
-            let secret: String? = record.platform != "web" && record.secure ? DirectSecret.generate() : nil
-            do {
-                let device = try credentials.addDevice(
-                    name: record.name,
-                    platform: record.platform,
-                    transport: record.transport.rawValue,
-                    ip: record.ip,
-                    login: record.login,
-                    cookieHash: DirectSecret.hash(cookie),
-                    nativeHash: secret.map(DirectSecret.hash),
-                    secure: record.secure,
-                    unattended: false,
-                    createdAt: record.createdAt
-                )
-                auth.pending[pendingID]?.decision = .persistent
-                auth.pending[pendingID]?.cookie = cookie
-                auth.pending[pendingID]?.secret = secret
-                auth.pending[pendingID]?.deviceID = device.id
-                return .success(device)
-            } catch let error as AccessAdminError {
-                return .failure(error)
-            } catch {
-                return .failure(AccessAdminError(status: 500, message: "Could not save the device."))
-            }
+        guard credentials.count < AccessLimits.standard.maxDevices else {
+            return .failure(AccessAdminError(
+                status: 409,
+                code: "device-limit",
+                message: "Device limit reached."
+            ))
+        }
+        let cookie = DirectSecret.generate()
+        let secret: String? = record.platform != "web" && record.secure ? DirectSecret.generate() : nil
+        do {
+            let device = try credentials.addDevice(
+                name: record.name,
+                platform: record.platform,
+                transport: record.transport.rawValue,
+                ip: record.ip,
+                login: record.login,
+                cookieHash: DirectSecret.hash(cookie),
+                nativeHash: secret.map(DirectSecret.hash),
+                secure: record.secure,
+                unattended: false,
+                createdAt: record.createdAt
+            )
+            auth.pending[pendingID]?.decision = .persistent
+            auth.pending[pendingID]?.cookie = cookie
+            auth.pending[pendingID]?.secret = secret
+            auth.pending[pendingID]?.deviceID = device.id
+            return .success(device)
+        } catch let error as AccessAdminError {
+            return .failure(error)
+        } catch {
+            return .failure(AccessAdminError(status: 500, message: "Could not save the device."))
         }
     }
 
@@ -640,15 +611,12 @@ extension HostHTTPServer {
                 }
                 guard !body.isEmpty, body.count <= Self.maxAdminBodyBytes,
                       let object = try? JSONObject.decode(body),
-                      object.keys.allSatisfy({ $0 == "scope" }),
-                      let rawScope = object["scope"] as? String,
-                      let scope = AccessScope(rawValue: rawScope) else {
+                      object.isEmpty else {
                     return .error("Invalid approval request.", status: 400)
                 }
-                switch await approveAccess(pendingID: identifier, scope: scope) {
+                switch await approveAccess(pendingID: identifier) {
                 case .success(let device):
-                    var payload: [String: Any] = ["ok": true, "scope": scope.rawValue]
-                    if let device { payload["deviceId"] = device.id }
+                    let payload: [String: Any] = ["ok": true, "deviceId": device.id]
                     return (try? HostResponse.json(payload)) ?? .error("Could not approve the request.", status: 500)
                 case .failure(let error):
                     return .error(error.message, status: error.status, code: error.code)

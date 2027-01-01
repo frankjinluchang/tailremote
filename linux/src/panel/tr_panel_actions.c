@@ -823,20 +823,14 @@ static void *access_worker_main(void *arg) {
     access_url_encode(job->id, enc, sizeof(enc));
     char path[640];
     const char *body = "{}";
-    if (job->kind == TR_ACCESS_ACT_APPROVE_ONCE) {
+    /* Non-empty JSON body makes the shared local client send the required
+     * Origin header for admin POSTs. */
+    if (job->kind == TR_ACCESS_ACT_APPROVE) {
         snprintf(path, sizeof(path), "/api/access/pending/%s/approve", enc);
-        body = "{\"scope\":\"once\"}";
-    } else if (job->kind == TR_ACCESS_ACT_APPROVE_TRUST) {
-        snprintf(path, sizeof(path), "/api/access/pending/%s/approve", enc);
-        body = "{\"scope\":\"persistent\"}";
     } else if (job->kind == TR_ACCESS_ACT_DENY) {
         snprintf(path, sizeof(path), "/api/access/pending/%s/deny", enc);
-        /* Non-empty JSON body makes the shared local client send the required
-         * Origin header for admin POSTs. */
-        body = "{}";
     } else {
         snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", enc);
-        body = "{}";
     }
 
     char resp_buf[4096];
@@ -942,10 +936,8 @@ void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now) {
     toast[0] = '\0';
     if (status == 200) {
         const char *who = label[0] ? label : "device";
-        if (kind == TR_ACCESS_ACT_APPROVE_ONCE) {
-            snprintf(toast, sizeof(toast), "Approved %s once", who);
-        } else if (kind == TR_ACCESS_ACT_APPROVE_TRUST) {
-            snprintf(toast, sizeof(toast), "Trusted %s", who);
+        if (kind == TR_ACCESS_ACT_APPROVE) {
+            snprintf(toast, sizeof(toast), "Approved %s", who);
         } else if (kind == TR_ACCESS_ACT_DENY) {
             snprintf(toast, sizeof(toast), "Denied %s", who);
         } else if (kind == TR_ACCESS_ACT_REVOKE) {
@@ -1011,8 +1003,7 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
     int sessions = 0;
     tr_panel_access_pending_t pending_rec;
     memset(&pending_rec, 0, sizeof(pending_rec));
-    if (kind == TR_ACCESS_ACT_APPROVE_ONCE || kind == TR_ACCESS_ACT_APPROVE_TRUST ||
-        kind == TR_ACCESS_ACT_DENY) {
+    if (kind == TR_ACCESS_ACT_APPROVE || kind == TR_ACCESS_ACT_DENY) {
         if ((size_t)index >= p->state.access_pending_count) return;
         pending_rec = p->state.access_pending[index];
         snprintf(id, sizeof(id), "%s", pending_rec.id);
@@ -1039,10 +1030,9 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
     if (p->cfg.fuzz_steps > 0) {
         char toast[160];
         toast[0] = '\0';
-        if (kind == TR_ACCESS_ACT_APPROVE_ONCE || kind == TR_ACCESS_ACT_APPROVE_TRUST) {
+        if (kind == TR_ACCESS_ACT_APPROVE) {
             access_remove_pending_at(&p->state, (size_t)index);
-            if (kind == TR_ACCESS_ACT_APPROVE_TRUST &&
-                p->state.access_device_count < TR_PANEL_ACCESS_MAX_DEVICES) {
+            if (p->state.access_device_count < TR_PANEL_ACCESS_MAX_DEVICES) {
                 tr_panel_access_device_t dev;
                 memset(&dev, 0, sizeof(dev));
                 snprintf(dev.id, sizeof(dev.id), "%s", pending_rec.id);
@@ -1058,11 +1048,7 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
                 dev.secure = true; /* Remote access is HTTPS-only. */
                 p->state.access_devices[p->state.access_device_count++] = dev;
             }
-            if (kind == TR_ACCESS_ACT_APPROVE_TRUST) {
-                snprintf(toast, sizeof(toast), "Trusted %s", label[0] ? label : "device");
-            } else {
-                snprintf(toast, sizeof(toast), "Approved %s once", label[0] ? label : "device");
-            }
+            snprintf(toast, sizeof(toast), "Approved %s", label[0] ? label : "device");
         } else if (kind == TR_ACCESS_ACT_DENY) {
             access_remove_pending_at(&p->state, (size_t)index);
             snprintf(toast, sizeof(toast), "Denied %s", label[0] ? label : "device");
@@ -1377,11 +1363,8 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     case TR_HIT_PEER_ROW:
         tr_panel_action_peer_click(p, hit.peer_index);
         break;
-    case TR_HIT_ACCESS_APPROVE_ONCE:
-        action_access_click(p, TR_ACCESS_ACT_APPROVE_ONCE, hit.peer_index);
-        break;
-    case TR_HIT_ACCESS_APPROVE_TRUST:
-        action_access_click(p, TR_ACCESS_ACT_APPROVE_TRUST, hit.peer_index);
+    case TR_HIT_ACCESS_APPROVE:
+        action_access_click(p, TR_ACCESS_ACT_APPROVE, hit.peer_index);
         break;
     case TR_HIT_ACCESS_DENY:
         action_access_click(p, TR_ACCESS_ACT_DENY, hit.peer_index);
