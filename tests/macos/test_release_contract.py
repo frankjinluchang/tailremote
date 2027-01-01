@@ -140,6 +140,16 @@ class MacOSReleaseContractTest(unittest.TestCase):
                 """,
             )
             _write_exe(
+                stub_bin / "lipo",
+                f"""
+                #!/bin/bash
+                echo "lipo $*" >> "{log_file}"
+                if [[ "$1" == "-archs" ]]; then
+                    printf '%s\\n' "${{STUB_LIPO_ARCHS:-$ARCH}}"
+                fi
+                """,
+            )
+            _write_exe(
                 stub_bin / "codesign",
                 f"""
                 #!/bin/bash
@@ -274,6 +284,7 @@ class MacOSReleaseContractTest(unittest.TestCase):
                 self.assertNotIn("codesign -dv", calls)
                 self.assertNotIn("Developer ID Application", calls)
                 self.assertNotIn("xcrun", calls)
+                self.assertIn("lipo -archs", calls)
                 self.assertNotIn("spctl", calls)
                 self.assertIn("Built unsigned", proc.stdout)
                 self.assertNotIn("Notarized and verified", proc.stdout)
@@ -285,6 +296,31 @@ class MacOSReleaseContractTest(unittest.TestCase):
                 self.assertIn(f"TailRemote-2.0.0-{arch}.dmg", dist_files)
                 self.assertIn(f"TailRemote-2.0.0-{arch}.zip", dist_files)
                 self.assertIn(f"TailRemote-2.0.0-{arch}.tar.xz", dist_files)
+
+    def test_release_rejects_wrong_arch_binary_before_packaging(self):
+        for arch, wrong_arch in (("arm64", "x86_64"), ("x86_64", "arm64")):
+            with self.subTest(arch=arch):
+                proc, calls, dist_files = self._run_release(
+                    {
+                        "ARCH": arch,
+                        "NOTARY_PROFILE": None,
+                    },
+                    {
+                        "STUB_LIPO_ARCHS": wrong_arch,
+                        "STUB_SECURITY_FAIL": "1",
+                    },
+                    ("--unsigned",),
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("lipo -archs", calls)
+                self.assertIn(
+                    f"has architecture '{wrong_arch}', expected '{arch}'",
+                    proc.stderr,
+                )
+                self.assertIn("refusing to package", proc.stderr)
+                self.assertNotIn("codesign", calls)
+                self.assertNotIn("repack-", calls)
+                self.assertEqual(dist_files, [])
 
     def test_rejects_unknown_argument_before_build(self):
         proc, calls, dist_files = self._run_release({}, args=("--notarize",))
@@ -448,6 +484,42 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertNotIn("\n  pull_request:", trigger)
         self.assertIn("if: needs.meta.outputs.signing_policy == 'release-signing'", yml)
         self.assertIn("Refusing to overwrite assets on published release", yml)
+
+    def test_release_packages_cross_builds_both_macos_arches_on_intel_runner(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        job = _extract_job_block(yml, "build-macos")
+
+        self.assertNotIn("runner: macos-26\n", job)
+        self.assertNotIn("esbuild_pkg: darwin-arm64", job)
+        self.assertRegex(
+            job,
+            r"- arch: arm64\n\s+runner: macos-26-intel\n\s+esbuild_pkg: darwin-x64\n",
+        )
+        self.assertRegex(
+            job,
+            r"- arch: x86_64\n\s+runner: macos-26-intel\n\s+esbuild_pkg: darwin-x64\n",
+        )
+        # The arm64 variant must remain in the matrix and be built explicitly.
+        self.assertIn("arch: arm64", job)
+        self.assertIn("arch: x86_64", job)
+        self.assertIn("capacity constraints", job)
+        self.assertIn("run: ./macos/release.sh --unsigned", job)
+        assertion = _extract_step_block(
+            yml,
+            "Assert macOS ${{ matrix.arch }} Mach-O architecture",
+        )
+        self.assertIn("ARCH: ${{ matrix.arch }}", assertion)
+        self.assertIn('archs="$(lipo -archs "$binary")"', assertion)
+        self.assertIn('[[ "$archs" != "$ARCH" ]]', assertion)
+        self.assertIn("exit 1", assertion)
+        # ARCH selects the target Mach-O (and names packages); each build and
+        # checksum step must pass it explicitly.
+        self.assertEqual(job.count("ARCH: ${{ matrix.arch }}"), 3)
+        # Cache Mbed TLS by target arch, not host runner arch, since both
+        # variants now run on the Intel runner.
+        self.assertIn("mbedtls-macos-${{ matrix.arch }}-", job)
+        self.assertNotIn("mbedtls-macos-${{ runner.arch }}", job)
+        self.assertIn("name: release-macos-${{ matrix.arch }}-unsigned", job)
 
 
 if __name__ == "__main__":

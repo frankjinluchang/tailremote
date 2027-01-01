@@ -97,10 +97,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # GitHub's hosted arm64 macOS runners (`macos-26`) can remain queued
+        # indefinitely under capacity constraints. Build both target
+        # architectures on the available Intel runner instead: Xcode
+        # cross-compiles a genuine arm64 Mach-O when ARCH=arm64, and
+        # macos/release.sh asserts the built binary's architecture with lipo
+        # before packaging so an x86_64 app can never be published as arm64.
+        # The host tools (esbuild, hdiutil, ditto, xz, codesign) all run on the
+        # Intel runner, so esbuild is the darwin-x64 package for both variants.
         include:
           - arch: arm64
-            runner: macos-26
-            esbuild_pkg: darwin-arm64
+            runner: macos-26-intel
+            esbuild_pkg: darwin-x64
           - arch: x86_64
             runner: macos-26-intel
             esbuild_pkg: darwin-x64
@@ -139,7 +147,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: tailrtc/.deps/mbedtls-min
-          key: mbedtls-macos-${{ runner.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
+          key: mbedtls-macos-${{ matrix.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
 
       - name: Install xz and pinned esbuild
         env:
@@ -166,6 +174,19 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: ./macos/release.sh --unsigned
+
+      - name: Assert macOS ${{ matrix.arch }} Mach-O architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          binary="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
+          archs="$(lipo -archs "$binary")"
+          if [[ "$archs" != "$ARCH" ]]; then
+            echo "::error::Expected Mach-O architecture ${ARCH} for ${binary}, got '${archs}'"
+            exit 1
+          fi
+          echo "Verified ${binary} is Mach-O ${archs}"
 
       - name: Checksum macOS ${{ matrix.arch }} packages
         env:

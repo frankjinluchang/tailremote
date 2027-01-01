@@ -7,6 +7,21 @@ fail() {
     exit 1
 }
 
+# Packaging may cross-build (for example ARCH=arm64 on an Intel runner).
+# Require the built executable to contain exactly the target Mach-O
+# architecture, so a host-architecture (Rosetta) app can never be packaged.
+assert_binary_arch() {
+    local binary="$1"
+    local expected="$2"
+    local actual
+    [[ -f "$binary" ]] || fail "built binary not found: $binary"
+    actual="$(lipo -archs "$binary")" || fail "lipo could not inspect the Mach-O architecture of $binary"
+    if [[ "$actual" != "$expected" ]]; then
+        fail "built binary $binary has architecture '$actual', expected '$expected'; refusing to package a wrong-architecture app"
+    fi
+    echo "Verified Mach-O architecture: $binary -> $actual"
+}
+
 unsigned=0
 for arg in "$@"; do
     case "$arg" in
@@ -47,7 +62,10 @@ else
     export HARDENED_RUNTIME=0
 fi
 
+# Target architecture; may be set to cross-build (e.g. ARCH=arm64 on an Intel
+# runner). Export it so build.sh and the Mbed TLS helper use the same target.
 arch=${ARCH:-$(uname -m)}
+export ARCH="$arch"
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Packaging/Info.plist)
 dist="$PWD/dist"
 mkdir -p "$dist"
@@ -55,6 +73,7 @@ mkdir -p "$dist"
 ../tailrtc/scripts/build_mbedtls_min.sh
 TAILREMOTE_UI_TEST=0 ./build.sh
 app="$PWD/.build/TailRemote.app"
+assert_binary_arch "$app/Contents/MacOS/TailRemote" "$arch"
 base="TailRemote-${version}-${arch}"
 zip_path="$dist/${base}.zip"
 tar_xz_path="$dist/${base}.tar.xz"
