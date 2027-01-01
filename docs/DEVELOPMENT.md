@@ -66,7 +66,7 @@ NOTARY_PROFILE=tailremote ./macos/release.sh
 
 Output artifacts are written to `macos/dist/`.
 
-### Push-triggered unsigned packages
+### Push-triggered unsigned packages and releases
 
 Every push to `main` runs [`.github/workflows/release-packages.yml`](../.github/workflows/release-packages.yml), which builds optimized, unsigned release packages for every supported architecture and uploads them as per-architecture Actions artifacts (retained 14 days, each with a `SHA256SUMS.txt`):
 
@@ -75,7 +75,9 @@ Every push to `main` runs [`.github/workflows/release-packages.yml`](../.github/
 - Linux Arch x86_64: `release-linux-arch-x86_64-unsigned` (`.pkg.tar.zst`)
 - Linux `.deb` amd64 and arm64: `release-linux-deb-<arch>-unsigned` (`.deb`)
 
-The package version is derived from the fork tag at the pushed commit (`2.6.0-fork.N`), falling back to `<upstream>-g<sha7>` if the tag is not visible yet. These macOS packages are ad-hoc signed and not notarized; use `./macos/release.sh --unsigned` for a local unsigned build. The signed and notarized path (manual `release.yml`) is unchanged. Ad-hoc apps may need a Gatekeeper override (right-click → Open, or `xattr -dr com.apple.quarantine TailRemote.app`).
+The package version is derived from the fork tag at the pushed commit (`2.6.0-fork.N`), falling back to `<upstream>-g<sha7>` if the tag is not visible yet. These macOS packages are ad-hoc signed and not notarized; use `./macos/release.sh --unsigned` for a local unsigned build. Ad-hoc apps may need a Gatekeeper override (right-click → Open, or `xattr -dr com.apple.quarantine TailRemote.app`).
+
+When the pushed commit has a fork tag (`v<version>-fork.<n>`) and **every** job in the run succeeds (`meta` plus all six build jobs), the workflow also publishes a **published** (not draft, not prerelease) GitHub Release for that tag, titled `TailRemote v<version>-fork.<n> (unsigned)`. Untagged commits (fallback `<upstream>-g<sha7>` version) produce only Actions artifacts, and any failed or skipped build job prevents publishing. The release assets are the flattened package files plus one combined `SHA256SUMS.txt`; each downloaded artifact's checksums are verified before publishing. If a release for the tag already exists, the workflow replaces its assets with `gh release upload --clobber` instead of failing, leaving the existing title and notes untouched. The generated notes mark the packages as unsigned and not notarized, include the version, tag, commit, workflow run URL, and asset list, and document macOS Gatekeeper and Windows SmartScreen warnings; Android debug APKs are not included. The signed and notarized path (manual `release.yml`) remains separate and unchanged.
 
 ---
 

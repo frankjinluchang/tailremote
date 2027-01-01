@@ -1,3 +1,4 @@
+import re
 import shutil
 import stat
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RELEASE_SH = REPO_ROOT / "macos" / "release.sh"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
+RELEASE_PACKAGES_YML = REPO_ROOT / ".github" / "workflows" / "release-packages.yml"
 TEAM_ID = "ABCDE12345"
 DEV_ID = f"Developer ID Application: TailRemote Test ({TEAM_ID})"
 
@@ -42,6 +44,17 @@ def _extract_step_run(yml: str, step_name: str) -> str:
                 body.append(sub[10:] if sub.startswith("          ") else "")
             return "\n".join(body)
     raise AssertionError(f"Could not find 'run: |' in step {step_name!r}")
+
+
+def _extract_job_block(yml: str, job: str) -> str:
+    lines = yml.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == f"  {job}:")
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[i]):
+            end = i
+            break
+    return "\n".join(lines[start:end])
 
 
 class MacOSReleaseContractTest(unittest.TestCase):
@@ -369,6 +382,72 @@ class MacOSReleaseContractTest(unittest.TestCase):
         self.assertNotIn("--unsigned", build_step)
         self.assertNotIn("--unsigned", yml)
         self.assertIn("name: macos-arm64\n          if-no-files-found: error", yml)
+
+    def test_release_packages_publish_requires_full_success_and_fork_tag(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        meta = _extract_job_block(yml, "meta")
+        publish = _extract_job_block(yml, "publish")
+
+        self.assertIn("fork_tag: ${{ steps.v.outputs.fork_tag }}", meta)
+        self.assertIn('fork_tag="true"', meta)
+        self.assertIn('echo "fork_tag=${fork_tag}"', meta)
+        self.assertIn(
+            "needs: [meta, build-macos, build-windows, build-linux-arch, build-linux-deb]",
+            publish,
+        )
+        self.assertIn("if: success() && needs.meta.outputs.fork_tag == 'true'", publish)
+        self.assertIn("runs-on: ubuntu-latest", publish)
+        self.assertIn("timeout-minutes: 10", publish)
+
+    def test_release_packages_publish_write_scope_and_no_secrets(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        publish = _extract_job_block(yml, "publish")
+
+        self.assertEqual(yml.count("contents: write"), 1)
+        self.assertIn("permissions:\n      contents: write", publish)
+        self.assertRegex(yml, r"(?m)^permissions:\n  contents: read$")
+        self.assertNotIn("contents: write", yml.replace(publish, ""))
+        self.assertNotIn("secrets.", yml)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", publish)
+        self.assertIn("GH_REPO: ${{ github.repository }}", publish)
+
+    def test_release_packages_publish_downloads_artifacts_and_creates_release(self):
+        yml = RELEASE_PACKAGES_YML.read_text(encoding="utf-8")
+        publish = _extract_job_block(yml, "publish")
+
+        self.assertIn(
+            "actions/download-artifact@d3f86a1060a0bac45b974a628896c90dbdf5c8093",
+            publish,
+        )
+        self.assertNotIn("merge-multiple", publish)
+        for name in (
+            "release-macos-arm64-unsigned",
+            "release-macos-x86_64-unsigned",
+            "release-windows-x64-unsigned",
+            "release-linux-arch-x86_64-unsigned",
+            "release-linux-deb-amd64-unsigned",
+            "release-linux-deb-arm64-unsigned",
+        ):
+            self.assertIn(f"name: {name}", publish)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", publish)
+        self.assertIn('gh release create "$TAG" assets/*', publish)
+        self.assertIn("--verify-tag", publish)
+        self.assertIn('--title "TailRemote ${TAG} (unsigned)"', publish)
+        self.assertIn("--notes-file release-notes.md", publish)
+        self.assertIn('gh release upload "$TAG" assets/* --clobber', publish)
+        self.assertNotIn("--draft", publish)
+        self.assertNotIn("--prerelease", publish)
+        for phrase in ("UNSIGNED", "NOT NOTARIZED", "Gatekeeper", "SmartScreen", "Android", "release.yml"):
+            self.assertIn(phrase, publish)
+
+    def test_signed_release_workflow_remains_manual_and_fail_closed(self):
+        yml = RELEASE_YML.read_text(encoding="utf-8")
+        trigger = yml.split("jobs:", 1)[0]
+        self.assertIn("on:\n  workflow_dispatch:", trigger)
+        self.assertNotIn("\n  push:", trigger)
+        self.assertNotIn("\n  pull_request:", trigger)
+        self.assertIn("if: needs.meta.outputs.signing_policy == 'release-signing'", yml)
+        self.assertIn("Refusing to overwrite assets on published release", yml)
 
 
 if __name__ == "__main__":
