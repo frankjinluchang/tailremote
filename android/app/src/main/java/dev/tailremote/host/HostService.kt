@@ -25,6 +25,8 @@ import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.capture.CaptureController
 import dev.tailremote.host.capture.CaptureGeometry
 import dev.tailremote.host.capture.PlaybackAudioCapture
+import dev.tailremote.host.input.RemoteInputAccessibilityService
+import dev.tailremote.host.input.RemoteInputController
 import dev.tailremote.host.net.AndroidAssetSource
 import dev.tailremote.host.net.AndroidKeyProtector
 import dev.tailremote.host.net.DirectServer
@@ -98,6 +100,7 @@ class HostService : Service() {
         super.onCreate()
         HostRuntime.service = this
         HostRuntime.serviceStopped = false
+        RemoteInputController.init(applicationContext)
         createChannel()
         mainHandler.post(ticker)
     }
@@ -157,8 +160,10 @@ class HostService : Service() {
         val sessionMgr = SessionManager(
             keyframeRequester = { capture?.requestKeyframe() },
             bitrateSetter = { bps -> capture?.setBitrate(bps) },
+            onSessionEnded = { _, sessionId -> RemoteInputController.onSessionEnded(sessionId) },
             onAudioActiveChanged = { active -> audioRef?.setActive(active) },
-            audioAvailable = { audioRef?.available == true }
+            audioAvailable = { audioRef?.available == true },
+            onInputFrame = { sessionId, data -> RemoteInputController.onSessionFrame(sessionId, data) }
         )
         sessions = sessionMgr
         val audioCap = PlaybackAudioCapture(
@@ -185,6 +190,15 @@ class HostService : Service() {
                 HostStats.captureWidth = cw
                 HostStats.captureHeight = ch
                 sessionMgr.notifyDisplayChanged()
+                mainHandler.post {
+                    try {
+                        val (pw, ph, _) = realDisplaySize()
+                        displayWidth = pw
+                        displayHeight = ph
+                        RemoteInputController.onDisplaySize(pw, ph)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         )
         capture = cap
@@ -207,6 +221,7 @@ class HostService : Service() {
                 "source=system-playback"
         )
         HostRuntime.onSharingStarted()
+        RemoteInputController.onSharingStarted(applicationContext, displayWidth, displayHeight)
         updateSharingNotification(force = true)
         registerDisplayFallback()
         mainHandler.post { refreshPendingNotification() }
@@ -296,6 +311,7 @@ class HostService : Service() {
         HostStats.activeSessionCount = 0
         HostStats.stage = "stopped:$reason"
         HostRuntime.onSharingStopped()
+        RemoteInputController.onSharingStopped()
         unregisterDisplayFallback()
         cancelApprovalNotification()
         val srv = server
@@ -583,7 +599,12 @@ class HostService : Service() {
                 .put("packetsDropped", HostStats.audioSessionPacketsDropped)
                 .put("lastError", if (HostStats.audioLastError.isEmpty()) JSONObject.NULL else HostStats.audioLastError)
         )
-        root.put("accessibility", false)
+        root.put(
+            "accessibility",
+            RemoteInputAccessibilityService.isBound() &&
+                RemoteInputController.isAllowed() &&
+                HostRuntime.sharing
+        )
         root.put("stylus", false)
         root.put("supportsQualityMode", false)
         root.put("sameDevice", false)
@@ -615,6 +636,7 @@ class HostService : Service() {
         o.put("authDevices", auth?.deviceCount() ?: 0)
         o.put("hostKey", id.hostKey)
         o.put("serverReady", HostRuntime.httpReady)
+        o.put("remoteInput", RemoteInputController.debugJson())
         return o
     }
 

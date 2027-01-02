@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TailRemote</string>
+    <string name="accessibility_service_label">TailRemote remote control</string>
+    <string name="accessibility_service_description">Lets approved viewers tap, type and navigate while you share this screen. TailRemote reads only the focused text field for input and does not log it. Use the phone directly for passwords and payments.</string>
 </resources>

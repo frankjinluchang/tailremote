@@ -9,7 +9,9 @@ import {
   coverageWithin,
   debugAuthPending,
   debugConnectedSessions,
+  debugInputProbe,
   debugLiveSessions,
+  debugRemoteInput,
   debugStats,
   debugTrustedDevices,
   deniedMessageShown,
@@ -172,6 +174,21 @@ test('spsProfileLevelId maps SPS triple to 6-hex profile-level-id', () => {
   assert.equal(spsProfileLevelId(null), null);
 });
 
+test('remote input debug helpers read flat and wrapped payloads', () => {
+  const flat = {
+    remoteInput: { bound: true, allowed: true, available: true, gestureActive: false },
+    inputProbe: { ready: true, resumed: true, state: { tapCount: 2 } },
+  };
+  assert.equal(debugRemoteInput(flat).bound, true);
+  assert.equal(debugInputProbe(flat).state.tapCount, 2);
+  const wrapped = { stats: { remoteInput: { bound: true }, inputProbe: { ready: true } } };
+  assert.equal(debugRemoteInput(wrapped).bound, true);
+  assert.equal(debugInputProbe(wrapped).ready, true);
+  assert.deepEqual(debugRemoteInput(null), {});
+  assert.deepEqual(debugInputProbe(undefined), {});
+  assert.deepEqual(debugInputProbe({ inputProbe: 'not-an-object' }), {});
+});
+
 test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
   const approval = snap({
     approval: { authFormVisible: true, codeVisible: true, code: 'QWERTY', errorVisible: false, errorText: '' },
@@ -245,6 +262,20 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
       baseResizes: 4,
       captureResizes: 6,
     },
+    inputControl: {
+      probeReady: true,
+      remoteInput: { bound: true, allowed: true, available: true, sharing: true },
+      checks: {
+        tap: true,
+        longPress: true,
+        shortHold: true,
+        postHoldTap: true,
+        drag: true,
+        scroll: true,
+        text: true,
+        back: true,
+      },
+    },
     revokeApproval: { approval, debug: { ...debug, authDevices: 0, authPending: 0 } },
     denied: { snapshot: deniedSnap, authInfoStatus: 403, authInfoBody: '{"error":"Denied.","denied":true}', debug: { ...debug, authDevices: 0, authPending: 2 } },
   };
@@ -288,4 +319,24 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
     finalDebug: debug,
   });
   assert.equal(wrongForeground.rotationHostAppContentCovered, false);
+  const noInput = buildViewerAssertionsP1({ codecs: { h264: true }, phases: { ...phases, inputControl: undefined }, finalDebug: debug });
+  assert.equal(noInput.remoteInputAccessibilityBound, false);
+  assert.equal(noInput.remoteInputAllowed, false);
+  assert.equal(noInput.remoteInputAvailable, false);
+  assert.equal(noInput.inputProbeReady, false);
+  assert.equal(noInput.inputTap, false);
+  assert.equal(noInput.inputLongPress, false);
+  assert.equal(noInput.inputShortHold, false);
+  assert.equal(noInput.inputPostHoldTap, false);
+  assert.equal(noInput.inputDrag, false);
+  assert.equal(noInput.inputScroll, false);
+  assert.equal(noInput.inputText, false);
+  assert.equal(noInput.inputBack, false);
+  const noBack = buildViewerAssertionsP1({
+    codecs: { h264: true },
+    phases: { ...phases, inputControl: { ...phases.inputControl, checks: { ...phases.inputControl.checks, back: false } } },
+    finalDebug: debug,
+  });
+  assert.equal(noBack.inputBack, false);
+  assert.equal(noBack.inputTap, true);
 });

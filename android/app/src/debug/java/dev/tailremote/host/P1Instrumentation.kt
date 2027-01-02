@@ -23,6 +23,8 @@ import dev.tailremote.host.auth.DeviceStores
 import dev.tailremote.host.auth.DeviceView
 import dev.tailremote.host.auth.FileDeviceStore
 import dev.tailremote.host.auth.PendingView
+import dev.tailremote.host.input.RemoteInputAccessibilityService
+import dev.tailremote.host.input.RemoteInputController
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -192,6 +194,16 @@ class P1Instrumentation : Instrumentation() {
         ControlState(node != null, node?.isEnabled == true)
     } catch (_: Throwable) {
         ControlState(false, false)
+    }
+
+    private fun checkedSwitchByText(automation: UiAutomation, label: String): AccessibilityNodeInfo? = try {
+        activeNodes(automation).firstOrNull { n ->
+            val text = (n.text?.toString() ?: "").trim()
+            val cls = n.className?.toString() ?: ""
+            text.equals(label, ignoreCase = true) && cls.contains("Switch")
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     private fun seedIdleFixtureDevice(): Boolean {
@@ -689,6 +701,145 @@ class P1Instrumentation : Instrumentation() {
         return o
     }
 
+    private fun publishInputProbe(backReady: Boolean, done: Boolean) {
+        HostStats.inputProbeJson = InputProbeActivity.snapshotJson(backReady, done).toString()
+    }
+
+    /**
+     * Opens the debug fixture and publishes its state/targets through /p0/debug while the
+     * viewer drives real taps, long-press, drag, wheel, text and Back through the product
+     * input path. Returns only after the viewer's remote Back has returned to MainActivity.
+     */
+    private fun runInputProbePhase(): JSONObject {
+        val main = HostRuntime.activity
+            ?: throw IllegalStateException("MainActivity missing before input probe")
+        if (!waitUntil(5000) { HostRuntime.activityResumed }) {
+            throw IllegalStateException("MainActivity not resumed before input probe")
+        }
+        runOnMainSync {
+            main.startActivity(Intent(main, InputProbeActivity::class.java))
+        }
+        Log.i(TAG, "STAGE p1_input_probe_start")
+
+        var readySnapshot = JSONObject()
+        var probeReady = false
+        val readyDeadline = System.currentTimeMillis() + 15000
+        while (System.currentTimeMillis() < readyDeadline) {
+            publishInputProbe(backReady = false, done = false)
+            if (InputProbeActivity.resumed && InputProbeActivity.ready) {
+                probeReady = true
+                readySnapshot = InputProbeActivity.snapshotJson(false, false)
+                break
+            }
+            sleep(100)
+        }
+        if (!probeReady) {
+            publishInputProbe(backReady = true, done = true)
+            throw IllegalStateException(
+                "input probe did not become ready (resumed=${InputProbeActivity.resumed} ready=${InputProbeActivity.ready})"
+            )
+        }
+        Log.i(
+            TAG,
+            "STAGE p1_input_probe_ready resumed=${readySnapshot.optBoolean("resumed", false)} " +
+                "targets=${readySnapshot.optJSONObject("targets")}"
+        )
+
+        var sawEditFocused = false
+        var allActions = false
+        var lastSnapshot = JSONObject()
+        val actionsDeadline = System.currentTimeMillis() + 120000
+        while (System.currentTimeMillis() < actionsDeadline) {
+            if (!InputProbeActivity.resumed) {
+                publishInputProbe(backReady = true, done = true)
+                throw IllegalStateException(
+                    "input probe left the foreground before viewer actions completed; state=${lastSnapshot.optJSONObject("state")}"
+                )
+            }
+            val snapshot = InputProbeActivity.snapshotJson(false, false)
+            val state = snapshot.optJSONObject("state") ?: JSONObject()
+            if (state.optBoolean("editFocused", false)) sawEditFocused = true
+            val tapDone = state.optInt("tapCount", 0) >= 1
+            val longPressDone = state.optInt("longPressCount", 0) >= 1
+            val dragDone = state.optBoolean("dragFromUser", false) &&
+                state.optInt("dragProgress", 0) >= 60
+            val scrollDone = state.optInt("scrollY", 0) > 0
+            val textDone = state.optString("text", "") == "h"
+            lastSnapshot = snapshot
+            if (tapDone && longPressDone && dragDone && scrollDone && textDone && sawEditFocused) {
+                allActions = true
+                break
+            }
+            HostStats.inputProbeJson = snapshot.toString()
+            sleep(100)
+        }
+        if (!allActions) {
+            publishInputProbe(backReady = true, done = true)
+            throw IllegalStateException(
+                "viewer remote input actions incomplete; state=${lastSnapshot.optJSONObject("state")} " +
+                    "editFocusedSeen=$sawEditFocused"
+            )
+        }
+        Log.i(
+            TAG,
+            "STAGE p1_input_probe_actions ${lastSnapshot.optJSONObject("state")} editFocusedSeen=$sawEditFocused"
+        )
+
+        var backSeen = false
+        val backDeadline = System.currentTimeMillis() + 30000
+        while (System.currentTimeMillis() < backDeadline) {
+            publishInputProbe(backReady = true, done = false)
+            if (HostRuntime.activityResumed && !InputProbeActivity.resumed) {
+                backSeen = true
+                break
+            }
+            sleep(100)
+        }
+        val finalSnapshot = InputProbeActivity.snapshotJson(true, true)
+        HostStats.inputProbeJson = finalSnapshot.toString()
+        if (!backSeen) {
+            throw IllegalStateException(
+                "remote Back did not return to MainActivity " +
+                    "(mainResumed=${HostRuntime.activityResumed} probeResumed=${InputProbeActivity.resumed} " +
+                    "probeBackPressed=${InputProbeActivity.backPressed})"
+            )
+        }
+        val state = finalSnapshot.optJSONObject("state") ?: JSONObject()
+        val readyState = readySnapshot.optJSONObject("state") ?: JSONObject()
+        val debug = RemoteInputController.debugJson()
+        val evidence = JSONObject()
+            .put("readySnapshot", readySnapshot)
+            .put("finalSnapshot", finalSnapshot)
+            .put("probeReady", probeReady)
+            .put("editInitiallyFocused", readyState.optBoolean("editFocused", false))
+            .put("editFocusedSeen", sawEditFocused)
+            .put("inputTap", state.optInt("tapCount", 0) >= 1)
+            .put("inputLongPress", state.optInt("longPressCount", 0) >= 1)
+            .put("inputShortHold", state.optInt("longPressCount", 0) >= 2)
+            .put("inputPostHoldTap", state.optInt("tapCount", 0) >= 2)
+            .put(
+                "inputDrag",
+                state.optBoolean("dragFromUser", false) && state.optInt("dragProgress", 0) >= 60
+            )
+            .put("inputScroll", state.optInt("scrollY", 0) > 0)
+            .put("inputText", state.optString("text", "") == "h")
+            .put("inputBack", backSeen)
+            .put("backViaGlobalAction", backSeen)
+            .put("backPressed", state.optBoolean("backPressed", false))
+            .put("mainActivityResumed", HostRuntime.activityResumed)
+            .put("serviceBound", RemoteInputAccessibilityService.isBound())
+            .put("allowed", RemoteInputController.isAllowed())
+            .put("remoteInput", debug)
+        Log.i(
+            TAG,
+            "STAGE p1_input_probe_done tap=${state.optInt("tapCount", 0)} " +
+                "long=${state.optInt("longPressCount", 0)} drag=${state.optInt("dragProgress", 0)} " +
+                "scroll=${state.optInt("scrollY", 0)} text=${state.optString("text", "")} " +
+                "back=${backSeen} backPressed=${state.optBoolean("backPressed", false)}"
+        )
+        return evidence
+    }
+
     // ---------------------------------------------------------------- flow
 
     private fun runFlow() {
@@ -712,7 +863,10 @@ class P1Instrumentation : Instrumentation() {
                 ?: throw IllegalStateException("MainActivity did not start")
             Log.i(TAG, "STAGE p1_activity_started class=${started?.javaClass?.name} resumed=${HostRuntime.activityResumed}")
             ui = try {
-                uiAutomation
+                // Keep the user-enabled accessibility service bound while the harness
+                // drives the UI. The default UiAutomation connection suppresses other
+                // accessibility services, which would break the remote-input proof.
+                getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
             } catch (t: Throwable) {
                 Log.w(TAG, "STAGE p1_ui_automation_error ${t.javaClass.simpleName}: ${t.message}")
                 null
@@ -799,6 +953,63 @@ class P1Instrumentation : Instrumentation() {
             evidence.put("idleRevoke", idleRevoke)
             Log.i(TAG, "STAGE p1_idle_revoke $idleRevoke")
 
+            // ---- remote control setup: bound service + explicit allow opt-in ----
+            if (!waitUntil(45000) { RemoteInputAccessibilityService.isBound() }) {
+                throw IllegalStateException(
+                    "remote input accessibility service is not bound; enable " +
+                        "dev.tailremote.host/dev.tailremote.host.input.RemoteInputAccessibilityService " +
+                        "in Settings or via adb settings (see dumpsys accessibility)"
+                )
+            }
+            val allowOffBefore = !RemoteInputController.isAllowed()
+            Log.i(TAG, "STAGE p1_remote_input_service_bound allow=$allowOffBefore")
+            val readyStatusTexts = waitForNodeTexts(automation, 10000) {
+                it.trim().equals("Ready: turn on Allow remote control", ignoreCase = true)
+            }
+            val readyStatusShown = readyStatusTexts.any {
+                it.trim().equals("Ready: turn on Allow remote control", ignoreCase = true)
+            }
+            if (!waitUntil(5000) { checkedSwitchByText(automation, "Allow remote control") != null }) {
+                throw IllegalStateException(
+                    "Allow remote control switch not found; texts=${nodeTexts(automation).take(30)}"
+                )
+            }
+            val switchBefore = checkedSwitchByText(automation, "Allow remote control")
+            val allowSwitchEnabled = switchBefore?.isEnabled == true
+            val allowSwitchDefaultOff = switchBefore != null && !switchBefore.isChecked
+            val allowClicked = clickText(automation, "Allow remote control", 8000) {
+                it.trim().equals("Allow remote control", ignoreCase = true)
+            }
+            val allowedAfter = waitUntil(6000) { RemoteInputController.isAllowed() }
+            val switchAfter = if (waitUntil(5000) {
+                    checkedSwitchByText(automation, "Allow remote control")?.isChecked == true
+                }
+            ) {
+                checkedSwitchByText(automation, "Allow remote control")
+            } else {
+                null
+            }
+            val switchCheckedAfter = switchAfter?.isChecked == true
+            val onStatusTexts = waitForNodeTexts(automation, 8000) {
+                it.trim().equals("On: control works while sharing with an approved viewer", ignoreCase = true)
+            }
+            val onStatusShown = onStatusTexts.any {
+                it.trim().equals("On: control works while sharing with an approved viewer", ignoreCase = true)
+            }
+            val remoteSetup = JSONObject()
+                .put("serviceBound", true)
+                .put("allowOffBefore", allowOffBefore)
+                .put("allowSwitchFound", switchBefore != null)
+                .put("allowSwitchEnabled", allowSwitchEnabled)
+                .put("allowSwitchDefaultOff", allowSwitchDefaultOff)
+                .put("allowSwitchClicked", allowClicked)
+                .put("allowedAfterClick", allowedAfter)
+                .put("allowSwitchCheckedAfter", switchCheckedAfter)
+                .put("readyStatusShown", readyStatusShown)
+                .put("onStatusShown", onStatusShown)
+            evidence.put("remoteInputSetup", remoteSetup)
+            Log.i(TAG, "STAGE p1_remote_input_setup $remoteSetup")
+
             // ---- start sharing through the product UI + system consent ----
             val startClicked = startSharingViaUi(automation)
             evidence.put("startViaUi", startClicked)
@@ -806,6 +1017,12 @@ class P1Instrumentation : Instrumentation() {
             if (!waitUntil(60000) { HostStats.captureActive && HostRuntime.httpReady }) {
                 throw IllegalStateException("capture/http not ready (capture=${HostStats.captureActive} http=${HostRuntime.httpReady} lastError=${HostStats.lastError})")
             }
+            evidence.optJSONObject("remoteInputSetup")?.put(
+                "sharingAvailable",
+                RemoteInputAccessibilityService.isBound() &&
+                    RemoteInputController.isAllowed() &&
+                    HostRuntime.sharing
+            )
             val firstHostKey = HostStats.hostKey
             val consentBeforeRestart = HostStats.consentRequests
             val startsBeforeRestart = HostStats.projectionStarts
@@ -932,6 +1149,11 @@ class P1Instrumentation : Instrumentation() {
                 .put("trustedDevices", HostStats.trustedDeviceCount)
             evidence.put("multiSession", multi)
             Log.i(TAG, "STAGE p1_phase multi_session_done $multi")
+
+            // ---- Phase 3b: viewer remote control against a debug fixture ----
+            val inputProbe = runInputProbePhase()
+            evidence.put("inputProbe", inputProbe)
+            Log.i(TAG, "STAGE p1_input_probe_recorded $inputProbe")
 
             // ---- Phase 4: rotation while both sessions stream (runner rotates the device) ----
             val framesBeforeRotation = HostStats.framesSent
@@ -1140,6 +1362,39 @@ class P1Instrumentation : Instrumentation() {
             val idleAccessEv = evidence.optJSONObject("idleAccess") ?: JSONObject()
             val idleDevicesEv = evidence.optJSONObject("idleDevices") ?: JSONObject()
             val idleRevokeEv = evidence.optJSONObject("idleRevoke") ?: JSONObject()
+            val remoteSetupEv = evidence.optJSONObject("remoteInputSetup") ?: JSONObject()
+            val inputProbeEv = evidence.optJSONObject("inputProbe") ?: JSONObject()
+
+            assertions.put("remoteInputAccessibilityBound", remoteSetupEv.optBoolean("serviceBound", false))
+            assertions.put(
+                "remoteInputAllowSwitchDefaultOff",
+                remoteSetupEv.optBoolean("allowOffBefore", false) &&
+                    remoteSetupEv.optBoolean("allowSwitchDefaultOff", false)
+            )
+            assertions.put(
+                "remoteInputAllowSwitchTurnsOn",
+                remoteSetupEv.optBoolean("allowSwitchClicked", false) &&
+                    remoteSetupEv.optBoolean("allowedAfterClick", false) &&
+                    remoteSetupEv.optBoolean("allowSwitchCheckedAfter", false)
+            )
+            assertions.put(
+                "remoteInputStatusText",
+                remoteSetupEv.optBoolean("readyStatusShown", false) &&
+                    remoteSetupEv.optBoolean("onStatusShown", false)
+            )
+            assertions.put(
+                "remoteInputAvailableWhileSharing",
+                remoteSetupEv.optBoolean("sharingAvailable", false)
+            )
+            assertions.put("inputProbeReady", inputProbeEv.optBoolean("probeReady", false))
+            assertions.put("inputTap", inputProbeEv.optBoolean("inputTap", false))
+            assertions.put("inputLongPress", inputProbeEv.optBoolean("inputLongPress", false))
+            assertions.put("inputShortHold", inputProbeEv.optBoolean("inputShortHold", false))
+            assertions.put("inputPostHoldTap", inputProbeEv.optBoolean("inputPostHoldTap", false))
+            assertions.put("inputDrag", inputProbeEv.optBoolean("inputDrag", false))
+            assertions.put("inputScroll", inputProbeEv.optBoolean("inputScroll", false))
+            assertions.put("inputText", inputProbeEv.optBoolean("inputText", false))
+            assertions.put("inputBack", inputProbeEv.optBoolean("inputBack", false))
 
             assertions.put("productHomeShown", evidence.optJSONObject("launch")?.optBoolean("productHome", false) == true)
             assertions.put(

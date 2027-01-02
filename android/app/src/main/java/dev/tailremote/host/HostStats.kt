@@ -72,6 +72,34 @@ object HostStats {
     @Volatile var audioLastRtpTimestamp: Int = 0
     @Volatile var audioLastStage: String = ""
     @Volatile var audioLastError: String = ""
+    // Remote input evidence (task-289). Counters are privacy-safe: no frame payloads,
+    // key names, node text or viewer text are stored here. The P1 probe JSON is a
+    // debug-only test fixture state string; it is never populated in product flows.
+    @Volatile var inputFrames: Long = 0
+    @Volatile var inputSuppressed: Long = 0
+    @Volatile var inputDroppedBusy: Long = 0
+    @Volatile var inputMalformed: Long = 0
+    @Volatile var inputCommands: Long = 0
+    @Volatile var remoteGestures: Long = 0
+    @Volatile var remoteGestureErrors: Long = 0
+    @Volatile var remoteTaps: Long = 0
+    @Volatile var remoteLongPresses: Long = 0
+    @Volatile var remoteSwipes: Long = 0
+    @Volatile var remoteDrags: Long = 0
+    @Volatile var remoteTextEdits: Long = 0
+    @Volatile var remoteTextErrors: Long = 0
+    @Volatile var remoteTextSkipped: Long = 0
+    @Volatile var remoteBackActions: Long = 0
+    @Volatile var remoteBackErrors: Long = 0
+    @Volatile var remoteUnsupportedKeys: Long = 0
+    @Volatile var inputSupNotSharing: Long = 0
+    @Volatile var inputSupServiceUnbound: Long = 0
+    @Volatile var inputSupAllowOff: Long = 0
+    @Volatile var inputSupSessionClosed: Long = 0
+    @Volatile var inputSupAdminUi: Long = 0
+    @Volatile var inputSupKeyguard: Long = 0
+    @Volatile var inputSupScreenOff: Long = 0
+    @Volatile var inputProbeJson: String = ""
 
     private val sessionIds = ArrayList<String>()
     private val streamingIds = ArrayList<String>()
@@ -155,6 +183,31 @@ object HostStats {
         o.put("audioLastRtpTimestamp", audioLastRtpTimestamp)
         o.put("audioLastStage", audioLastStage)
         o.put("audioLastError", audioLastError)
+        o.put("inputFrames", inputFrames)
+        o.put("inputSuppressed", inputSuppressed)
+        o.put("inputDroppedBusy", inputDroppedBusy)
+        o.put("inputMalformed", inputMalformed)
+        o.put("inputCommands", inputCommands)
+        o.put("remoteGestures", remoteGestures)
+        o.put("remoteGestureErrors", remoteGestureErrors)
+        o.put("remoteTaps", remoteTaps)
+        o.put("remoteLongPresses", remoteLongPresses)
+        o.put("remoteSwipes", remoteSwipes)
+        o.put("remoteDrags", remoteDrags)
+        o.put("remoteTextEdits", remoteTextEdits)
+        o.put("remoteTextErrors", remoteTextErrors)
+        o.put("remoteTextSkipped", remoteTextSkipped)
+        o.put("remoteBackActions", remoteBackActions)
+        o.put("remoteBackErrors", remoteBackErrors)
+        o.put("remoteUnsupportedKeys", remoteUnsupportedKeys)
+        o.put("inputSupNotSharing", inputSupNotSharing)
+        o.put("inputSupServiceUnbound", inputSupServiceUnbound)
+        o.put("inputSupAllowOff", inputSupAllowOff)
+        o.put("inputSupSessionClosed", inputSupSessionClosed)
+        o.put("inputSupAdminUi", inputSupAdminUi)
+        o.put("inputSupKeyguard", inputSupKeyguard)
+        o.put("inputSupScreenOff", inputSupScreenOff)
+        o.put("inputProbe", parseInputProbe())
         o.put("relayMode", HostConfig.relayMode)
         o.put("relayGuestPort", HostConfig.relayGuestPort)
         o.put("relayBrowserPort", HostConfig.relayBrowserPort)
@@ -163,5 +216,15 @@ object HostStats {
         o.put("resultsOk", resultsOk)
         o.put("resultsWritten", resultsWritten)
         return o
+    }
+
+    private fun parseInputProbe(): JSONObject {
+        val raw = inputProbeJson
+        if (raw.isEmpty()) return JSONObject()
+        return try {
+            JSONObject(raw)
+        } catch (_: Throwable) {
+            JSONObject()
+        }
     }
 }

@@ -2,7 +2,8 @@
 # Runs inside the GitHub Actions emulator step (after the emulator has booted) for Android P1.
 #
 #   1. pushes and runs the portable tailrtc C tests (built for x86_64) on the emulator
-#   2. installs the debug host APK (debug build only: P1Instrumentation is debug-only)
+#   2. installs the debug host APK (debug build only: P1Instrumentation is debug-only),
+#      clears app data, enables the remote-control accessibility service over adb
 #   3. starts two UDP relay pairs (slots 0 and 1) and P1Instrumentation, which drives the
 #      PRODUCT flow on the phone (no auto-approve, no test pattern): idle trusted-device
 #      management from the app-private store (no service/listener), Start sharing, system
@@ -11,8 +12,9 @@
 #      Settings
 #   4. starts headless Chrome on the runner and drives the real web viewer through CDP:
 #      pairing-code overlay -> video (Approve), persistent reload auto-connect, second
-#      isolated-context client multi-session, three rotation/foreground scenarios with
-#      frame-content coverage, revoke -> overlay -> denied message + /api/auth-info 403
+#      isolated-context client multi-session, remote-control input proof against a debug
+#      fixture, three rotation/foreground scenarios with frame-content coverage,
+#      revoke -> overlay -> denied message + /api/auth-info 403
 #   5. collects results, screenshots, logcat, dumpsys notification and computes a pass/fail
 #      summary
 #
@@ -196,6 +198,10 @@ INSTALL_RC=$?
 if [ "$INSTALL_RC" -ne 0 ] || ! grep -q 'Success' "$ART/adb-install.log"; then
   fail_step "adb install failed (rc=$INSTALL_RC)"; cat "$ART/adb-install.log" >&2
 fi
+# Start every P1 run from clean app data, matching the fresh CI emulator. This makes the
+# remote-control default-off assertion meaningful on local reruns after an earlier run
+# persisted the opt-in. Grants and the accessibility enable happen below, after the clear.
+"${ADB[@]}" shell pm clear dev.tailremote.host > "$ART/pm-clear.log" 2>&1 || fail_step "pm clear dev.tailremote.host failed"
 "${ADB[@]}" shell svc power stayon true >/dev/null 2>&1 || true
 "${ADB[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 "${ADB[@]}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
@@ -235,6 +241,70 @@ timeout 900 "${ADB[@]}" shell am instrument -w -r \
   -e p1DeviceAuthBypass true \
   dev.tailremote.host/dev.tailremote.host.P1Instrumentation > "$ART/instrument.log" 2>&1 &
 INSTR_PID=$!
+
+# Let instrumentation create its process and enter the flow, then enable the service in
+# that live process (see the remote-control accessibility block below).
+INSTR_FLOW_STARTED=0
+for i in $(seq 1 40); do
+  if grep -q 'STAGE p1_flow_start' "$ART/p1-logcat.txt" 2>/dev/null; then INSTR_FLOW_STARTED=1; break; fi
+  if ! kill -0 "$INSTR_PID" 2>/dev/null; then say "instrumentation exited before its flow started"; break; fi
+  sleep 0.5
+done
+if [ "$INSTR_FLOW_STARTED" != "1" ]; then
+  fail_step "P1 instrumentation flow did not start before accessibility enable"
+fi
+
+# ---------------------------------------------------------------- remote-control accessibility
+# The product accessibility service is user-enabled in Settings; the harness enables it
+# over adb so the P1 proof can exercise the real AccessibilityService injection path. The
+# bound service is the truthful gate; the app never calls enable APIs. Enable it only after
+# am instrument has created the target process: binding before instrumentation starts lets
+# the instrumentation force-stop replace that process and drop the service. Toggle the list
+# so a rebind is requested even after an earlier local run.
+ACCESS_COMPONENT="dev.tailremote.host/dev.tailremote.host.input.RemoteInputAccessibilityService"
+ACCESS_LABEL="TailRemote remote control"
+EXISTING_ACCESS="$("${ADB[@]}" shell settings get secure enabled_accessibility_services 2>/dev/null | tr -d '\r' || true)"
+case "$EXISTING_ACCESS" in
+  null) EXISTING_ACCESS="" ;;
+esac
+CLEAN_ACCESS=""
+OLD_IFS="$IFS"
+IFS=':'
+for comp in $EXISTING_ACCESS; do
+  [ -n "$comp" ] || continue
+  [ "$comp" = "$ACCESS_COMPONENT" ] && continue
+  if [ -n "$CLEAN_ACCESS" ]; then CLEAN_ACCESS="$CLEAN_ACCESS:$comp"; else CLEAN_ACCESS="$comp"; fi
+done
+IFS="$OLD_IFS"
+if [ -n "$CLEAN_ACCESS" ]; then
+  "${ADB[@]}" shell settings put secure enabled_accessibility_services "$CLEAN_ACCESS" >/dev/null 2>&1 || true
+else
+  "${ADB[@]}" shell settings delete secure enabled_accessibility_services >/dev/null 2>&1 || true
+fi
+if [ -n "$CLEAN_ACCESS" ]; then
+  NEW_ACCESS="$CLEAN_ACCESS:$ACCESS_COMPONENT"
+else
+  NEW_ACCESS="$ACCESS_COMPONENT"
+fi
+"${ADB[@]}" shell settings put secure enabled_accessibility_services "$NEW_ACCESS" > "$ART/accessibility-enable.log" 2>&1 || fail_step "could not enable accessibility service"
+"${ADB[@]}" shell settings put secure accessibility_enabled 1 >> "$ART/accessibility-enable.log" 2>&1 || fail_step "could not set accessibility_enabled"
+"${ADB[@]}" shell settings get secure enabled_accessibility_services >> "$ART/accessibility-enable.log" 2>&1 || true
+"${ADB[@]}" shell settings get secure accessibility_enabled >> "$ART/accessibility-enable.log" 2>&1 || true
+ACCESS_BOUND=0
+for i in $(seq 1 45); do
+  "${ADB[@]}" shell dumpsys accessibility > "$ART/dumpsys-accessibility.txt" 2>&1 || true
+  if grep -q "Service\[label=${ACCESS_LABEL}" "$ART/dumpsys-accessibility.txt" 2>/dev/null; then
+    ACCESS_BOUND=1
+    break
+  fi
+  sleep 1
+done
+if [ "$ACCESS_BOUND" = "1" ]; then
+  say "remote-control accessibility service is bound"
+else
+  fail_step "remote-control accessibility service did not bind (component=${ACCESS_COMPONENT}; see $ART/dumpsys-accessibility.txt and $ART/p1-logcat.txt)"
+fi
+
 
 "${ADB[@]}" forward tcp:"$LOCAL_HTTP_PORT" tcp:7444 > "$ART/adb-forward.log" 2>&1
 FORWARD_LINE="$("${ADB[@]}" forward --list 2>/dev/null | tr -d '\r' | grep -E "tcp:${LOCAL_HTTP_PORT} tcp:7444" || true)"
@@ -560,6 +630,7 @@ expected_device_evidence = [
     'approvalUiApprove', 'notificationApprove', 'approve',
     'persistentReload', 'multiSession', 'rotationLandscape', 'rotation', 'devicesUi',
     'revoke', 'approvalUiDeny', 'deny', 'tlsRestart', 'settingsUi', 'h264', 'assertions',
+    'remoteInputSetup', 'inputProbe',
 ]
 completed_device = [k for k in expected_device_evidence if k in device_evidence]
 missing_device = [k for k in expected_device_evidence if k not in device_evidence]
@@ -595,6 +666,9 @@ check('logcat.tls_identity_two_starts', len(tls_lines) >= 2 and any('keyReused=t
 check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve code=', r'STAGE ui_deny', r'STAGE ui_revoke_device']))
 check('logcat.p1_result_ready_ok', 'P1_RESULT_READY ok=true' in stage_log or 'P1_RESULT_READY ok=true' in logcat)
 check('logcat.no_flow_failed', 'STAGE p1_flow_failed' not in stage_log and 'STAGE flow_failed' not in stage_log)
+check('logcat.remote_input_service_connected', len(re.findall(r'STAGE remote_input_service_connected', stage_log)) >= 1, len(re.findall(r'STAGE remote_input_service_connected', stage_log)))
+check('logcat.remote_input_setup', all(p in stage_log for p in ['STAGE p1_remote_input_service_bound', 'STAGE p1_remote_input_setup']))
+check('logcat.input_probe_done', all(p in stage_log for p in ['STAGE p1_input_probe_start', 'STAGE p1_input_probe_ready', 'STAGE p1_input_probe_actions', 'STAGE p1_input_probe_done']))
 
 # Viewer-side result
 view_obj = view if isinstance(view, dict) else {}
@@ -607,7 +681,7 @@ check('viewer.no_errors', not viewer_errors, json.dumps(viewer_errors)[:700] if 
 for k, v in vassert.items():
     check(f'viewer.{k}', v is True)
 expected_viewer_phases = [
-    'approve', 'persistentReload', 'multiSession', 'rotationLandscape', 'rotationPortrait',
+    'approve', 'persistentReload', 'multiSession', 'inputControl', 'rotationLandscape', 'rotationPortrait',
     'rotationHostAppLandscape', 'rotationHostAppPortrait', 'rotationRapid',
     'revokeApproval', 'denied',
 ]
@@ -619,7 +693,7 @@ lines.append(f'  viewer.completed_phases={",".join(completed_viewer)}')
 if missing_viewer or viewer_errors:
     lines.append(f'  viewer.aborted: missing={",".join(missing_viewer)} errors={json.dumps(viewer_errors)[:700]}')
 for name in ['viewer-approval-approve.png', 'viewer-approved.png', 'viewer-persistent.png',
-             'viewer-multisession.png', 'viewer-rotation-landscape.png',
+             'viewer-multisession.png', 'viewer-input-probe.png', 'viewer-rotation-landscape.png',
              'viewer-rotation-portrait.png', 'viewer-rotation-hostapp-landscape.png',
              'viewer-rotation-hostapp-portrait.png', 'viewer-rotation-rapid.png',
              'viewer-approval-denied.png', 'viewer-denied.png']:
@@ -634,7 +708,8 @@ check('artifacts.tls_store_exists', 'identity.json' in open(os.path.join(art, 'a
 lines.append('')
 lines.append('P1 evidence:')
 for section in ['approvalUiApprove', 'approvalUiDeny', 'notificationApprove', 'approve',
-                'persistentReload', 'multiSession', 'rotation', 'devicesUi', 'revoke', 'deny', 'tlsRestart', 'settingsUi', 'h264']:
+                'persistentReload', 'multiSession', 'remoteInputSetup', 'inputProbe',
+                'rotation', 'devicesUi', 'revoke', 'deny', 'tlsRestart', 'settingsUi', 'h264']:
     ev = (res.get('evidence') or {}).get(section) if isinstance(res, dict) else None
     if ev is not None:
         lines.append(f'  {section}={json.dumps(ev)}')

@@ -17,6 +17,7 @@ import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
 import dev.tailremote.host.auth.AuthLog
+import dev.tailremote.host.input.RemoteInputController
 
 /**
  * Base for the privileged in-app admin screens (approval / trusted devices / settings):
@@ -64,6 +65,7 @@ abstract class AdminActivity : Activity() {
     override fun onResume() {
         super.onResume()
         HostRuntime.onAdminUiResumed()
+        RemoteInputController.onAdminUiResumed()
     }
 
     override fun onPause() {

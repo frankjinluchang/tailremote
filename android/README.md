@@ -15,16 +15,17 @@ Android emulator:
   revoke, settings, notification, `FLAG_SECURE`/obscured-touch protection, device-auth
   gating (secure-lock prompt, direct no-lock path, and a debug-only harness bypass),
   trusted-device management while sharing is stopped, multi-session (up to 4 concurrent
-  viewer sessions, 409 when full),
+  viewer sessions, 409 when full), remote-control input proof against a debug fixture
+  (tap, long press, drag, wheel, text and Back through the existing viewer input path),
   rotation/resize while streaming with frame-content coverage checks (Settings
   foreground, host-app foreground, and a rapid double rotation), H.264 SPS/SDP
   profile-level alignment when the negotiated profile matches the encoder SPS, and a
   persistent Keystore-wrapped TLS identity (stable `hostKey`). No auto-approve, no test
   pattern.
 
-The debug CI APK is still not a release build: it has no publisher release signing and
-no remote input yet (remote input remains P2/P3); Android host system-playback audio is
-implemented in fork.10 (see below). The push-triggered release lane publishes
+The debug CI APK is still not a release build: it has no publisher release signing.
+Android host system-playback audio is implemented in fork.10 and Android host remote
+control is implemented in fork.11 (see below). The push-triggered release lane publishes
 a separate release-variant APK signed with the public, non-secret CI key for
 install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design is in
 `tmp/android-host-design.md` (task-114) and the P1 status/evidence report is in
@@ -130,6 +131,12 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
     idle count/Manage/Review gating, idle DevicesActivity listing and device-auth-gated
     revoke (debug bypass), an emptied store, and no service or HTTP listener. `android-p0.yml` is
     unchanged and stays green.
+11. **Remote-control input (fork.11)**: the host accepts the viewer's existing pointer, wheel,
+    key, text and Back frames over the sharing RTC session, but only while a user-enabled
+    accessibility service is bound, the separate default-off allow switch is on, sharing
+    is active, an admitted session is live, no privileged admin screen is foreground, the
+    keyguard is unlocked and the screen is interactive. P1 proves setup, tap, long press,
+    drag, wheel, text and Back with a debug fixture. See "Remote control (fork.11)" below.
 
 ## System playback audio (fork.10)
 
@@ -200,6 +207,102 @@ unknown-usage audio) with the existing viewer. It never captures the microphone.
   `RECORD_AUDIO` is requested again on later Start attempts until granted; a grant made
   while sharing is already active does not retroactively start capture.
 
+## Remote control (fork.11)
+
+Android remote control reuses the existing web viewer and the shared RTC data channel. The
+viewer sends its normal pointer, wheel, key and text frames; the host decodes them in a
+strict mirror of `shared/wire_frames.h` and injects the corresponding touch gestures, keys
+or edits through a dedicated accessibility service. There is no web change, wire format
+change or JNI change.
+
+### Enable and gate
+
+- `RemoteInputAccessibilityService` is declared in `AndroidManifest.xml` with the
+  system-only `BIND_ACCESSIBILITY_SERVICE` permission and the
+  `android.accessibilityservice.AccessibilityService` intent filter. It is enabled by the
+  user in Android Accessibility settings, never by the app. Its label is
+  `TailRemote remote control`.
+- The main screen adds a **REMOTE CONTROL** section: a status line, an **Allow remote
+  control** switch (disabled until the service is bound; default off; stored in its own
+  app-private `remote_input` SharedPreferences file so Settings Save cannot overwrite it)
+  and **Open Accessibility settings**. The status text is `Off: enable TailRemote remote
+  control in Accessibility settings`, `Ready: turn on Allow remote control`, `On: control
+  works while sharing with an approved viewer` and `On: approved viewers can control this
+  phone`. Unbinding or destroying the service clears the persisted allow and cancels held
+  input.
+- Android 13+ may block enabling an accessibility service for a sideloaded app under
+  restricted settings. Open the app info screen, use the three-dot menu and choose
+  **Allow restricted settings** (wording varies by OEM), then enable the service again.
+- Every injection is checked against the gate: sharing active, service bound, allow on, an
+  admitted live session, no admin screen (Approval, Trusted devices or Settings) resumed,
+  keyguard unlocked and screen interactive. The gate is rechecked for delayed gesture
+  completions and edits. `/api/status` adds `accessibility`, true only while sharing with
+  the service bound and the allow switch on. `/p0/debug` exposes the controller state and
+  counters in debug builds only.
+- Input is accepted only as binary RTC data-channel messages from a live, unclosed,
+  approved session. There is no HTTP input route. Malformed or unsupported frames are
+  dropped and counted; shutdown, revoke, Stop sharing, admin UI, keyguard, screen off,
+  service loss and display rotation fail closed or cancel held input. Frame payloads, key
+  names and node text are never logged.
+
+### Supported input and limits
+
+- Pointer: left-button tap, long press after 500 ms, drag with `continueStroke`
+  continuations (up to 55 s, then a terminal release), right-button long press/context,
+  and wheel deltas converted to directional swipes. Hover moves and magnify/pen frames are
+  decoded but ignored. At most one pointer gesture is active; new pointer input while a
+  one-shot gesture is in flight is dropped and counted, and a dropped pointer frame or
+  one-shot completion resets the session's held-button state so the next click is not
+  lost. There is no multi-touch.
+- Keyboard: US-layout letters, digits and punctuation with Shift/Caps Lock, Enter,
+  Backspace, Delete and Escape as Android Back. Ctrl/Alt/Meta combinations and unknown
+  keys do not produce text and are counted as unsupported. There are no host shortcuts,
+  IME composition or hardware media keys.
+- Text: only the focused native Android editable node exposed by accessibility is
+  edited. Insertion, backspace, delete and Enter use `ACTION_SET_TEXT`,
+  `ACTION_SET_SELECTION` and, on API 30+, `ACTION_IME_ENTER` when the node supports it;
+  otherwise Enter inserts a newline only in a multi-line node and is skipped elsewhere.
+  Password fields (`isPassword`) are skipped. Cursor and selection edits are normalized
+  and surrogate-safe in the pure text layer. WebView HTML inputs are unreachable in v1;
+  Compose fields are untested. Clipboard, paste, file transfer and direct text-field
+  writes are not implemented.
+- Capture and privacy: `FLAG_SECURE` remains capture-only (the viewer sees the secure
+  placeholder, not content), and remote input is blocked while the privileged admin
+  screens are foreground. The accessibility service can observe on-screen content as a
+  platform capability; TailRemote reads only the focused editable node when a text command
+  is executed, skips password nodes and never logs text. Use the phone directly for
+  passwords and payments.
+
+### P1 proof and tests
+
+- `run-emulator-tests-p1.sh` clears app data, starts P1 instrumentation, and enables
+  `dev.tailremote.host/dev.tailremote.host.input.RemoteInputAccessibilityService` over adb
+  after the instrumentation process enters its flow, then waits for the bound service in
+  `dumpsys accessibility` and preserves the logcat marker
+  `remote_input_service_connected`. This is test harness setup only; the app never enables
+  the service.
+- `P1Instrumentation` verifies the bound service, the default-off **Allow remote control**
+  switch and that tapping it turns the allow on, the Ready/On status text, and that remote
+  control is available while sharing. It then opens the debug-only `InputProbeActivity`
+  fixture. The primary viewer drives its real input path while the host proves each
+  effect: tap count, long press count (including a short hold whose release lands inside
+  the long-press stroke, followed by a normal tap that must register), SeekBar drag
+  progress from user input, ScrollView scroll position, text `h` after typing `h`, `i`,
+  Backspace, and Android Back returning to `MainActivity` (Escape through the normal key
+  path). The second concurrent viewer keeps streaming during the phase.
+- Device assertions: `remoteInputAccessibilityBound`, `remoteInputAllowSwitchDefaultOff`,
+  `remoteInputAllowSwitchTurnsOn`, `remoteInputStatusText`,
+  `remoteInputAvailableWhileSharing`, `inputProbeReady`, `inputTap`, `inputLongPress`,
+  `inputShortHold`, `inputPostHoldTap`, `inputDrag`, `inputScroll`, `inputText` and
+  `inputBack`. Viewer assertions mirror the bound, allowed, available and action checks
+  from its own evidence. Evidence is saved as `remoteInputSetup`, `inputProbe` and viewer
+  phase `inputControl`, with screenshot `viewer-input-probe.png`.
+- JVM tests cover the strict wire decoder, Unicode-safe text editing, gate precedence and
+  the normalized pointer/gesture state machine, the controller busy gate with the real
+  mapper (dropped releases, one-shot completion resets and rapid taps), plus the input
+  `HostStats` fields and the service manifest declaration. The P1 fixture
+  `InputProbeActivity` is debug-only and not exported; it reads no product data.
+
 ## Layout
 
 | Path | Purpose |
@@ -207,9 +310,12 @@ unknown-usage audio) with the existing viewer. It never captures the microphone.
 | `gradlew`, `gradle/wrapper/` | Gradle 8.14.3 wrapper (jar sha256 verified; distribution SHA pinned) |
 | `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties` | Root build: AGP 8.13.2, Kotlin 2.2.21, JDK 17 |
 | `app/build.gradle.kts` | minSdk 29, compile/target 36, NDK 27.3.13750724, CMake 3.31.5, `web/` as assets |
-| `app/src/main/AndroidManifest.xml` | Permissions, launcher + admin Activities, `mediaProjection` foreground service |
-| `app/src/debug/AndroidManifest.xml` | Debug-only `P0Instrumentation` and `P1Instrumentation` components |
+| `app/src/main/AndroidManifest.xml` | Permissions, launcher + admin Activities, app icon, `mediaProjection` foreground service, system-bound remote-control accessibility service |
+| `app/src/main/res/mipmap-*/ic_launcher.png` | Launcher icon mipmaps (48/72/96/144/192) rendered from the canonical `web/icon.svg` artwork |
+| `app/src/main/res/xml/accessibility_service_config.xml` | Remote-control accessibility service capabilities and event filter |
+| `app/src/debug/AndroidManifest.xml` | Debug-only `P0Instrumentation` and `P1Instrumentation` components, non-exported `InputProbeActivity` fixture |
 | `app/src/main/java/dev/tailremote/host/` | Kotlin host: product UI (`MainActivity`, `AdminActivity`, `ApprovalActivity`, `DevicesActivity`, `SettingsActivity`), service, capture, RTC sessions, TLS/HTTPS/API, auth |
+| `app/src/main/java/dev/tailremote/host/input/` | Remote-input wire decoder, gate policy, normalized mapper, accessibility service and single-worker controller |
 | `app/src/main/java/dev/tailremote/host/auth/` | Approval state machine, device store, log redaction |
 | `app/src/main/java/dev/tailremote/host/net/` | HTTP parser, TLS listener, router, static assets, TLS identity + Keystore-wrapped store |
 | `app/src/main/java/dev/tailremote/host/rtc/` | JNI wrapper, multi-session manager, H.264 SDP alignment, relay slots |
@@ -217,7 +323,8 @@ unknown-usage audio) with the existing viewer. It never captures the microphone.
 | `app/src/main/cpp/jni/tailremote_jni.c` | JNI bridge over the unchanged `tailrtc` C API plus the shared `TailOpus` encoder |
 | `app/src/main/cpp/CMakeLists.txt` | Builds `tailrtc` sources, the shared `TailOpus` library and `libtailremote_host.so` |
 | `app/src/debug/java/dev/tailremote/host/P0Instrumentation.kt` | P0 CI driver: test pattern, auto-approve, waits, evidence JSON |
-| `app/src/debug/java/dev/tailremote/host/P1Instrumentation.kt` | P1 CI driver: real Start/approval/trust/revoke/deny/rotation/restart/settings flow |
+| `app/src/debug/java/dev/tailremote/host/P1Instrumentation.kt` | P1 CI driver: real Start/approval/trust/revoke/deny/input-probe/rotation/restart/settings flow |
+| `app/src/debug/java/dev/tailremote/host/InputProbeActivity.kt` | Debug-only remote-control P1 fixture (button, SeekBar, ScrollView, native EditText); state is published only through debug stats |
 | `scripts/build-mbedtls-android.sh` | Mbed TLS 3.6.4 cross-build (existing tailrtc config, SHA pinned) |
 | `scripts/build-native-tests.sh` | Builds the 8 upstream `tailrtc` C tests plus `test_tailopus` for Android |
 | `tests-native/CMakeLists.txt` | `add_subdirectory(tailrtc)` for tests with `-Wno-error`, plus `test_tailopus` |
@@ -243,7 +350,7 @@ node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.
 bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.sh
 ```
 
-The JVM unit tests (112) cover the approval/auth state machine, HTTP parser
+The JVM unit tests (182) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
 device-auth policy (debug-only bypass, no-lock direct path, secure-lock requirement, and
@@ -253,8 +360,13 @@ write failure), and the Android audio path: PCM frame assembly/RTP clock, the Op
 wrapper, `HostStats` audio fields, the `RECORD_AUDIO` declaration with no microphone
 service, router audio body/owner/method/unavailable contracts, and SessionManager audio
 gating, late renegotiation, relay/profile rewriting, fan-out and handle-lock
-serialization. `ManifestPermissionsTest` also pins `USE_BIOMETRIC` and the absence of a
-microphone foreground service.
+serialization. Remote-input tests cover the strict wire decoder, Unicode-safe text
+editing including hint-only editable fields, the password read-back guard, the controller
+busy gate with the real mapper (dropped releases, completion resets and rapid taps), gate
+precedence and the normalized pointer/gesture state machine, the input `HostStats`
+fields, and the `BIND_ACCESSIBILITY_SERVICE` service declaration.
+`ManifestPermissionsTest` also pins `USE_BIOMETRIC` and the absence of a microphone
+foreground service.
 No private release signing material is committed:
 debug builds use the local auto-generated debug keystore. The only intentionally
 committed signing material is the public, non-secret CI keystore under
@@ -279,24 +391,30 @@ CI path therefore does not exercise a real `AudioPlaybackCapture`; that remains 
 physical-device check.
 
 **P1** (`tests/android/run-emulator-tests-p1.sh`, `android-p1.yml`): same device setup
-(native tests, install, wake, notifications and `RECORD_AUDIO` grants, two UDP relay
-pairs, logcat capture) then:
+(native tests, install, clean app data, wake, notifications and `RECORD_AUDIO` grants,
+two UDP relay pairs, logcat capture) then:
 
 1. starts `P1Instrumentation` (`autoApprove=false`, `deviceAuthBypass=true` debug harness);
    it seeds one trusted-device fixture, checks the idle main screen (count from the store,
    **Manage trusted devices** enabled, **Review approvals** disabled), opens the idle
    **Trusted devices** screen, revokes and confirms, sees an emptied store and no
-   `HostService`/HTTP listener, and verifies the main count returns to 0; then it taps the
-   product **Start sharing** button, accepts the system consent dialog, waits for capture
-   + `httpReady`;
+   `HostService`/HTTP listener, and verifies the main count returns to 0. The runner
+   enables the accessibility service in the live instrumentation process; P1 waits for the
+   bound service, checks the default-off **Allow remote control** switch and its status
+   text, and turns the allow on. It then taps the product **Start sharing** button, accepts
+   the system consent dialog, waits for capture + `httpReady`;
 2. the runner starts headless Chrome and `viewer-e2e-p1.mjs` (in the background) and a
    rotation coordinator that watches the viewer log (`P1_PHASE rotation_ready`) and
    `/p0/debug`; the coordinator switches the foreground app and toggles
    `settings put system user_rotation 1/0` for each viewer rotation marker;
 3. viewer: fresh browser → approval overlay/code → host taps **Approve** → video and a
    persisted trusted device; reload with the persistent cookie → auto-connect, no overlay;
-   second isolated-context client → two concurrent sessions; both videos then run three
-   rotation scenarios: Settings in the foreground (bright content, landscape then
+   second isolated-context client → two concurrent sessions; the host then opens the
+   debug-only input probe and the primary viewer drives tap, long press, a short hold
+   followed by a normal tap, SeekBar drag, wheel scroll, text entry (`h`, `i`, Backspace)
+   and Back through the normal input path, with the second viewer still streaming; both
+   videos then run three rotation scenarios:
+   Settings in the foreground (bright content, landscape then
    portrait, frame coverage at least 0.8), the TailRemote host app in the foreground
    (dark UI, landscape then portrait, coverage 0.10 to 0.75), and a rapid back-to-back
    double rotation with Settings foreground (two resize events and covered portrait
@@ -306,9 +424,9 @@ pairs, logcat capture) then:
 4. instrument then verifies the TLS identity across a product **Stop** → **Start sharing**
    restart (same `hostKey`, log `keyReused=true`, one new consent) and opens the Settings
    screen (`FLAG_SECURE`);
-5. collects `p1-results.json` (including `idleAccess`/`idleDevices`/`idleRevoke`),
-   `viewer/viewer-result.json`, 11 viewer screenshots (including the host-app and rapid
-   rotation frames),
+5. collects `p1-results.json` (including `idleAccess`/`idleDevices`/`idleRevoke`,
+   `remoteInputSetup` and `inputProbe`), `viewer/viewer-result.json`, 12 viewer screenshots
+   (including the remote-control probe, host-app and rapid rotation frames),
    logcat, `dumpsys notification/media_projection/services`, app files listing, and
    computes `summary.txt` (exit 1 on any failed assertion, native test, missing artifact,
    or missing log marker).
@@ -321,7 +439,9 @@ idle phase, `tls_identity ... keyReused=true` on the second start,
 `ui_approve`/`ui_deny`/`ui_revoke_device` (idle revoke logs `idle=true`),
 `P1_RESULT_READY ok=true`). The approval evidence must show only Approve and Deny (no
 legacy action labels), and the request must still be pending with `autoApprove=false`
-before the host taps Approve.
+before the host taps Approve. The remote-input proof also requires logcat markers
+`remote_input_service_connected`, `p1_remote_input_service_bound`,
+`p1_remote_input_setup`, and `p1_input_probe_start`/`_ready`/`_actions`/`_done`.
 
 ## Security model (P1)
 
@@ -336,6 +456,16 @@ before the host taps Approve.
   handles, viewer names and device/grant ids are redacted from logs in release builds.
 - The approval notification never contains the code or viewer name, and sets a generic
   lockscreen `publicVersion` with `VISIBILITY_PRIVATE`.
+- Remote control uses a separate, user-enabled accessibility service guarded by
+  `BIND_ACCESSIBILITY_SERVICE`; the app never enables it. The allow switch is default off
+  and stored outside `HostSettings`, is cleared when the service unbinds, and is gated by
+  sharing, a live approved session, no privileged admin screen, an unlocked keyguard and
+  an interactive screen. Input is accepted only from live approved RTC data-channel
+  messages, never HTTP; malformed frames are dropped, frame payloads/key names/node text
+  are never logged, password fields are skipped, and only the focused native editable node
+  is read for an explicit text command. The setup UI discloses that accessibility access
+  can read on-screen content. `FLAG_SECURE` remains capture-only and admin screens block
+  remote input while resumed.
 - System-playback audio reuses the same `MediaProjection` consent and DTLS-SRTP session
   as video; it starts only for an approved, connected session that requested and
   negotiated audio, and raw PCM/Opus leaves the app only to those sessions. The
@@ -374,9 +504,10 @@ before the host taps Approve.
 
 ## Not shipped yet (P2/P3)
 
-- Remote input / DataChannel control, microphone audio (only system playback is shared;
-  the microphone is never captured), multiple displays, clipboard/file transfer, release
-  signing and update checks.
+- Remote input beyond the v1 host support (multi-touch, hover/pen, clipboard/paste, text
+  fields in WebView or Compose, and private/password fields), microphone audio (only
+  system playback is shared; the microphone is never captured), multiple displays,
+  clipboard/file transfer, release signing and update checks.
 - A UI test for editing/saving settings (form validation is unit-tested and the screen
   is opened under `FLAG_SECURE` in CI; the harness keeps the form read-only).
 - Release packaging, VPN/tailnet discovery helpers, and desktop-parity admin routes

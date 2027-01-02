@@ -15,4 +15,12 @@
         android:functionalTest="true"
         android:label="TailRemote P1 harness" />
 
+    <!-- Debug-only input fixture driven by the P1 viewer proof; not exported. -->
+    <application>
+        <activity
+            android:name=".InputProbeActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|density" />
+    </application>
+
 </manifest>

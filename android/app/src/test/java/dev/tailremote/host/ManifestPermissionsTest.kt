@@ -34,6 +34,32 @@ class ManifestPermissionsTest {
         assertTrue(manifest.contains("android:foregroundServiceType=\"mediaProjection\""))
     }
 
+    @Test
+    fun manifestDeclaresRemoteInputAccessibilityServiceWithSystemOnlyBinding() {
+        val manifest = manifestText()
+        assertTrue(
+            "remote input must use a dedicated accessibility service",
+            manifest.contains("android:name=\".input.RemoteInputAccessibilityService\"")
+        )
+        assertTrue(
+            "the accessibility service must be guarded by BIND_ACCESSIBILITY_SERVICE",
+            manifest.contains("android:permission=\"android.permission.BIND_ACCESSIBILITY_SERVICE\"")
+        )
+        assertTrue(
+            "the service needs the AccessibilityService intent filter",
+            manifest.contains("android.accessibilityservice.AccessibilityService")
+        )
+        assertTrue(
+            "the service needs accessibilityservice meta-data",
+            manifest.contains("android:name=\"android.accessibilityservice\"")
+        )
+        // The guard is a service permission, not a requested app permission. The app must
+        // never claim it as a uses-permission (only the system can bind this service).
+        assertFalse(
+            manifest.contains("<uses-permission android:name=\"android.permission.BIND_ACCESSIBILITY_SERVICE\"")
+        )
+    }
+
     private fun manifestText(): String {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
         repeat(5) {

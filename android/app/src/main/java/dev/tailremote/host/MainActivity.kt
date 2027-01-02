@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -21,9 +22,12 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import dev.tailremote.host.auth.DeviceAdmin
 import dev.tailremote.host.auth.DeviceStores
+import dev.tailremote.host.input.RemoteInputAccessibilityService
+import dev.tailremote.host.input.RemoteInputController
 
 /**
  * Product host screen: start/stop screen sharing, see status, viewer URLs and the host key.
@@ -63,6 +67,9 @@ class MainActivity : Activity() {
     private lateinit var reviewButton: Button
     private lateinit var devicesView: TextView
     private lateinit var manageButton: Button
+    private lateinit var remoteInputStatusView: TextView
+    private lateinit var remoteAllowSwitch: Switch
+    private lateinit var remoteAccessibilityButton: Button
     private lateinit var settingsButton: Button
     private var clockView: TextView? = null
     private var testPattern = false
@@ -74,6 +81,7 @@ class MainActivity : Activity() {
     private val deviceAdmin by lazy { DeviceAdmin(DeviceStores.open(filesDir)) }
     private var cachedIdleDeviceCount = -1
     private var lastServiceAuthReady = false
+    private var updatingRemoteSwitch = false
 
     private val tick = object : Runnable {
         override fun run() {
@@ -90,6 +98,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         mpm = getSystemService(MediaProjectionManager::class.java)
         HostRuntime.activity = this
+        RemoteInputController.init(applicationContext)
         testPattern = BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_TEST_PATTERN, false) == true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(if (testPattern) buildTestPattern() else buildRoot())
@@ -219,6 +228,66 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
+
+        root.addView(label("REMOTE CONTROL", 12f, MUTED).apply { setPadding(0, dp(24), 0, dp(4)) })
+        remoteInputStatusView = label(
+            "Off: enable TailRemote remote control in Accessibility settings",
+            14f,
+            TEXT
+        ).apply {
+            setPadding(0, dp(4), 0, 0)
+        }
+        root.addView(remoteInputStatusView)
+        remoteAllowSwitch = Switch(this).apply {
+            text = "Allow remote control"
+            setTextColor(TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(0, dp(8), 0, 0)
+            isEnabled = false
+            setOnCheckedChangeListener { _, checked ->
+                if (updatingRemoteSwitch) return@setOnCheckedChangeListener
+                val ok = RemoteInputController.setAllowed(this@MainActivity, checked)
+                if (!ok) {
+                    updatingRemoteSwitch = true
+                    isChecked = RemoteInputController.isAllowed()
+                    updatingRemoteSwitch = false
+                }
+                refreshUi()
+            }
+        }
+        root.addView(remoteAllowSwitch, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+        remoteAccessibilityButton = Button(this).apply {
+            text = "Open Accessibility settings"
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (_: Throwable) {
+                    errorView.text =
+                        "Could not open Accessibility settings. Open Android Settings > Accessibility > TailRemote remote control."
+                    errorView.visibility = View.VISIBLE
+                }
+            }
+        }
+        root.addView(remoteAccessibilityButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(6) })
+        root.addView(label(
+            "Enable 'TailRemote remote control' in Android Settings > Accessibility. " +
+                "On Android 13+, sideloaded apps may also need App info > Allow restricted settings.",
+            12f,
+            MUTED
+        ).apply { setPadding(0, dp(8), 0, 0) })
+        root.addView(label(
+            "Approved viewers can tap, type and navigate while you share the screen. " +
+                "Accessibility access can read on-screen content; TailRemote uses it only to edit " +
+                "the focused text field and does not log it. Use the phone directly for passwords and payments.",
+            12f,
+            MUTED
+        ).apply { setPadding(0, dp(6), 0, 0) })
 
         settingsButton = Button(this).apply {
             text = "Settings"
@@ -452,6 +521,22 @@ class MainActivity : Activity() {
         // Idle management reads/revokes the app-private store directly; no HostService or
         // network listener is needed. Review approvals stays gated on sharing/pending above.
         manageButton.isEnabled = true
+        if (::remoteInputStatusView.isInitialized && ::remoteAllowSwitch.isInitialized) {
+            val bound = RemoteInputAccessibilityService.isBound()
+            val allowed = RemoteInputController.isAllowed()
+            remoteInputStatusView.text = when {
+                !bound -> "Off: enable TailRemote remote control in Accessibility settings"
+                !allowed -> "Ready: turn on Allow remote control"
+                sharing -> "On: approved viewers can control this phone"
+                else -> "On: control works while sharing with an approved viewer"
+            }
+            remoteAllowSwitch.isEnabled = bound
+            if (remoteAllowSwitch.isChecked != allowed) {
+                updatingRemoteSwitch = true
+                remoteAllowSwitch.isChecked = allowed
+                updatingRemoteSwitch = false
+            }
+        }
     }
 
     private fun refreshIdleDeviceCount() {

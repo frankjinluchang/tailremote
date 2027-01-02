@@ -29,7 +29,9 @@ import {
   coverageAtLeast,
   coverageWithin,
   debugConnectedSessions,
+  debugInputProbe,
   debugLiveSessions,
+  debugRemoteInput,
   debugStats,
   deniedMessageShown,
   frameCoverage,
@@ -416,6 +418,79 @@ async function closePage(targetId) {
   return false;
 }
 
+/**
+ * Poll /p0/debug for the remote input phase. Each poll is bounded so a dead debug
+ * endpoint produces a clean viewer-result.json instead of hanging the whole run.
+ */
+async function waitForInputDebug(label, timeoutMs, predicate, intervalMs = 150) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const d = await fetchDebugRetry(1, 4000, 'input');
+      last = d;
+      lastError = null;
+      const hit = predicate(d);
+      if (hit) return { debug: d, hit };
+    } catch (e) {
+      lastError = e;
+    }
+    await sleep(intervalMs);
+  }
+  const probe = last ? debugInputProbe(last) : {};
+  const remote = last ? debugRemoteInput(last) : {};
+  throw new Error(
+    `remote input wait failed (${label}) after ${timeoutMs}ms: ` +
+      `probe=${JSON.stringify(probe).slice(0, 1600)} ` +
+      `remote=${JSON.stringify(remote).slice(0, 1600)} ` +
+      `error=${lastError ? String(lastError.message || lastError) : ''}`,
+  );
+}
+
+async function pointerMove(cdp, point, buttons = 0) {
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseMoved',
+    x: point.x,
+    y: point.y,
+    button: buttons ? 'left' : 'none',
+    buttons,
+  }, 10000);
+}
+
+async function pointerButton(cdp, type, point, buttons) {
+  await cdp.send('Input.dispatchMouseEvent', {
+    type,
+    x: point.x,
+    y: point.y,
+    button: 'left',
+    buttons,
+    clickCount: 1,
+  }, 10000);
+}
+
+async function pointerWheel(cdp, point, deltaY) {
+  await cdp.send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel',
+    x: point.x,
+    y: point.y,
+    deltaX: 0,
+    deltaY,
+  }, 10000);
+}
+
+async function keyStroke(cdp, { key, code, vk, text }) {
+  const base = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk };
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyDown',
+    ...base,
+    ...(text ? { text, unmodifiedText: text } : {}),
+  }, 10000);
+  await sleep(30);
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...base }, 10000);
+  await sleep(30);
+}
+
 async function waitBothPages(cdp1, cdp2, timeoutMs, predicate, label) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
@@ -661,6 +736,252 @@ try {
     preMultiDebug,
   };
   log(`P1_PHASE multi_session_done live=${debugLiveSessions(multiDebug).length} connected=${debugConnectedSessions(multiDebug)} offers=${debugStats(multiDebug).offerCount} page2Context=${browserContextId}`);
+
+  // ---- Phase 3b: viewer remote control against the debug fixture ----
+  // The host opens InputProbeActivity after multi-session is ready and publishes its
+  // widget targets/state via /p0/debug. The primary viewer drives real mouse/keyboard
+  // events through its normal input path; the host injects them through the bound
+  // accessibility service. Only the debug fixture state is read (no product text).
+  log('P1_PHASE input_control_wait');
+  const inputReady = await waitForInputDebug('input probe ready', 90000, (d) => {
+    const probe = debugInputProbe(d);
+    const remote = debugRemoteInput(d);
+    if (
+      probe.ready === true && probe.resumed === true &&
+      Number(probe.displayWidth) > 1 && Number(probe.displayHeight) > 1 &&
+      remote.bound === true && remote.allowed === true && remote.available === true &&
+      remote.sharing === true && remote.gestureActive === false
+    ) {
+      return { probe, remote };
+    }
+    return null;
+  });
+  const inputProbe = inputReady.hit.probe;
+  const inputRemote = inputReady.hit.remote;
+  const inputDisplay = {
+    width: Number(inputProbe.displayWidth),
+    height: Number(inputProbe.displayHeight),
+  };
+  const inputTarget = (name, prefix = '') => {
+    const t = inputProbe.targets && inputProbe.targets[name];
+    if (!t || typeof t !== 'object') {
+      throw new Error(`input probe target missing (${name}): targets=${JSON.stringify(inputProbe.targets)}`);
+    }
+    const nx = Number(prefix ? t[prefix + 'Nx'] : t.nx);
+    const ny = Number(prefix ? t[prefix + 'Ny'] : t.ny);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny) || nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      throw new Error(`input probe target invalid (${name}${prefix ? ':' + prefix : ''}): ${JSON.stringify(t)}`);
+    }
+    return { nx, ny };
+  };
+  const inputTargets = {
+    tap: inputTarget('tap'),
+    dragCenter: inputTarget('drag'),
+    dragFrom: inputTarget('drag', 'from'),
+    dragTo: inputTarget('drag', 'to'),
+    scroll: inputTarget('scroll'),
+    edit: inputTarget('edit'),
+  };
+  const inputGeometry = await evalValue(cdp, `(() => {
+    const v = document.getElementById('screen');
+    if (!v) return null;
+    const r = v.getBoundingClientRect();
+    const stage = document.getElementById('stage');
+    const sr = stage ? stage.getBoundingClientRect() : null;
+    return {
+      left: r.left, top: r.top, width: r.width, height: r.height,
+      video: { width: v.videoWidth || 0, height: v.videoHeight || 0 },
+      stage: sr ? { left: sr.left, top: sr.top, width: sr.width, height: sr.height } : null,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      dpr: window.devicePixelRatio || 1
+    };
+  })()`);
+  if (!inputGeometry || !(inputGeometry.width > 20) || !(inputGeometry.height > 20)) {
+    throw new Error('input probe video frame is not laid out: ' + JSON.stringify(inputGeometry));
+  }
+  const inputAspect = inputGeometry.width / inputGeometry.height;
+  const displayAspect = inputDisplay.width / inputDisplay.height;
+  const inputAspectDelta = Math.abs(inputAspect - displayAspect);
+  if (inputAspectDelta > 0.12) {
+    throw new Error('viewer video aspect does not match the input target display: ' + JSON.stringify({
+      inputGeometry,
+      inputDisplay,
+      inputAspect,
+      displayAspect,
+    }));
+  }
+  if (inputAspectDelta > 0.02) {
+    result.warnings.push(`input probe aspect delta ${inputAspectDelta.toFixed(4)} (frame=${inputAspect.toFixed(4)} display=${displayAspect.toFixed(4)})`);
+  }
+  const inputPoint = (t) => ({
+    x: inputGeometry.left + t.nx * (inputGeometry.width - 1),
+    y: inputGeometry.top + t.ny * (inputGeometry.height - 1),
+  });
+  const inputPoints = {
+    tap: inputPoint(inputTargets.tap),
+    dragFrom: inputPoint(inputTargets.dragFrom),
+    dragTo: inputPoint(inputTargets.dragTo),
+    scroll: inputPoint(inputTargets.scroll),
+    edit: inputPoint(inputTargets.edit),
+  };
+  const inputHits = {};
+  for (const [name, point] of Object.entries(inputPoints)) {
+    inputHits[name] = await evalValue(cdp, `(() => {
+      const e = document.elementFromPoint(${Number(point.x)}, ${Number(point.y)});
+      return e ? { id: String(e.id || ''), tag: String(e.tagName || ''), cls: String(e.className || '') } : null;
+    })()`);
+  }
+  const coveredPoints = Object.entries(inputHits).filter(([, h]) => !h || h.id !== 'stage');
+  if (coveredPoints.length) {
+    throw new Error('viewer input points are not on the stage: ' + JSON.stringify({ inputPoints, inputHits, coveredPoints }));
+  }
+  const inputStateWait = (label, timeoutMs, predicate) => waitForInputDebug(`input ${label}`, timeoutMs, (d) => {
+    const probe = debugInputProbe(d);
+    if (probe.ready !== true || probe.resumed !== true) return null;
+    const state = probe.state || {};
+    const remote = debugRemoteInput(d);
+    return predicate(state, probe, remote) ? { state, probe, remote } : null;
+  });
+
+  log(`P1_PHASE input_control_ready frame=${Math.round(inputGeometry.width)}x${Math.round(inputGeometry.height)} tap=${inputTargets.tap.nx.toFixed(3)},${inputTargets.tap.ny.toFixed(3)} bound=${inputRemote.bound} allowed=${inputRemote.allowed} available=${inputRemote.available} editInitiallyFocused=${(inputProbe.state || {}).editFocused === true}`);
+
+  // Tap.
+  await pointerMove(cdp, inputPoints.tap);
+  await pointerButton(cdp, 'mousePressed', inputPoints.tap, 1);
+  await sleep(70);
+  await pointerButton(cdp, 'mouseReleased', inputPoints.tap, 0);
+  const tapWait = await inputStateWait('tap', 20000, (state, probe, remote) =>
+    state.tapCount >= 1 && remote.gestureActive === false);
+  log(`P1_PHASE input_control_tap tapCount=${tapWait.hit.state.tapCount} gestureActive=${tapWait.hit.remote.gestureActive}`);
+
+  // Long press: hold past the mapper long-press threshold and the 700 ms stroke.
+  await pointerMove(cdp, inputPoints.tap);
+  await pointerButton(cdp, 'mousePressed', inputPoints.tap, 1);
+  await sleep(1500);
+  await pointerButton(cdp, 'mouseReleased', inputPoints.tap, 0);
+  const longWait = await inputStateWait('long press', 20000, (state, probe, remote) =>
+    state.longPressCount >= 1 && remote.gestureActive === false);
+  log(`P1_PHASE input_control_longpress longPressCount=${longWait.hit.state.longPressCount} tapCount=${longWait.hit.state.tapCount}`);
+
+  // Short-hold regression: a release at about 600 ms lands inside the 700 ms long-press
+  // stroke. The busy gate must reset the held-button state so the following normal tap
+  // still registers instead of being swallowed as a stale second press.
+  await pointerMove(cdp, inputPoints.tap);
+  await pointerButton(cdp, 'mousePressed', inputPoints.tap, 1);
+  await sleep(600);
+  await pointerButton(cdp, 'mouseReleased', inputPoints.tap, 0);
+  const shortHoldWait = await inputStateWait('short hold', 20000, (state, probe, remote) =>
+    state.longPressCount >= 2 && remote.gestureActive === false);
+  log(`P1_PHASE input_control_short_hold longPressCount=${shortHoldWait.hit.state.longPressCount} gestureActive=${shortHoldWait.hit.remote.gestureActive}`);
+  await pointerMove(cdp, inputPoints.tap);
+  await pointerButton(cdp, 'mousePressed', inputPoints.tap, 1);
+  await sleep(70);
+  await pointerButton(cdp, 'mouseReleased', inputPoints.tap, 0);
+  const postHoldTapWait = await inputStateWait('post-hold tap', 20000, (state, probe, remote) =>
+    state.tapCount >= 2 && remote.gestureActive === false);
+  log(`P1_PHASE input_control_post_hold_tap tapCount=${postHoldTapWait.hit.state.tapCount} gestureActive=${postHoldTapWait.hit.remote.gestureActive}`);
+
+  // Drag the SeekBar from 20% to 80% with a held left button.
+  log('P1_PHASE input_control_drag');
+  await pointerMove(cdp, inputPoints.dragFrom);
+  await pointerButton(cdp, 'mousePressed', inputPoints.dragFrom, 1);
+  await sleep(80);
+  const dragSteps = 10;
+  for (let i = 1; i <= dragSteps; i++) {
+    const t = i / dragSteps;
+    const p = {
+      x: inputPoints.dragFrom.x + (inputPoints.dragTo.x - inputPoints.dragFrom.x) * t,
+      y: inputPoints.dragFrom.y + (inputPoints.dragTo.y - inputPoints.dragFrom.y) * t,
+    };
+    await pointerMove(cdp, p, 1);
+    await sleep(90);
+  }
+  await sleep(350);
+  await pointerButton(cdp, 'mouseReleased', inputPoints.dragTo, 0);
+  const dragWait = await inputStateWait('drag', 25000, (state, probe, remote) =>
+    state.dragFromUser === true && state.dragProgress >= 60 && remote.gestureActive === false);
+  log(`P1_PHASE input_control_drag_done progress=${dragWait.hit.state.dragProgress} fromUser=${dragWait.hit.state.dragFromUser} gestureActive=${dragWait.hit.remote.gestureActive}`);
+
+  // Wheel over the ScrollView.
+  await pointerMove(cdp, inputPoints.scroll);
+  await pointerWheel(cdp, inputPoints.scroll, 320);
+  const scrollWait = await inputStateWait('wheel', 20000, (state, probe, remote) =>
+    state.scrollY > 0 && remote.gestureActive === false);
+  log(`P1_PHASE input_control_scroll scrollY=${scrollWait.hit.state.scrollY}`);
+
+  // Focus the native text field and type h, i, Backspace -> h.
+  await pointerMove(cdp, inputPoints.edit);
+  await pointerButton(cdp, 'mousePressed', inputPoints.edit, 1);
+  await sleep(70);
+  await pointerButton(cdp, 'mouseReleased', inputPoints.edit, 0);
+  const focusWait = await inputStateWait('edit focus', 20000, (state, probe, remote) =>
+    state.editFocused === true && remote.gestureActive === false);
+  log(`P1_PHASE input_control_edit_focused editFocused=${focusWait.hit.state.editFocused} text=${JSON.stringify(focusWait.hit.state.text)}`);
+  await keyStroke(cdp, { key: 'h', code: 'KeyH', vk: 72, text: 'h' });
+  const textHWait = await inputStateWait('text h', 15000, (state) => state.editFocused === true && state.text === 'h');
+  await keyStroke(cdp, { key: 'i', code: 'KeyI', vk: 73, text: 'i' });
+  const textHIWait = await inputStateWait('text hi', 15000, (state) => state.text === 'hi');
+  await keyStroke(cdp, { key: 'Backspace', code: 'Backspace', vk: 8 });
+  const textFinalWait = await inputStateWait('text backspace', 15000, (state) => state.text === 'h');
+  log(`P1_PHASE input_control_text h=${JSON.stringify(textHWait.hit.state.text)} hi=${JSON.stringify(textHIWait.hit.state.text)} final=${JSON.stringify(textFinalWait.hit.state.text)}`);
+
+  // Wait until the instrumentation is ready for the global Back, then capture the
+  // probe frame and press Escape (viewer wire code for Android Back).
+  const backReadyWait = await waitForInputDebug('back ready', 20000, (d) => {
+    const probe = debugInputProbe(d);
+    return probe.backReady === true && probe.resumed === true && probe.done === false ? { probe } : null;
+  });
+  const inputProbeShot = await screenshot(cdp, 'viewer-input-probe.png');
+  await keyStroke(cdp, { key: 'Escape', code: 'Escape', vk: 27 });
+  const backWait = await waitForInputDebug('back', 30000, (d) => {
+    const probe = debugInputProbe(d);
+    const state = probe.state || {};
+    return probe.done === true && probe.resumed === false && state.backPressed === true ? { probe } : null;
+  });
+  const inputFinalProbe = backWait.hit.probe;
+  const inputFinalState = inputFinalProbe.state || {};
+  const inputFinalRemote = debugRemoteInput(backWait.debug);
+  const inputChecks = {
+    tap: tapWait.hit.state.tapCount >= 1,
+    longPress: longWait.hit.state.longPressCount >= 1,
+    shortHold: shortHoldWait.hit.state.longPressCount >= 2,
+    postHoldTap: postHoldTapWait.hit.state.tapCount >= 2,
+    drag: dragWait.hit.state.dragFromUser === true && dragWait.hit.state.dragProgress >= 60,
+    scroll: scrollWait.hit.state.scrollY > 0,
+    editFocused: focusWait.hit.state.editFocused === true,
+    text: textFinalWait.hit.state.text === 'h' && inputFinalState.text === 'h',
+    backReady: backReadyWait.hit.probe.backReady === true,
+    back: inputFinalProbe.done === true && inputFinalState.backPressed === true,
+  };
+  result.phases.inputControl = {
+    probeReady: true,
+    editInitiallyFocused: (inputProbe.state || {}).editFocused === true,
+    remoteInput: inputRemote,
+    initialProbe: inputProbe,
+    display: inputDisplay,
+    frame: inputGeometry,
+    targets: inputProbe.targets,
+    hitTests: inputHits,
+    checks: inputChecks,
+    states: {
+      tap: tapWait.hit.state,
+      longPress: longWait.hit.state,
+      shortHold: shortHoldWait.hit.state,
+      postHoldTap: postHoldTapWait.hit.state,
+      drag: dragWait.hit.state,
+      scroll: scrollWait.hit.state,
+      editFocus: focusWait.hit.state,
+      textH: textHWait.hit.state,
+      textHI: textHIWait.hit.state,
+      textFinal: textFinalWait.hit.state,
+      afterBack: inputFinalState,
+    },
+    finalProbe: inputFinalProbe,
+    finalRemoteInput: inputFinalRemote,
+    screenshot: inputProbeShot,
+    debug: backWait.debug,
+  };
+  log(`P1_PHASE input_control_done tap=${tapWait.hit.state.tapCount} long=${longWait.hit.state.longPressCount} shortHoldLong=${shortHoldWait.hit.state.longPressCount} postHoldTap=${postHoldTapWait.hit.state.tapCount} drag=${dragWait.hit.state.dragProgress} scrollY=${scrollWait.hit.state.scrollY} text=${JSON.stringify(inputFinalState.text)} backPressed=${inputFinalState.backPressed} backActions=${inputFinalRemote.backActions}`);
 
   // ---- Phase 4: rotation while both sessions stream ----
   // The runner drives the device through three scenarios, pausing on the markers

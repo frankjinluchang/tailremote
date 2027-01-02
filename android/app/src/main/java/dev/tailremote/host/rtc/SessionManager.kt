@@ -5,6 +5,7 @@ import dev.tailremote.host.HostLog
 import dev.tailremote.host.HostStats
 import dev.tailremote.host.LocalNet
 import dev.tailremote.host.capture.EncodedFrame
+import dev.tailremote.host.input.InputProtocol
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -44,7 +45,8 @@ class SessionManager private constructor(
     private val reapDelayMs: Long,
     private val rtc: RtcHandleOps,
     private val onAudioActiveChanged: (Boolean) -> Unit,
-    private val audioAvailable: () -> Boolean
+    private val audioAvailable: () -> Boolean,
+    private val onInputFrame: (sessionId: String, data: ByteArray) -> Unit
 ) : SessionApi {
     constructor(
         keyframeRequester: () -> Unit,
@@ -54,7 +56,8 @@ class SessionManager private constructor(
         relaySlotCount: () -> Int = { HostConfig.relaySlots },
         reapDelayMs: Long = 10_000L,
         onAudioActiveChanged: (Boolean) -> Unit = {},
-        audioAvailable: () -> Boolean = { true }
+        audioAvailable: () -> Boolean = { true },
+        onInputFrame: (sessionId: String, data: ByteArray) -> Unit = { _, _ -> }
     ) : this(
         keyframeRequester,
         bitrateSetter,
@@ -64,7 +67,8 @@ class SessionManager private constructor(
         reapDelayMs,
         JniRtcHandleOps,
         onAudioActiveChanged,
-        audioAvailable
+        audioAvailable,
+        onInputFrame
     )
 
     companion object {
@@ -84,7 +88,8 @@ class SessionManager private constructor(
             relaySlotCount: () -> Int = { HostConfig.relaySlots },
             reapDelayMs: Long = 10_000L,
             onAudioActiveChanged: (Boolean) -> Unit = {},
-            audioAvailable: () -> Boolean = { true }
+            audioAvailable: () -> Boolean = { true },
+            onInputFrame: (sessionId: String, data: ByteArray) -> Unit = { _, _ -> }
         ): SessionManager = SessionManager(
             keyframeRequester,
             bitrateSetter,
@@ -94,7 +99,8 @@ class SessionManager private constructor(
             reapDelayMs,
             rtc,
             onAudioActiveChanged,
-            audioAvailable
+            audioAvailable,
+            onInputFrame
         )
     }
 
@@ -185,12 +191,20 @@ class SessionManager private constructor(
         }
 
         override fun onRtcDataChannelMessage(data: ByteArray) {
-            val text = String(data, Charsets.UTF_8)
-            if (text == "request-keyframe") {
+            val s = ref.get()
+            if (s != null && !s.closed && data.isNotEmpty() &&
+                InputProtocol.isInputOpcode(data[0].toInt() and 0xFF)
+            ) {
+                onInputFrame(s.id, data)
+                return
+            }
+            if (String(data, Charsets.UTF_8) == "request-keyframe") {
                 HostStats.keyframeRequests = HostStats.keyframeRequests + 1
                 keyframeRequester()
             }
-            HostLog.stage("dc_message session=${ref.get()?.id} bytes=${data.size} text=${text.take(40)}")
+            // Never log raw payload bytes/text: control frames and malformed input can
+            // contain viewer keystrokes or text. Only the size is safe evidence.
+            HostLog.stage("dc_message session=${s?.id} bytes=${data.size}")
         }
     }
 

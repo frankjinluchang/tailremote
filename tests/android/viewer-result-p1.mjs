@@ -35,6 +35,28 @@ export function debugStreamingIds(debug) {
   return Array.isArray(ids) ? ids : [];
 }
 
+/** Remote-input controller state from /p0/debug (flat or stats-wrapped payload). */
+export function debugRemoteInput(debug) {
+  const roots = [debug, debug && debug.stats];
+  for (const root of roots) {
+    if (root && typeof root === 'object' && root.remoteInput && typeof root.remoteInput === 'object') {
+      return root.remoteInput;
+    }
+  }
+  return {};
+}
+
+/** Debug-only P1 input-probe snapshot published through /p0/debug. */
+export function debugInputProbe(debug) {
+  const roots = [debug, debug && debug.stats];
+  for (const root of roots) {
+    if (root && typeof root === 'object' && root.inputProbe && typeof root.inputProbe === 'object') {
+      return root.inputProbe;
+    }
+  }
+  return {};
+}
+
 export function isSixLetterCode(code) {
   return typeof code === 'string' && /^[A-Z]{6}$/.test(code);
 }
@@ -266,5 +288,26 @@ export function buildViewerAssertionsP1({ codecs, phases, finalDebug }) {
     finalFramesSent: (final.framesSent ?? 0) > 0,
     finalKeyframesSent: (final.keyframesSent ?? 0) > 0,
     finalCaptureActive: final.captureActive === true,
+    ...inputControlAssertions(p.inputControl),
+  };
+}
+
+function inputControlAssertions(inputControl) {
+  const ic = inputControl && typeof inputControl === 'object' ? inputControl : {};
+  const remote = ic.remoteInput && typeof ic.remoteInput === 'object' ? ic.remoteInput : {};
+  const checks = ic.checks && typeof ic.checks === 'object' ? ic.checks : {};
+  return {
+    remoteInputAccessibilityBound: remote.bound === true,
+    remoteInputAllowed: remote.allowed === true,
+    remoteInputAvailable: remote.available === true,
+    inputProbeReady: ic.probeReady === true,
+    inputTap: checks.tap === true,
+    inputLongPress: checks.longPress === true,
+    inputShortHold: checks.shortHold === true,
+    inputPostHoldTap: checks.postHoldTap === true,
+    inputDrag: checks.drag === true,
+    inputScroll: checks.scroll === true,
+    inputText: checks.text === true,
+    inputBack: checks.back === true,
   };
 }
