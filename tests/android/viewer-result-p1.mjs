@@ -57,6 +57,37 @@ export function videoReady(snap) {
   return f.mean > 4 && f.variance > 8;
 }
 
+/**
+ * Rotation content-coverage thresholds, measured from the 64x64 frame sample in
+ * viewer-e2e-p1.mjs (luma > 24 of 255). A bright Settings screen covers ~1.0 of the
+ * frame; the black/cropped rotation failure covers ~0.05. The dark host app covers
+ * ~0.2-0.4, while its cropped failure covers <0.04. The host-app upper bound also
+ * proves the Settings screen was actually replaced by the host app.
+ */
+export const ROTATION_COVERAGE = Object.freeze({
+  lumaThreshold: 24,
+  settingsMin: 0.8,
+  hostAppMin: 0.1,
+  hostAppMax: 0.75,
+});
+
+/** Fraction of sampled frame pixels brighter than the rotation luma threshold. */
+export function frameCoverage(snap) {
+  const f = snap && snap.frame;
+  if (!f || typeof f.coverage !== 'number' || !Number.isFinite(f.coverage)) return null;
+  return f.coverage;
+}
+
+export function coverageAtLeast(snap, min) {
+  const c = frameCoverage(snap);
+  return c !== null && c >= min;
+}
+
+export function coverageWithin(snap, min, max) {
+  const c = frameCoverage(snap);
+  return c !== null && c >= min && c <= max;
+}
+
 export function isLandscape(snap) {
   const v = snap && snap.video;
   return !!(v && v.width > 0 && v.height > 0 && v.width > v.height);
@@ -170,9 +201,22 @@ export function buildViewerAssertionsP1({ codecs, phases, finalDebug }) {
   const sps = spsProfileLevelId(final);
   const multi = p.multiSession || {};
   const multiDebug = multi.debug || {};
-  const rotationDebug = (p.rotationPortrait && p.rotationPortrait.debug) || {};
+  const rotationDebug = (p.rotationRapid && p.rotationRapid.debug) || (p.rotationPortrait && p.rotationPortrait.debug) || {};
   const revokeDebug = (p.revokeApproval && p.revokeApproval.debug) || {};
   const denied = p.denied || {};
+  const settingsCovered = (phase) => phase &&
+    coverageAtLeast(phase.page1Video, ROTATION_COVERAGE.settingsMin) &&
+    coverageAtLeast(phase.page2Video, ROTATION_COVERAGE.settingsMin) &&
+    coverageAtLeast(phase.page1Later, ROTATION_COVERAGE.settingsMin) &&
+    coverageAtLeast(phase.page2Later, ROTATION_COVERAGE.settingsMin);
+  const hostAppCovered = (phase) => phase &&
+    coverageWithin(phase.page1Video, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax) &&
+    coverageWithin(phase.page2Video, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax) &&
+    coverageWithin(phase.page1Later, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax) &&
+    coverageWithin(phase.page2Later, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax);
+  const rapid = p.rotationRapid || {};
+  const rapidBase = Number(rapid.baseResizes);
+  const rapidResizes = Number(debugStats(rapid.debug).captureResizes);
   return {
     h264ReceiverSupported: codecs && codecs.h264 === true,
     approveApprovalShown: approvalVisible(p.approve && p.approve.approval),
@@ -185,12 +229,32 @@ export function buildViewerAssertionsP1({ codecs, phases, finalDebug }) {
       isLandscape(p.rotationLandscape && p.rotationLandscape.page2Video),
     rotationPortraitBothPages: isPortrait(p.rotationPortrait && p.rotationPortrait.page1Video) &&
       isPortrait(p.rotationPortrait && p.rotationPortrait.page2Video),
+    rotationSettingsContentCovered:
+      settingsCovered(p.rotationLandscape) && settingsCovered(p.rotationPortrait),
     rotationFramesContinued:
       framesContinued(p.rotationLandscape && p.rotationLandscape.page1Video, p.rotationLandscape && p.rotationLandscape.page1Later) &&
       framesContinued(p.rotationLandscape && p.rotationLandscape.page1Video, p.rotationPortrait && p.rotationPortrait.page1Video) &&
       framesContinued(p.rotationPortrait && p.rotationPortrait.page1Video, p.rotationPortrait && p.rotationPortrait.page1Later),
+    rotationHostAppBothPages:
+      isLandscape(p.rotationHostAppLandscape && p.rotationHostAppLandscape.page1Video) &&
+      isLandscape(p.rotationHostAppLandscape && p.rotationHostAppLandscape.page2Video) &&
+      isPortrait(p.rotationHostAppPortrait && p.rotationHostAppPortrait.page1Video) &&
+      isPortrait(p.rotationHostAppPortrait && p.rotationHostAppPortrait.page2Video),
+    rotationHostAppContentCovered:
+      hostAppCovered(p.rotationHostAppLandscape) && hostAppCovered(p.rotationHostAppPortrait),
+    rotationHostAppFramesContinued:
+      framesContinued(p.rotationHostAppLandscape && p.rotationHostAppLandscape.page1Video, p.rotationHostAppLandscape && p.rotationHostAppLandscape.page1Later) &&
+      framesContinued(p.rotationHostAppLandscape && p.rotationHostAppLandscape.page1Video, p.rotationHostAppPortrait && p.rotationHostAppPortrait.page1Video) &&
+      framesContinued(p.rotationHostAppPortrait && p.rotationHostAppPortrait.page1Video, p.rotationHostAppPortrait && p.rotationHostAppPortrait.page1Later),
+    rotationRapidBothPagesPortrait: isPortrait(rapid.page1Video) && isPortrait(rapid.page2Video),
+    rotationRapidContentCovered: settingsCovered(rapid),
+    rotationRapidFramesContinued:
+      framesContinued(p.rotationHostAppPortrait && p.rotationHostAppPortrait.page1Video, rapid.page1Video) &&
+      framesContinued(rapid.page1Video, rapid.page1Later),
+    rotationRapidResized:
+      Number.isFinite(rapidBase) && Number.isFinite(rapidResizes) && rapidResizes >= rapidBase + 2,
     rotationNoExtraConsent: (debugStats(rotationDebug).consentRequests ?? 0) === 1 && (debugStats(rotationDebug).projectionStops ?? 0) === 0,
-    rotationResizeHandled: (debugStats(rotationDebug).captureResizes ?? 0) >= 2,
+    rotationResizeHandled: (debugStats(rotationDebug).captureResizes ?? 0) >= 6,
     revokeRequiredApprovalAgain: approvalVisible(p.revokeApproval && p.revokeApproval.approval) &&
       debugTrustedDevices(revokeDebug) === 0,
     deniedMessageShown: deniedMessageShown(denied.snapshot),

@@ -9,8 +9,10 @@
 //   2. reload with the persistent cookie: auto-connect, no approval overlay;
 //   3. second client in an isolated Chrome browser context (separate cookie jar/storage/
 //      BroadcastChannel partition, copied trusted device cookie): two concurrent sessions;
-//   4. rotation while both sessions stream (runner rotates the emulator): both videos
-//      change orientation and keep playing; no re-consent, no reconnect;
+//   4. rotation while both sessions stream (runner switches foreground app and rotates
+//      the emulator): Settings foreground, host-app foreground, and a rapid double
+//      rotation, checking geometry, frame-content coverage, and playback continuity;
+//      no re-consent, no reconnect;
 //   5. host revokes the trusted browser: reload shows the approval overlay again, host
 //      taps Deny, the viewer shows the denied message and /api/auth-info is 403 denied.
 //
@@ -24,13 +26,17 @@ import {
   approvalVisible,
   buildContextCookieParams,
   buildViewerAssertionsP1,
+  coverageAtLeast,
+  coverageWithin,
   debugConnectedSessions,
   debugLiveSessions,
   debugStats,
   deniedMessageShown,
+  frameCoverage,
   isLandscape,
   isPortrait,
   multiSessionFailureDetail,
+  ROTATION_COVERAGE,
   videoReady,
 } from './viewer-result-p1.mjs';
 
@@ -228,18 +234,20 @@ const SNAP_EXPR = `(() => {
       ctx.drawImage(v, 0, 0, 64, 64);
       const data = ctx.getImageData(0, 0, 64, 64).data;
       let sum = 0, sum2 = 0, n = 0;
+      let bright = 0;
       for (let y = 1; y < 64; y += 2) {
         for (let x = 1; x < 64; x += 2) {
           const i = (y * 64 + x) * 4;
           const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
           sum += lum;
           sum2 += lum * lum;
+          if (lum > ${ROTATION_COVERAGE.lumaThreshold}) bright++;
           n++;
         }
       }
       const mean = n ? sum / n : 0;
       const variance = n ? Math.max(0, sum2 / n - mean * mean) : 0;
-      out.frame = { mean, variance, samples: n };
+      out.frame = { mean, variance, samples: n, coverage: n ? bright / n : 0 };
     } catch (e) {
       out.frameError = String(e);
     }
@@ -422,7 +430,7 @@ async function waitBothPages(cdp1, cdp2, timeoutMs, predicate, label) {
         lastLog = Date.now();
         const brief = (s) => ({
           video: s && s.video ? `${s.video.width}x${s.video.height}@${Number(s.video.currentTime || 0).toFixed(1)}` : 'none',
-          frame: s && s.frame ? `mean=${Number(s.frame.mean).toFixed(1)} var=${Number(s.frame.variance).toFixed(0)}` : 'none',
+          frame: s && s.frame ? `mean=${Number(s.frame.mean).toFixed(1)} var=${Number(s.frame.variance).toFixed(0)} cov=${frameCoverage(s) === null ? 'n/a' : frameCoverage(s).toFixed(3)}` : 'none',
           approval: Boolean(s && s.approval && s.approval.authFormVisible),
         });
         log(`waiting ${label}: page1=${JSON.stringify(brief(a))} page2=${JSON.stringify(brief(b))}`);
@@ -654,45 +662,156 @@ try {
   };
   log(`P1_PHASE multi_session_done live=${debugLiveSessions(multiDebug).length} connected=${debugConnectedSessions(multiDebug)} offers=${debugStats(multiDebug).offerCount} page2Context=${browserContextId}`);
 
-  // ---- Phase 4: rotation while streaming (runner rotates when it sees rotation_ready) ----
+  // ---- Phase 4: rotation while both sessions stream ----
+  // The runner drives the device through three scenarios, pausing on the markers
+  // below: (a) Settings in the foreground (bright content), landscape then portrait;
+  // (b) the TailRemote host app in the foreground (dark content), landscape then
+  // portrait; (c) a rapid back-to-back double rotation with Settings in the
+  // foreground. WindowManager ContentRecorder can keep a transform for the old output
+  // surface after a resize (a rotated frame that is mostly black with a narrow strip).
+  // Geometry plus coarse luma mean/variance accepts that frame, so every scenario
+  // asserts frame content coverage and playback continuity as well.
   log('P1_PHASE rotation_ready');
-  // Rotation waits require the new video geometry, not bright content. After the
-  // return to portrait the host opens the FLAG_SECURE trust-management screen, and
-  // the virtual-display mirror transform can otherwise leave dark/cropped frames
-  // (the intermittent rotation bug is tracked separately from this approve-only
-  // change). The result assertions below verify both video elements report the new
-  // dimensions and that playback continues; real content is required in the approve,
-  // persistent, multi, and initial non-rotation phases.
-  const landscape = await waitBothPages(cdp, page2, 120000, (s) => isLandscape(s), 'landscape');
-  await sleep(1200);
-  const landLater1 = await snapshotOf(cdp);
-  const landLater2 = await snapshotOf(page2);
+  const coverageText = (s) => {
+    const c = frameCoverage(s);
+    return c === null ? 'n/a' : c.toFixed(3);
+  };
+  const waitRotationFrame = async (label, orientationOk, contentOk) => {
+    await waitBothPages(cdp, page2, 120000, orientationOk, `${label} orientation`);
+    return waitBothPages(cdp, page2, 30000, contentOk, `${label} content coverage`);
+  };
+  const settleRotation = async () => {
+    await sleep(1200);
+    return { page1Later: await snapshotOf(cdp), page2Later: await snapshotOf(page2) };
+  };
+
+  // (a) Settings foreground: the bright screen should cover nearly the entire frame.
+  const landscape = await waitRotationFrame(
+    'settings landscape',
+    isLandscape,
+    (s) => coverageAtLeast(s, ROTATION_COVERAGE.settingsMin),
+  );
+  const landLater = await settleRotation();
   const landShot = await screenshot(cdp, 'viewer-rotation-landscape.png');
   const landDebug = await fetchDebugRetry(3, 8000, 'rotationLandscape');
-  log(`P1_PHASE landscape_observed page1=${landscape.page1.video.width}x${landscape.page1.video.height} page2=${landscape.page2.video.width}x${landscape.page2.video.height}`);
-  const portrait = await waitBothPages(cdp, page2, 120000, (s) => isPortrait(s), 'portrait');
-  await sleep(1200);
-  const portLater1 = await snapshotOf(cdp);
-  const portLater2 = await snapshotOf(page2);
-  const portShot = await screenshot(cdp, 'viewer-rotation-portrait.png');
-  const portDebug = await fetchDebugRetry(3, 8000, 'rotationPortrait');
   result.phases.rotationLandscape = {
     page1Video: landscape.page1,
     page2Video: landscape.page2,
-    page1Later: landLater1,
-    page2Later: landLater2,
+    ...landLater,
     screenshot: landShot,
     debug: landDebug,
   };
+  log(`P1_PHASE rotation_settings_landscape_done page1=${landscape.page1.video.width}x${landscape.page1.video.height} cov1=${coverageText(landscape.page1)} cov2=${coverageText(landscape.page2)} later1=${coverageText(landLater.page1Later)} later2=${coverageText(landLater.page2Later)}`);
+
+  const portrait = await waitRotationFrame(
+    'settings portrait',
+    isPortrait,
+    (s) => coverageAtLeast(s, ROTATION_COVERAGE.settingsMin),
+  );
+  const portLater = await settleRotation();
+  const portShot = await screenshot(cdp, 'viewer-rotation-portrait.png');
+  const portDebug = await fetchDebugRetry(3, 8000, 'rotationPortrait');
   result.phases.rotationPortrait = {
     page1Video: portrait.page1,
     page2Video: portrait.page2,
-    page1Later: portLater1,
-    page2Later: portLater2,
+    ...portLater,
     screenshot: portShot,
     debug: portDebug,
   };
-  log(`P1_PHASE rotation_done resizes=${debugStats(portDebug).captureResizes} offers=${debugStats(portDebug).offerCount} frames=${debugStats(portDebug).framesSent} consent=${debugStats(portDebug).consentRequests}`);
+  log(`P1_PHASE rotation_settings_portrait_done page1=${portrait.page1.video.width}x${portrait.page1.video.height} cov1=${coverageText(portrait.page1)} cov2=${coverageText(portrait.page2)} later1=${coverageText(portLater.page1Later)} later2=${coverageText(portLater.page2Later)}`);
+
+  // (b) Host-app foreground: dark UI content still covers a stable non-cropped area.
+  const hostLandscape = await waitRotationFrame(
+    'host-app landscape',
+    isLandscape,
+    (s) => coverageWithin(s, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax),
+  );
+  const hostLandLater = await settleRotation();
+  const hostLandShot = await screenshot(cdp, 'viewer-rotation-hostapp-landscape.png');
+  const hostLandDebug = await fetchDebugRetry(3, 8000, 'rotationHostAppLandscape');
+  result.phases.rotationHostAppLandscape = {
+    page1Video: hostLandscape.page1,
+    page2Video: hostLandscape.page2,
+    ...hostLandLater,
+    screenshot: hostLandShot,
+    debug: hostLandDebug,
+  };
+  log(`P1_PHASE rotation_hostapp_landscape_done page1=${hostLandscape.page1.video.width}x${hostLandscape.page1.video.height} cov1=${coverageText(hostLandscape.page1)} cov2=${coverageText(hostLandscape.page2)} later1=${coverageText(hostLandLater.page1Later)} later2=${coverageText(hostLandLater.page2Later)}`);
+
+  const hostPortrait = await waitRotationFrame(
+    'host-app portrait',
+    isPortrait,
+    (s) => coverageWithin(s, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax),
+  );
+  const hostPortLater = await settleRotation();
+  const hostPortShot = await screenshot(cdp, 'viewer-rotation-hostapp-portrait.png');
+  const hostPortDebug = await fetchDebugRetry(3, 8000, 'rotationHostAppPortrait');
+  result.phases.rotationHostAppPortrait = {
+    page1Video: hostPortrait.page1,
+    page2Video: hostPortrait.page2,
+    ...hostPortLater,
+    screenshot: hostPortShot,
+    debug: hostPortDebug,
+  };
+  log(`P1_PHASE rotation_hostapp_portrait_done page1=${hostPortrait.page1.video.width}x${hostPortrait.page1.video.height} cov1=${coverageText(hostPortrait.page1)} cov2=${coverageText(hostPortrait.page2)} later1=${coverageText(hostPortLater.page1Later)} later2=${coverageText(hostPortLater.page2Later)}`);
+
+  // (c) Rapid back-to-back double rotation. Wait for both measured resize events
+  // and for the bright Settings content to cover both portrait frames again; the
+  // baseline comes from the preceding host-app portrait debug snapshot.
+  const rapidBaseResizes = Number(debugStats(hostPortDebug).captureResizes);
+  if (!Number.isFinite(rapidBaseResizes)) {
+    throw new Error('rapid rotation baseline is missing captureResizes: ' + JSON.stringify(debugStats(hostPortDebug)));
+  }
+  let rapidFirst = null;
+  let rapidLast = null;
+  {
+    const deadline = Date.now() + 90000;
+    while (Date.now() < deadline) {
+      try {
+        const a = await snapshotOf(cdp);
+        const b = await snapshotOf(page2);
+        const d = await fetchDebugRetry(2, 4000, 'rotationRapid');
+        rapidLast = { page1: a, page2: b, debug: d };
+        const resizes = Number(debugStats(d).captureResizes ?? 0);
+        if (
+          isPortrait(a) && isPortrait(b) &&
+          coverageAtLeast(a, ROTATION_COVERAGE.settingsMin) &&
+          coverageAtLeast(b, ROTATION_COVERAGE.settingsMin) &&
+          resizes >= rapidBaseResizes + 2
+        ) {
+          rapidFirst = { page1: a, page2: b };
+          break;
+        }
+      } catch (e) {
+        result.warnings.push('rotation rapid poll: ' + String(e?.message || e));
+      }
+      await sleep(500);
+    }
+  }
+  if (!rapidFirst) {
+    throw new Error('rapid double rotation did not settle to covered portrait content: ' + JSON.stringify({
+      baseResizes: rapidBaseResizes,
+      captureResizes: debugStats(rapidLast && rapidLast.debug).captureResizes ?? null,
+      page1Video: rapidLast && rapidLast.page1 ? rapidLast.page1.video : null,
+      page2Video: rapidLast && rapidLast.page2 ? rapidLast.page2.video : null,
+      page1Coverage: coverageText(rapidLast && rapidLast.page1),
+      page2Coverage: coverageText(rapidLast && rapidLast.page2),
+    }));
+  }
+  const rapidLater = await settleRotation();
+  const rapidShot = await screenshot(cdp, 'viewer-rotation-rapid.png');
+  const rapidDebugFinal = await fetchDebugRetry(3, 8000, 'rotationRapidFinal');
+  result.phases.rotationRapid = {
+    page1Video: rapidFirst.page1,
+    page2Video: rapidFirst.page2,
+    ...rapidLater,
+    screenshot: rapidShot,
+    debug: rapidDebugFinal,
+    baseResizes: rapidBaseResizes,
+    captureResizes: Number(debugStats(rapidDebugFinal).captureResizes ?? 0),
+  };
+  log(`P1_PHASE rotation_rapid_done baseResizes=${rapidBaseResizes} resizes=${debugStats(rapidDebugFinal).captureResizes} cov1=${coverageText(rapidFirst.page1)} cov2=${coverageText(rapidFirst.page2)} later1=${coverageText(rapidLater.page1Later)} later2=${coverageText(rapidLater.page2Later)}`);
+  log(`P1_PHASE rotation_done resizes=${debugStats(rapidDebugFinal).captureResizes} offers=${debugStats(rapidDebugFinal).offerCount} frames=${debugStats(rapidDebugFinal).framesSent} consent=${debugStats(rapidDebugFinal).consentRequests}`);
 
   // ---- Phase 5: close the second page, wait for host revoke, reload -> approval -> Deny ----
   if (page2Id) {

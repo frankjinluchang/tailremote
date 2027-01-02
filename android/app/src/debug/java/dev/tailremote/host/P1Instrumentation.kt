@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
@@ -51,6 +52,10 @@ class P1Instrumentation : Instrumentation() {
     companion object {
         private const val TAG = HostLog.TAG
         private const val RESULT_FILE = "p1-results.json"
+        // Runner coordination (test-only): set after the viewer has captured every
+        // rotation/foreground scenario, so the device flow does not open the
+        // trusted-devices screen while the runner is still rotating.
+        private const val ROTATION_SCENARIOS_DONE = "dev.tailremote.p1_rotation_scenarios_done"
     }
 
     private var flowThread: Thread? = null
@@ -136,6 +141,12 @@ class P1Instrumentation : Instrumentation() {
             sleep(100)
         }
         return cond()
+    }
+
+    private fun rotationScenariosDone(): Boolean = try {
+        Settings.Global.getInt(targetContext.contentResolver, ROTATION_SCENARIOS_DONE, 0) == 1
+    } catch (_: Throwable) {
+        false
     }
 
     private fun pendingCount(): Int = try {
@@ -943,13 +954,19 @@ class P1Instrumentation : Instrumentation() {
             evidence.put("rotationLandscape", landscapeSize)
             Log.i(TAG, "STAGE p1_rotation landscape $landscapeSize")
             val framesAtLandscape = HostStats.framesSent
-            if (!waitUntil(150000) { HostStats.captureResizes >= 2 }) {
-                throw IllegalStateException("rotation back resize did not happen (captureResizes=${HostStats.captureResizes})")
+            if (!waitUntil(240000) {
+                    HostStats.captureResizes >= 2 && rotationScenariosDone()
+                }
+            ) {
+                throw IllegalStateException(
+                    "rotation scenarios did not complete (captureResizes=${HostStats.captureResizes} " +
+                        "done=${rotationScenariosDone()})"
+                )
             }
             // SessionManager posts the second display_resize_notify from the session thread
             // just after the resize counter advances; wait briefly before snapshotting the
             // rotation evidence so displayChangedNotifies cannot lag the snapshot by a few ms.
-            // The rotationHandled assertion still requires >= 2 (this wait is not the check).
+            // The rotationHandled assertion still requires >= 6 (this wait is not the check).
             if (!waitUntil(10000) {
                     HostStats.captureResizes >= 2 && HostStats.displayChangedNotifies >= 2
                 }
@@ -1245,7 +1262,7 @@ class P1Instrumentation : Instrumentation() {
             assertions.put("notificationGenericAndPrivate", notif.optBoolean("seen", false) && notif.optBoolean("generic", false) && !notif.optBoolean("leaksCodeOrName", true))
             assertions.put(
                 "rotationHandled",
-                rotEv.optInt("captureResizes", 0) >= 2 &&
+                rotEv.optInt("captureResizes", 0) >= 6 &&
                     rotEv.optInt("captureWidthAfter", 0) == s.optInt("captureWidth", -1) &&
                     rotEv.optInt("captureHeightAfter", 0) == s.optInt("captureHeight", -1) &&
                     rotEv.optInt("displayChangedNotifies", 0) >= 2

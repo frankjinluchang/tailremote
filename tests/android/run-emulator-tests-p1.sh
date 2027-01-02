@@ -11,13 +11,14 @@
 #      Settings
 #   4. starts headless Chrome on the runner and drives the real web viewer through CDP:
 #      pairing-code overlay -> video (Approve), persistent reload auto-connect, second
-#      isolated-context client multi-session, rotation while streaming, revoke -> overlay ->
-#      denied message + /api/auth-info 403
+#      isolated-context client multi-session, three rotation/foreground scenarios with
+#      frame-content coverage, revoke -> overlay -> denied message + /api/auth-info 403
 #   5. collects results, screenshots, logcat, dumpsys notification and computes a pass/fail
 #      summary
 #
 # Optional: ANDROID_P1_LOCAL_PORT (default 17444) selects the host port forwarded to the
 # emulator's HTTPS 7444. Use a free port when another local emulator/test owns 17444.
+# Optional: ANDROID_P1_CDP_PORT (default 9222) selects the Chrome DevTools port.
 #
 # Artifacts: artifacts/android-p1/. Exit code 1 if any native test or E2E assertion fails.
 set -u -o pipefail
@@ -41,6 +42,11 @@ if [ -z "$P1_SERIAL" ]; then
   P1_SERIAL="$("${ADB[@]}" get-serialno 2>/dev/null | tr -d '\r' || true)"
 fi
 LOCAL_HTTP_PORT="${ANDROID_P1_LOCAL_PORT:-17444}"
+LOCAL_CDP_PORT="${ANDROID_P1_CDP_PORT:-9222}"
+# Test-only cross-process handshake: the rotation coordinator sets this global setting
+# after the viewer has captured every rotation scenario; the debug instrumentation waits
+# for it before opening the trusted-devices screen.
+ROTATION_SYNC_KEY="dev.tailremote.p1_rotation_scenarios_done"
 
 FAIL=0
 INSTR_PID=""
@@ -59,6 +65,7 @@ fail_step() { echo "STEP FAILED: $*" >&2; FAIL=1; }
 cleanup() {
   set +e
   if [ "$FORWARD_SET" = "1" ]; then "${ADB[@]}" forward --remove tcp:"$LOCAL_HTTP_PORT" >/dev/null 2>&1; fi
+  "${ADB[@]}" shell settings delete global "$ROTATION_SYNC_KEY" >/dev/null 2>&1 || true
   "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
   for pid in "$VIEWER_PID" "$ROTATE_PID" "$CHROME_PID" "$RELAY_PID" "$RELAY_PID2" "$LOG_PID" "$INSTR_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -95,6 +102,7 @@ say "device: $(tr '\n' ' ' < "$ART/device-info.txt")"
 # Deterministic portrait start for the rotation test.
 "${ADB[@]}" shell settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
 "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
+"${ADB[@]}" shell settings delete global "$ROTATION_SYNC_KEY" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------- native tests on device
 NATIVE_PASS=0
@@ -262,7 +270,7 @@ else
     say "starting headless Chrome: $CHROME_BIN"
     "$CHROME_BIN" \
       --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
-      --remote-debugging-port=9222 --remote-allow-origins='*' \
+      --remote-debugging-port="$LOCAL_CDP_PORT" --remote-allow-origins='*' \
       --user-data-dir="$ART/chrome-profile" \
       --ignore-certificate-errors \
       --disable-features=WebRtcHideLocalIpsWithMdns \
@@ -283,24 +291,26 @@ else
     CDP_WAIT_DEADLINE=$((SECONDS + CDP_WAIT_SECONDS))
     say "waiting for Chrome DevTools endpoint (up to ${CDP_WAIT_SECONDS}s; see $ART/chrome.log)"
     while [ "$SECONDS" -lt "$CDP_WAIT_DEADLINE" ]; do
-      if curl -s --max-time 2 http://127.0.0.1:9222/json/version >/dev/null 2>&1; then break; fi
+      if curl -s --max-time 2 "http://127.0.0.1:${LOCAL_CDP_PORT}/json/version" >/dev/null 2>&1; then break; fi
       sleep 0.5
     done
-    if ! curl -s --max-time 2 http://127.0.0.1:9222/json/version > "$ART/chrome-version.json" 2>&1; then
+    if ! curl -s --max-time 2 "http://127.0.0.1:${LOCAL_CDP_PORT}/json/version" > "$ART/chrome-version.json" 2>&1; then
       fail_step "Chrome DevTools endpoint did not come up after $((SECONDS - CDP_WAIT_STARTED))s (wait budget ${CDP_WAIT_SECONDS}s; Chrome log: $ART/chrome.log)"
     else
       say "Chrome CDP up: $(head -c 200 "$ART/chrome-version.json")"
       say "starting viewer P1 E2E in the background"
       timeout 780 node "$REPO_ROOT/tests/android/viewer-e2e-p1.mjs" \
-        --cdp 9222 \
+        --cdp "$LOCAL_CDP_PORT" \
         --url "https://127.0.0.1:${LOCAL_HTTP_PORT}/" \
         --out "$ART/viewer" \
         --debug-url "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" > "$ART/viewer-e2e.log" 2>&1 &
       VIEWER_PID=$!
 
       # Rotation coordinator: once the viewer has both pages streaming and is waiting
-      # (P1_PHASE rotation_ready in its log), rotate the emulator to landscape, wait for
-      # the host's onCapturedContentResize path, then rotate back to portrait.
+      # (P1_PHASE rotation_ready in its log), drive three rotation scenarios and pause on
+      # the viewer's completion markers: Settings foreground landscape/portrait, host-app
+      # foreground landscape/portrait, then a rapid back-to-back double rotation with
+      # Settings foreground. The final marker releases the instrumentation wait.
       (
         say "rotation: waiting for viewer rotation_ready"
         ready=0
@@ -313,27 +323,89 @@ else
           kill -0 "$VIEWER_PID" 2>/dev/null || break
           sleep 1
         done
-        if [ "$ready" = "1" ]; then
-          sleep 2
-          say "rotation: to landscape (user_rotation 1)"
+
+        viewer_alive() { kill -0 "$VIEWER_PID" 2>/dev/null; }
+        wait_viewer_marker() {
+          local marker="$1" budget="$2" label="$3"
+          local end=$((SECONDS + budget))
+          while [ "$SECONDS" -lt "$end" ]; do
+            if grep -q "$marker" "$ART/viewer-e2e.log" 2>/dev/null; then return 0; fi
+            if ! viewer_alive; then say "rotation: viewer exited while waiting for $label"; return 1; fi
+            sleep 0.5
+          done
+          say "rotation: timeout waiting for $label ($marker)"
+          return 1
+        }
+        read_resizes() {
+          curl -sk --max-time 3 "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0
+        }
+        wait_resizes_at_least() {
+          local want="$1" budget="$2" label="$3" current=0
+          local end=$((SECONDS + budget))
+          while [ "$SECONDS" -lt "$end" ]; do
+            current="$(read_resizes)"
+            case "$current" in ''|*[!0-9]*) current=0 ;; esac
+            if [ "$current" -ge "$want" ]; then say "rotation: $label captureResizes=${current}"; return 0; fi
+            if ! viewer_alive; then say "rotation: viewer exited while waiting for $label"; return 1; fi
+            sleep 0.25
+          done
+          say "rotation: timeout waiting for $label (want>=$want current=${current:-0})"
+          return 1
+        }
+        rotate_to() {
           "${ADB[@]}" shell settings put system accelerometer_rotation 0 >/dev/null 2>&1 || true
-          "${ADB[@]}" shell settings put system user_rotation 1 >/dev/null 2>&1 || true
-          resizes=0
-          for i in $(seq 1 45); do
-            resizes="$(curl -sk --max-time 3 "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
-            if [ "${resizes:-0}" -ge 1 ]; then break; fi
-            sleep 1
-          done
-          say "rotation: landscape observed captureResizes=${resizes:-0}"
-          sleep 12
-          say "rotation: back to portrait (user_rotation 0)"
-          "${ADB[@]}" shell settings put system user_rotation 0 >/dev/null 2>&1 || true
-          for i in $(seq 1 45); do
-            resizes="$(curl -sk --max-time 3 "https://127.0.0.1:${LOCAL_HTTP_PORT}/p0/debug" 2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("captureResizes", 0))' 2>/dev/null || echo 0)"
-            if [ "${resizes:-0}" -ge 2 ]; then break; fi
-            sleep 1
-          done
-          say "rotation: portrait observed captureResizes=${resizes:-0}"
+          "${ADB[@]}" shell settings put system user_rotation "$1" >/dev/null 2>&1 || true
+        }
+        top_activity() {
+          "${ADB[@]}" shell dumpsys activity activities 2>/dev/null | grep -m1 'topResumedActivity' | sed -E 's/.*topResumedActivity=//' | cut -c1-120 || true
+        }
+        run_rotation_scenarios() {
+          say "rotation: Settings foreground, to landscape"
+          "${ADB[@]}" shell am start -W -n com.android.settings/.Settings >/dev/null 2>&1 || true
+          sleep 2
+          say "rotation: foreground=$(top_activity)"
+          rotate_to 1
+          wait_viewer_marker 'P1_PHASE rotation_settings_landscape_done' 120 "Settings landscape" || return 1
+          say "rotation: Settings foreground, to portrait"
+          rotate_to 0
+          wait_viewer_marker 'P1_PHASE rotation_settings_portrait_done' 120 "Settings portrait" || return 1
+          say "rotation: host-app foreground, to landscape"
+          "${ADB[@]}" shell am start -W -n dev.tailremote.host/.MainActivity >/dev/null 2>&1 || true
+          sleep 2
+          say "rotation: foreground=$(top_activity)"
+          rotate_to 1
+          wait_viewer_marker 'P1_PHASE rotation_hostapp_landscape_done' 120 "host-app landscape" || return 1
+          say "rotation: host-app foreground, to portrait"
+          rotate_to 0
+          wait_viewer_marker 'P1_PHASE rotation_hostapp_portrait_done' 120 "host-app portrait" || return 1
+          say "rotation: rapid double rotation (Settings foreground)"
+          "${ADB[@]}" shell am start -W -n com.android.settings/.Settings >/dev/null 2>&1 || true
+          sleep 2
+          say "rotation: foreground=$(top_activity)"
+          local base=0
+          base="$(read_resizes)"
+          case "$base" in ''|*[!0-9]*) base=0 ;; esac
+          say "rotation: rapid baseline captureResizes=${base}"
+          rotate_to 1
+          wait_resizes_at_least "$((base + 1))" 45 "rapid landscape" || return 1
+          rotate_to 0
+          wait_resizes_at_least "$((base + 2))" 45 "rapid portrait" || return 1
+          wait_viewer_marker 'P1_PHASE rotation_done' 120 "rotation done" || return 1
+          # The rapid scenario leaves Settings in the foreground. Restore the host app
+          # before releasing the instrumentation, so it can open the trusted-devices
+          # screen and the viewer is not left on the Settings activity.
+          "${ADB[@]}" shell am start -W -n dev.tailremote.host/.MainActivity >/dev/null 2>&1 || true
+          sleep 2
+          say "rotation: restored host-app foreground=$(top_activity)"
+          say "rotation: all scenarios complete"
+          return 0
+        }
+
+        if [ "$ready" = "1" ]; then
+          run_rotation_scenarios || say "rotation: scenario driver stopped early"
+          # Always release the instrumentation wait once the driver stops (even after
+          # a viewer failure/timeout) so the P1 device flow can finish or report.
+          "${ADB[@]}" shell settings put global "$ROTATION_SYNC_KEY" 1 >/dev/null 2>&1 || true
         else
           say "rotation: viewer never reached rotation_ready; skipping"
         fi
@@ -497,7 +569,7 @@ check('device.projection_starts', (stats.get('projectionStarts') or 0) >= 1, sta
 check('device.no_unexpected_projection_stop', stats.get('projectionStops') == 0, stats.get('projectionStops'))
 check('device.offers_main_flow', (stats.get('offerCount') or 0) >= 3, stats.get('offerCount'))
 check('device.streaming_sessions', len(stats.get('streamingSessionIds') or []) >= 3, len(stats.get('streamingSessionIds') or []))
-check('device.rotation_resizes', (stats.get('captureResizes') or 0) >= 2, stats.get('captureResizes'))
+check('device.rotation_resizes', (stats.get('captureResizes') or 0) >= 6, stats.get('captureResizes'))
 check('device.capture_still_active', stats.get('captureActive') is True)
 check('device.keyframes_sent', (stats.get('keyframesSent') or 0) > 0, stats.get('keyframesSent'))
 check('device.sdp_profile_recorded', bool(stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId')), stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId'))
@@ -511,7 +583,7 @@ check('device.h264_answer_aligned_to_sps', sps_hex is not None and stats.get('an
 
 # Device logcat markers (STAGE lines are TailRemote-tagged; debug build only).
 check('logcat.profile_aligned', len(re.findall(r'STAGE profile_aligned', stage_log)) >= 1 and 'aligned=true' in stage_log)
-check('logcat.capture_resized', len(re.findall(r'STAGE capture_resized', stage_log)) >= 2, len(re.findall(r'STAGE capture_resized', stage_log)))
+check('logcat.capture_resized', len(re.findall(r'STAGE capture_resized', stage_log)) >= 6, len(re.findall(r'STAGE capture_resized', stage_log)))
 check('logcat.device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass', stage_log)) >= 2, len(re.findall(r'STAGE device_auth_bypass', stage_log)))
 check('logcat.idle_device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)) >= 1, len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)))
 tls_lines = re.findall(r'STAGE tls_identity [^\n]*', stage_log)
@@ -532,6 +604,7 @@ for k, v in vassert.items():
     check(f'viewer.{k}', v is True)
 expected_viewer_phases = [
     'approve', 'persistentReload', 'multiSession', 'rotationLandscape', 'rotationPortrait',
+    'rotationHostAppLandscape', 'rotationHostAppPortrait', 'rotationRapid',
     'revokeApproval', 'denied',
 ]
 completed_viewer = [p for p in expected_viewer_phases if p in vphases]
@@ -543,7 +616,9 @@ if missing_viewer or viewer_errors:
     lines.append(f'  viewer.aborted: missing={",".join(missing_viewer)} errors={json.dumps(viewer_errors)[:700]}')
 for name in ['viewer-approval-approve.png', 'viewer-approved.png', 'viewer-persistent.png',
              'viewer-multisession.png', 'viewer-rotation-landscape.png',
-             'viewer-rotation-portrait.png', 'viewer-approval-denied.png', 'viewer-denied.png']:
+             'viewer-rotation-portrait.png', 'viewer-rotation-hostapp-landscape.png',
+             'viewer-rotation-hostapp-portrait.png', 'viewer-rotation-rapid.png',
+             'viewer-approval-denied.png', 'viewer-denied.png']:
     shot = os.path.join(art, 'viewer', name)
     check(f'viewer.screenshot_{name}', os.path.isfile(shot) and os.path.getsize(shot) > 5000,
           f"{os.path.getsize(shot) if os.path.isfile(shot) else 0} bytes")

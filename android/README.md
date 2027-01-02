@@ -16,9 +16,11 @@ Android emulator:
   gating (secure-lock prompt, direct no-lock path, and a debug-only harness bypass),
   trusted-device management while sharing is stopped, multi-session (up to 4 concurrent
   viewer sessions, 409 when full),
-  rotation/resize while streaming, H.264 SPS/SDP profile-level alignment when the
-  negotiated profile matches the encoder SPS, and a persistent Keystore-wrapped TLS
-  identity (stable `hostKey`). No auto-approve, no test pattern.
+  rotation/resize while streaming with frame-content coverage checks (Settings
+  foreground, host-app foreground, and a rapid double rotation), H.264 SPS/SDP
+  profile-level alignment when the negotiated profile matches the encoder SPS, and a
+  persistent Keystore-wrapped TLS identity (stable `hostKey`). No auto-approve, no test
+  pattern.
 
 The debug CI APK is still not a release build: it has no publisher release signing and
 no remote input/audio yet (those are P2/P3). The push-triggered release lane publishes
@@ -203,26 +205,31 @@ capture) then:
    + `httpReady`;
 2. the runner starts headless Chrome and `viewer-e2e-p1.mjs` (in the background) and a
    rotation coordinator that watches the viewer log (`P1_PHASE rotation_ready`) and
-   `/p0/debug`;
+   `/p0/debug`; the coordinator switches the foreground app and toggles
+   `settings put system user_rotation 1/0` for each viewer rotation marker;
 3. viewer: fresh browser → approval overlay/code → host taps **Approve** → video and a
    persisted trusted device; reload with the persistent cookie → auto-connect, no overlay;
-   second isolated-context client → two concurrent sessions; both videos rotate to
-   landscape and back (runner drives `settings put system user_rotation 1/0`) while
-   continuing to play; close second client → host revokes via the trusted-devices UI →
-   reload → approval overlay → host taps **Deny** → denied message and `/api/auth-info`
-   403 `denied:true`;
+   second isolated-context client → two concurrent sessions; both videos then run three
+   rotation scenarios: Settings in the foreground (bright content, landscape then
+   portrait, frame coverage at least 0.8), the TailRemote host app in the foreground
+   (dark UI, landscape then portrait, coverage 0.10 to 0.75), and a rapid back-to-back
+   double rotation with Settings foreground (two resize events and covered portrait
+   frames); playback continuity and geometry are checked in every scenario; close second
+   client → host revokes via the trusted-devices UI → reload → approval overlay → host
+   taps **Deny** → denied message and `/api/auth-info` 403 `denied:true`;
 4. instrument then verifies the TLS identity across a product **Stop** → **Start sharing**
    restart (same `hostKey`, log `keyReused=true`, one new consent) and opens the Settings
    screen (`FLAG_SECURE`);
 5. collects `p1-results.json` (including `idleAccess`/`idleDevices`/`idleRevoke`),
-   `viewer/viewer-result.json`, 8 viewer screenshots,
+   `viewer/viewer-result.json`, 11 viewer screenshots (including the host-app and rapid
+   rotation frames),
    logcat, `dumpsys notification/media_projection/services`, app files listing, and
    computes `summary.txt` (exit 1 on any failed assertion, native test, missing artifact,
    or missing log marker).
 
 `P1Instrumentation` writes evidence and assertions to `files/p1-results.json`; the
 runner/`summary.txt` cross-checks them against `viewer-result.json` and device logcat
-markers (`profile_aligned ... aligned=true`, `capture_resized` ×2,
+markers (`profile_aligned ... aligned=true`, `capture_resized` ×6,
 `device_auth_bypass` ×2 plus `device_auth_bypass reason=Revoke "Idle Firefox"` for the
 idle phase, `tls_identity ... keyReused=true` on the second start,
 `ui_approve`/`ui_deny`/`ui_revoke_device` (idle revoke logs `idle=true`),

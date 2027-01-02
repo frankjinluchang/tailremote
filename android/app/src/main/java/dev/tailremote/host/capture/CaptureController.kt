@@ -283,14 +283,22 @@ class CaptureController(
             }
             var newCodec: MediaCodec? = null
             var newSurface: Surface? = null
+            var surfaceInstalled = false
             val oldSps = spsNal
             val oldPps = ppsNal
             try {
                 val pair = createEncoder(wantW, wantH, fps, bitrate)
                 newCodec = pair.first
                 newSurface = pair.second
-                vd.resize(wantW, wantH, densityDpi)
+                // Install the new output surface before resizing the virtual display.
+                // WindowManager's ContentRecorder recomputes its mirror transform during
+                // the resize notification and reads the current output surface size; with
+                // resize first, that recompute can cache a transform for the old surface
+                // and the stream stays cropped because a non-null surface swap emits no
+                // further display-change event.
                 vd.setSurface(newSurface)
+                surfaceInstalled = true
+                vd.resize(wantW, wantH, densityDpi)
                 spsNal = null
                 ppsNal = null
                 codec = newCodec
@@ -325,6 +333,15 @@ class CaptureController(
                 notify = true
             } catch (t: Throwable) {
                 HostLog.error("STAGE capture_resize_failed ${t.javaClass.simpleName}: ${t.message}", t)
+                // Take the new surface off the VirtualDisplay and put the old one back
+                // before releasing the new surface, so a failed resize cannot leave the
+                // display pointing at a released surface.
+                if (surfaceInstalled) {
+                    try {
+                        vd.setSurface(oldSurface)
+                    } catch (_: Throwable) {
+                    }
+                }
                 try {
                     newCodec?.stop()
                 } catch (_: Throwable) {
@@ -342,9 +359,11 @@ class CaptureController(
                 // Resume the old encoder/drain so sharing continues at the old size.
                 val oc = oldCodec
                 if (oc != null) {
-                    try {
-                        vd.setSurface(oldSurface)
-                    } catch (_: Throwable) {
+                    if (!surfaceInstalled) {
+                        try {
+                            vd.setSurface(oldSurface)
+                        } catch (_: Throwable) {
+                        }
                     }
                     running = true
                     val gen = ++drainGen

@@ -5,17 +5,21 @@ import {
   approvalVisible,
   buildContextCookieParams,
   buildViewerAssertionsP1,
+  coverageAtLeast,
+  coverageWithin,
   debugAuthPending,
   debugConnectedSessions,
   debugLiveSessions,
   debugStats,
   debugTrustedDevices,
   deniedMessageShown,
+  frameCoverage,
   framesContinued,
   isLandscape,
   isPortrait,
   isSixLetterCode,
   multiSessionFailureDetail,
+  ROTATION_COVERAGE,
   spsProfileLevelId,
   TRUSTED_COOKIE_NAME,
   videoReady,
@@ -23,7 +27,7 @@ import {
 
 const snap = (over = {}) => ({
   video: { width: 576, height: 1280, currentTime: 5, readyState: 4, paused: false },
-  frame: { mean: 42, variance: 120 },
+  frame: { mean: 42, variance: 120, coverage: 0.3 },
   approval: { authFormVisible: false, codeVisible: false, code: '', errorVisible: false, errorText: '' },
   ...over,
 });
@@ -59,6 +63,23 @@ test('orientation and frame advance checks', () => {
   assert.equal(framesContinued(snap({ video: { currentTime: 5 } }), snap({ video: { currentTime: 6 } })), true);
   assert.equal(framesContinued(snap({ video: { currentTime: 5 } }), snap({ video: { currentTime: 5.1 } })), false);
   assert.equal(framesContinued(null, snap()), false);
+});
+
+test('coverage helpers separate bright, dark host-app, and cropped content', () => {
+  const bright = snap({ frame: { mean: 243, variance: 167, coverage: 1 } });
+  const darkHost = snap({ frame: { mean: 41, variance: 1386, coverage: 0.298 } });
+  const cropped = snap({ frame: { mean: 12.9, variance: 2878, coverage: 0.0547 } });
+  const croppedHost = snap({ frame: { mean: 1.54, variance: 60, coverage: 0.0117 } });
+  assert.equal(frameCoverage(bright), 1);
+  assert.equal(frameCoverage(snap({ frame: { mean: 1, variance: 1 } })), null);
+  assert.equal(coverageAtLeast(bright, ROTATION_COVERAGE.settingsMin), true);
+  assert.equal(coverageAtLeast(cropped, ROTATION_COVERAGE.settingsMin), false);
+  assert.equal(coverageWithin(darkHost, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax), true);
+  assert.equal(coverageWithin(croppedHost, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax), false);
+  // Bright Settings content in the host-app phase proves the foreground switch was missed.
+  assert.equal(coverageWithin(bright, ROTATION_COVERAGE.hostAppMin, ROTATION_COVERAGE.hostAppMax), false);
+  // The old coarse luma gate still accepts this badly cropped frame.
+  assert.equal(videoReady(cropped), true);
 });
 
 test('denied message comes from the auth error panel', () => {
@@ -162,7 +183,7 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
   const debug = {
     consentRequests: 1,
     projectionStops: 0,
-    captureResizes: 2,
+    captureResizes: 6,
     framesSent: 100,
     keyframesSent: 10,
     captureActive: true,
@@ -175,12 +196,55 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
     authDevices: 1,
     session: { sessions: [{ connected: true }, { connected: true }] },
   };
+  const settingsSnap = (w, h, t) => snap({
+    video: { width: w, height: h, currentTime: t, readyState: 4 },
+    frame: { mean: 243, variance: 170, coverage: 1 },
+  });
+  const hostSnap = (w, h, t) => snap({
+    video: { width: w, height: h, currentTime: t, readyState: 4 },
+    frame: { mean: 41, variance: 1386, coverage: 0.3 },
+  });
   const phases = {
     approve: { approval, video },
     persistentReload: { approvalSeen: false, video, debug: { ...debug, authDevices: 1 } },
     multiSession: { page1Video: video, page2Video: video, debug },
-    rotationLandscape: { page1Video: snap({ video: { width: 1280, height: 576, currentTime: 5, readyState: 4 } }), page2Video: snap({ video: { width: 1280, height: 576, currentTime: 5, readyState: 4 } }), page1Later: snap({ video: { width: 1280, height: 576, currentTime: 6, readyState: 4 } }) },
-    rotationPortrait: { page1Video: snap({ video: { width: 576, height: 1280, currentTime: 7, readyState: 4 } }), page2Video: snap({ video: { width: 576, height: 1280, currentTime: 7, readyState: 4 } }), page1Later: snap({ video: { width: 576, height: 1280, currentTime: 8, readyState: 4 } }), debug },
+    rotationLandscape: {
+      page1Video: settingsSnap(1280, 576, 5),
+      page2Video: settingsSnap(1280, 576, 5),
+      page1Later: settingsSnap(1280, 576, 6),
+      page2Later: settingsSnap(1280, 576, 6),
+      debug: { ...debug, captureResizes: 1 },
+    },
+    rotationPortrait: {
+      page1Video: settingsSnap(576, 1280, 7),
+      page2Video: settingsSnap(576, 1280, 7),
+      page1Later: settingsSnap(576, 1280, 8),
+      page2Later: settingsSnap(576, 1280, 8),
+      debug: { ...debug, captureResizes: 2 },
+    },
+    rotationHostAppLandscape: {
+      page1Video: hostSnap(1280, 576, 9),
+      page2Video: hostSnap(1280, 576, 9),
+      page1Later: hostSnap(1280, 576, 10),
+      page2Later: hostSnap(1280, 576, 10),
+      debug: { ...debug, captureResizes: 3 },
+    },
+    rotationHostAppPortrait: {
+      page1Video: hostSnap(576, 1280, 11),
+      page2Video: hostSnap(576, 1280, 11),
+      page1Later: hostSnap(576, 1280, 12),
+      page2Later: hostSnap(576, 1280, 12),
+      debug: { ...debug, captureResizes: 4 },
+    },
+    rotationRapid: {
+      page1Video: settingsSnap(576, 1280, 13),
+      page2Video: settingsSnap(576, 1280, 13),
+      page1Later: settingsSnap(576, 1280, 14),
+      page2Later: settingsSnap(576, 1280, 14),
+      debug: { ...debug, captureResizes: 6 },
+      baseResizes: 4,
+      captureResizes: 6,
+    },
     revokeApproval: { approval, debug: { ...debug, authDevices: 0, authPending: 0 } },
     denied: { snapshot: deniedSnap, authInfoStatus: 403, authInfoBody: '{"error":"Denied.","denied":true}', debug: { ...debug, authDevices: 0, authPending: 2 } },
   };
@@ -194,4 +258,34 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
   assert.equal(leaky.persistentReloadTrusted, true);
   const noCode = buildViewerAssertionsP1({ codecs: { h264: true }, phases: { ...phases, approve: { approval: snap(), video } }, finalDebug: debug });
   assert.equal(noCode.approveApprovalShown, false);
+  const cropped = settingsSnap(1280, 576, 5);
+  cropped.frame = { mean: 12.9, variance: 2878, coverage: 0.0547 };
+  const crop = buildViewerAssertionsP1({
+    codecs: { h264: true },
+    phases: {
+      ...phases,
+      rotationLandscape: {
+        ...phases.rotationLandscape,
+        page1Video: cropped,
+        page2Video: cropped,
+      },
+    },
+    finalDebug: debug,
+  });
+  assert.equal(crop.rotationLandscapeBothPages, true);
+  assert.equal(videoReady(cropped), true);
+  assert.equal(crop.rotationSettingsContentCovered, false);
+  const wrongForeground = buildViewerAssertionsP1({
+    codecs: { h264: true },
+    phases: {
+      ...phases,
+      rotationHostAppLandscape: {
+        ...phases.rotationHostAppLandscape,
+        page1Video: settingsSnap(1280, 576, 9),
+        page2Video: settingsSnap(1280, 576, 9),
+      },
+    },
+    finalDebug: debug,
+  });
+  assert.equal(wrongForeground.rotationHostAppContentCovered, false);
 });
