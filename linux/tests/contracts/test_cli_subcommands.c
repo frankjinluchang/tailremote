@@ -331,6 +331,7 @@ static void test_help_and_unknown(const char *bin) {
         "tailremote start", "tailremote stop", "tailremote status",
         "tailremote direct on", "tailremote direct off",
         "tailremote access list", "tailremote access approve", "tailremote access devices",
+        "tailremote access denied list", "tailremote access denied remove",
         "tailremote access device add", "tailremote update", "tailremote wake",
         "tailremote panel", "tailremote up", "SKILL.md"
     };
@@ -459,6 +460,8 @@ static void test_direct_offline(const char *bin, const char *settings_path, cons
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "tailremote access") != NULL);
     CHECK(strstr(r.out, "approve <id|code>") != NULL);
+    CHECK(strstr(r.out, "denied list") != NULL);
+    CHECK(strstr(r.out, "denied remove <ip> --transport <serve|direct>") != NULL);
     CHECK(strstr(r.out, "--once") == NULL);
     CHECK(strstr(r.out, "Allow once") == NULL);
     CHECK(strstr(r.out, "Always Trust") == NULL);
@@ -531,6 +534,28 @@ static void test_direct_live_and_stop_up(const char *bin, const char *settings_p
     run_cli(bin, a_list, env, &r);
     CHECK(r.exit_code == 0);
     CHECK(strstr(r.out, "\"pending\"") != NULL && strstr(r.out, "\"devices\"") != NULL);
+    const char *a_list_human[] = { "access", "list", NULL };
+    run_cli(bin, a_list_human, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strstr(r.out, "Blocked sources:") != NULL);
+    const char *a_denied_list[] = { "access", "denied", "list", NULL };
+    run_cli(bin, a_denied_list, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strcmp(r.out, "Blocked sources: 0\nNo blocked sources.\n") == 0);
+    const char *a_denied_json[] = { "access", "denied", "list", "--json", NULL };
+    run_cli(bin, a_denied_json, env, &r);
+    CHECK(r.exit_code == 0);
+    CHECK(strcmp(r.out, "{\"denied\":[]}\n") == 0);
+    const char *a_denied_bad[] = { "access", "denied", "remove", "127.0.0.1",
+                                   "--transport", "tcp", NULL };
+    run_cli(bin, a_denied_bad, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Invalid deny-list request.") != NULL);
+    const char *a_denied_unknown[] = { "access", "denied", "remove", "127.0.0.99",
+                                       "--transport", "direct", NULL };
+    run_cli(bin, a_denied_unknown, env, &r);
+    CHECK(r.exit_code == 1);
+    CHECK(strstr(r.err, "Unknown denied source.") != NULL);
     const char *a_pending[] = { "access", "pending", "--json", NULL };
     run_cli(bin, a_pending, env, &r);
     CHECK(r.exit_code == 0);

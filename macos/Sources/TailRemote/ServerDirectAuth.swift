@@ -399,7 +399,8 @@ extension HostHTTPServer {
             enabled: true,
             limits: .standard,
             pending: pending,
-            devices: devices
+            devices: devices,
+            denied: auth.denied.snapshot()
         )
     }
 
@@ -460,9 +461,40 @@ extension HostHTTPServer {
         guard record.decision == .pending else {
             return .failure(AccessAdminError(status: 409, message: "Approval request was already decided."))
         }
+        do {
+            try credentials.saveDeniedSource(ip: record.ip, transport: record.transport)
+        } catch {
+            return .failure(AccessAdminError(status: 500, message: "Could not save the denied source."))
+        }
         cancelPrompt(pendingID: pendingID)
         auth.pending[pendingID]?.decision = .deny
         auth.denied.insert(record.ip, transport: record.transport)
+        return .success(())
+    }
+
+    /// Removes only the persisted blocked source and stale deny tombstones for
+    /// one source. Approved devices, grants, cookies, sessions, and other
+    /// pending requests are left untouched.
+    func removeDeniedSource(ip: String, transport: AuthTransport) async -> Result<Void, AccessAdminError> {
+        reapAuth()
+        guard auth.denied.contains(ip, transport: transport) else {
+            return .failure(AccessAdminError(status: 404, message: "Unknown denied source."))
+        }
+        do {
+            _ = try credentials.removeDeniedSource(ip: ip, transport: transport)
+        } catch {
+            return .failure(AccessAdminError(status: 500, message: "Could not remove the denied source."))
+        }
+        _ = auth.denied.remove(ip, transport: transport)
+        let tombstones = auth.pending.compactMap { handle, record -> String? in
+            guard record.decision == .deny,
+                  record.transport == transport,
+                  record.ip == ip else { return nil }
+            return handle
+        }
+        for handle in tombstones {
+            removePending(handle)
+        }
         return .success(())
     }
 
@@ -546,6 +578,24 @@ extension HostHTTPServer {
             guard method == "GET" else { return .error("Method not allowed.", status: 405) }
             let snapshot = await accessSnapshot()
             return (try? HostResponse.json(snapshot.jsonPayload)) ?? .error("Could not load access.", status: 500)
+        }
+        if path == "/api/access/denied/remove" {
+            guard method == "POST" else { return .error("Method not allowed.", status: 405) }
+            guard Self.isJSONContentType(contentType),
+                  !body.isEmpty, body.count <= Self.maxAdminBodyBytes,
+                  let object = try? JSONObject.decode(body),
+                  object.count == 2,
+                  let ip = object["ip"] as? String, !ip.isEmpty, ip.utf8.count < 64,
+                  let rawTransport = object["transport"] as? String,
+                  let transport = AuthTransport(rawValue: rawTransport) else {
+                return .error("Invalid deny-list request.", status: 400)
+            }
+            switch await removeDeniedSource(ip: ip, transport: transport) {
+            case .success:
+                return (try? HostResponse.json(["ok": true])) ?? .error("Could not remove the denied source.", status: 500)
+            case .failure(let error):
+                return .error(error.message, status: error.status, code: error.code)
+            }
         }
         if path == "/api/direct/credentials" {
             guard method == "GET" else { return .error("Method not allowed.", status: 405) }

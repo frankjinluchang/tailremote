@@ -267,6 +267,13 @@ final class HostController {
         return await server.denyAccess(pendingID: pendingID)
     }
 
+    func removeDeniedSource(ip: String, transport: AuthTransport) async -> Result<Void, AccessAdminError> {
+        guard let server else {
+            return .failure(AccessAdminError(status: 409, message: "Device approval is unavailable."))
+        }
+        return await server.removeDeniedSource(ip: ip, transport: transport)
+    }
+
     func revokeAccess(deviceID: String) async -> Result<Int, AccessAdminError> {
         guard let server else {
             return .failure(AccessAdminError(status: 409, message: "Device approval is unavailable."))

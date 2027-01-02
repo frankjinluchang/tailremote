@@ -851,6 +851,11 @@ class DirectTransportTest(unittest.TestCase):
                     ('POST', '/api/offer', {}),
                 ):
                     self.admin_call(method, path, payload=payload, status=404)
+                for method in ('GET', 'DELETE'):
+                    wrong, _ = self.admin_call(
+                        method, '/api/access/denied/remove', status=405)
+                    self.assertEqual(json.loads(wrong),
+                                     {'error': 'Method not allowed.'})
                 denied = self.admin_call(
                     'POST', '/api/direct', payload={'enabled': False}, status=403)[0]
                 self.assertIn('Local access required.', json.loads(denied)['error'])
@@ -865,6 +870,8 @@ class DirectTransportTest(unittest.TestCase):
                 self.call(port, 'GET', '/api/device', status=401)
                 self.call(port, 'GET', '/api/device', headers={'Cookie': 'tr_auth=A3K9M7'}, status=401)
                 self.call(port, 'GET', '/api/device', headers={'Cookie': 'tr_sess=A3K9M7'}, status=401)
+                self.call(port, 'POST', '/api/access/denied/remove',
+                          {'ip': '127.0.0.4', 'transport': 'direct'}, status=404)
                 for path in ('/T/pair', '/t/A3K9M7', '/T/A3K9M7?id=' + info['deviceId'] + '&k=' + info['hostKey']):
                     self.call(port, 'GET', path, status=404)
                 self.call(port, 'POST', '/api/auth', {'method': 'code', 'code': 'A3K9M7'}, status=400)
@@ -961,6 +968,8 @@ class DirectTransportTest(unittest.TestCase):
                 self.assertEqual(data['deviceId'], info['deviceId'])
                 listing = json.loads(self.admin_call('GET', '/api/access')[0])
                 self.assertEqual(len(listing['devices']), 1)
+                self.assertIn('denied', listing)
+                self.assertEqual(listing['denied'], [])
                 self.assertNotIn(result['credential'], json.dumps(listing))
                 self.assertNotIn(cookie.split('=', 1)[1], json.dumps(listing))
                 self.assertFalse((root / 'local.key').exists())

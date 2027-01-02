@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <ctime>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -281,6 +282,106 @@ int testStoreAndIdentity() {
     return 0;
 }
 
+int testDeniedPersistence() {
+    wchar_t temp[MAX_PATH]{};
+    CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0);
+    const std::wstring base =
+        fs::join(temp, L"tr-host-denied-" + std::to_wstring(GetCurrentProcessId()));
+    (void)fs::removeAll(base);
+    CHECK(fs::createDirectories(base));
+    StateDir cleanup{base};
+    const std::wstring dir = fs::join(base, L"store");
+    CHECK(fs::createDirectories(dir));
+
+    // 1. Deny entries are stored as two-field rows only, and load together with
+    // the approved device store.
+    DirectAuth auth;
+    CHECK(auth.load(dir));
+    CHECK(auth.denied.empty());
+    DirectAuth::Credential device;
+    device.id = settings::generateLocalKey();
+    device.name = "Saved";
+    device.platform = "Windows";
+    device.browserDigest = settings::generateLocalKey();
+    device.transport = "serve";
+    device.ip = "100.64.0.7";
+    device.secure = true;
+    auth.trusted.push_back(device);
+    CHECK(auth.save());
+    auth.denied.push_back({AuthTransport::Serve, "100.64.0.7"});
+    auth.denied.push_back({AuthTransport::Direct, "100.64.0.9"});
+    CHECK(auth.saveDenied());
+    std::string deniedData;
+    CHECK(settings::readPrivateFile(fs::join(dir, L"denied.json"), deniedData));
+    auto deniedDoc = JsonDoc::parse(deniedData);
+    CHECK(deniedDoc.isArray() && deniedDoc.root().size() == 2);
+    bool deniedRowsOk = true;
+    deniedDoc.root().forEachArray([&](JsonVal row) {
+        int fields = 0;
+        row.forEachObject([&](std::string_view key, JsonVal) {
+            ++fields;
+            if (key != "ip" && key != "transport") deniedRowsOk = false;
+        });
+        deniedRowsOk = deniedRowsOk && fields == 2 && row["ip"].isString() &&
+                      row["transport"].isString();
+    });
+    CHECK(deniedRowsOk);
+    CHECK(deniedData.find("digest") == std::string::npos);
+    DirectAuth loaded;
+    CHECK(loaded.load(dir));
+    CHECK(loaded.trusted.size() == 1);
+    CHECK(loaded.trusted[0].browserDigest == device.browserDigest);
+    CHECK(loaded.denied.size() == 2);
+    CHECK(loaded.denied[0].transport == AuthTransport::Serve &&
+          loaded.denied[0].ip == "100.64.0.7");
+    CHECK(loaded.denied[1].transport == AuthTransport::Direct &&
+          loaded.denied[1].ip == "100.64.0.9");
+
+    // 2. A damaged deny file does not stop approved devices from loading, and
+    // malformed or unknown rows are skipped individually.
+    CHECK(settings::writePrivateFile(fs::join(dir, L"denied.json"), "{not json"));
+    DirectAuth malformed;
+    CHECK(malformed.load(dir));
+    CHECK(malformed.trusted.size() == 1);
+    CHECK(malformed.denied.empty());
+    const std::string mixed =
+        "[{\"ip\":\"100.64.2.1\"},"
+        "{\"ip\":\"100.64.2.2\",\"transport\":\"serve\",\"extra\":1},"
+        "{\"ip\":\"100.64.2.3\",\"transport\":\"bogus\"},"
+        "{\"ip\":1,\"transport\":\"serve\"},"
+        "42,null,"
+        "{\"ip\":\"\",\"transport\":\"serve\"},"
+        "{\"ip\":\"100.64.2.4\",\"transport\":\"direct\"}]";
+    CHECK(settings::writePrivateFile(fs::join(dir, L"denied.json"), mixed));
+    DirectAuth partial;
+    CHECK(partial.load(dir));
+    CHECK(partial.trusted.size() == 1);
+    CHECK(partial.denied.size() == 1);
+    CHECK(partial.denied[0].transport == AuthTransport::Direct &&
+          partial.denied[0].ip == "100.64.2.4");
+
+    // 3. Loading keeps the first 64 valid unique sources and ignores later rows.
+    const std::wstring capDir = fs::join(base, L"cap");
+    CHECK(fs::createDirectories(capDir));
+    std::string capped = "[";
+    for (int i = 0; i < 66; ++i) {
+        if (i) capped.push_back(',');
+        capped += "{\"ip\":\"100.64.3." + std::to_string(i) +
+                  "\",\"transport\":\"" + (i % 2 ? "direct" : "serve") + "\"}";
+    }
+    capped += "]";
+    CHECK(settings::writePrivateFile(fs::join(capDir, L"denied.json"), capped));
+    DirectAuth cap;
+    CHECK(cap.load(capDir));
+    CHECK(cap.denied.size() == 64);
+    CHECK(cap.denied.front().ip == "100.64.3.0" &&
+          cap.denied.front().transport == AuthTransport::Serve);
+    CHECK(cap.denied.back().ip == "100.64.3.63" &&
+          cap.denied.back().transport == AuthTransport::Direct);
+    for (const auto& entry : cap.denied) CHECK(entry.ip != "100.64.3.64");
+    return 0;
+}
+
 int testAdminContract() {
     wchar_t temp[MAX_PATH]{};
     CHECK(GetTempPathW(ARRAYSIZE(temp), temp) > 0);
@@ -344,6 +445,7 @@ int testAdminContract() {
     CHECK(listed.status == 200);
     auto listedDoc = JsonDoc::parse(listed.body);
     CHECK(listedDoc && listedDoc.root()["pending"].size() == 1);
+    CHECK(listedDoc.root()["denied"].isArray() && listedDoc.root()["denied"].size() == 0);
     CHECK(listedDoc.root()["limits"].i32("maxDevices", 0) == int(kAuthMaxDevices));
     CHECK(listedDoc.root()["limits"].i32("maxPending", 0) == kAuthMaxPending);
     CHECK(listedDoc.root()["limits"].i32("maxPendingPerIp", 0) == kAuthMaxPendingPerIp);
@@ -463,7 +565,9 @@ int testAdminContract() {
     auto capDoc = JsonDoc::parse(atCap.body);
     CHECK(capDoc && capDoc.root().str("code") == "device-limit");
     const std::string p3 = settings::generateLocalKey();
-    state.auth.pending.push_back(makePending(p3, "KLMNPQ", "Cap", "web"));
+    // p3 is a still-Pending row from 100.64.0.7. Removing that source later
+    // must clear its Deny tombstones but leave this Pending row alone.
+    state.auth.pending.push_back(makePending(p3, "KLMNPQ", "Cap", "web", "100.64.0.7"));
     auto prompt = admin("POST", "/api/pair-prompt", "{\"pid\":1}");
     CHECK(prompt.status == 200);
     auto promptDoc = JsonDoc::parse(prompt.body);
@@ -480,22 +584,172 @@ int testAdminContract() {
                                                    DirectAuth::Decision::Pending);
 
     // 5. Deny is a tombstone for new requests and is delivered by pair-result.
+    // The denied list is sorted with serve rows before direct rows, then by
+    // source address, and only the exact admin remove route clears one source
+    // and its deny tombstones.
+    const std::string deniedIp = "100.64.0.7";
+    const std::string removePath = "/api/access/denied/remove";
     const std::string p4 = settings::generateLocalKey();
-    state.auth.pending.push_back(makePending(p4, "RSTUVW", "Blocked", "web"));
+    const std::string p4b = settings::generateLocalKey();
+    state.auth.pending.push_back(makePending(p4, "RSTUVW", "Blocked", "web", deniedIp));
+    state.auth.pending.push_back(makePending(p4b, "UVWXYZ", "Blocked again", "web", deniedIp));
+    {
+        std::lock_guard lock(state.mutex);
+        state.auth.denied.push_back({AuthTransport::Serve, "100.64.0.50"});
+        state.auth.denied.push_back({AuthTransport::Direct, "100.64.0.9"});
+    }
     auto denied = admin("POST", "/api/access/pending/" + p4 + "/deny", "{}");
     CHECK(denied.status == 200);
+    auto deniedAgain = admin("POST", "/api/access/pending/" + p4b + "/deny", "{}");
+    CHECK(deniedAgain.status == 200);
+    auto listDenied = admin("GET", "/api/access");
+    CHECK(listDenied.status == 200);
+    auto listDeniedDoc = JsonDoc::parse(listDenied.body);
+    CHECK(listDeniedDoc && listDeniedDoc.root()["denied"].isArray() &&
+          listDeniedDoc.root()["denied"].size() == 3);
+    std::string deniedOrder;
+    bool deniedShapeOk = true;
+    listDeniedDoc.root()["denied"].forEachArray([&](JsonVal row) {
+        if (!row.isObject()) {
+            deniedShapeOk = false;
+            return;
+        }
+        int fields = 0;
+        row.forEachObject([&](std::string_view key, JsonVal) {
+            (void)key;
+            ++fields;
+        });
+        deniedShapeOk = deniedShapeOk && fields == 2 && row.contains("ip") &&
+                        row.contains("transport") && row["ip"].isString() &&
+                        row["transport"].isString();
+        deniedOrder += row.str("transport") + "/" + row.str("ip") + ";";
+    });
+    CHECK(deniedShapeOk);
+    CHECK(deniedOrder == "serve/100.64.0.50;serve/100.64.0.7;direct/100.64.0.9;");
+    std::string deniedStore;
+    CHECK(settings::readPrivateFile(fs::join(dir, L"denied.json"), deniedStore));
+    auto deniedStoreDoc = JsonDoc::parse(deniedStore);
+    CHECK(deniedStoreDoc.isArray() && deniedStoreDoc.root().size() == 3);
+    CHECK(listDeniedDoc.root()["pending"].size() == 1);
+    bool oldDeniedRowsListed = false;
+    listDeniedDoc.root()["pending"].forEachArray([&](JsonVal row) {
+        if (row.str("id") == p4 || row.str("id") == p4b) oldDeniedRowsListed = true;
+    });
+    CHECK(!oldDeniedRowsListed);
+    for (const char* badBody : {"", "[]", "{}", "{\"ip\":\"100.64.0.7\"}",
+                                "{\"transport\":\"serve\"}",
+                                "{\"ip\":\"100.64.0.7\",\"transport\":\"serve\",\"extra\":true}",
+                                "{\"ip\":1,\"transport\":\"serve\"}",
+                                "{\"ip\":\"100.64.0.7\",\"transport\":1}",
+                                "{\"ip\":\"\",\"transport\":\"serve\"}",
+                                "{\"ip\":\"100.64.0.7\",\"transport\":\"tcp\"}"}) {
+        auto rejected = admin("POST", removePath, badBody);
+        CHECK(rejected.status == 400);
+        auto rejectedDoc = JsonDoc::parse(rejected.body);
+        CHECK(rejectedDoc && rejectedDoc.root().str("error") == "Invalid deny-list request.");
+    }
+    auto unknownTransport = admin("POST", removePath,
+                                  "{\"ip\":\"100.64.0.9\",\"transport\":\"serve\"}");
+    CHECK(unknownTransport.status == 404);
+    auto unknownTransportDoc = JsonDoc::parse(unknownTransport.body);
+    CHECK(unknownTransportDoc &&
+          unknownTransportDoc.root().str("error") == "Unknown denied source.");
+    auto wrongMethod = admin("GET", removePath);
+    CHECK(wrongMethod.status == 405);
+    auto wrongMethodDoc = JsonDoc::parse(wrongMethod.body);
+    CHECK(wrongMethodDoc && wrongMethodDoc.root().str("error") == "Method not allowed.");
     auto deniedResult = rawRequest(port, "POST", "/api/pair-result", state.localHost,
-                                   {{"Content-Type", "application/json"}},
-                                   "{\"request\":\"" + p4 + "\"}");
+                                   {{"Content-Type", "application/json"},
+                                    {"X-Forwarded-For", deniedIp}},
+                                   "{\"request\":\"" + p4b + "\"}");
     CHECK(deniedResult.status == 403);
     auto deniedDoc = JsonDoc::parse(deniedResult.body);
     CHECK(deniedDoc && deniedDoc.root().boolean("denied", false));
     auto deniedPair = rawRequest(port, "POST", "/api/pair-request", state.localHost,
-                                 {{"Content-Type", "application/json"}},
+                                 {{"Content-Type", "application/json"},
+                                  {"X-Forwarded-For", deniedIp}},
                                  "{\"name\":\"Again\",\"platform\":\"web\"}");
     CHECK(deniedPair.status == 403);
     auto deniedAgainDoc = JsonDoc::parse(deniedPair.body);
     CHECK(deniedAgainDoc && deniedAgainDoc.root().boolean("denied", false));
+    auto removedOther = admin("POST", removePath,
+                              "{\"ip\":\"100.64.0.9\",\"transport\":\"direct\"}");
+    CHECK(removedOther.status == 200);
+    auto removedOtherDoc = JsonDoc::parse(removedOther.body);
+    CHECK(removedOtherDoc && removedOtherDoc.root().boolean("ok", false));
+    auto removed = admin("POST", removePath,
+                         "{\"ip\":\"100.64.0.7\",\"transport\":\"serve\"}");
+    CHECK(removed.status == 200);
+    auto removedDoc = JsonDoc::parse(removed.body);
+    CHECK(removedDoc && removedDoc.root().boolean("ok", false));
+    std::string firstRemovalStore;
+    CHECK(settings::readPrivateFile(fs::join(dir, L"denied.json"), firstRemovalStore));
+    auto firstRemovalStoreDoc = JsonDoc::parse(firstRemovalStore);
+    CHECK(firstRemovalStoreDoc.isArray() && firstRemovalStoreDoc.root().size() == 1);
+    bool firstRemovalRowOk = false;
+    firstRemovalStoreDoc.root().forEachArray([&](JsonVal row) {
+        firstRemovalRowOk =
+            row.str("ip") == "100.64.0.50" && row.str("transport") == "serve";
+    });
+    CHECK(firstRemovalRowOk);
+    auto afterRemove = admin("GET", "/api/access");
+    CHECK(afterRemove.status == 200);
+    auto afterRemoveDoc = JsonDoc::parse(afterRemove.body);
+    CHECK(afterRemoveDoc && afterRemoveDoc.root()["denied"].isArray() &&
+          afterRemoveDoc.root()["denied"].size() == 1);
+    std::string remainingDenied;
+    afterRemoveDoc.root()["denied"].forEachArray([&](JsonVal row) {
+        remainingDenied += row.str("transport") + "/" + row.str("ip");
+    });
+    CHECK(remainingDenied == "serve/100.64.0.50");
+    CHECK(state.auth.pending.size() == 1 && state.auth.pending[0].request == p3);
+    CHECK(state.auth.trusted.size() == size_t(kAuthMaxDevices));
+    auto clearedTombstone = rawRequest(port, "POST", "/api/pair-result", state.localHost,
+                                       {{"Content-Type", "application/json"},
+                                        {"X-Forwarded-For", deniedIp}},
+                                       "{\"request\":\"" + p4 + "\"}");
+    CHECK(clearedTombstone.status == 410);
+    auto otherDenied = rawRequest(port, "POST", "/api/pair-request", state.localHost,
+                                  {{"Content-Type", "application/json"},
+                                   {"X-Forwarded-For", "100.64.0.50"}},
+                                  "{\"name\":\"Other\",\"platform\":\"web\"}");
+    CHECK(otherDenied.status == 403);
+    auto removedLast = admin("POST", removePath,
+                             "{\"ip\":\"100.64.0.50\",\"transport\":\"serve\"}");
+    CHECK(removedLast.status == 200);
+    auto removedLastDoc = JsonDoc::parse(removedLast.body);
+    CHECK(removedLastDoc && removedLastDoc.root().boolean("ok", false));
+    std::string lastRemovalStore;
+    CHECK(settings::readPrivateFile(fs::join(dir, L"denied.json"), lastRemovalStore));
+    auto lastRemovalStoreDoc = JsonDoc::parse(lastRemovalStore);
+    CHECK(lastRemovalStoreDoc.isArray() && lastRemovalStoreDoc.root().size() == 0);
+    auto afterRemovedLast = admin("GET", "/api/access");
+    CHECK(afterRemovedLast.status == 200);
+    auto afterRemovedLastDoc = JsonDoc::parse(afterRemovedLast.body);
+    CHECK(afterRemovedLastDoc && afterRemovedLastDoc.root()["denied"].isArray() &&
+          afterRemovedLastDoc.root()["denied"].size() == 0);
+    auto removedAbsent = admin("POST", removePath,
+                               "{\"ip\":\"100.64.0.50\",\"transport\":\"serve\"}");
+    CHECK(removedAbsent.status == 404);
+    auto removedAbsentDoc = JsonDoc::parse(removedAbsent.body);
+    CHECK(removedAbsentDoc &&
+          removedAbsentDoc.root().str("error") == "Unknown denied source.");
+    // The tray prompt's Deny path persists its entry too; API removal clears it.
+    const std::string p6 = settings::generateLocalKey();
+    state.auth.pending.push_back(makePending(p6, "TUVWXY", "Tray deny", "web",
+                                             "100.64.0.55"));
+    auto trayDeny = admin("POST", "/api/pair-prompt",
+                          "{\"pid\":1,\"request\":\"" + p6 + "\",\"decision\":\"deny\"}");
+    CHECK(trayDeny.status == 200);
+    DirectAuth reloaded;
+    CHECK(reloaded.load(dir));
+    CHECK(reloaded.denied.size() == 1);
+    CHECK(reloaded.denied[0].transport == AuthTransport::Serve &&
+          reloaded.denied[0].ip == "100.64.0.55");
+    auto removedTray = admin("POST", removePath,
+                             "{\"ip\":\"100.64.0.55\",\"transport\":\"serve\"}");
+    CHECK(removedTray.status == 200);
+    CHECK(state.auth.pending.size() == 1 && state.auth.pending[0].request == p3);
 
     // 6. The local admin list is local-only and pending/device rows use the new schema.
     CHECK(rawRequest(port, "GET", "/api/access", state.localHost).status == 404);
@@ -582,6 +836,7 @@ int testAdminContract() {
 
 int main() {
     if (testStoreAndIdentity() != 0) return 1;
+    if (testDeniedPersistence() != 0) return 1;
     if (testAdminContract() != 0) return 1;
     std::puts("test_host_access: ALL PASSED");
     return 0;

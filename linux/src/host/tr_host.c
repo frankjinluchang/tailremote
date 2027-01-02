@@ -364,6 +364,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     }
 
     pthread_mutex_init(&host->mu, NULL);
+    tr_auth_load_denied(host);
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
     pthread_mutex_init(&host->vdisp_mu, NULL);
     pthread_mutex_init(&host->sleep_inhibit_mu, NULL);

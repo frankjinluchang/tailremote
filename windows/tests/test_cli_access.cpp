@@ -209,6 +209,7 @@ int main() {
         srv.Post("/api/access/pending/{id}/approve", action);
         srv.Post("/api/access/pending/{id}/deny", action);
         srv.Post("/api/access/devices/{id}/revoke", action);
+        srv.Post("/api/access/denied/remove", action);
     });
     CHECK(adminFixture.started);
     CHECK(SetEnvironmentVariableW(L"TAILREMOTE_ADMIN_SOCKET", adminFixture.socketPath.c_str()));
@@ -422,7 +423,8 @@ int main() {
             "{\"enabled\":true,\"pending\":[{\"id\":\"" + kDeviceId +
             "\",\"code\":\"ABCXYZ\",\"name\":\"Phone\",\"platform\":\"iOS\","
             "\"transport\":\"direct\",\"ip\":\"127.0.0.1\",\"expiresAt\":1700000000}],"
-            "\"devices\":[]}";
+            "\"devices\":[],\"denied\":[{\"ip\":\"100.64.0.7\",\"transport\":\"serve\"},"
+            "{\"ip\":\"100.64.0.9\",\"transport\":\"direct\"}]}";
         state.listRequests = 0;
         state.actionRequests = 0;
         state.actionStatus = 200;
@@ -497,6 +499,7 @@ int main() {
         JsonDoc doc = JsonDoc::parse(out);
         CHECK(doc.isObject() && doc.root()["pending"].size() == 1);
         CHECK(doc.root()["pending"].size() == 1 && doc.root()["pending"].isArray());
+        CHECK(doc.root()["denied"].isArray() && doc.root()["denied"].size() == 2);
     }
 
     // 10. Unknown/missing pending code fails without contacting an action route.
@@ -508,6 +511,168 @@ int main() {
         CHECK(code != 0);
         CHECK(state.actionRequests == 0);
         CHECK(err.find("Pending request not found") != std::string::npos);
+    }
+
+    // 11. Blocked-source listing filters /api/access for the denied section;
+    // access list still includes blocked sources in text and JSON output.
+    {
+        state.listRequests = 0;
+        std::string out, err;
+        int code = run({"tailremote", "access", "--port", std::to_string(port),
+                        "denied", "list"}, out, err);
+        CHECK(code == 0);
+        CHECK(state.listRequests == 1);
+        CHECK(out.find("Blocked sources: 2") != std::string::npos);
+        CHECK(out.find("  - address: 100.64.0.9") != std::string::npos);
+        CHECK(out.find("    transport: direct") != std::string::npos);
+        CHECK(out.find("  - address: 100.64.0.7") != std::string::npos);
+        CHECK(out.find("    transport: serve") != std::string::npos);
+        CHECK(out.find("Pending requests:") == std::string::npos);
+        CHECK(out.find("Approved devices:") == std::string::npos);
+        CHECK(err.empty());
+
+        state.listRequests = 0;
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "denied", "list", "--json"}, out, err);
+        CHECK(code == 0);
+        CHECK(state.listRequests == 1);
+        JsonDoc deniedJson = JsonDoc::parse(out);
+        CHECK(deniedJson.isObject() && !deniedJson.root().contains("pending") &&
+              !deniedJson.root().contains("devices"));
+        CHECK(deniedJson.root()["denied"].isArray() && deniedJson.root()["denied"].size() == 2);
+        std::string deniedOrder;
+        deniedJson.root()["denied"].forEachArray([&](JsonVal row) {
+            deniedOrder += row.str("ip") + "/" + row.str("transport") + ";";
+        });
+        CHECK(deniedOrder == "100.64.0.7/serve;100.64.0.9/direct;");
+        CHECK(err.empty());
+
+        state.listRequests = 0;
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "list"}, out, err);
+        CHECK(code == 0);
+        CHECK(out.find("Pending requests: 1") != std::string::npos);
+        CHECK(out.find("Approved devices: 0") != std::string::npos);
+        CHECK(out.find("Blocked sources: 2") != std::string::npos);
+        CHECK(out.find("  - address: 100.64.0.9") != std::string::npos);
+        CHECK(err.empty());
+
+        state.accessBody = "{\"enabled\":true,\"pending\":[],\"devices\":[],\"denied\":[]}";
+        state.listRequests = 0;
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "denied", "list"}, out, err);
+        CHECK(code == 0);
+        CHECK(out.find("Blocked sources: 0") != std::string::npos);
+        CHECK(out.find("No blocked sources.") != std::string::npos);
+        CHECK(out.find("  - address:") == std::string::npos);
+        CHECK(err.empty());
+
+        state.listRequests = 0;
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "denied", "list", "--json"}, out, err);
+        CHECK(code == 0);
+        JsonDoc emptyJson = JsonDoc::parse(out);
+        CHECK(emptyJson.isObject() && emptyJson.root()["denied"].isArray() &&
+              emptyJson.root()["denied"].size() == 0);
+        CHECK(err.empty());
+    }
+
+    // 12. Blocked-source removal posts the exact two-field body, prints only on
+    // success, and reports API or argument errors with a nonzero exit code.
+    {
+        state.actionRequests = 0;
+        state.actionStatus = 200;
+        state.actionBody = "{\"ok\":true}";
+        std::string out, err;
+        int code = run({"tailremote", "access", "--port", std::to_string(port),
+                        "denied", "remove", "100.64.0.9", "--transport", "direct"},
+                       out, err);
+        CHECK(code == 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionPath == "/api/access/denied/remove");
+        CHECK(state.lastActionBody == "{\"ip\":\"100.64.0.9\",\"transport\":\"direct\"}");
+        CHECK(state.lastActionOrigin.empty());
+        CHECK(out.find("Removed blocked source 100.64.0.9 (transport: direct).") !=
+              std::string::npos);
+        CHECK(err.empty());
+
+        state.actionRequests = 0;
+        state.actionBody = "{\"ok\":true}";
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "denied", "remove", "100.64.0.7", "--transport", "serve", "--json"},
+                   out, err);
+        CHECK(code == 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(state.lastActionBody == "{\"ip\":\"100.64.0.7\",\"transport\":\"serve\"}");
+        JsonDoc removeJson = JsonDoc::parse(out);
+        CHECK(removeJson.isObject() && removeJson.root().boolean("ok", false));
+        CHECK(out.find("Removed blocked source") == std::string::npos);
+        CHECK(err.empty());
+
+        state.actionRequests = 0;
+        state.actionStatus = 404;
+        state.actionBody = "{\"error\":\"Unknown denied source.\"}";
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "denied", "remove", "100.64.0.99", "--transport", "direct"},
+                   out, err);
+        CHECK(code != 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(err.find("Unknown denied source.") != std::string::npos);
+        CHECK(out.find("Removed blocked source") == std::string::npos);
+
+        state.actionRequests = 0;
+        state.actionStatus = 400;
+        state.actionBody = "{\"error\":\"Invalid deny-list request.\"}";
+        code = run({"tailremote", "access", "--port", std::to_string(port),
+                    "denied", "remove", "100.64.0.77", "--transport", "serve"},
+                   out, err);
+        CHECK(code != 0);
+        CHECK(state.actionRequests == 1);
+        CHECK(err.find("Invalid deny-list request.") != std::string::npos);
+
+        state.actionRequests = 0;
+        state.actionStatus = 200;
+        state.actionBody = "{\"ok\":true}";
+        const std::string overlongIp(64, '1');
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "--transport", "serve"}, out, err) != 0);
+        CHECK(err.find("Missing source address.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "100.64.0.9", "--transport"}, out, err) != 0);
+        CHECK(err.find("Missing value after --transport.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "100.64.0.9"}, out, err) != 0);
+        CHECK(err.find("Missing --transport value (serve or direct).") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "100.64.0.9", "--transport", "tcp"}, out, err) != 0);
+        CHECK(err.find("Invalid --transport value. Use serve or direct.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", overlongIp, "--transport", "serve"}, out, err) != 0);
+        CHECK(err.find("Invalid source address.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "100.64.0.9", "--transport", "serve",
+                   "--transport", "direct"}, out, err) != 0);
+        CHECK(err.find("Duplicate --transport option.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "100.64.0.9", "100.64.0.10",
+                   "--transport", "serve"}, out, err) != 0);
+        CHECK(err.find("Unexpected argument for access denied remove.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "remove", "100.64.0.9", "--transport", "serve", "--bogus"},
+                  out, err) != 0);
+        CHECK(err.find("Unknown option for access command.") != std::string::npos);
+        CHECK(state.actionRequests == 0);
+
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied"}, out, err) != 0);
+        CHECK(err.find("Missing access denied subcommand.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "bogus"}, out, err) != 0);
+        CHECK(err.find("Unknown access denied subcommand.") != std::string::npos);
+        CHECK(run({"tailremote", "access", "--port", std::to_string(port),
+                   "denied", "list", "extra"}, out, err) != 0);
+        CHECK(err.find("Unknown option for access command.") != std::string::npos);
+        CHECK(state.actionRequests == 0);
     }
 
     std::puts("test_cli_access: ALL PASSED");

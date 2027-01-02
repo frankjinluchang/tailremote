@@ -9,6 +9,7 @@ final class HubAccessView {
     var onApprove: ((String) -> Void)?
     var onDeny: ((String) -> Void)?
     var onRevoke: ((String) -> Void)?
+    var onRemoveDenied: ((AccessDeniedSource) -> Void)?
 
     private let pendingTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
     private let pendingCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
@@ -16,6 +17,10 @@ final class HubAccessView {
     private let devicesTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
     private let devicesCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
     private let devicesStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 0)
+    private let deniedTitleLabel = HubTheme.makeLabel("", size: 12, weight: .semibold, color: .secondaryLabelColor)
+    private let deniedInfoLabel = HubTheme.makeLabel("", size: 11.5, color: .secondaryLabelColor, singleLine: false)
+    private let deniedCard = HubTheme.makeCard(cornerRadius: 14, hasShadow: true)
+    private let deniedStack = HubTheme.makeStack(orientation: .vertical, alignment: .width, spacing: 0)
     private let errorLabel = HubTheme.makeLabel("", size: 12, color: .systemRed, singleLine: false)
 
     init() {
@@ -23,11 +28,16 @@ final class HubAccessView {
         content.addArrangedSubview(pendingCard)
         content.addArrangedSubview(devicesTitleLabel)
         content.addArrangedSubview(devicesCard)
+        content.addArrangedSubview(deniedTitleLabel)
+        content.addArrangedSubview(deniedInfoLabel)
+        content.addArrangedSubview(deniedCard)
         content.addArrangedSubview(errorLabel)
         pendingCard.addSubview(pendingStack)
         pendingStack.pinEdges(to: pendingCard)
         devicesCard.addSubview(devicesStack)
         devicesStack.pinEdges(to: devicesCard)
+        deniedCard.addSubview(deniedStack)
+        deniedStack.pinEdges(to: deniedCard)
         errorLabel.maximumNumberOfLines = 2
         errorLabel.isHidden = true
     }
@@ -35,6 +45,8 @@ final class HubAccessView {
     func update(state: HubState, lang: AppLanguage) {
         pendingTitleLabel.stringValue = lang.t("access.pendingTitle")
         devicesTitleLabel.stringValue = lang.t("access.devicesTitle")
+        deniedTitleLabel.stringValue = lang.t("access.deniedTitle")
+        deniedInfoLabel.stringValue = lang.t("access.deniedInfo")
 
         reset(pendingStack)
         let pendingItems = state.accessPending
@@ -63,6 +75,21 @@ final class HubAccessView {
                     devicesStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.35, leadingInset: 12))
                 }
                 devicesStack.addArrangedSubview(makeDeviceRow(item: item, state: state, lang: lang))
+            }
+        }
+
+        reset(deniedStack)
+        let denied = state.accessDenied
+        if !state.accessLoaded {
+            deniedStack.addArrangedSubview(Self.emptyLabel(lang.t("access.loading")))
+        } else if denied.isEmpty {
+            deniedStack.addArrangedSubview(Self.emptyLabel(lang.t("access.noDenied")))
+        } else {
+            for (index, item) in denied.enumerated() {
+                if index > 0 {
+                    deniedStack.addArrangedSubview(HubTheme.makeDivider(alpha: 0.35, leadingInset: 12))
+                }
+                deniedStack.addArrangedSubview(makeDeniedRow(item: item, state: state, lang: lang))
             }
         }
 
@@ -219,6 +246,46 @@ final class HubAccessView {
 
         let topRow = HubTheme.makeStack(
             [titleLabel, HubTheme.makeSpacer(), revokeButton],
+            orientation: .horizontal,
+            alignment: .centerY,
+            spacing: 6
+        )
+        let stack = HubTheme.makeStack(
+            [topRow, metaLabel],
+            orientation: .vertical,
+            alignment: .width,
+            spacing: 4
+        )
+        return wrapRow(stack)
+    }
+
+    private func makeDeniedRow(item: AccessDeniedSource, state: HubState, lang: AppLanguage) -> NSView {
+        let busy = state.accessBusyID != nil
+        let ip = item.ip.isEmpty ? lang.t("access.unknownIP") : item.ip
+        let transportText: String
+        switch item.transport {
+        case .serve:
+            transportText = lang.t("access.deniedTransportServe")
+        case .direct:
+            transportText = lang.t("access.deniedTransportDirect")
+        }
+
+        let titleLabel = HubTheme.makeLabel(ip, size: 13, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let metaLabel = makeMetaLabel(transportText)
+
+        let removeButton = ModernButton(
+            variant: .secondary,
+            compact: true,
+            title: lang.t("access.deniedRemove"),
+            onClick: { [weak self] in self?.onRemoveDenied?(item) }
+        )
+        removeButton.isEnabled = !busy
+        removeButton.customAccessibilityLabel = lang.t("access.deniedRemove") + " " + ip
+
+        let topRow = HubTheme.makeStack(
+            [titleLabel, HubTheme.makeSpacer(), removeButton],
             orientation: .horizontal,
             alignment: .centerY,
             spacing: 6

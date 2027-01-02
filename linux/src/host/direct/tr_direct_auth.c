@@ -188,6 +188,10 @@ static bool is_denied(const tr_host_t *h, tr_auth_transport_t t, const char *ip)
     return false;
 }
 
+static void save_denied_locked(tr_host_t *h) {
+    (void)tr_denied_store_save(h->denied, TR_AUTH_MAX_DENIED);
+}
+
 static void add_denied_locked(tr_host_t *h, tr_auth_transport_t t, const char *ip) {
     if (!ip || !ip[0] || is_denied(h, t, ip)) return;
     int slot = 0;
@@ -198,6 +202,7 @@ static void add_denied_locked(tr_host_t *h, tr_auth_transport_t t, const char *i
     h->denied[slot].active = true;
     h->denied[slot].transport = t;
     snprintf(h->denied[slot].ip, sizeof(h->denied[slot].ip), "%s", ip);
+    save_denied_locked(h);
 }
 
 static bool creation_rate_allow(tr_host_t *h, tr_auth_transport_t t, const char *ip,
@@ -241,6 +246,31 @@ static void wipe_pending(tr_auth_pending_t *p) {
     wipe(p->secret, sizeof(p->secret));
     p->active = false;
     p->prompt_pid = 0;
+}
+
+/* Removes only the persisted blocked source and any stale deny tombstones
+ * for that same transport and address. Devices, grants, sessions, other
+ * pending rows, and rate or failure counters are intentionally untouched. */
+static bool remove_denied_locked(tr_host_t *h, tr_auth_transport_t t, const char *ip) {
+    bool removed = false;
+    for (int i = 0; i < TR_AUTH_MAX_DENIED; ++i) {
+        if (h->denied[i].active && h->denied[i].transport == t &&
+            strcmp(h->denied[i].ip, ip) == 0) {
+            h->denied[i].active = false;
+            h->denied[i].ip[0] = '\0';
+            removed = true;
+        }
+    }
+    if (!removed) return false;
+    for (int i = 0; i < TR_AUTH_MAX_PENDING; ++i) {
+        tr_auth_pending_t *p = &h->pending[i];
+        if (p->active && p->decision == TR_AUTH_DECISION_DENY &&
+            p->transport == t && strcmp(p->ip, ip) == 0) {
+            wipe_pending(p);
+        }
+    }
+    save_denied_locked(h);
+    return true;
 }
 
 int64_t tr_auth_now_sec(void);
@@ -342,6 +372,14 @@ bool tr_auth_poll_locked(tr_host_t *h) {
 
 void tr_auth_reap_locked(tr_host_t *h) {
     reap_locked(h);
+}
+
+void tr_auth_load_denied(tr_host_t *h) {
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    memset(h->denied, 0, sizeof(h->denied));
+    (void)tr_denied_store_load(h->denied, TR_AUTH_MAX_DENIED);
+    pthread_mutex_unlock(&h->mu);
 }
 
 static void reset_transport_locked(tr_host_t *h, tr_auth_transport_t transport) {
@@ -1047,6 +1085,36 @@ static void admin_send_list(tr_host_t *h, tailhttp_conn_t *conn) {
     }
     tr_jb_arr_end(&jb);
     free(devices);
+    /* Always present, even when empty. Sorted by transport (serve, direct)
+     * and then by address so the panel and CLI see a stable list. */
+    tr_jb_kv_arr_begin(&jb, "denied");
+    const tr_auth_transport_t transports[2] = {
+        TR_AUTH_TRANSPORT_SERVE, TR_AUTH_TRANSPORT_DIRECT
+    };
+    for (int ti = 0; ti < 2; ++ti) {
+        const tr_auth_denied_t *rows[TR_AUTH_MAX_DENIED];
+        size_t count = 0;
+        for (int i = 0; i < TR_AUTH_MAX_DENIED; ++i) {
+            if (h->denied[i].active && h->denied[i].transport == transports[ti])
+                rows[count++] = &h->denied[i];
+        }
+        for (size_t i = 1; i < count; ++i) {
+            const tr_auth_denied_t *cur = rows[i];
+            size_t j = i;
+            while (j > 0 && strcmp(rows[j - 1]->ip, cur->ip) > 0) {
+                rows[j] = rows[j - 1];
+                --j;
+            }
+            rows[j] = cur;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            tr_jb_obj_begin(&jb);
+            tr_jb_kv_str(&jb, "ip", rows[i]->ip);
+            tr_jb_kv_str(&jb, "transport", transport_name(rows[i]->transport));
+            tr_jb_obj_end(&jb);
+        }
+    }
+    tr_jb_arr_end(&jb);
     tr_jb_obj_end(&jb);
     size_t len = 0;
     char *json = tr_jb_take(&jb, &len);
@@ -1147,6 +1215,48 @@ void tr_host_handle_access_admin(tr_host_t *h, tailhttp_conn_t *conn,
         tr_auth_poll_locked(h);
         admin_send_list(h, conn);
         pthread_mutex_unlock(&h->mu);
+        return;
+    }
+    if (post && !strcmp(req->path, "/api/access/denied/remove")) {
+        tr_jv_t *body = NULL;
+        const tr_jv_t *ip_v = NULL;
+        const tr_jv_t *transport_v = NULL;
+        static const char *const allowed[] = {"ip", "transport"};
+        if (!parse_json_body(req, &body, false)) {
+            tailhttp_send_error(conn, 400, "Invalid deny-list request.", NULL, false);
+            return;
+        }
+        ip_v = tr_jv_get(body, "ip");
+        transport_v = tr_jv_get(body, "transport");
+        const char *ip_s = tr_jv_is_str(ip_v) ? tr_jv_str(ip_v, "") : "";
+        const char *transport_s = tr_jv_is_str(transport_v) ? tr_jv_str(transport_v, "") : "";
+        bool ip_ok = tr_jv_is_str(ip_v) && ip_s[0] && strlen(ip_s) < 64;
+        tr_auth_transport_t transport = TR_AUTH_TRANSPORT_SERVE;
+        bool transport_ok = false;
+        if (strcmp(transport_s, "serve") == 0) {
+            transport = TR_AUTH_TRANSPORT_SERVE;
+            transport_ok = true;
+        } else if (strcmp(transport_s, "direct") == 0) {
+            transport = TR_AUTH_TRANSPORT_DIRECT;
+            transport_ok = true;
+        }
+        if (!json_has_only_keys(body, allowed, 2) || !ip_ok || !transport_ok) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 400, "Invalid deny-list request.", NULL, false);
+            return;
+        }
+        char ip[64];
+        snprintf(ip, sizeof(ip), "%s", ip_s);
+        tr_json_free(body);
+        pthread_mutex_lock(&h->mu);
+        tr_auth_poll_locked(h);
+        bool removed = remove_denied_locked(h, transport, ip);
+        pthread_mutex_unlock(&h->mu);
+        if (!removed) {
+            tailhttp_send_error(conn, 404, "Unknown denied source.", NULL, false);
+            return;
+        }
+        tailhttp_send_json(conn, 200, "{\"ok\":true}", strlen("{\"ok\":true}"), NULL);
         return;
     }
     if (post && !strcmp(req->path, "/api/access/pending") ) {

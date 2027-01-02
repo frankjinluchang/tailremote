@@ -27,12 +27,15 @@ void accessUsage(FILE* stream) {
         "Usage: tailremote access <command> [options]\n"
         "\n"
         "Commands:\n"
-        "  list                              List pending requests and approved devices\n"
+        "  list                              List pending requests, approved devices, and blocked sources\n"
         "  pending                           List pending approval requests\n"
         "  devices                           List approved devices\n"
         "  approve <id|code>                 Approve a pending request\n"
         "  deny <id|code>                    Deny a pending request\n"
         "  revoke <device-id>                Revoke an approved device and close its sessions\n"
+        "  denied list                       List blocked sources\n"
+        "  denied remove <ip> --transport <serve|direct>\n"
+        "                                    Remove a blocked source\n"
         "  device add --label <text> --unattended --cookie-out <path>\n"
         "                                    Create an approved unattended device and\n"
         "                                    write its tr_sess cookie to a private file\n"
@@ -256,6 +259,22 @@ void printDevices(JsonVal state) {
     });
 }
 
+void printDenied(JsonVal state) {
+    auto denied = state["denied"];
+    const size_t n = denied.isArray() ? denied.size() : 0;
+    std::printf("Blocked sources: %zu\n", n);
+    if (n == 0) {
+        std::printf("No blocked sources.\n");
+        return;
+    }
+    denied.forEachArray([](JsonVal d) {
+        if (!d.isObject()) return;
+        std::printf("  - address: %s\n", d.str("ip").c_str());
+        const std::string transport = d.str("transport");
+        if (!transport.empty()) std::printf("    transport: %s\n", transport.c_str());
+    });
+}
+
 bool isSafeId(std::string_view s) {
     if (s.empty() || s.size() > 64) return false;
     for (unsigned char c : s) {
@@ -303,6 +322,76 @@ int cmdList(int port, bool json, bool pendingOnly, bool devicesOnly) {
     } else {
         printPending(root);
         printDevices(root);
+        printDenied(root);
+    }
+    std::fflush(stdout);
+    return 0;
+}
+
+int cmdDeniedList(int port, bool json) {
+    JsonDoc state;
+    if (!fetchState(port, state)) return 1;
+    const auto root = state.root();
+    if (json) {
+        std::string out = "{\"denied\":";
+        if (!appendJsonValue(out, root["denied"])) {
+            return fail("Invalid response from the local admin endpoint.");
+        }
+        out.push_back('}');
+        printJsonBody(out);
+        return 0;
+    }
+    printDenied(root);
+    std::fflush(stdout);
+    return 0;
+}
+
+bool validDeniedIpArg(const std::string& ip) {
+    if (ip.empty() || ip.size() >= 64) return false;
+    for (unsigned char c : ip) {
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+int cmdDeniedRemove(int port, const std::vector<std::string>& args) {
+    std::string ip;
+    std::string transport;
+    bool haveIp = false;
+    bool haveTransport = false;
+    bool json = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        if (arg == "--json") {
+            json = true;
+        } else if (arg == "--transport") {
+            if (i + 1 >= args.size()) return fail("Missing value after --transport.");
+            if (haveTransport) return fail("Duplicate --transport option.");
+            transport = args[++i];
+            haveTransport = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            return fail("Unknown option for access command.");
+        } else if (!haveIp) {
+            ip = arg;
+            haveIp = true;
+        } else {
+            return fail("Unexpected argument for access denied remove.");
+        }
+    }
+    if (!haveIp) return fail("Missing source address.");
+    if (!validDeniedIpArg(ip)) return fail("Invalid source address.");
+    if (!haveTransport) return fail("Missing --transport value (serve or direct).");
+    if (transport != "serve" && transport != "direct") {
+        return fail("Invalid --transport value. Use serve or direct.");
+    }
+    auto requestDoc = MutJsonDoc::object();
+    requestDoc.root().set("ip", ip).set("transport", transport);
+    CliHttpResponse resp;
+    if (!apiCall(port, "POST", "/api/access/denied/remove", requestDoc.dump(), resp)) return 1;
+    if (json) {
+        printJsonBody(resp.body);
+    } else {
+        std::printf("Removed blocked source %s (transport: %s).\n", ip.c_str(), transport.c_str());
     }
     std::fflush(stdout);
     return 0;
@@ -711,6 +800,23 @@ int runAccess(const std::vector<std::string>& args) {
         }
         if (id.empty()) return fail("Missing device id.");
         return cmdRevoke(port, id, json);
+    }
+    if (action == "denied") {
+        if (rest.size() < 2) return fail("Missing access denied subcommand.");
+        const std::string& sub = rest[1];
+        if (sub == "list") {
+            bool json = false;
+            for (size_t i = 2; i < rest.size(); ++i) {
+                if (rest[i] == "--json") json = true;
+                else return fail("Unknown option for access command.");
+            }
+            return cmdDeniedList(port, json);
+        }
+        if (sub == "remove") {
+            std::vector<std::string> subArgs(rest.begin() + 2, rest.end());
+            return cmdDeniedRemove(port, subArgs);
+        }
+        return fail("Unknown access denied subcommand.");
     }
     return fail("Unknown access subcommand.");
 }

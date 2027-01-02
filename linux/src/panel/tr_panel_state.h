@@ -18,12 +18,14 @@ typedef enum {
 
 #define TR_PANEL_ACCESS_MAX_PENDING 16
 #define TR_PANEL_ACCESS_MAX_DEVICES 64
+#define TR_PANEL_ACCESS_MAX_DENIED 64
 
 typedef enum {
     TR_ACCESS_ACT_NONE = 0,
     TR_ACCESS_ACT_APPROVE = 1,
     TR_ACCESS_ACT_DENY = 2,
     TR_ACCESS_ACT_REVOKE = 3,
+    TR_ACCESS_ACT_REMOVE_DENIED = 4,
 } tr_access_action_t;
 
 typedef struct {
@@ -51,6 +53,11 @@ typedef struct {
     bool unattended;
     bool secure;
 } tr_panel_access_device_t;
+
+typedef struct {
+    char ip[64];
+    char transport[16];
+} tr_panel_access_denied_t;
 
 typedef struct {
     char id[128];
@@ -139,6 +146,8 @@ typedef struct {
     size_t access_pending_count;
     tr_panel_access_device_t access_devices[TR_PANEL_ACCESS_MAX_DEVICES];
     size_t access_device_count;
+    tr_panel_access_denied_t access_denied[TR_PANEL_ACCESS_MAX_DENIED];
+    size_t access_denied_count;
     char access_busy_id[128];
     tr_access_action_t access_busy_kind;
     int64_t access_busy_until_ms;

@@ -113,7 +113,8 @@ static bool admin_segment_action(const char *rest, const char *action) {
 }
 
 /* Explicit method+path allowlist for the AF_UNIX admin listener. Everything
- * not listed here is rejected with 404 before any handler runs. */
+ * not listed here is rejected with 404 before any handler runs; the POST-only
+ * denied-source removal path reports 405 for other methods on this channel. */
 static bool admin_route_allowed(const tailhttp_req_t *req) {
     if (!req || !req->method[0] || !req->path[0]) return false;
     const char *m = req->method;
@@ -129,7 +130,8 @@ static bool admin_route_allowed(const tailhttp_req_t *req) {
     if (post && (!strcmp(p, "/api/access/devices") || !strcmp(p, "/api/direct") ||
                  !strcmp(p, "/api/embedded-cursor") || !strcmp(p, "/api/scroll-direction") ||
                  !strcmp(p, "/api/wake") || !strcmp(p, "/api/update/install") ||
-                 !strcmp(p, "/api/displays") || !strcmp(p, "/api/displays/virtual")))
+                 !strcmp(p, "/api/displays") || !strcmp(p, "/api/displays/virtual") ||
+                 !strcmp(p, "/api/access/denied/remove")))
         return true;
 
     static const char access_pending_prefix[] = "/api/access/pending/";
@@ -400,6 +402,14 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
                                 tailhttp_req_t *req, bool is_direct_req) {
     if (req->channel == TAILHTTP_CHANNEL_ADMIN_UNIX) {
         if (is_direct_req || !admin_route_allowed(req)) {
+            /* The denied-source removal endpoint is POST-only. Wrong methods
+             * on the admin socket report 405 instead of the allowlist's 404;
+             * TCP listeners still reject every method with 404 below. */
+            if (!is_direct_req && !strcmp(req->path, "/api/access/denied/remove") &&
+                strcmp(req->method, "POST") != 0) {
+                tailhttp_send_error(conn, 405, "Method not allowed.", NULL, false);
+                return;
+            }
             tailhttp_send_error(conn, 404, "Not found", NULL, false);
             return;
         }

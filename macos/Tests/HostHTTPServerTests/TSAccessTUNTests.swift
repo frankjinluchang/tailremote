@@ -25,6 +25,7 @@ final class TSAccessTUNTests: XCTestCase {
         accessLoaded: Bool = true,
         accessPending: [AccessPending] = [],
         accessDevices: [AccessDevice] = [],
+        accessDenied: [AccessDeniedSource] = [],
         accessError: String? = nil,
         accessBusyID: String? = nil
     ) -> HubState {
@@ -59,6 +60,7 @@ final class TSAccessTUNTests: XCTestCase {
             accessLoaded: accessLoaded,
             accessPending: accessPending,
             accessDevices: accessDevices,
+            accessDenied: accessDenied,
             accessMaxDevices: 64,
             accessError: accessError,
             accessBusyID: accessBusyID,
@@ -299,6 +301,10 @@ final class TSAccessTUNTests: XCTestCase {
             lastSeen: now,
             activeSessions: 2
         )
+        let denied = [
+            AccessDeniedSource(ip: "100.64.0.44", transport: .serve),
+            AccessDeniedSource(ip: "192.168.1.77", transport: .direct)
+        ]
 
         func visibleLabels(in view: NSView) -> [String] {
             if view.isHidden { return [] }
@@ -324,7 +330,8 @@ final class TSAccessTUNTests: XCTestCase {
                 shareTab: .access,
                 accessLoaded: true,
                 accessPending: [pending],
-                accessDevices: [device]
+                accessDevices: [device],
+                accessDenied: denied
             ),
             force: true
         )
@@ -344,6 +351,14 @@ final class TSAccessTUNTests: XCTestCase {
         XCTAssertTrue(labels.contains(lang.t("access.revoke")))
         XCTAssertTrue(joined.contains(lang.t("access.unattended")))
         XCTAssertTrue(joined.contains(lang.t("access.sessions", ["count": "2"])))
+        XCTAssertTrue(labels.contains(lang.t("access.deniedTitle")))
+        XCTAssertTrue(labels.contains(lang.t("access.deniedInfo")))
+        XCTAssertEqual(labels.filter { $0 == lang.t("access.deniedRemove") }.count, 2)
+        XCTAssertTrue(labels.contains(lang.t("access.deniedTransportServe")))
+        XCTAssertTrue(labels.contains(lang.t("access.deniedTransportDirect")))
+        XCTAssertTrue(labels.contains("100.64.0.44"))
+        XCTAssertTrue(labels.contains("192.168.1.77"))
+        XCTAssertTrue(joined.contains("does not approve"))
 
         // Empty state and error state.
         vc.render(
@@ -358,12 +373,22 @@ final class TSAccessTUNTests: XCTestCase {
         let emptyLabels = visibleLabels(in: vc.accessView.content)
         XCTAssertTrue(emptyLabels.contains(lang.t("access.noPending")))
         XCTAssertTrue(emptyLabels.contains(lang.t("access.noDevices")))
+        XCTAssertTrue(emptyLabels.contains(lang.t("access.noDenied")))
+        XCTAssertTrue(emptyLabels.contains(lang.t("access.deniedInfo")))
         XCTAssertTrue(emptyLabels.contains("Device limit reached."))
     }
 
     @MainActor
     func testApprovalLabelsAreApproveOnlyAcrossLocales() {
         let codes = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt"]
+        let deniedKeys = [
+            "access.deniedTitle",
+            "access.noDenied",
+            "access.deniedInfo",
+            "access.deniedRemove",
+            "access.deniedTransportServe",
+            "access.deniedTransportDirect"
+        ]
         for code in codes {
             let table = AppLanguage.strings[code] ?? [:]
             XCTAssertNotNil(table["access.approve"], code)
@@ -375,8 +400,24 @@ final class TSAccessTUNTests: XCTestCase {
             for key in AppLanguage.pairKeys {
                 XCTAssertNotNil(table[key], "\(code) missing \(key)")
             }
+            XCTAssertTrue(table["pair.body"]?.contains("{ip}") ?? false, "\(code) pair.body ip")
+            XCTAssertTrue(table["pair.body"]?.contains("{code}") ?? false, "\(code) pair.body code")
+            for key in deniedKeys {
+                XCTAssertNotNil(table[key], "\(code) missing \(key)")
+                XCTAssertFalse(table[key]?.isEmpty ?? true, "\(code) empty \(key)")
+            }
         }
         XCTAssertEqual(AppLanguage.strings["en"]?["access.approve"], "Approve")
         XCTAssertEqual(AppLanguage.strings["en"]?["pair.approve"], "Approve")
+        XCTAssertEqual(AppLanguage.strings["en"]?["access.deniedTitle"], "Blocked sources")
+        XCTAssertEqual(AppLanguage.strings["en"]?["access.deniedRemove"], "Remove")
+        XCTAssertEqual(
+            AppLanguage.strings["en"]?["access.deniedInfo"],
+            "These sources were denied and are stored on disk until removed. Removing one only unblocks it so it can request access again; it does not approve it."
+        )
+        XCTAssertEqual(
+            AppLanguage.strings["en"]?["pair.body"],
+            "IP: {ip}\nPairing code: {code}\nDenying stores this IP on disk and blocks it until removed. Removing the block only lets the source ask again; it does not approve access."
+        )
     }
 }

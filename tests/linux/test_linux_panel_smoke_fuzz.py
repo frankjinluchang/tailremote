@@ -52,8 +52,9 @@ FIREWALL_DIRECT_LINES = (
 DIRECT_PREVIEW_QR_RECT = (338, 163, 88, 88)
 TAILSCALE_PREVIEW_H = 618
 DIRECT_PREVIEW_H = 680
-ACCESS_PREVIEW_H = 656
-ACCESS_EMPTY_PREVIEW_H = 448
+ACCESS_PREVIEW_H = 680
+ACCESS_EMPTY_PREVIEW_H = 540
+ACCESS_DENIED_PREVIEW_H = 596
 ACCESS_PREVIEW_W = 460
 
 
@@ -95,6 +96,7 @@ class MockHostState:
         self.access_approve = 0
         self.access_deny = 0
         self.access_revoke = 0
+        self.access_remove_denied = 0
         self.access_bad_requests = 0
         self.forbidden_headers = 0
         self.forbidden_header_names: set[str] = set()
@@ -150,6 +152,10 @@ class MockHostState:
                 "activeSessions": 0,
                 "secure": True,
             },
+        ]
+        self.access_denied: list[dict[str, object]] = [
+            {"ip": "100.64.0.77", "transport": "serve"},
+            {"ip": "100.64.0.88", "transport": "direct"},
         ]
 
 
@@ -211,6 +217,7 @@ def start_mock_host(
                         },
                         "pending": [dict(p) for p in state.access_pending],
                         "devices": [dict(d) for d in state.access_devices],
+                        "denied": [dict(b) for b in state.access_denied],
                     }
                 self._send_json(200, payload)
                 return
@@ -331,6 +338,35 @@ def start_mock_host(
                     else:
                         self._send_json(200, {"ok": True})
                     return
+
+            if path == "/api/access/denied/remove":
+                valid = (
+                    isinstance(data, dict)
+                    and set(data) == {"ip", "transport"}
+                    and isinstance(data.get("ip"), str)
+                    and bool(data["ip"])
+                    and data.get("transport") in ("serve", "direct")
+                )
+                if not valid:
+                    with state.lock:
+                        state.access_bad_requests += 1
+                    self._send_json(400, {"error": "Invalid deny-list request."})
+                    return
+                with state.lock:
+                    matches = [
+                        idx
+                        for idx, item in enumerate(state.access_denied)
+                        if item.get("ip") == data["ip"]
+                        and item.get("transport") == data["transport"]
+                    ]
+                    removed = state.access_denied.pop(matches[0]) if matches else None
+                    if removed is not None:
+                        state.access_remove_denied += 1
+                if removed is None:
+                    self._send_json(404, {"error": "Unknown denied source."})
+                else:
+                    self._send_json(200, {"ok": True})
+                return
 
             if path.startswith("/api/access/devices/") and path.endswith("/revoke"):
                 did = urllib.parse.unquote(path[len("/api/access/devices/"):-len("/revoke")])
@@ -1153,11 +1189,23 @@ def verify_panel_previews(
             raise RuntimeError(f"Firewall guidance missing from panel binary: {line!r}")
     for legacy in ("Rotate Token", "Direct Network token rotated", "Auth Token:",
                    "Approve once", "Always trust", "Always Trust", "Allow Once",
-                   "Allow once", "Trusting"):
+                   "Allow once", "Trusting",
+                   "Remembered in memory only while TailRemote is running or sharing.",
+                   "Denying blocks this IP until TailRemote restarts."):
         if legacy.encode("utf-8") in blob:
             raise RuntimeError(f"Legacy UI string still present in panel binary: {legacy!r}")
     if b"Approve\x00" not in blob:
         raise RuntimeError("Persistent approval label 'Approve' missing from panel binary")
+    for required in (
+        "Blocked Sources",
+        "No blocked sources",
+        "Blocked sources are stored on disk until removed.",
+        "Remove only lets the source ask again. It does not approve.",
+        "Denying stores this IP as a blocked source on disk until it is removed.",
+        "Removing it only lets the source ask again. It does not approve.",
+    ):
+        if required.encode("utf-8") not in blob:
+            raise RuntimeError(f"Required access UI string missing from panel binary: {required!r}")
 
     default_png = render_panel_preview(binary, env, home, previews / "default.png")
     default_again = render_panel_preview(binary, env, home, previews / "default-again.png")
@@ -1245,6 +1293,23 @@ def verify_panel_previews(
         raise RuntimeError("Access error preview changed panel dimensions")
     if error_bytes == empty_bytes:
         raise RuntimeError("Access error state did not render distinctly from the empty state")
+    denied_path, denied_bytes = render_access_variant(
+        "access-denied.png", {"TAILREMOTE_PREVIEW_ACCESS_DENIED_ONLY": "1"}
+    )
+    if png_dimensions(denied_path) != (ACCESS_PREVIEW_W, ACCESS_DENIED_PREVIEW_H):
+        raise RuntimeError(
+            f"Denied-access preview has unexpected dimensions: {png_dimensions(denied_path)}"
+        )
+    if denied_bytes in (access_bytes, empty_bytes, error_bytes):
+        raise RuntimeError("Denied-access preview did not render distinctly")
+    denied_channels, denied_rows = read_png_rows(denied_path)
+    remove_bright, _, _ = luma_counts(
+        denied_rows, denied_channels, (362, 310, 64, 28), 90.0, 40.0
+    )
+    if remove_bright < 40:
+        raise RuntimeError(
+            f"Blocked-source Remove control missing/clipped in preview (bright pixels={remove_bright})"
+        )
 
     no_access = render_panel_preview(
         binary, env, home, previews / "no-access.png",
@@ -1296,7 +1361,7 @@ def verify_panel_previews(
             raise RuntimeError(f"Host-options preview {name} did not change the host-options strip")
 
     return {
-        "previews": len(toggle_variants) + 11,
+        "previews": len(toggle_variants) + 12,
         "tailscale_note_bright": note_bright,
         "direct_note_bright": direct_note_bright,
         "direct_qr_bright": qr_bright,
@@ -1304,6 +1369,7 @@ def verify_panel_previews(
         "access_approve_bright": approve_bright,
         "access_deny_bright": deny_bright,
         "access_revoke_bright": revoke_bright,
+        "access_remove_bright": remove_bright,
         "update_primary_bright": update_primary_bright,
     }
 
@@ -1403,7 +1469,8 @@ def main() -> int:
                 f"firewall_note_bright={l4['tailscale_note_bright']}/{l4['direct_note_bright']} "
                 f"direct_qr={l4['direct_qr_bright']}/{l4['direct_qr_dark']} "
                 f"access_buttons={l4['access_approve_bright']}/"
-                f"{l4['access_deny_bright']}/{l4['access_revoke_bright']}"
+                f"{l4['access_deny_bright']}/{l4['access_revoke_bright']} "
+                f"blocked_remove={l4['access_remove_bright']}"
             )
         if state.access_bad_requests:
             raise RuntimeError(

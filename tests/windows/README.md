@@ -34,7 +34,9 @@ filename downloads; missing tokens; stalled downloads, independent connection
 progress and file release; static MIME types, HEAD lengths and traversal; Host,
 Origin, forwarding and Funnel checks; HTTPS-only Direct bootstrap (plaintext
 rejection and TLS pinning), approval via pair-request/pair-result with persistent
-cookies, denial, credential login, cookie attributes, unattended
+cookies, denial and blocked-source persistence/listing/removal (including a malformed
+deny store, capped load, serve-before-direct API order, and 404 for the denied-remove
+path on both TCP listeners), credential login, cookie attributes, unattended
 device provisioning, the AF_UNIX admin-channel-only `/api/access` API and TCP route
 separation, rate limiting, configuration hot swap, rollback and disable; API size
 boundaries and malformed
@@ -53,11 +55,13 @@ Additional Windows unit tests run under CTest: `test_direct_auth` (Direct
 TLS-only gate, approval queue, persistent/deny/revoke plus legacy scope rejection,
 credential exchange,
 unattended cookie Max-Age, Serve gate), `test_host_access` (v1 store is not
-imported, v2 store, TLS SAN/reissue and certificate content/expiry-triggered
+imported, v2 store, persisted deny-store round-trip, malformed-file tolerance,
+64-entry cap, serve-before-direct denied order, TLS SAN/reissue and certificate content/expiry-triggered
 renewal, local admin contract and limits, pending TTL/reap and undelivered-device
-rollback), `test_cli_access`
+rollback, blocked-source list/remove contract), `test_cli_access`
 (`tailremote access` argument parsing, code resolution, private cookie file,
-exclusive create, rollback and no-secret JSON), `test_admin_socket` (AF_UNIX
+exclusive create, rollback, no-secret JSON, and blocked-source list/remove with
+API errors), `test_admin_socket` (AF_UNIX
 listener lifecycle, private directory/socket ACL, override parent validation,
 lock, stale recovery and identity-checked unlink, legacy key ownership/private
 checks) and `test_afunix_http` (raw Winsock HTTP-over-AF_UNIX round trips,

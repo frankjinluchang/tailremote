@@ -24,13 +24,16 @@ static void access_usage(FILE *stream) {
             "Usage: tailremote access <command> [options]\n"
             "\n"
             "Commands:\n"
-            "  list                              List pending requests and approved devices\n"
+            "  list                              List pending requests, approved devices, and blocked sources\n"
             "  pending                           List pending approval requests\n"
             "  devices                           List approved devices\n"
             "  approve <id|code>                 Approve a pending request (id or display code)\n"
             "                                    and trust the device persistently\n"
             "  deny <id|code>                    Deny a pending request (id or display code)\n"
             "  revoke <device-id>                Revoke an approved device and close its sessions\n"
+            "  denied list                       List blocked sources\n"
+            "  denied remove <ip> --transport <serve|direct>\n"
+            "                                    Remove a blocked source from disk\n"
             "  device add --label <text> --unattended --cookie-out <path>\n"
             "                                    Create an approved unattended device and\n"
             "                                    write its cookie to an exclusive 0600 file\n"
@@ -257,6 +260,22 @@ static void print_devices(const tr_jv_t *state) {
     }
 }
 
+static void print_blocked(const tr_jv_t *state) {
+    const tr_jv_t *blocked = tr_jv_get(state, "denied");
+    size_t n = tr_jv_is_arr(blocked) ? tr_jv_len(blocked) : 0;
+    printf("Blocked sources: %zu\n", n);
+    if (n == 0) {
+        printf("No blocked sources.\n");
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const tr_jv_t *b = tr_jv_at(blocked, i);
+        if (!tr_jv_is_obj(b)) continue;
+        printf("  - address: %s\n", tr_jv_str(tr_jv_get(b, "ip"), ""));
+        printf("    transport: %s\n", tr_jv_str(tr_jv_get(b, "transport"), ""));
+    }
+}
+
 static bool is_safe_id_arg(const char *s) {
     if (!s || !s[0]) return false;
     size_t len = strlen(s);
@@ -310,6 +329,7 @@ static int cmd_list(uint16_t port, bool json, bool pending_only, bool devices_on
     } else {
         print_pending(state);
         print_devices(state);
+        print_blocked(state);
     }
     tr_json_free(state);
     return rc;
@@ -442,6 +462,100 @@ static int cmd_revoke(uint16_t port, const char *id, bool json) {
         int64_t closed = tr_jv_i64(tr_jv_get(root, "sessionsClosed"), 0);
         tr_json_free(root);
         printf("Revoked device %s (sessions closed: %lld).\n", id, (long long)closed);
+    }
+    free(body);
+    return 0;
+}
+
+static int cmd_denied_list(uint16_t port, bool json) {
+    tr_jv_t *state = NULL;
+    if (!fetch_state(port, &state, NULL, NULL)) return 1;
+    if (json) {
+        tr_jb_t jb;
+        tr_jb_init(&jb, 512);
+        tr_jb_obj_begin(&jb);
+        tr_jb_key(&jb, "denied");
+        jv_write(&jb, tr_jv_get(state, "denied"));
+        tr_jb_obj_end(&jb);
+        size_t len = 0;
+        char *out = tr_jb_take(&jb, &len);
+        if (!out) {
+            tr_json_free(state);
+            return tr_cli_fail("Out of memory.");
+        }
+        print_json_body(out, len);
+        free(out);
+    } else {
+        print_blocked(state);
+    }
+    tr_json_free(state);
+    return 0;
+}
+
+static bool valid_denied_ip_arg(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    size_t len = strlen(ip);
+    if (len >= 64) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)ip[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+static int cmd_denied_remove(uint16_t port, int argc, const char *const *argv) {
+    const char *ip = NULL;
+    const char *transport = NULL;
+    bool json = false;
+    for (int i = 0; i < argc; ++i) {
+        if (strcmp(argv[i], "--json") == 0) {
+            json = true;
+        } else if (strcmp(argv[i], "--transport") == 0) {
+            if (i + 1 >= argc) return tr_cli_fail("Missing value after --transport.");
+            if (transport) return tr_cli_fail("Duplicate --transport option.");
+            transport = argv[++i];
+        } else if (argv[i][0] == '-') {
+            return tr_cli_fail("Unknown option for access command.");
+        } else if (!ip) {
+            ip = argv[i];
+        } else {
+            return tr_cli_fail("Unexpected argument for access denied remove.");
+        }
+    }
+    if (!ip) {
+        return tr_cli_fail("Invalid deny-list request. A source address is required.");
+    }
+    if (!valid_denied_ip_arg(ip)) {
+        return tr_cli_fail("Invalid deny-list request. "
+                           "The source address must be 1 to 63 printable bytes.");
+    }
+    if (!transport) {
+        return tr_cli_fail("Invalid deny-list request. --transport (serve or direct) is required.");
+    }
+    if (strcmp(transport, "serve") != 0 && strcmp(transport, "direct") != 0) {
+        return tr_cli_fail("Invalid deny-list request. --transport must be serve or direct.");
+    }
+
+    tr_jb_t jb;
+    tr_jb_init(&jb, 128);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_str(&jb, "ip", ip);
+    tr_jb_kv_str(&jb, "transport", transport);
+    tr_jb_obj_end(&jb);
+    size_t req_len = 0;
+    char *req_body = tr_jb_take(&jb, &req_len);
+    if (!req_body) return tr_cli_fail("Out of memory.");
+    int status = 0;
+    char *body = NULL;
+    size_t body_len = 0;
+    bool ok = access_api_call(port, "POST", "/api/access/denied/remove", req_body,
+                              &status, &body, &body_len);
+    free(req_body);
+    if (!ok) return 1;
+    if (json) {
+        print_json_body(body, body_len);
+    } else {
+        printf("Removed blocked source %s (transport: %s).\n", ip, transport);
     }
     free(body);
     return 0;
@@ -826,6 +940,22 @@ int tr_cli_cmd_access(int argc, char **argv) {
             else return tr_cli_fail("Unknown option for access command.");
         }
         return cmd_revoke(port, rest[0], json);
+    }
+
+    if (strcmp(action, "denied") == 0) {
+        if (restc < 1) return tr_cli_fail("Missing access denied subcommand.");
+        if (strcmp(rest[0], "list") == 0) {
+            bool json = false;
+            for (int i = 1; i < restc; ++i) {
+                if (strcmp(rest[i], "--json") == 0) json = true;
+                else return tr_cli_fail("Unknown option for access command.");
+            }
+            return cmd_denied_list(port, json);
+        }
+        if (strcmp(rest[0], "remove") == 0) {
+            return cmd_denied_remove(port, restc - 1, rest + 1);
+        }
+        return tr_cli_fail("Unknown access denied subcommand.");
     }
 
     return tr_cli_fail("Unknown access subcommand.");

@@ -11,10 +11,12 @@ Android emulator:
   device/cookie approval path) and the blue test pattern.
 - **P1 product flow** (`.github/workflows/android-p1.yml`, `P1Instrumentation`): the
   product shell — Start/Stop sharing, the real approval state machine with the in-app
-  approval screen (6-letter pairing code), trusted devices (persistent browsers) and
-  revoke, settings, notification, `FLAG_SECURE`/obscured-touch protection, device-auth
+  approval screen (6-letter pairing code), trusted devices (persistent browsers) with
+  revoke, persisted blocked sources with Remove, settings, notification,
+  `FLAG_SECURE`/obscured-touch protection, device-auth
   gating (secure-lock prompt, direct no-lock path, and a debug-only harness bypass),
-  trusted-device management while sharing is stopped, multi-session (up to 4 concurrent
+  access management (trusted devices and blocked sources) while sharing is stopped,
+  multi-session (up to 4 concurrent
   viewer sessions, 409 when full), remote-control input proof against a debug fixture
   (tap, long press, drag, wheel, text and Back through the existing viewer input path),
   rotation/resize while streaming with frame-content coverage checks (Settings
@@ -51,7 +53,9 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
 1. **Real approval UI** (`ApprovalActivity`, non-exported): pending browser requests with
    viewer name, platform, IP, expiry and the 6-letter display-only pairing code;
    **Approve** / **Deny**. Approve grants persistent trust, so the browser can reconnect
-   without asking again; there is no one-time approval action. The approval screen is `FLAG_SECURE` (no
+   without asking again; there is no one-time approval action. Deny blocks the source IP
+   and stores it on disk until it is removed from **Blocked sources**; the approval screen
+   states that Deny stores the source on disk. The approval screen is `FLAG_SECURE` (no
    screenshots/recents/MediaProjection capture) and rejects touches flagged as coming
    from an overlay (`filterTouchesWhenObscured` + `AdminUi` flag check). Approve requires
    device auth on a device with a secure lock screen (`BiometricPrompt` with strong
@@ -66,15 +70,24 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
    grant, the pair-result API returns `{"ok":true}` with the persistent cookie, and the
    debug-only `autoApprove` hook used by P0 goes through the same persistent device/cookie
    path. There is no `once` scope in the backend.
-2. **Trusted devices UI** (`DevicesActivity`): lists trusted browsers (name, platform, IP,
-   trusted/last-seen times); Revoke requires device auth on a secure-lock device, or
-   proceeds directly with an inline "No screen lock set: revoking without device
-   authentication." note when no secure lock is set. Revoke confirms, persists the
-   removal, ends every session owned by that device's grants, and surfaces a persistence
-   failure.
-   While sharing is running with initialized auth it uses the service path; while sharing
-   is stopped (no `HostService` or HTTP listener) it reads and revokes the app-private
-   device store directly, and during service startup/teardown it is read-only. Main
+2. **Devices UI** (`DevicesActivity`): lists trusted browsers (name, platform, IP,
+   trusted/last-seen times) and blocked sources. Revoke requires device auth on a
+   secure-lock device, or proceeds directly with an inline "No screen lock set: revoking
+   without device authentication." note when no secure lock is set. Revoke confirms,
+   persists the removal, ends every session owned by that device's grants, and surfaces a
+   persistence failure.
+   The **Blocked sources** section lists denied source IPs with a **Remove** action. The
+   UI states "Denied sources are stored on disk and stay blocked until removed."
+   and "Remove only lets the source ask again. It does not approve." Denied IPs and
+   trusted devices share the single app-private `files/auth/devices.json` store and are
+   written atomically together. Removing only clears that source's deny entry (and any
+   stale pending deny tombstone); it never approves, grants, revokes, or changes trusted
+   devices, cookies, unrelated pending requests, or rate/failure counters. Both live and
+   idle removals persist across app restarts and Stop/Start sharing. The Android host has
+   no CLI or network admin route for this list; it is phone-UI only.
+   While sharing is running with initialized auth the screen uses the service path; while
+   sharing is stopped (no `HostService` or HTTP listener) it reads and updates the
+   app-private store directly, and during service startup/teardown it is read-only. Main
    **Manage trusted devices** is always enabled with its count from the persistent store
    when idle; **Review approvals** stays gated on sharing or pending requests.
 3. **Settings UI** (`SettingsActivity`): port, capture long edge, fps, max bitrate,
@@ -118,7 +131,8 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
 9. **Hardening** from the P1a security review: HTTP parser rejects obs-fold and control
    characters in header values (HTAB allowed), enforces a total per-request deadline
    (15 s → 408); TLS protocol/cipher restriction fails closed (`start()` returns false,
-   binds nothing); `revokeDevice` reports persistence failure; denied pending entries do
+   binds nothing); `revokeDevice` and blocked-source removal report persistence failure;
+   trusted devices and denied source IPs share one atomic store; denied pending entries do
    not occupy the approval queue; a failed offer negotiation returns 409/400 and can be
    retried; a post-create grant-liveness check tears down a session whose device was
    revoked while the offer was negotiated; `DirectServer.start()` after `stop()` is
@@ -128,9 +142,13 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
     drives the real web viewer; `run-emulator-tests-p1.sh` coordinates rotation and
     combines device + viewer evidence; `android-p1.yml` mirrors the P0 JDK 17 pins and
     runner setup. Before starting sharing, P1 seeds one trusted-device fixture and proves
-    idle count/Manage/Review gating, idle DevicesActivity listing and device-auth-gated
-    revoke (debug bypass), an emptied store, and no service or HTTP listener. `android-p0.yml` is
-    unchanged and stays green.
+    idle count/Manage/Review gating, idle DevicesActivity listing (including the empty
+    Blocked sources section and persisted wording), and device-auth-gated revoke (debug
+    bypass), an emptied store, and no service or HTTP listener. After the viewer is
+    denied, P1 lists the blocked source in the active Devices screen, stops sharing,
+    confirms it persisted in the idle Devices screen from the store, taps Remove to the
+    empty state, and starts sharing with a fresh AuthState that no longer blocks it.
+    `android-p0.yml` is unchanged and stays green.
 11. **Remote-control input (fork.11)**: the host accepts the viewer's existing pointer, wheel,
     key, text and Back frames over the sharing RTC session, but only while a user-enabled
     accessibility service is bound, the separate default-off allow switch is on, sharing
@@ -316,14 +334,14 @@ change or JNI change.
 | `app/src/debug/AndroidManifest.xml` | Debug-only `P0Instrumentation` and `P1Instrumentation` components, non-exported `InputProbeActivity` fixture |
 | `app/src/main/java/dev/tailremote/host/` | Kotlin host: product UI (`MainActivity`, `AdminActivity`, `ApprovalActivity`, `DevicesActivity`, `SettingsActivity`), service, capture, RTC sessions, TLS/HTTPS/API, auth |
 | `app/src/main/java/dev/tailremote/host/input/` | Remote-input wire decoder, gate policy, normalized mapper, accessibility service and single-worker controller |
-| `app/src/main/java/dev/tailremote/host/auth/` | Approval state machine, device store, log redaction |
+| `app/src/main/java/dev/tailremote/host/auth/` | Approval state machine, atomic device + denied-source store, log redaction |
 | `app/src/main/java/dev/tailremote/host/net/` | HTTP parser, TLS listener, router, static assets, TLS identity + Keystore-wrapped store |
 | `app/src/main/java/dev/tailremote/host/rtc/` | JNI wrapper, multi-session manager, H.264 SDP alignment, relay slots |
 | `app/src/main/java/dev/tailremote/host/capture/` | MediaProjection → MediaCodec capture, geometry helpers, rotation/resize, system-playback audio capture, PCM frame assembly and the Opus wrapper |
 | `app/src/main/cpp/jni/tailremote_jni.c` | JNI bridge over the unchanged `tailrtc` C API plus the shared `TailOpus` encoder |
 | `app/src/main/cpp/CMakeLists.txt` | Builds `tailrtc` sources, the shared `TailOpus` library and `libtailremote_host.so` |
 | `app/src/debug/java/dev/tailremote/host/P0Instrumentation.kt` | P0 CI driver: test pattern, auto-approve, waits, evidence JSON |
-| `app/src/debug/java/dev/tailremote/host/P1Instrumentation.kt` | P1 CI driver: real Start/approval/trust/revoke/deny/input-probe/rotation/restart/settings flow |
+| `app/src/debug/java/dev/tailremote/host/P1Instrumentation.kt` | P1 CI driver: real Start/approval/trust/revoke/deny/blocked-source UI/input-probe/rotation/restart/settings flow |
 | `app/src/debug/java/dev/tailremote/host/InputProbeActivity.kt` | Debug-only remote-control P1 fixture (button, SeekBar, ScrollView, native EditText); state is published only through debug stats |
 | `scripts/build-mbedtls-android.sh` | Mbed TLS 3.6.4 cross-build (existing tailrtc config, SHA pinned) |
 | `scripts/build-native-tests.sh` | Builds the 8 upstream `tailrtc` C tests plus `test_tailopus` for Android |
@@ -350,13 +368,18 @@ node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.
 bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.sh
 ```
 
-The JVM unit tests (182) cover the approval/auth state machine, HTTP parser
+The JVM unit tests (198) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
 device-auth policy (debug-only bypass, no-lock direct path, secure-lock requirement, and
-fail-closed unknown keyguard), shared store-only device management
-(`DeviceAdminTest`: validation/dedup/ordering, targeted revoke, idempotent missing id,
-write failure), and the Android audio path: PCM frame assembly/RTP clock, the Opus
+fail-closed unknown keyguard), shared store-only access management (`AuthStoreTest`:
+atomic device + denied JSON, legacy device-only files, IPv4/IPv6 validation, malformed
+entries, dedup and newest-64 FIFO cap; `AuthStateTest`/`RouterTest`: persisted deny
+across AuthState/Router recreation, remove-only-one, trusted access and other pending
+requests untouched, clear plus fresh 202/pending without approval, and save failure;
+`DeviceAdminTest`: validation/dedup/ordering, targeted device revoke, idle blocked-source
+list/remove preserving trusted devices, idempotent missing ids and write failure), and the
+Android audio path: PCM frame assembly/RTP clock, the Opus
 wrapper, `HostStats` audio fields, the `RECORD_AUDIO` declaration with no microphone
 service, router audio body/owner/method/unavailable contracts, and SessionManager audio
 gating, late renegotiation, relay/profile rewriting, fan-out and handle-lock
@@ -397,7 +420,8 @@ two UDP relay pairs, logcat capture) then:
 1. starts `P1Instrumentation` (`autoApprove=false`, `deviceAuthBypass=true` debug harness);
    it seeds one trusted-device fixture, checks the idle main screen (count from the store,
    **Manage trusted devices** enabled, **Review approvals** disabled), opens the idle
-   **Trusted devices** screen, revokes and confirms, sees an emptied store and no
+   **Devices** screen (trusted-device fixture plus the empty **Blocked sources** section
+   and persisted wording), revokes and confirms, sees an emptied store and no
    `HostService`/HTTP listener, and verifies the main count returns to 0. The runner
    enables the accessibility service in the live instrumentation process; P1 waits for the
    bound service, checks the default-off **Allow remote control** switch and its status
@@ -420,12 +444,18 @@ two UDP relay pairs, logcat capture) then:
    double rotation with Settings foreground (two resize events and covered portrait
    frames); playback continuity and geometry are checked in every scenario; close second
    client → host revokes via the trusted-devices UI → reload → approval overlay → host
-   taps **Deny** → denied message and `/api/auth-info` 403 `denied:true`;
-4. instrument then verifies the TLS identity across a product **Stop** → **Start sharing**
-   restart (same `hostKey`, log `keyReused=true`, one new consent) and opens the Settings
-   screen (`FLAG_SECURE`);
+   taps **Deny** → denied message and `/api/auth-info` 403 `denied:true`; the host then
+   opens the active **Devices** screen and sees the blocked source in **Blocked sources**;
+4. the instrument stops sharing, opens the idle **Devices** screen, verifies the same
+   blocked source is still listed and stored in `files/auth/devices.json`, taps **Remove**
+   and sees the empty state and no blocked store entry, then starts sharing again and
+   verifies the fresh `AuthState` reloads with no blocked source. It also verifies the
+   TLS identity across the same Stop/Start restart (same `hostKey`, log
+   `keyReused=true`, one new consent) and opens the Settings screen (`FLAG_SECURE`);
 5. collects `p1-results.json` (including `idleAccess`/`idleDevices`/`idleRevoke`,
-   `remoteInputSetup` and `inputProbe`), `viewer/viewer-result.json`, 12 viewer screenshots
+   `blockedActive`, `blockedIdle`, `blockedIdleStore`, `blockedIdleAfterRemove`,
+   `blockedIdleRemove`, `remoteInputSetup` and `inputProbe`), `viewer/viewer-result.json`,
+   12 viewer screenshots
    (including the remote-control probe, host-app and rapid rotation frames),
    logcat, `dumpsys notification/media_projection/services`, app files listing, and
    computes `summary.txt` (exit 1 on any failed assertion, native test, missing artifact,
@@ -436,8 +466,9 @@ runner/`summary.txt` cross-checks them against `viewer-result.json` and device l
 markers (`profile_aligned ... aligned=true`, `capture_resized` ×6,
 `device_auth_bypass` ×2 plus `device_auth_bypass reason=Revoke "Idle Firefox"` for the
 idle phase, `tls_identity ... keyReused=true` on the second start,
-`ui_approve`/`ui_deny`/`ui_revoke_device` (idle revoke logs `idle=true`),
-`P1_RESULT_READY ok=true`). The approval evidence must show only Approve and Deny (no
+`ui_approve`/`ui_deny`/`ui_revoke_device`/`ui_clear_denied` (idle revoke and idle
+blocked removal log `idle=true`), `p1_blocked_active`/`p1_blocked_idle`/
+`p1_blocked_idle_remove`, `P1_RESULT_READY ok=true`). The approval evidence must show only Approve and Deny (no
 legacy action labels), and the request must still be pending with `autoApprove=false`
 before the host taps Approve. The remote-input proof also requires logcat markers
 `remote_input_service_connected`, `p1_remote_input_service_bound`,
@@ -445,8 +476,9 @@ before the host taps Approve. The remote-input proof also requires logcat marker
 
 ## Security model (P1)
 
-- The only authority to approve, trust, deny or revoke is the phone UI. The admin
-  Activities are `android:exported="false"`, and the HTTP router exposes no admin routes.
+- The only authority to approve, trust, deny, revoke or remove a blocked source is the
+  phone UI. The admin Activities are `android:exported="false"`, and the HTTP router
+  exposes no admin routes or CLI; the Android host has no access-management CLI.
   `/p0/debug` is registered only in debug builds.
 - Approval/devices/settings screens set `FLAG_SECURE` and set
   `filterTouchesWhenObscured` on the root view; `AdminActivity.dispatchTouchEvent` also
@@ -482,11 +514,13 @@ before the host taps Approve. The remote-input proof also requires logcat marker
   `BiometricPrompt` path does not throw. The debug-only P0 `autoApprove` hook remains for
   the test harness, but it uses the same persistent device/cookie path as the release
   Android approval UI and `HostService`; there is no `once` scope.
-- Trusted-device management while sharing is stopped reads and revokes the same
-  app-private `files/auth/devices.json` store directly, with the same validation, dedup,
-  ordering and device-auth rules as the live auth state. It starts no `HostService`, HTTP
-  listener, capture or new endpoint; Review approvals remains gated, and the service path
-  is authoritative whenever its auth state is initialized.
+- Access management while sharing is stopped reads and updates the same app-private
+  `files/auth/devices.json` store directly, with the same validation, dedup, ordering,
+  64-source FIFO cap and device-auth rules for trusted-device revoke as the live auth
+  state. Idle blocked-source removal preserves trusted devices, and trusted-device revoke
+  preserves denied sources. It starts no `HostService`, HTTP listener, capture or new
+  endpoint; Review approvals remains gated, and the service path is authoritative whenever
+  its auth state is initialized.
 - HTTPS: TLS 1.2+ only, ECDSA/ECDHE-GCM suite intersection, restrictions fail closed,
   COOP/CSP/X-Frame-Options on the viewer shell, same-origin + `Sec-Fetch-Site` CSRF
   checks, 16-connection cap, per-request deadline, strict bounded HTTP parser, one
@@ -495,8 +529,11 @@ before the host taps Approve. The remote-input proof also requires logcat marker
   stored only in app-private storage; device cookies are stored only as SHA-256 hashes;
   the identity JSON is never copied into CI artifacts (only its listing is).
 - Known limits: `tailnetOnly` is implemented at the engine level (`nativeSetTailscaleOnly`)
-  while the HTTPS listener still binds `0.0.0.0` (desktop parity); deny is an in-memory
-  per-IP block for the sharing period; rotation on API 29-33 uses the display-listener
+  while the HTTPS listener still binds `0.0.0.0` (desktop parity); denied source IPs are
+  persisted in `files/auth/devices.json` and stay blocked across app restarts and
+  Stop/Start sharing until removed; removing only lets the source ask again and does not
+  approve. The Android host has no CLI or network admin route for this access list;
+  rotation on API 29-33 uses the display-listener
   fallback, which is not exercised by the API 35 CI (API 34+ uses
   `onCapturedContentResize`); the debug harness does not test the biometric prompt
   itself (P1 uses the debug bypass); the no-lock direct path and the locked prompt are
@@ -510,5 +547,5 @@ before the host taps Approve. The remote-input proof also requires logcat marker
   clipboard/file transfer, release signing and update checks.
 - A UI test for editing/saving settings (form validation is unit-tested and the screen
   is opened under `FLAG_SECURE` in CI; the harness keeps the form read-only).
-- Release packaging, VPN/tailnet discovery helpers, and desktop-parity admin routes
-  (intentionally absent).
+- Release packaging, VPN/tailnet discovery helpers, and desktop-parity admin routes and
+  CLI (intentionally absent; Android blocked-source management is phone-UI only).

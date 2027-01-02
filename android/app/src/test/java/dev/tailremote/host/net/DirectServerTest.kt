@@ -1,6 +1,7 @@
 package dev.tailremote.host.net
 
 import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.AuthStoreData
 import dev.tailremote.host.auth.DeviceRecord
 import dev.tailremote.host.auth.DeviceStore
 import dev.tailremote.host.rtc.SessionApi
@@ -27,9 +28,11 @@ import javax.net.ssl.X509TrustManager
 class DirectServerTest {
     private class Store : DeviceStore {
         var devices: List<DeviceRecord> = emptyList()
-        override fun load(): List<DeviceRecord> = devices
-        override fun save(devices: List<DeviceRecord>): Boolean {
-            this.devices = devices.toList()
+        var denied: List<String> = emptyList()
+        override fun load(): AuthStoreData = AuthStoreData(devices, denied)
+        override fun save(data: AuthStoreData): Boolean {
+            devices = data.devices.toList()
+            denied = data.denied.toList()
             return true
         }
     }

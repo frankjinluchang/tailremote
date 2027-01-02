@@ -135,6 +135,12 @@ extension AppLanguage {
     access.unknownIP
     access.codeA11y
     access.deviceLimit
+    access.deniedTitle
+    access.noDenied
+    access.deniedInfo
+    access.deniedRemove
+    access.deniedTransportServe
+    access.deniedTransportDirect
     """
 
     private static let rawTables: [(String, String)] = [
@@ -231,6 +237,12 @@ extension AppLanguage {
         unknown IP
         Pairing code {code}
         Device limit reached. Revoke a device first.
+        Blocked sources
+        No blocked sources
+        These sources were denied and are stored on disk until removed. Removing one only unblocks it so it can request access again; it does not approve it.
+        Remove
+        Serve
+        Direct
         """),
         ("zh-Hans", """
         TailRemote · 仅本地
@@ -325,6 +337,12 @@ extension AppLanguage {
         未知 IP
         配对码 {code}
         已达到设备数量上限。请先撤销一台设备。
+        已阻止的来源
+        暂无已阻止的来源
+        这些来源已被阻止，并会存储在磁盘上直到被移除。移除一项只会解除阻止，让它能够再次请求访问；这并不代表批准它。
+        移除
+        Serve
+        直连
         """),
         ("zh-Hant", """
         TailRemote · 僅本機
@@ -419,6 +437,12 @@ extension AppLanguage {
         未知 IP
         配對碼 {code}
         已達到裝置數量上限。請先撤銷一部裝置。
+        已封鎖的來源
+        尚無已封鎖的來源
+        這些來源已被封鎖，並會儲存在磁碟上直到被移除。移除一項只會解除封鎖，讓它能夠再次要求存取；這並不代表核准它。
+        移除
+        Serve
+        直連
         """),
         ("ja", """
         TailRemote · ローカル
@@ -513,6 +537,12 @@ extension AppLanguage {
         不明な IP
         ペアリングコード {code}
         デバイス数の上限に達しました。先にデバイスを取り消してください。
+        ブロックされた送信元
+        ブロックされた送信元はありません
+        これらの送信元は拒否され、削除されるまでディスクに保存されます。1 件を削除するとブロックが解除され、再度アクセスを要求できるようになるだけで、承認されるわけではありません。
+        削除
+        Serve
+        ダイレクト
         """),
         ("ko", """
         TailRemote · 로컬
@@ -607,6 +637,12 @@ extension AppLanguage {
         알 수 없는 IP
         페어링 코드 {code}
         기기 수 한도에 도달했습니다. 먼저 기기를 해지하세요.
+        차단된 소스
+        차단된 소스가 없습니다
+        이 소스는 거부되었으며 삭제될 때까지 디스크에 저장됩니다. 항목을 삭제하면 차단이 해제되어 다시 접근을 요청할 수 있을 뿐, 승인되는 것은 아닙니다.
+        삭제
+        Serve
+        직접 연결
         """),
         ("de", """
         TailRemote · Lokal
@@ -701,6 +737,12 @@ extension AppLanguage {
         unbekannte IP
         Kopplungscode {code}
         Gerätegrenze erreicht. Widerrufe zuerst ein Gerät.
+        Blockierte Quellen
+        Keine blockierten Quellen
+        Diese Quellen wurden abgelehnt und werden auf dem Datenträger gespeichert, bis sie entfernt werden. Das Entfernen einer Quelle hebt nur die Blockierung auf, damit sie erneut Zugriff anfordern kann; sie wird dadurch nicht genehmigt.
+        Entfernen
+        Serve
+        Direkt
         """),
         ("fr", """
         TailRemote · Local
@@ -795,6 +837,12 @@ extension AppLanguage {
         IP inconnue
         Code d’appairage {code}
         Limite d’appareils atteinte. Révoquez d’abord un appareil.
+        Sources bloquées
+        Aucune source bloquée
+        Ces sources ont été refusées et sont enregistrées sur le disque jusqu’à leur retrait. En retirer une lève uniquement le blocage pour qu’elle puisse redemander l’accès ; cela ne l’approuve pas.
+        Retirer
+        Serve
+        Direct
         """),
         ("es", """
         TailRemote · Local
@@ -889,6 +937,12 @@ extension AppLanguage {
         IP desconocida
         Código de emparejamiento {code}
         Se alcanzó el límite de dispositivos. Revoca uno primero.
+        Orígenes bloqueados
+        No hay orígenes bloqueados
+        Estos orígenes fueron denegados y se almacenan en el disco hasta que se quiten. Quitar uno solo levanta el bloqueo para que pueda volver a solicitar acceso; no lo aprueba.
+        Quitar
+        Serve
+        Directa
         """),
         ("pt", """
         TailRemote · Local
@@ -983,6 +1037,12 @@ extension AppLanguage {
         IP desconhecido
         Código de pareamento {code}
         Limite de dispositivos atingido. Revogue um dispositivo primeiro.
+        Origens bloqueadas
+        Nenhuma origem bloqueada
+        Essas origens foram negadas e são armazenadas no disco até serem removidas. Remover uma apenas desbloqueia para que ela possa solicitar acesso novamente; isso não a aprova.
+        Remover
+        Serve
+        Direta
         """),
     ]
 }

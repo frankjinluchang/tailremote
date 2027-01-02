@@ -603,7 +603,9 @@ public sealed class MockHostServer : IDisposable {
                             ",\"expiresAt\":" + (now + 600) + "}],\"devices\":[{\"id\":\"" + deviceId +
                             "\",\"name\":\"Smoke Device\",\"platform\":\"Windows\",\"transport\":\"Direct\"," +
                             "\"login\":\"\",\"ip\":\"192.168.1.60\",\"createdAt\":" + now + ",\"lastSeen\":" + now +
-                            ",\"activeSessions\":0,\"unattended\":false,\"secure\":true,\"legacyCookie\":false}]}";
+                            ",\"activeSessions\":0,\"unattended\":false,\"secure\":true,\"legacyCookie\":false}]," +
+                            "\"denied\":[{\"ip\":\"100.64.0.88\",\"transport\":\"direct\"}," +
+                            "{\"ip\":\"100.64.0.55\",\"transport\":\"serve\"}]}";
                     } else if (method == "GET" && path == "/api/status") {
                         string urlVal = Online ? "https://smoke-pc.example.test:7443" : "";
                         string addrs = "[{\"label\":\"LAN (192.168.1.50)\",\"url\":\"https://192.168.1.50:" + DirectPort +
@@ -855,12 +857,13 @@ try {
         if ($a -ne [IntPtr]::Zero -and [WinGuiHarness]::IsWindowVisible($a)) { return $a }
         return $null
     }
-    # The Access dialog exposes only the persistent Approve action; the removed
-    # once option must not be present as a button.
+    # The Access dialog exposes Approve, Deny and the blocked-source Remove
+    # action; removed legacy options must not be present as buttons.
     $approveButton = [WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', 'Approve')
     $denyButton = [WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', 'Deny')
-    if ($approveButton -eq [IntPtr]::Zero -or $denyButton -eq [IntPtr]::Zero) {
-        throw "Access dialog is missing its Approve or Deny button"
+    $removeButton = [WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', 'Remove')
+    if ($approveButton -eq [IntPtr]::Zero -or $denyButton -eq [IntPtr]::Zero -or $removeButton -eq [IntPtr]::Zero) {
+        throw "Access dialog is missing its Approve, Deny or Remove button"
     }
     foreach ($removed in @('Allow Once', 'Always Trust')) {
         if ([WinGuiHarness]::FindWindowExW($accessDialog, [IntPtr]::Zero, 'BUTTON', $removed) -ne [IntPtr]::Zero) {

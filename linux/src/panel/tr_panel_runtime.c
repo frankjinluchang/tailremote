@@ -414,7 +414,8 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
         if (p->state.share_tab == TR_TAB_ACCESS && p->state.access_enabled) {
             uint64_t pn = p->state.access_pending_count;
             uint64_t dn = p->state.access_device_count;
-            uint64_t pick = fuzz_next(rng) % (pn * 2U + dn + 1U);
+            uint64_t bn = p->state.access_denied_count;
+            uint64_t pick = fuzz_next(rng) % (pn * 2U + dn + bn + 1U);
             p->scroll_y = 0.0;
             if (pn > 0 && pick < pn * 2U) {
                 size_t idx = (size_t)(pick / 2U);
@@ -427,6 +428,23 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
                 size_t idx = (size_t)(pick - pn * 2U);
                 tr_rect_t row = tr_panel_access_device_row_rect(&p->layout, idx, 0.0);
                 fuzz_click_rect(p, tr_panel_access_revoke_btn_rect(&row));
+            } else if (bn > 0 && pick >= pn * 2U + dn && pick < pn * 2U + dn + bn) {
+                size_t idx = (size_t)(pick - pn * 2U - dn);
+                tr_rect_t row = tr_panel_access_denied_row_rect(&p->layout, idx, 0.0);
+                tr_rect_t btn = tr_panel_access_remove_btn_rect(&row);
+                double scroll = 0.0;
+                if (btn.y < p->layout.body_viewport.y)
+                    scroll = btn.y - p->layout.body_viewport.y;
+                if (btn.y + btn.h > p->layout.host_options.y)
+                    scroll = btn.y + btn.h - p->layout.host_options.y;
+                double max_sc = tr_panel_max_content_scroll(&p->layout);
+                if (scroll > max_sc) scroll = max_sc;
+                if (scroll < 0.0) scroll = 0.0;
+                p->scroll_y = scroll;
+                tr_rect_t screen = btn;
+                screen.y -= scroll;
+                fuzz_click_rect(p, screen);
+                p->scroll_y = 0.0;
             }
         } else if (p->state.peer_count > 0) {
             tr_rect_t row = tr_panel_peer_row_rect(&p->layout, (size_t)(fuzz_next(rng) % p->state.peer_count), p->scroll_y);

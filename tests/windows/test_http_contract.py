@@ -28,8 +28,10 @@ def payload(n):
     return (bytes(range(256)) * ((n + 255) // 256))[:n]
 
 class Wire:
-    def __init__(self, port, tls=False):
-        self.sock = socket.create_connection(('127.0.0.1', port), timeout=5)
+    def __init__(self, port, tls=False, source=None):
+        self.sock = socket.create_connection(
+            ('127.0.0.1', port), timeout=5,
+            source_address=(source, 0) if source else None)
         self.sock.settimeout(5)
         if tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -451,9 +453,10 @@ class HTTPContract(unittest.TestCase):
         lower = {k.lower() for k in h}
         if 'content-length' not in lower and 'transfer-encoding' not in lower: h['Content-Length'] = str(len(body))
         return (f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in h.items()) + '\r\n').encode()
-    def request(self, path='/', method='GET', headers=None, body=b'', port=None, tls=False):
+    def request(self, path='/', method='GET', headers=None, body=b'', port=None, tls=False,
+                source=None):
         try:
-            with Wire(port or self.port, tls) as c:
+            with Wire(port or self.port, tls, source=source) as c:
                 c.send(self.header(path, method, headers, body, port)); c.send(body)
                 return c.response(head=method == 'HEAD')
         except Exception as exc:
@@ -614,10 +617,11 @@ class HTTPContract(unittest.TestCase):
                 self.assertEqual(self.request(path, 'POST', h)[0], 403)
         with Wire(self.port) as c:
             c.send('GET / HTTP/1.1\r\n\r\n'); self.assertEqual(c.response()[0], 403)
-    def api(self, p, path, data, tls=False, **headers):
+    def api(self, p, path, data, tls=False, source=None, **headers):
         scheme = "https" if tls else "http"
         headers["Origin"] = f"{scheme}://127.0.0.1:{p}"
-        return self.request("/api/" + path, "POST", headers, json.dumps(data).encode(), p, tls=tls)
+        return self.request("/api/" + path, "POST", headers, json.dumps(data).encode(), p, tls=tls,
+                            source=source)
     def session(self, response):
         self.assertEqual(response[0], 200, response)
         header = response[1]['set-cookie']
@@ -635,12 +639,12 @@ class HTTPContract(unittest.TestCase):
             except OSError:
                 return False
         self.wait(ready)
-    def pair_request(self, p, client, tls=True):
+    def pair_request(self, p, client, tls=True, source=None):
         info = self.request('/api/auth-info', port=p, tls=tls)
         self.assertEqual(info[0], 200, info)
         methods = json.loads(info[2])['methods']
         self.assertEqual(methods, ['approval', 'credential'])
-        result = self.api(p, 'pair-request', client, tls)
+        result = self.api(p, 'pair-request', client, tls, source=source)
         self.assertEqual(result[0], 202, result)
         pending = json.loads(result[2])
         self.assertEqual(pending.pop('expiresIn'), 600)
@@ -648,8 +652,8 @@ class HTTPContract(unittest.TestCase):
         self.assertRegex(pending['code'], r'^[A-HJ-NP-Z]{6}$')
         self.assertEqual(set(pending), {'request', 'code'})
         return pending
-    def pair_result(self, p, request, tls=True):
-        return self.api(p, 'pair-result', {'request': request}, tls)
+    def pair_result(self, p, request, tls=True, source=None):
+        return self.api(p, 'pair-result', {'request': request}, tls, source=source)
     def approve(self, request):
         result = self.post('/api/access/pending/' + request + '/approve', b'{}')
         self.assertEqual(result[0], 200, result)
@@ -793,12 +797,19 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(json.loads(approved[2]), {'ok': True})
         cookie = self.session(approved)
         self.assertEqual(self.request('/api/device', headers=cookie, port=p, tls=True)[0], 200)
-    def test_deny_until_restart(self):
+    def test_denied_source_persists_across_restart(self):
         p, _ = self.enable()
         browser = self.session(self.pair_admin(p, platform='web', name='Browser'))
         denied = self.pair(p, decision='deny', platform='web', name='Blocked')
         self.assertEqual(denied[0], 403, denied)
         self.assertTrue(json.loads(denied[2])['denied'])
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['pending'], [])
+        expected = [{'ip': '127.0.0.1', 'transport': 'direct'}]
+        self.assertEqual(access['denied'], expected)
+        store = self.root / 'denied.json'
+        self.assertEqual(json.loads(store.read_text(encoding='utf-8')), expected)
+        verify_private_file_acl(store, current_user_sid())
         again = self.api(p, 'pair-request', {'name': 'Again', 'platform': 'web'}, True)
         self.assertEqual(again[0], 403, again)
         # Deny blocks new requests from the address; it does not revoke existing devices.
@@ -809,11 +820,209 @@ class HTTPContract(unittest.TestCase):
         self.stop_host()
         self.start_host()
         p, _ = self.enable()
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['denied'], expected)
+        self.assertEqual(access['pending'], [])
+        self.assertEqual(len(access['devices']), 1)
+        self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
+        blocked = self.api(p, 'pair-request', {'name': 'Still blocked', 'platform': 'web'}, True)
+        self.assertEqual(blocked[0], 403, blocked)
+        self.assertTrue(json.loads(blocked[2])['denied'])
+        remove = self.admin('/api/access/denied/remove', 'POST', None,
+                            json.dumps(expected[0]).encode())
+        self.assertEqual(remove[0], 200, remove)
+        self.assertEqual(json.loads(remove[2]), {'ok': True})
+        self.assertEqual(json.loads(self.admin('/api/access')[2])['denied'], [])
+        self.assertEqual(json.loads(store.read_text(encoding='utf-8')), [])
+        self.stop_host()
+        self.start_host()
+        p, _ = self.enable()
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['denied'], [])
+        self.assertEqual(len(access['devices']), 1)
         fresh = self.api(p, 'pair-request', {'name': 'Fresh', 'platform': 'web'}, True)
-        self.assertEqual(fresh[0], 202)
+        self.assertEqual(fresh[0], 202, fresh)
         pending = json.loads(fresh[2])
+        prompt = self.tray()
+        self.assertEqual(prompt[0], 200, prompt)
+        prompt_body = json.loads(prompt[2])
+        self.assertEqual(prompt_body['request'], pending['request'])
+        self.assertEqual(prompt_body['ip'], '127.0.0.1')
+        self.assertEqual(self.pair_result(p, pending['request'])[0], 202)
         self.approve(pending['request'])
         self.assertEqual(self.pair_result(p, pending['request'])[0], 200)
+    def test_denied_store_malformed_and_devices_load(self):
+        p, _ = self.enable()
+        browser = self.session(self.pair_admin(p, platform='web', name='Saved'))
+        self.stop_host()
+        store = self.root / 'denied.json'
+        store.write_text('{not json', encoding='utf-8')
+        protect_private_file(store)
+        self.start_host()
+        p, _ = self.enable()
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['denied'], [])
+        self.assertEqual(len(access['devices']), 1)
+        self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
+        fresh = self.pair_request(p, {'name': 'After corrupt store', 'platform': 'web'})
+        self.assertEqual(self.pair_result(p, fresh['request'])[0], 202)
+    def test_denied_store_load_cap_and_remove(self):
+        p, _ = self.enable()
+        browser = self.session(self.pair_admin(p, platform='web', name='Saved'))
+        self.stop_host()
+        entries = [{'ip': '127.0.0.1', 'transport': 'direct'},
+                   {'ip': '127.0.0.2', 'transport': 'direct'}]
+        entries += [{'ip': f'100.64.1.{i}', 'transport': 'serve' if i % 2 else 'direct'}
+                    for i in range(63)]
+        self.assertEqual(len(entries), 65)
+        store = self.root / 'denied.json'
+        store.write_text(json.dumps(entries), encoding='utf-8')
+        protect_private_file(store)
+        self.start_host()
+        p, _ = self.enable()
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(len(access['denied']), 64)
+        # The API order is transport rank (serve before direct), then IP
+        # ascending, not lexicographic transport labels.
+        transport_order = {'serve': 0, 'direct': 1}
+        expected_loaded = sorted(
+            entries[:64],
+            key=lambda row: (transport_order[row['transport']], row['ip']))
+        self.assertEqual(access['denied'], expected_loaded)
+        self.assertIn(entries[0], access['denied'])
+        self.assertIn(entries[1], access['denied'])
+        self.assertNotIn(entries[64], access['denied'])
+        self.assertEqual(len(access['devices']), 1)
+        self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
+        for source in ('127.0.0.1', '127.0.0.2'):
+            blocked = self.api(p, 'pair-request', {'name': 'Blocked', 'platform': 'web'},
+                               True, source=source)
+            self.assertEqual(blocked[0], 403, blocked)
+            self.assertTrue(json.loads(blocked[2])['denied'])
+        remove = self.admin('/api/access/denied/remove', 'POST', None,
+                            json.dumps(entries[0]).encode())
+        self.assertEqual(remove[0], 200, remove)
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(len(access['denied']), 63)
+        self.assertNotIn(entries[0], access['denied'])
+        self.assertIn(entries[1], access['denied'])
+        self.stop_host()
+        self.start_host()
+        p, _ = self.enable()
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(len(access['denied']), 63)
+        self.assertNotIn(entries[0], access['denied'])
+        self.assertIn(entries[1], access['denied'])
+        self.assertEqual(len(access['devices']), 1)
+        still = self.api(p, 'pair-request', {'name': 'Still blocked', 'platform': 'web'},
+                         True, source='127.0.0.2')
+        self.assertEqual(still[0], 403, still)
+        self.assertTrue(json.loads(still[2])['denied'])
+        fresh = self.api(p, 'pair-request', {'name': 'Fresh', 'platform': 'web'}, True)
+        self.assertEqual(fresh[0], 202, fresh)
+        pending = json.loads(fresh[2])
+        prompt = self.tray()
+        self.assertEqual(prompt[0], 200, prompt)
+        self.assertEqual(json.loads(prompt[2])['request'], pending['request'])
+    def test_denied_source_list_and_remove(self):
+        p, _ = self.enable()
+        browser = self.session(self.pair_admin(p, platform='web', name='Browser'))
+        other_source = '127.0.0.2'
+        pending_a = self.pair_request(p, {'name': 'Blocked A', 'platform': 'web'})
+        pending_b = self.pair_request(p, {'name': 'Blocked B', 'platform': 'web'}, True,
+                                      source=other_source)
+        self.deny(pending_a['request'])
+        self.deny(pending_b['request'])
+        expected_denied = [
+            {'ip': '127.0.0.1', 'transport': 'direct'},
+            {'ip': other_source, 'transport': 'direct'},
+        ]
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['denied'], expected_denied)
+        self.assertEqual(access['pending'], [])
+        self.assertEqual(len(access['devices']), 1)
+        # Deny blocks new requests from both sources but keeps the existing
+        # browser cookie working.
+        for source in ('127.0.0.1', other_source):
+            r = self.api(p, 'pair-request', {'name': 'Again', 'platform': 'web'}, True,
+                         source=source)
+            self.assertEqual(r[0], 403, r)
+            self.assertTrue(json.loads(r[2])['denied'])
+        self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
+
+        path = '/api/access/denied/remove'
+        for body in (b'', b'[]', b'{}', b'{"ip":"127.0.0.1"}', b'{"transport":"direct"}',
+                     b'{"ip":"127.0.0.1","transport":"direct","extra":true}',
+                     b'{"ip":1,"transport":"direct"}', b'{"ip":"127.0.0.1","transport":1}',
+                     b'{"ip":"","transport":"direct"}',
+                     b'{"ip":"127.0.0.1","transport":"tcp"}',
+                     b'{"ip":"' + b'1' * 64 + b'","transport":"direct"}'):
+            with self.subTest(remove_body=body):
+                r = self.admin(path, 'POST', None, body)
+                self.assertEqual(r[0], 400, r)
+                self.assertEqual(json.loads(r[2]), {'error': 'Invalid deny-list request.'})
+        self.assertEqual(json.loads(self.admin('/api/access')[2])['denied'], expected_denied)
+        for body in (b'{"ip":"127.0.0.1","transport":"serve"}',
+                     b'{"ip":"127.0.0.99","transport":"direct"}'):
+            with self.subTest(remove_unknown=body):
+                r = self.admin(path, 'POST', None, body)
+                self.assertEqual(r[0], 404, r)
+                self.assertEqual(json.loads(r[2]), {'error': 'Unknown denied source.'})
+        for method in ('GET', 'DELETE'):
+            r = self.admin(path, method, None, b'')
+            self.assertEqual(r[0], 405, r)
+            self.assertEqual(json.loads(r[2]), {'error': 'Method not allowed.'})
+
+        # Removing the second source clears only its entry. The first source
+        # stays blocked, and device/pending state is unchanged.
+        remove_b = json.dumps({'ip': other_source, 'transport': 'direct'}).encode()
+        r = self.admin(path, 'POST', None, remove_b)
+        self.assertEqual(r[0], 200, r)
+        self.assertEqual(json.loads(r[2]), {'ok': True})
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['denied'], [{'ip': '127.0.0.1', 'transport': 'direct'}])
+        self.assertEqual(len(access['devices']), 1)
+        self.assertIn(self.pair_result(p, pending_b['request'], True, source=other_source)[0],
+                      (410, 404))
+        r = self.api(p, 'pair-request', {'name': 'Still blocked', 'platform': 'web'}, True)
+        self.assertEqual(r[0], 403, r)
+        fresh_b = self.pair_request(p, {'name': 'Fresh B', 'platform': 'web'}, True,
+                                    source=other_source)
+        prompt = self.tray()
+        self.assertEqual(prompt[0], 200, prompt)
+        prompt_body = json.loads(prompt[2])
+        self.assertEqual(prompt_body['request'], fresh_b['request'])
+        self.assertEqual(prompt_body['ip'], other_source)
+        self.assertTrue(prompt_body['allowApprove'])
+        self.assertEqual(self.pair_result(p, fresh_b['request'], True, source=other_source)[0], 202)
+        self.assertEqual(len(json.loads(self.admin('/api/access')[2])['devices']), 1)
+
+        # Removing the first source while the fresh B request is pending leaves
+        # that pending row untouched and exposes a fresh A request and prompt.
+        remove_a = json.dumps({'ip': '127.0.0.1', 'transport': 'direct'}).encode()
+        r = self.admin(path, 'POST', None, remove_a)
+        self.assertEqual(r[0], 200, r)
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertEqual(access['denied'], [])
+        self.assertEqual([row['id'] for row in access['pending']], [fresh_b['request']])
+        self.assertEqual(len(access['devices']), 1)
+        r = self.admin(path, 'POST', None, remove_a)
+        self.assertEqual(r[0], 404, r)
+        self.assertEqual(json.loads(r[2]), {'error': 'Unknown denied source.'})
+        self.assertIn(self.pair_result(p, pending_a['request'], True)[0], (410, 404))
+        fresh_a = self.pair_request(p, {'name': 'Fresh A', 'platform': 'web'})
+        access = json.loads(self.admin('/api/access')[2])
+        self.assertCountEqual([row['id'] for row in access['pending']],
+                              [fresh_b['request'], fresh_a['request']])
+        self.approve(fresh_b['request'])
+        self.assertEqual(self.pair_result(p, fresh_b['request'], True, source=other_source)[0], 200)
+        prompt = self.tray()
+        self.assertEqual(prompt[0], 200, prompt)
+        prompt_body = json.loads(prompt[2])
+        self.assertEqual(prompt_body['request'], fresh_a['request'])
+        self.assertEqual(prompt_body['ip'], '127.0.0.1')
+        self.assertEqual(self.pair_result(p, fresh_a['request'], True)[0], 202)
+        self.assertEqual(self.request('/api/device', headers=browser, port=p, tls=True)[0], 200)
     def test_viewer_takeover_across_grants(self):
         port, _ = self.enable()
         paired = self.pair_admin(port, platform='Windows', name='Laptop')
@@ -860,6 +1069,7 @@ class HTTPContract(unittest.TestCase):
         self.assertNotIn('code', info['methods'])
         access = json.loads(self.admin('/api/access')[2])
         self.assertEqual(access['pending'], [])
+        self.assertEqual(access['denied'], [])
         self.assertEqual(access['limits']['maxDevices'], 64)
         self.assertEqual(access['limits']['pendingTtlSec'], 600)
         self.assertNotIn('set-cookie', self.request('/T/ABCDEF', port=p, tls=True)[1])
@@ -1118,6 +1328,11 @@ class HTTPContract(unittest.TestCase):
             ('POST', '/api/update/check', b'{}'),
             ('POST', '/api/pair-prompt', b'{}'),
             ('POST', '/api/access/devices', b'{}'),
+            ('POST', '/api/access/denied/remove', b'{}'),
+            ('POST', '/api/access/denied/remove',
+             b'{"ip":"127.0.0.1","transport":"direct"}'),
+            ('GET', '/api/access/denied/remove', b''),
+            ('DELETE', '/api/access/denied/remove', b''),
             ('POST', '/api/access/pending/' + '0' * 64 + '/approve', b'{}'),
         ]:
             with self.subTest(tcp_absent=path):
@@ -1125,6 +1340,32 @@ class HTTPContract(unittest.TestCase):
                 self.assertEqual(self.request(path, method,
                                               {'Origin': self.origin,
                                                'X-TailRemote-Local': 'deadbeef'}, body)[0], 404)
+
+        # The denied-remove endpoint is absent on the Direct TLS listener too,
+        # for malformed and valid POST bodies and for wrong methods. Legacy
+        # Direct admin-prefix paths below keep their pre-existing 403.
+        direct_port, _ = self.enable()
+        for method, body in [
+            ('POST', b'{}'),
+            ('POST', b'{"ip":"127.0.0.1","transport":"direct"}'),
+            ('GET', b''),
+            ('DELETE', b''),
+        ]:
+            with self.subTest(direct_tls_absent=(method, body)):
+                r = self.request('/api/access/denied/remove', method,
+                                 {'Origin': self.origin}, body,
+                                 port=direct_port, tls=True)
+                self.assertEqual(r[0], 404, r)
+        for method, path, body in [
+            ('GET', '/api/access', b''),
+            ('POST', '/api/access', b'{}'),
+            ('GET', '/api/direct/credentials', b''),
+            ('POST', '/api/settings', b'{}'),
+        ]:
+            with self.subTest(direct_tls_legacy_admin=(method, path)):
+                r = self.request(path, method, {'Origin': self.origin}, body,
+                                 port=direct_port, tls=True)
+                self.assertEqual(r[0], 403, r)
 
         # TCP status remains readable for tailnet viewers without granting
         # local management privileges.
@@ -1147,6 +1388,13 @@ class HTTPContract(unittest.TestCase):
                 self.assertEqual(r[0], 200, r)
                 self.assertNotIn('set-cookie', r[1])
                 self.assertEqual(r[1].get('cache-control'), 'no-store')
+        r = self.admin('/api/access/denied/remove', 'POST', hostile, b'{}')
+        self.assertEqual(r[0], 400, r)
+        self.assertNotIn('set-cookie', r[1])
+        self.assertEqual(r[1].get('cache-control'), 'no-store')
+        for method in ('GET', 'DELETE'):
+            r = self.admin('/api/access/denied/remove', method, hostile, b'')
+            self.assertEqual(r[0], 405, r)
         for method, path, body in [
             ('GET', '/', b''),
             ('GET', '/api/device', b''),

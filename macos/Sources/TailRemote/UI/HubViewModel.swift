@@ -35,6 +35,7 @@ struct HubState: Equatable {
     let accessLoaded: Bool
     let accessPending: [AccessPending]
     let accessDevices: [AccessDevice]
+    let accessDenied: [AccessDeniedSource]
     let accessMaxDevices: Int
     let accessError: String?
     let accessBusyID: String?
@@ -197,6 +198,9 @@ final class HubViewModel {
     var accessDevices: [AccessDevice] = [] {
         didSet { if accessDevices != oldValue { notifyChange() } }
     }
+    var accessDenied: [AccessDeniedSource] = [] {
+        didSet { if accessDenied != oldValue { notifyChange() } }
+    }
     var accessMaxDevices = 64 {
         didSet { if accessMaxDevices != oldValue { notifyChange() } }
     }
@@ -325,6 +329,7 @@ final class HubViewModel {
             accessLoaded: accessLoaded,
             accessPending: accessPending,
             accessDevices: accessDevices,
+            accessDenied: accessDenied,
             accessMaxDevices: accessMaxDevices,
             accessError: accessError,
             accessBusyID: accessBusyID,
@@ -418,6 +423,7 @@ final class HubViewModel {
             accessMaxDevices = max(1, snapshot.limits.maxDevices)
             accessPending = snapshot.pending
             accessDevices = snapshot.devices
+            accessDenied = snapshot.denied
         }
         if !snapshot.enabled && shareTab == .access {
             shareTab = .tailscale
@@ -442,6 +448,17 @@ final class HubViewModel {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let result = await self.host.denyAccess(pendingID: pendingID)
+            await self.finishAccessAction(result)
+        }
+    }
+
+    func removeDeniedSource(_ source: AccessDeniedSource) {
+        guard accessBusyID == nil else { return }
+        accessBusyID = "denied:\(source.transport.rawValue):\(source.ip)"
+        accessError = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let result = await self.host.removeDeniedSource(ip: source.ip, transport: source.transport)
             await self.finishAccessAction(result)
         }
     }

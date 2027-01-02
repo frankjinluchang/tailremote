@@ -83,7 +83,8 @@ enum AccessID {
     AccessDeny = 403,
     AccessRevoke = 404,
     AccessClose = 405,
-    AccessRefresh = 406
+    AccessRefresh = 406,
+    AccessRemove = 407
 };
 
 enum class ShareTab { Tailscale, Direct };
@@ -142,12 +143,12 @@ struct DialogState {
     bool vddBusy = false;
 
     HWND accessWindow = nullptr, accessApproveBtn = nullptr,
-         accessDenyBtn = nullptr, accessRevokeBtn = nullptr, accessCloseBtn = nullptr,
-         accessRefreshBtn = nullptr;
+         accessDenyBtn = nullptr, accessRevokeBtn = nullptr, accessRemoveBtn = nullptr,
+         accessCloseBtn = nullptr, accessRefreshBtn = nullptr;
     bool accessBusy = false, accessActing = false, accessLoaded = false, accessError = false;
     std::wstring accessErrorText;
     AccessSnapshot access;
-    int accessSelectedKind = 0; // 0 = pending, 1 = device
+    int accessSelectedKind = 0; // 0 = pending, 1 = device, 2 = blocked source
     int accessSelected = -1;
     int accessScroll = 0;
 };

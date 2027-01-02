@@ -527,7 +527,7 @@ void run_m3_audio_renegotiation_and_dc_scenario(void)
            (unsigned long long)elapsed_us, audio_at, fragments, peak_burst);
     CHECK(audio_at >= 0 && audio_at <= 16);
     CHECK(peak_burst <= 30);
-    CHECK(elapsed_us <= 35000u);
+    CHECK(elapsed_us <= test_timing_allowance_us(35000u));
 
     uint32_t expected_audio_ts = 7u * 960u;
     size_t audio_validated = 0;

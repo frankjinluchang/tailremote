@@ -33,6 +33,7 @@ using Clock = DirectAuth::Clock;
 using namespace std::chrono_literals;
 namespace {
 constexpr size_t kMaxTrackedAuthPeers = 256;
+constexpr size_t kMaxDeniedSources = 64;
 
 std::string toLowerCopy(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -173,11 +174,52 @@ bool isDeniedLocked(const HostState& state, AuthTransport transport, const std::
     return false;
 }
 
-void addDeniedLocked(HostState& state, AuthTransport transport, const std::string& ip) {
-    for (const auto& entry : state.auth.denied) {
-        if (entry.transport == transport && entry.ip == ip) return;
+bool validDeniedIP(std::string_view ip) {
+    if (ip.empty() || ip.size() >= 64) return false;
+    for (unsigned char c : ip) {
+        if (c < 0x20 || c == 0x7f) return false;
     }
-    if (state.auth.denied.size() < 64) state.auth.denied.push_back({transport, ip});
+    return true;
+}
+
+bool addDeniedLocked(HostState& state, AuthTransport transport, const std::string& ip) {
+    for (const auto& entry : state.auth.denied) {
+        if (entry.transport == transport && entry.ip == ip) return false;
+    }
+    if (state.auth.denied.size() < kMaxDeniedSources) {
+        state.auth.denied.push_back({transport, ip});
+        return true;
+    }
+    return false;
+}
+
+// Records a denial only after the updated deny list is persisted. A write
+// failure leaves the pending request undecided and the in-memory list intact.
+bool denyPendingLocked(HostState& state, DirectAuth::Pending& pending) {
+    const bool added = addDeniedLocked(state, pending.transport, pending.ip);
+    if (added && !state.auth.saveDenied()) {
+        if (!state.auth.denied.empty()) state.auth.denied.pop_back();
+        return false;
+    }
+    pending.decision = DirectAuth::Decision::Deny;
+    return true;
+}
+
+int transportRank(AuthTransport transport) {
+    return transport == AuthTransport::Serve ? 0 : 1;
+}
+
+// Callers must hold state.mutex. The returned copy orders serve rows before
+// direct rows, then by source address, matching the admin GET /api/access contract.
+std::vector<AuthDenied> listDeniedLocked(const HostState& state) {
+    std::vector<AuthDenied> out = state.auth.denied;
+    std::sort(out.begin(), out.end(), [](const AuthDenied& a, const AuthDenied& b) {
+        const int ra = transportRank(a.transport);
+        const int rb = transportRank(b.transport);
+        if (ra != rb) return ra < rb;
+        return a.ip < b.ip;
+    });
+    return out;
 }
 
 // Validates user-visible labels: trimmed, non-empty, bounded UTF-8 with no
@@ -300,6 +342,36 @@ DirectAuth::Pending* findPendingByIdLocked(DirectAuth& auth, const std::string& 
 void wipePending(DirectAuth::Pending& p) {
     wipeString(p.cookie);
     wipeString(p.secret);
+}
+
+// Callers must hold state.mutex. Removing a blocked source clears its
+// persisted deny entry and any stale deny tombstones for that source. Approved
+// devices, grants, cookies and other pending rows are untouched. Returns 0 on
+// success, 404 when absent and 500 when the updated deny list cannot be saved.
+int removeDeniedLocked(HostState& state, AuthTransport transport, const std::string& ip) {
+    auto& denied = state.auth.denied;
+    auto deniedIt = std::find_if(denied.begin(), denied.end(), [&](const AuthDenied& entry) {
+        return entry.transport == transport && entry.ip == ip;
+    });
+    if (deniedIt == denied.end()) return 404;
+    const auto savedOffset = deniedIt - denied.begin();
+    const AuthDenied savedEntry = *deniedIt;
+    denied.erase(deniedIt);
+    if (!state.auth.saveDenied()) {
+        denied.insert(denied.begin() + savedOffset, savedEntry);
+        return 500;
+    }
+    auto& pending = state.auth.pending;
+    for (auto it = pending.begin(); it != pending.end();) {
+        auto& p = *it;
+        if (p.decision == DirectAuth::Decision::Deny && p.transport == transport && p.ip == ip) {
+            wipePending(p);
+            it = pending.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return 0;
 }
 
 void removePendingAtLocked(HostState& state, size_t index) {
@@ -548,6 +620,32 @@ bool strictObjectKeys(JsonVal value, std::initializer_list<const char*> allowed)
     });
     return ok;
 }
+
+void loadDeniedFile(const std::wstring& path, std::vector<AuthDenied>& out) {
+    // The deny list has its own store so a damaged deny file can never stop
+    // approved devices from loading. Invalid rows are ignored individually.
+    out.clear();
+    std::string data;
+    if (!settings::readPrivateFile(path, data) || data.empty()) return;
+    auto doc = JsonDoc::parse(data);
+    if (!doc.isArray()) return;
+    doc.root().forEachArray([&](JsonVal row) {
+        if (out.size() >= kMaxDeniedSources) return;
+        if (!strictObjectKeys(row, {"ip", "transport"})) return;
+        if (!row["ip"].isString() || !row["transport"].isString()) return;
+        const std::string ip = row.str("ip");
+        const std::string transport = row.str("transport");
+        if (!validDeniedIP(ip)) return;
+        AuthTransport kind = AuthTransport::Serve;
+        if (transport == "serve") kind = AuthTransport::Serve;
+        else if (transport == "direct") kind = AuthTransport::Direct;
+        else return;
+        for (const auto& entry : out) {
+            if (entry.transport == kind && entry.ip == ip) return;
+        }
+        out.push_back({kind, ip});
+    });
+}
 } // namespace
 
 std::string directPeerIP(const Req& req) {
@@ -557,50 +655,61 @@ std::string directPeerIP(const Req& req) {
 
 bool DirectAuth::load(const std::wstring& dir) {
     credentialsPath = fs::join(dir, L"trusted.json");
+    deniedPath = fs::join(dir, L"denied.json");
     trusted.clear();
     pending.clear();
     denied.clear();
     grants.clear();
+    bool ok = true;
     std::string data;
-    if (!settings::readPrivateFile(credentialsPath, data)) return false;
-    if (data.empty()) return true;
-    auto doc = JsonDoc::parse(data);
-    if (!doc.isArray()) return false;
-    std::vector<Credential> rows;
-    bool valid = true;
-    size_t count = 0;
-    doc.root().forEachArray([&](JsonVal row) {
-        ++count;
-        if (!row.isObject() || row.i32("v", 0) != 2) { valid = false; return; }
-        auto id = row.str("id");
-        auto digestHex = row.str("digest");
-        auto cookieDigest = row.str("cookieDigest");
-        auto browserDigest = row.str("browserDigest");
-        if (!settings::isValidLocalKey(id)) { valid = false; return; }
-        if (!digestHex.empty() && !settings::isValidLocalKey(digestHex)) { valid = false; return; }
-        if (!cookieDigest.empty() && !settings::isValidLocalKey(cookieDigest)) { valid = false; return; }
-        if (!browserDigest.empty() && !settings::isValidLocalKey(browserDigest)) { valid = false; return; }
-        Credential device;
-        device.id = id;
-        device.name = row.str("name");
-        device.platform = row.str("platform");
-        device.digest = digestHex;
-        device.cookieDigest = cookieDigest;
-        device.browserDigest = browserDigest;
-        device.transport = row.str("transport");
-        device.ip = row.str("ip");
-        device.login = row.str("login");
-        device.createdAt = row.i64("createdAt", 0);
-        device.lastSeen = row.i64("lastSeen", 0);
-        device.unattended = row.boolean("unattended", false);
-        device.secure = row.boolean("secure", true);
-        device.legacyCookie = row.boolean("legacyCookie", false);
-        rows.push_back(std::move(device));
-    });
-    if (!valid || rows.size() != count) return false;
-    trusted = std::move(rows);
-    resetSessions();
-    return true;
+    if (!settings::readPrivateFile(credentialsPath, data)) {
+        ok = false;
+    } else if (!data.empty()) {
+        auto doc = JsonDoc::parse(data);
+        if (!doc.isArray()) {
+            ok = false;
+        } else {
+            std::vector<Credential> rows;
+            bool valid = true;
+            size_t count = 0;
+            doc.root().forEachArray([&](JsonVal row) {
+                ++count;
+                if (!row.isObject() || row.i32("v", 0) != 2) { valid = false; return; }
+                auto id = row.str("id");
+                auto digestHex = row.str("digest");
+                auto cookieDigest = row.str("cookieDigest");
+                auto browserDigest = row.str("browserDigest");
+                if (!settings::isValidLocalKey(id)) { valid = false; return; }
+                if (!digestHex.empty() && !settings::isValidLocalKey(digestHex)) { valid = false; return; }
+                if (!cookieDigest.empty() && !settings::isValidLocalKey(cookieDigest)) { valid = false; return; }
+                if (!browserDigest.empty() && !settings::isValidLocalKey(browserDigest)) { valid = false; return; }
+                Credential device;
+                device.id = id;
+                device.name = row.str("name");
+                device.platform = row.str("platform");
+                device.digest = digestHex;
+                device.cookieDigest = cookieDigest;
+                device.browserDigest = browserDigest;
+                device.transport = row.str("transport");
+                device.ip = row.str("ip");
+                device.login = row.str("login");
+                device.createdAt = row.i64("createdAt", 0);
+                device.lastSeen = row.i64("lastSeen", 0);
+                device.unattended = row.boolean("unattended", false);
+                device.secure = row.boolean("secure", true);
+                device.legacyCookie = row.boolean("legacyCookie", false);
+                rows.push_back(std::move(device));
+            });
+            if (!valid || rows.size() != count) {
+                ok = false;
+            } else {
+                trusted = std::move(rows);
+                resetSessions();
+            }
+        }
+    }
+    loadDeniedFile(deniedPath, denied);
+    return ok;
 }
 
 bool DirectAuth::save() const {
@@ -617,6 +726,16 @@ bool DirectAuth::save() const {
             .set("legacyCookie", c.legacyCookie);
     }
     return settings::writePrivateFile(credentialsPath, doc.dump());
+}
+
+bool DirectAuth::saveDenied() const {
+    auto doc = MutJsonDoc::array();
+    for (const auto& entry : denied) {
+        doc.root().pushObj()
+            .set("ip", entry.ip)
+            .set("transport", authTransportName(entry.transport));
+    }
+    return settings::writePrivateFile(deniedPath, doc.dump());
 }
 
 void DirectAuth::resetSessions() {
@@ -705,6 +824,13 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
                     replyError(res, "Direct access denied.", 403);
                     return Handled;
                 }
+            }
+            // The denied-source removal route is absent on every non-admin
+            // listener, including the legacy Direct admin prefix, so its
+            // status matches Serve for every method.
+            if (r.path == "/api/access/denied/remove") {
+                replyError(res, "Not found.", 404);
+                return Handled;
             }
             if (isDirectAdminPath(r.path)) {
                 replyError(res, "Local access required.", 403);
@@ -946,8 +1072,8 @@ void registerPairPromptRoute(http::Server& srv, HostState& state) {
             return sendNoStoreEmpty(res, 200);
         }
         if (decision == "deny") {
-            pending->decision = DirectAuth::Decision::Deny;
-            addDeniedLocked(state, pending->transport, pending->ip);
+            if (!denyPendingLocked(state, *pending))
+                return replyError(res, "Could not save blocked sources.", 500);
             return sendNoStoreEmpty(res, 200);
         }
         if (decision == "persistent") {
@@ -1002,6 +1128,11 @@ void registerAccessRoutes(http::Server& srv, HostState& state) {
                .set("activeSessions", activeSessions).set("secure", c.secure)
                .set("legacyCookie", c.legacyCookie);
             if (!c.login.empty()) row.set("login", c.login);
+        }
+        auto deniedArr = root.addArr("denied");
+        for (const auto& entry : listDeniedLocked(state)) {
+            auto row = deniedArr.pushObj();
+            row.set("ip", entry.ip).set("transport", authTransportName(entry.transport));
         }
         sendNoStoreJson(res, doc, 200);
     });
@@ -1060,8 +1191,32 @@ void registerAccessRoutes(http::Server& srv, HostState& state) {
         }
         if (pending->decision != DirectAuth::Decision::Pending)
             return replyError(res, "Pending request already decided.", 409);
-        pending->decision = DirectAuth::Decision::Deny;
-        addDeniedLocked(state, pending->transport, pending->ip);
+        if (!denyPendingLocked(state, *pending))
+            return replyError(res, "Could not save blocked sources.", 500);
+        auto doc = MutJsonDoc::object();
+        doc.root().set("ok", true);
+        sendNoStoreJson(res, doc, 200);
+    });
+
+    srv.Post("/api/access/denied/remove", [&state](const Req& r, Res& res) {
+        if (!localAdminAllowed(state, r, res)) return;
+        if (!adminBodyAllowed(r, res)) return;
+        auto bodyDoc = JsonDoc::parse(r.body);
+        if (!bodyDoc.isObject() || !strictObjectKeys(bodyDoc.root(), {"ip", "transport"}))
+            return replyError(res, "Invalid deny-list request.", 400);
+        const auto body = bodyDoc.root();
+        if (!body["ip"].isString() || !body["transport"].isString())
+            return replyError(res, "Invalid deny-list request.", 400);
+        const std::string ip = body.str("ip");
+        const std::string transport = body.str("transport");
+        if (!validDeniedIP(ip) || (transport != "serve" && transport != "direct"))
+            return replyError(res, "Invalid deny-list request.", 400);
+        const AuthTransport kind = transport == "direct" ? AuthTransport::Direct : AuthTransport::Serve;
+        std::lock_guard lock(state.mutex);
+        reapLocked(state);
+        const int removeResult = removeDeniedLocked(state, kind, ip);
+        if (removeResult == 404) return replyError(res, "Unknown denied source.", 404);
+        if (removeResult != 0) return replyError(res, "Could not save blocked sources.", 500);
         auto doc = MutJsonDoc::object();
         doc.root().set("ok", true);
         sendNoStoreJson(res, doc, 200);

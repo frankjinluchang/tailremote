@@ -3,4 +3,15 @@
     <string name="app_name">TailRemote</string>
     <string name="accessibility_service_label">TailRemote remote control</string>
     <string name="accessibility_service_description">Lets approved viewers tap, type and navigate while you share this screen. TailRemote reads only the focused text field for input and does not log it. Use the phone directly for passwords and payments.</string>
+    <string name="blocked_sources_title">Blocked sources</string>
+    <string name="blocked_sources_storage_note">Denied sources are stored on disk and stay blocked until removed.</string>
+    <string name="blocked_sources_remove_note">Remove only lets the source ask again. It does not approve.</string>
+    <string name="blocked_sources_empty">No blocked sources.</string>
+    <string name="blocked_sources_remove_button">Remove</string>
+    <string name="blocked_sources_removed">Removed. This source can ask again; it is not approved.</string>
+    <string name="blocked_sources_missing">That source is no longer blocked.</string>
+    <string name="blocked_sources_save_failed">Removed for this session, but the change could not be saved. The source may be blocked again after a restart.</string>
+    <string name="blocked_sources_remove_failed">Could not remove the blocked source. It is still blocked.</string>
+    <string name="blocked_sources_starting">Sharing is starting. Try again in a moment.</string>
+    <string name="approval_deny_note">Approve trusts this browser and lets it reconnect without asking again. Deny blocks this source and stores it on disk until you remove it from Blocked sources.</string>
 </resources>

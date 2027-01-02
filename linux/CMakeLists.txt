@@ -145,6 +145,7 @@ set(TR_DIRECT_SOURCES
   src/host/direct/tr_direct_tls.c
   src/host/direct/tr_direct_cert_policy.c
   src/host/direct/tr_direct_credentials.c
+  src/host/direct/tr_direct_denied_store.c
   src/host/direct/tr_direct_auth.c
   src/host/direct/tr_direct_prompt.c
 )

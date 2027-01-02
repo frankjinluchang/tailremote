@@ -1,6 +1,7 @@
 package dev.tailremote.host.net
 
 import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.AuthStoreData
 import dev.tailremote.host.auth.DeviceRecord
 import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.auth.DeviceStore
@@ -18,9 +19,11 @@ import org.junit.Test
 class RouterTest {
     private class MemoryStore : DeviceStore {
         var devices: List<DeviceRecord> = emptyList()
-        override fun load(): List<DeviceRecord> = devices
-        override fun save(devices: List<DeviceRecord>): Boolean {
-            this.devices = devices.toList()
+        var denied: List<String> = emptyList()
+        override fun load(): AuthStoreData = AuthStoreData(devices, denied)
+        override fun save(data: AuthStoreData): Boolean {
+            devices = data.devices.toList()
+            denied = data.denied.toList()
             return true
         }
     }
@@ -568,6 +571,49 @@ class RouterTest {
         val other = fx.router.handle(req("GET", "/api/status", peer = ip2))
         assertEquals(401, other.status)
         assertEquals(202, pairRequest(fx, peer = ip2).status)
+    }
+
+    @Test
+    fun deniedSourcePersistsAcrossRouterRecreationAndClearAllowsFreshRequestWithoutApproval() {
+        val store = MemoryStore()
+        val fx = fixture(store = store)
+        val pr = pairRequest(fx)
+        val request = body(pr).getString("request")
+        assertTrue(fx.auth.deny(request))
+        assertEquals(listOf(ip), fx.auth.deniedViews())
+        assertEquals(listOf(ip), store.denied)
+        assertEquals(403, pairRequest(fx).status)
+        assertEquals(403, fx.router.handle(req("GET", "/api/auth-info")).status)
+
+        // A new HostService/AuthState (or app process) starts over the same persisted store.
+        val restarted = fixture(store = store)
+        assertEquals(listOf(ip), restarted.auth.deniedViews())
+        assertEquals(403, restarted.router.handle(req("GET", "/api/auth-info")).status)
+        assertEquals(403, pairRequest(restarted).status)
+
+        val cleared = restarted.auth.clearDenied(ip)
+        assertTrue(cleared.removed)
+        assertTrue(cleared.persisted)
+        assertTrue(store.denied.isEmpty())
+        assertEquals(200, restarted.router.handle(req("GET", "/api/auth-info")).status)
+
+        // Clearing the block only lets the source ask again: 202 + pending, no approval.
+        val fresh = pairRequest(restarted)
+        assertEquals(202, fresh.status)
+        val freshRequest = body(fresh).getString("request")
+        assertEquals(1, restarted.auth.pendingCount())
+        assertEquals(0, restarted.auth.deviceCount())
+        val pending = pairResult(restarted, freshRequest)
+        assertEquals(202, pending.status)
+        assertEquals("pending", body(pending).getString("status"))
+        assertFalse(pending.headers.any { it.first == "Set-Cookie" })
+        assertEquals(0, restarted.auth.deviceCount())
+
+        // Still removed after another re-creation, and the fresh request is not auto-approved.
+        val again = fixture(store = store)
+        assertTrue(again.auth.deniedViews().isEmpty())
+        assertEquals(202, pairRequest(again).status)
+        assertEquals(0, again.auth.deviceCount())
     }
 
     // ---------------------------------------------------------------- offer validation / errors

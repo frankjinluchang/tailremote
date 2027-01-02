@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import os
 
-enum AuthTransport: String, Sendable {
+enum AuthTransport: String, Hashable, Sendable {
     case serve
     case direct
 }
@@ -135,6 +135,18 @@ struct AccessLimits: Equatable, Sendable {
     }
 }
 
+struct AccessDeniedSource: Equatable, Hashable, Sendable {
+    let ip: String
+    let transport: AuthTransport
+
+    var jsonPayload: [String: Any] {
+        [
+            "ip": ip,
+            "transport": transport.rawValue
+        ]
+    }
+}
+
 struct AccessPending: Equatable, Sendable {
     let id: String
     let code: String
@@ -239,12 +251,28 @@ struct AccessSnapshot: Equatable, Sendable {
     let limits: AccessLimits
     let pending: [AccessPending]
     let devices: [AccessDevice]
+    let denied: [AccessDeniedSource]
+
+    init(
+        enabled: Bool,
+        limits: AccessLimits,
+        pending: [AccessPending],
+        devices: [AccessDevice],
+        denied: [AccessDeniedSource] = []
+    ) {
+        self.enabled = enabled
+        self.limits = limits
+        self.pending = pending
+        self.devices = devices
+        self.denied = denied
+    }
 
     static let empty = AccessSnapshot(
         enabled: true,
         limits: .standard,
         pending: [],
-        devices: []
+        devices: [],
+        denied: []
     )
 
     var jsonPayload: [String: Any] {
@@ -252,7 +280,8 @@ struct AccessSnapshot: Equatable, Sendable {
             "enabled": enabled,
             "limits": limits.jsonPayload,
             "pending": pending.map(\.jsonPayload),
-            "devices": devices.map(\.jsonPayload)
+            "devices": devices.map(\.jsonPayload),
+            "denied": denied.map(\.jsonPayload)
         ]
     }
 }
@@ -328,6 +357,7 @@ final class DirectAuthorization: Sendable {
 struct DirectCredentials: Sendable {
     let settings: URL
     static let rowVersion = "2"
+    static let deniedSourcesKey = "directDeniedSources"
 
     private func rawRows() -> [[String: String]] {
         guard let rows = SettingsStore.readDictionary(from: settings)["directCredentials"] as? [[String: Any]] else {
@@ -348,6 +378,40 @@ struct DirectCredentials: Sendable {
 
     private func currentRows() -> [[String: String]] {
         rawRows().filter { $0["v"] == Self.rowVersion }
+    }
+
+    private static func parseDeniedSource(_ raw: Any) -> AccessDeniedSource? {
+        guard let row = raw as? [String: Any], row.count == 2,
+              let ip = row["ip"] as? String, !ip.isEmpty, ip.utf8.count < 64,
+              let rawTransport = row["transport"] as? String,
+              let transport = AuthTransport(rawValue: rawTransport) else {
+            return nil
+        }
+        return AccessDeniedSource(ip: ip, transport: transport)
+    }
+
+    private static func sortDeniedSources(_ sources: [AccessDeniedSource]) -> [AccessDeniedSource] {
+        sources.sorted { lhs, rhs in
+            if lhs.transport != rhs.transport { return lhs.transport == .serve }
+            return lhs.ip < rhs.ip
+        }
+    }
+
+    private static func parseDeniedSources(_ raw: Any?) -> [AccessDeniedSource] {
+        guard let rows = raw as? [Any] else { return [] }
+        var seen = Set<AccessDeniedSource>()
+        var sources: [AccessDeniedSource] = []
+        for row in rows {
+            guard let source = parseDeniedSource(row), seen.insert(source).inserted else { continue }
+            sources.append(source)
+        }
+        return sortDeniedSources(sources)
+    }
+
+    private static func deniedRows(_ sources: [AccessDeniedSource]) -> [[String: Any]] {
+        sortDeniedSources(sources).map {
+            ["ip": $0.ip, "transport": $0.transport.rawValue]
+        }
     }
 
     private static func parse(_ row: [String: String]) -> AccessDevice? {
@@ -373,6 +437,41 @@ struct DirectCredentials: Sendable {
 
     var devices: [AccessDevice] {
         currentRows().compactMap(Self.parse)
+    }
+
+    /// Persisted blocked sources. Only source IP and transport are stored; rows
+    /// with missing, extra, or malformed fields are ignored on load.
+    var deniedSources: [AccessDeniedSource] {
+        Self.parseDeniedSources(SettingsStore.readDictionary(from: settings)[Self.deniedSourcesKey])
+    }
+
+    func saveDeniedSource(ip: String, transport: AuthTransport) throws {
+        let source = AccessDeniedSource(ip: ip, transport: transport)
+        try SettingsStore.update(at: settings) { root in
+            var sources = Self.parseDeniedSources(root[Self.deniedSourcesKey])
+            if !sources.contains(source) {
+                sources.append(source)
+            }
+            root[Self.deniedSourcesKey] = Self.deniedRows(sources)
+        }
+    }
+
+    @discardableResult
+    func removeDeniedSource(ip: String, transport: AuthTransport) throws -> Bool {
+        let source = AccessDeniedSource(ip: ip, transport: transport)
+        var removed = false
+        try SettingsStore.update(at: settings) { root in
+            let sources = Self.parseDeniedSources(root[Self.deniedSourcesKey])
+            let remaining = sources.filter { $0 != source }
+            guard remaining.count != sources.count else { return }
+            removed = true
+            if remaining.isEmpty {
+                root.removeValue(forKey: Self.deniedSourcesKey)
+            } else {
+                root[Self.deniedSourcesKey] = Self.deniedRows(remaining)
+            }
+        }
+        return removed
     }
 
     var count: Int { currentRows().count }
@@ -549,18 +648,39 @@ struct AuthPendingRecord: Equatable, Sendable {
 
 final class DirectDenyList: Sendable {
     static let process = DirectDenyList()
-    private let entries = OSAllocatedUnfairLock(initialState: Set<String>())
+    private let entries = OSAllocatedUnfairLock(initialState: Set<AccessDeniedSource>())
 
-    private func key(_ ip: String, _ transport: AuthTransport) -> String {
-        "\(transport.rawValue):\(ip)"
+    private static func transportOrder(_ transport: AuthTransport) -> Int {
+        switch transport {
+        case .serve: return 0
+        case .direct: return 1
+        }
     }
 
     func contains(_ ip: String, transport: AuthTransport = .direct) -> Bool {
-        entries.withLock { $0.contains(key(ip, transport)) }
+        entries.withLock { $0.contains(AccessDeniedSource(ip: ip, transport: transport)) }
     }
 
     func insert(_ ip: String, transport: AuthTransport = .direct) {
-        _ = entries.withLock { $0.insert(key(ip, transport)) }
+        _ = entries.withLock { $0.insert(AccessDeniedSource(ip: ip, transport: transport)) }
+    }
+
+    @discardableResult
+    func remove(_ ip: String, transport: AuthTransport) -> Bool {
+        entries.withLock { $0.remove(AccessDeniedSource(ip: ip, transport: transport)) != nil }
+    }
+
+    func snapshot() -> [AccessDeniedSource] {
+        entries.withLock { entries in
+            entries.sorted { lhs, rhs in
+                let lhsOrder = Self.transportOrder(lhs.transport)
+                let rhsOrder = Self.transportOrder(rhs.transport)
+                if lhsOrder != rhsOrder {
+                    return lhsOrder < rhsOrder
+                }
+                return lhs.ip < rhs.ip
+            }
+        }
     }
 
     func clear() {
@@ -584,8 +704,13 @@ struct DirectAuth {
     var creationRates: [String: [Date]] = [:]
     var lastSeen: [String: Date] = [:]
 
-    init(denied: DirectDenyList = .process) {
+    init(denied: DirectDenyList = .process, loadingDeniedFrom credentials: DirectCredentials? = nil) {
         self.denied = denied
+        if let credentials {
+            for source in credentials.deniedSources {
+                denied.insert(source.ip, transport: source.transport)
+            }
+        }
     }
 
     mutating func reset() {

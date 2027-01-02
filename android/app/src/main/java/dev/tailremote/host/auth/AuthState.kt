@@ -45,6 +45,16 @@ data class RevokeResult(
     val persisted: Boolean
 )
 
+/**
+ * Result of removing one blocked source. [removed] is true when the entry was present and
+ * the live path cleared it; idle/save-failure paths can report false when nothing changed.
+ * [persisted] is false when the store write failed.
+ */
+data class ClearDeniedResult(
+    val removed: Boolean,
+    val persisted: Boolean
+)
+
 sealed class AuthCheck {
     data class Allowed(val grantId: String, val deviceId: String?) : AuthCheck()
     object Denied : AuthCheck()
@@ -135,9 +145,10 @@ class AuthState(
         val loaded = try {
             store.load()
         } catch (_: Throwable) {
-            emptyList()
+            AuthStoreData()
         }
-        devices.addAll(DeviceRecords.sanitize(loaded))
+        devices.addAll(DeviceRecords.sanitize(loaded.devices))
+        denied.addAll(DeniedSources.sanitize(loaded.denied))
     }
 
     // ------------------------------------------------------------------ auth endpoints
@@ -320,6 +331,11 @@ class AuthState(
 
     fun deviceCount(): Int = synchronized(lock) { devices.size }
 
+    /** Blocked source IPs in insertion order (oldest first), never including device data. */
+    fun deniedViews(): List<String> = synchronized(lock) { denied.toList() }
+
+    fun deniedCount(): Int = synchronized(lock) { denied.size }
+
     fun approvePersistent(request: String): ApproveResult {
         synchronized(lock) {
             reapLocked()
@@ -372,12 +388,41 @@ class AuthState(
             if (p.decision != PVOID) return false
             p.decision = PDENY
             p.cookie = ""
-            addDeniedLocked(p.ip)
+            val added = addDeniedLocked(p.ip)
             // Finding J: an in-app deny is answered from the denied-IP set, so the pending
             // entry does not need to occupy the approval queue until the TTL.
             pending.remove(request)
-            log("pair_decision request=$request decision=deny code=${p.code} name=${p.name} peer=${p.ip}")
+            val persisted = if (added) persistLocked() else true
+            log("pair_decision request=$request decision=deny code=${p.code} name=${p.name} peer=${p.ip} persisted=$persisted")
             return true
+        }
+    }
+
+    /**
+     * Remove one source from the persisted deny list. This only lets that source ask again;
+     * it never approves, grants, revokes, or changes trusted devices, cookies, other pending
+     * requests, or rate/failure counters. Any pending Decision=Deny tombstone for the same
+     * source is dropped defensively (the normal in-app deny already removes its pending
+     * entry immediately).
+     */
+    fun clearDenied(peerIp: String): ClearDeniedResult {
+        synchronized(lock) {
+            if (peerIp.isEmpty()) return ClearDeniedResult(removed = false, persisted = true)
+            val it = pending.values.iterator()
+            while (it.hasNext()) {
+                val p = it.next()
+                if (p.decision == PDENY && p.ip == peerIp) {
+                    p.cookie = ""
+                    it.remove()
+                }
+            }
+            if (!denied.remove(peerIp)) {
+                log("denied_source_clear peer=$peerIp removed=false")
+                return ClearDeniedResult(removed = false, persisted = true)
+            }
+            val persisted = persistLocked()
+            log("denied_source_clear peer=$peerIp removed=true persisted=$persisted")
+            return ClearDeniedResult(removed = true, persisted = persisted)
         }
     }
 
@@ -437,13 +482,14 @@ class AuthState(
 
     private fun isDeniedLocked(peerIp: String): Boolean = peerIp.isNotEmpty() && denied.contains(peerIp)
 
-    private fun addDeniedLocked(peerIp: String) {
-        if (peerIp.isEmpty() || denied.contains(peerIp)) return
+    private fun addDeniedLocked(peerIp: String): Boolean {
+        if (peerIp.isEmpty() || denied.contains(peerIp)) return false
         while (denied.size >= MAX_DENIED) {
             val first = denied.firstOrNull() ?: break
             denied.remove(first)
         }
         denied.add(peerIp)
+        return true
     }
 
     private fun attemptsLocked(peerIp: String): FailEntry {
@@ -519,7 +565,7 @@ class AuthState(
 
     private fun persistLocked(): Boolean {
         return try {
-            store.save(ArrayList(devices))
+            store.save(AuthStoreData(devices = ArrayList(devices), denied = ArrayList(denied)))
         } catch (_: Throwable) {
             false
         }

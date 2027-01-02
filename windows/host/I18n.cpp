@@ -58,7 +58,7 @@ constexpr char kEnBlob[] =
     "Update Available (v{version})…\0"
     "Quit\0"
     "Allow \"{name}\" to control this PC?\0"
-    "IP: {ip}\nDenying blocks this IP until TailRemote restarts.\0"
+    "IP: {ip}\nDenying stores this IP on disk and blocks it until removed. Removing only lets it ask again; it does not approve.\0"
     "Pairing code: {code}\0"
     "Approve\0"
     "Deny\0"
@@ -184,6 +184,11 @@ constexpr char kEnBlob[] =
     "Approve only devices you recognize. Compare the pairing code with the browser.\0"
     "Unattended\0"
     "Device limit reached. Revoke a device first.\0"
+    "Blocked sources\0"
+    "No blocked sources.\0"
+    "Remove only unblocks the source so it can ask again; it does not approve the device.\0"
+    "Blocked sources are stored on disk and stay blocked until you remove them.\0"
+    "Remove\0"
     "Firewall: allow inbound TCP 7443 and UDP 1024–65535 from your tailnet, or trust the Tailscale interface (tailscale0 on Linux). Windows Firewall rules are added automatically; third-party firewalls may still need these ports.\0"
     "Firewall: allow inbound TCP 7444 (Direct port, or your custom port if changed) and UDP 1024–65535 (media) in the host firewall.\0";
 

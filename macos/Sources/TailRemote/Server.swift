@@ -185,9 +185,10 @@ actor HostHTTPServer {
         onRevoke: @escaping @MainActor @Sendable (String) -> Int = { _ in 0 },
         onActiveSessions: @escaping @MainActor @Sendable (String) -> Int = { _ in 0 }
     ) {
-        self.credentials = DirectCredentials(settings: settings)
+        let credentials = DirectCredentials(settings: settings)
+        self.credentials = credentials
         self.prompt = prompt
-        self.auth = DirectAuth(denied: denied)
+        self.auth = DirectAuth(denied: denied, loadingDeniedFrom: credentials)
         self.onDeny = onDeny
         self.onRevoke = onRevoke
         self.onActiveSessions = onActiveSessions
@@ -252,6 +253,8 @@ actor HostHTTPServer {
     func stop() async {
         stopped = true
         auth.reset()
+        // Blocked sources persist in settings. Stop clears only the in-memory
+        // mirror; a fresh HostHTTPServer reloads them during initialization.
         auth.denied.clear()
         clearAllAuthFailures()
         directGeneration &+= 1
@@ -454,8 +457,13 @@ actor HostHTTPServer {
     func adminResponse(to request: HTTPRequest) async -> HostResponse {
         guard request.channel == .adminSocket,
               let peerUID = request.peerUID,
-              peerUID == geteuid(),
-              AdminRoutePolicy.allows(method: request.method, path: request.path) else {
+              peerUID == geteuid() else {
+            return .error("Not found.", status: 404)
+        }
+        if request.path == "/api/access/denied/remove", request.method != "POST" {
+            return .error("Method not allowed.", status: 405)
+        }
+        guard AdminRoutePolicy.allows(method: request.method, path: request.path) else {
             return .error("Not found.", status: 404)
         }
         let response = await response(

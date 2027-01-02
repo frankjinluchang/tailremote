@@ -795,6 +795,8 @@ typedef struct {
     tr_access_action_t kind;
     char id[128];
     char label[96];
+    char transport[16];
+    char ip[64];
 } tr_access_job_t;
 
 static void access_url_encode(const char *in, char *out, size_t cap) {
@@ -822,6 +824,7 @@ static void *access_worker_main(void *arg) {
     char enc[512];
     access_url_encode(job->id, enc, sizeof(enc));
     char path[640];
+    char body_buf[320];
     const char *body = "{}";
     /* Non-empty JSON body makes the shared local client send the required
      * Origin header for admin POSTs. */
@@ -829,6 +832,22 @@ static void *access_worker_main(void *arg) {
         snprintf(path, sizeof(path), "/api/access/pending/%s/approve", enc);
     } else if (job->kind == TR_ACCESS_ACT_DENY) {
         snprintf(path, sizeof(path), "/api/access/pending/%s/deny", enc);
+    } else if (job->kind == TR_ACCESS_ACT_REMOVE_DENIED) {
+        snprintf(path, sizeof(path), "/api/access/denied/remove");
+        tr_jb_t jb;
+        tr_jb_init(&jb, 128);
+        tr_jb_obj_begin(&jb);
+        tr_jb_kv_str(&jb, "ip", job->ip);
+        tr_jb_kv_str(&jb, "transport", job->transport);
+        tr_jb_obj_end(&jb);
+        size_t blen = 0;
+        char *json = tr_jb_take(&jb, &blen);
+        if (json && blen > 0 && blen < sizeof(body_buf)) {
+            memcpy(body_buf, json, blen);
+            body_buf[blen] = '\0';
+            body = body_buf;
+        }
+        free(json);
     } else {
         snprintf(path, sizeof(path), "/api/access/devices/%s/revoke", enc);
     }
@@ -859,9 +878,12 @@ static void *access_worker_main(void *arg) {
         } else if (!ok) {
             snprintf(err, sizeof(err), "Could not reach TailRemote host");
         } else if (rstatus == 404) {
-            snprintf(err, sizeof(err), "%s",
-                     job->kind == TR_ACCESS_ACT_REVOKE
-                         ? "Device is no longer available" : "Request is no longer available");
+            if (job->kind == TR_ACCESS_ACT_REVOKE)
+                snprintf(err, sizeof(err), "%s", "Device is no longer available");
+            else if (job->kind == TR_ACCESS_ACT_REMOVE_DENIED)
+                snprintf(err, sizeof(err), "%s", "Blocked source is no longer available");
+            else
+                snprintf(err, sizeof(err), "%s", "Request is no longer available");
         } else if (rstatus == 409) {
             snprintf(err, sizeof(err), "%s", "Request was already handled");
         } else if (rstatus == 403) {
@@ -944,6 +966,8 @@ void tr_panel_poll_access_result(tr_wl_panel_t *p, int64_t now) {
             if (sessions == 1) snprintf(toast, sizeof(toast), "Revoked %s (1 session closed)", who);
             else if (sessions > 1) snprintf(toast, sizeof(toast), "Revoked %s (%d sessions closed)", who, sessions);
             else snprintf(toast, sizeof(toast), "Revoked %s", who);
+        } else if (kind == TR_ACCESS_ACT_REMOVE_DENIED) {
+            snprintf(toast, sizeof(toast), "Removed %s from blocked sources", who);
         } else {
             snprintf(toast, sizeof(toast), "Device updated");
         }
@@ -993,6 +1017,17 @@ static void access_remove_device_at(tr_panel_state_t *st, size_t idx) {
     st->access_device_count--;
 }
 
+static void access_remove_denied_at(tr_panel_state_t *st, size_t idx) {
+    if (!st || idx >= st->access_denied_count) return;
+    if (idx + 1 < st->access_denied_count) {
+        memmove(&st->access_denied[idx], &st->access_denied[idx + 1],
+                (st->access_denied_count - idx - 1) * sizeof(st->access_denied[0]));
+    }
+    memset(&st->access_denied[st->access_denied_count - 1], 0,
+           sizeof(st->access_denied[0]));
+    st->access_denied_count--;
+}
+
 static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int index) {
     if (!p || !p->state.access_enabled) return;
     if (p->state.access_busy_id[0]) return;
@@ -1000,6 +1035,8 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
 
     char id[128] = {0};
     char label[96] = {0};
+    char transport[16] = {0};
+    char ip[64] = {0};
     int sessions = 0;
     tr_panel_access_pending_t pending_rec;
     memset(&pending_rec, 0, sizeof(pending_rec));
@@ -1017,6 +1054,13 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
         snprintf(label, sizeof(label), "%s",
                  tr_panel_access_display_label(rec->name, rec->login, rec->ip));
         sessions = rec->active_sessions;
+    } else if (kind == TR_ACCESS_ACT_REMOVE_DENIED) {
+        if ((size_t)index >= p->state.access_denied_count) return;
+        const tr_panel_access_denied_t *rec = &p->state.access_denied[index];
+        snprintf(ip, sizeof(ip), "%s", rec->ip);
+        snprintf(label, sizeof(label), "%s", rec->ip);
+        snprintf(transport, sizeof(transport), "%s", rec->transport);
+        snprintf(id, sizeof(id), "%s|%s", rec->transport, rec->ip);
     } else {
         return;
     }
@@ -1052,6 +1096,9 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
         } else if (kind == TR_ACCESS_ACT_DENY) {
             access_remove_pending_at(&p->state, (size_t)index);
             snprintf(toast, sizeof(toast), "Denied %s", label[0] ? label : "device");
+        } else if (kind == TR_ACCESS_ACT_REMOVE_DENIED) {
+            access_remove_denied_at(&p->state, (size_t)index);
+            snprintf(toast, sizeof(toast), "Removed %s from blocked sources", label[0] ? label : "source");
         } else {
             access_remove_device_at(&p->state, (size_t)index);
             if (sessions == 1) snprintf(toast, sizeof(toast), "Revoked %s (1 session closed)", label[0] ? label : "device");
@@ -1075,6 +1122,8 @@ static void action_access_click(tr_wl_panel_t *p, tr_access_action_t kind, int i
     job->kind = kind;
     snprintf(job->id, sizeof(job->id), "%s", id);
     snprintf(job->label, sizeof(job->label), "%s", label);
+    snprintf(job->transport, sizeof(job->transport), "%s", transport);
+    snprintf(job->ip, sizeof(job->ip), "%s", ip);
 
     snprintf(p->state.access_busy_id, sizeof(p->state.access_busy_id), "%s", id);
     p->state.access_busy_kind = kind;
@@ -1371,6 +1420,9 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         break;
     case TR_HIT_ACCESS_REVOKE:
         action_access_click(p, TR_ACCESS_ACT_REVOKE, hit.peer_index);
+        break;
+    case TR_HIT_ACCESS_REMOVE_DENIED:
+        action_access_click(p, TR_ACCESS_ACT_REMOVE_DENIED, hit.peer_index);
         break;
     default:
         break;

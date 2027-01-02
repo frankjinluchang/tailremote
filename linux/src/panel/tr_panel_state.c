@@ -506,6 +506,7 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
     st->access_error[0] = '\0';
     st->access_pending_count = 0;
     st->access_device_count = 0;
+    st->access_denied_count = 0;
     if (st->access_enabled) {
         const tr_jv_t *pending = tr_jv_get(root, "pending");
         if (tr_jv_is_arr(pending)) {
@@ -552,6 +553,22 @@ static bool fetch_local_access_port(uint16_t port, tr_panel_state_t *st) {
                 st->access_devices[st->access_device_count++] = rec;
             }
         }
+        const tr_jv_t *denied = tr_jv_get(root, "denied");
+        if (tr_jv_is_arr(denied)) {
+            size_t n = tr_jv_len(denied);
+            for (size_t i = 0; i < n && st->access_denied_count < TR_PANEL_ACCESS_MAX_DENIED; ++i) {
+                const tr_jv_t *item = tr_jv_at(denied, i);
+                if (!tr_jv_is_obj(item)) continue;
+                tr_panel_access_denied_t rec;
+                memset(&rec, 0, sizeof(rec));
+                access_copy_field(item, "ip", rec.ip, sizeof(rec.ip));
+                access_copy_field(item, "transport", rec.transport, sizeof(rec.transport));
+                if (!rec.ip[0] ||
+                    (strcmp(rec.transport, "serve") != 0 && strcmp(rec.transport, "direct") != 0))
+                    continue;
+                st->access_denied[st->access_denied_count++] = rec;
+            }
+        }
     }
     st->access_loaded = true;
     tr_json_free(root);
@@ -592,8 +609,10 @@ static void populate_sample_access(tr_panel_state_t *st) {
     int64_t now = (int64_t)time(NULL);
     memset(st->access_pending, 0, sizeof(st->access_pending));
     memset(st->access_devices, 0, sizeof(st->access_devices));
+    memset(st->access_denied, 0, sizeof(st->access_denied));
     st->access_pending_count = 2;
     st->access_device_count = 2;
+    st->access_denied_count = 2;
     st->access_enabled = true;
     st->access_loaded = true;
     st->access_error[0] = '\0';
@@ -644,6 +663,14 @@ static void populate_sample_access(tr_panel_state_t *st) {
     d1->active_sessions = 0;
     d1->unattended = true;
     d1->secure = true;
+
+    tr_panel_access_denied_t *b0 = &st->access_denied[0];
+    snprintf(b0->ip, sizeof(b0->ip), "100.64.0.77");
+    snprintf(b0->transport, sizeof(b0->transport), "serve");
+
+    tr_panel_access_denied_t *b1 = &st->access_denied[1];
+    snprintf(b1->ip, sizeof(b1->ip), "100.64.0.88");
+    snprintf(b1->transport, sizeof(b1->transport), "direct");
 }
 
 void tr_panel_init_state_defaults(tr_panel_state_t *st) {
@@ -839,6 +866,17 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
                    src->access_device_count * sizeof(dst->access_devices[0]));
             changed = true;
         }
+        if (dst->access_denied_count != src->access_denied_count) {
+            dst->access_denied_count = src->access_denied_count;
+            changed = true;
+        }
+        if (src->access_denied_count > 0 &&
+            memcmp(dst->access_denied, src->access_denied,
+                   src->access_denied_count * sizeof(dst->access_denied[0])) != 0) {
+            memcpy(dst->access_denied, src->access_denied,
+                   src->access_denied_count * sizeof(dst->access_denied[0]));
+            changed = true;
+        }
         if (!src->access_enabled) {
             if (dst->access_pending_count != 0) {
                 dst->access_pending_count = 0;
@@ -846,6 +884,10 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
             }
             if (dst->access_device_count != 0) {
                 dst->access_device_count = 0;
+                changed = true;
+            }
+            if (dst->access_denied_count != 0) {
+                dst->access_denied_count = 0;
                 changed = true;
             }
         }
@@ -993,11 +1035,18 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
         st->access_enabled = false;
         st->access_pending_count = 0;
         st->access_device_count = 0;
+        st->access_denied_count = 0;
     } else {
+        const char *preview_access_denied_only = getenv("TAILREMOTE_PREVIEW_ACCESS_DENIED_ONLY");
+        if (preview_access_denied_only && preview_access_denied_only[0] == '1') {
+            st->access_pending_count = 0;
+            st->access_device_count = 0;
+        }
         const char *preview_access_empty = getenv("TAILREMOTE_PREVIEW_ACCESS_EMPTY");
         if (preview_access_empty && preview_access_empty[0] == '1') {
             st->access_pending_count = 0;
             st->access_device_count = 0;
+            st->access_denied_count = 0;
         }
         const char *preview_access_error = getenv("TAILREMOTE_PREVIEW_ACCESS_ERROR");
         if (preview_access_error && preview_access_error[0] &&
@@ -1021,6 +1070,12 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
             if (busy_id && busy_kind != TR_ACCESS_ACT_NONE) {
                 snprintf(st->access_busy_id, sizeof(st->access_busy_id), "%s", busy_id);
                 st->access_busy_kind = busy_kind;
+                st->access_busy_until_ms = tr_panel_monotonic_ms() + 60000;
+            }
+            if (strcmp(preview_access_busy, "remove") == 0 && st->access_denied_count > 0) {
+                snprintf(st->access_busy_id, sizeof(st->access_busy_id), "%s|%s",
+                         st->access_denied[0].transport, st->access_denied[0].ip);
+                st->access_busy_kind = TR_ACCESS_ACT_REMOVE_DENIED;
                 st->access_busy_until_ms = tr_panel_monotonic_ms() + 60000;
             }
         }

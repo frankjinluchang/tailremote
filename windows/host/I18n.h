@@ -173,6 +173,11 @@ enum class Key {
     AccessPendingHint,
     AccessUnattended,
     AccessDeviceLimit,
+    AccessDeniedTitle,
+    AccessDeniedEmpty,
+    AccessDeniedHint,
+    AccessDeniedStoredHint,
+    AccessRemove,
 
     // Firewall port guidance shown in the Share panel (English-only).
     FirewallTailscaleNote,

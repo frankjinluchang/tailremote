@@ -75,7 +75,8 @@ inline HWND &vddWindow = dialogs.vddWindow, &vddStatusLbl = dialogs.vddStatusLbl
             &vddInstallBtn = dialogs.vddInstallBtn, &vddCancelBtn = dialogs.vddCancelBtn;
 inline HWND &accessWindow = dialogs.accessWindow, &accessApproveBtn = dialogs.accessApproveBtn,
             &accessDenyBtn = dialogs.accessDenyBtn,
-            &accessRevokeBtn = dialogs.accessRevokeBtn, &accessCloseBtn = dialogs.accessCloseBtn,
+            &accessRevokeBtn = dialogs.accessRevokeBtn, &accessRemoveBtn = dialogs.accessRemoveBtn,
+            &accessCloseBtn = dialogs.accessCloseBtn,
             &accessRefreshBtn = dialogs.accessRefreshBtn;
 inline bool &accessBusy = dialogs.accessBusy, &accessActing = dialogs.accessActing,
             &accessLoaded = dialogs.accessLoaded, &accessError = dialogs.accessError;

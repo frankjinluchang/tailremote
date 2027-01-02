@@ -214,11 +214,17 @@ void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h)
                              ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
         size_t devices = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
                              ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+        size_t denied = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                            ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
         int pending_h = pending > 0
             ? (int)pending * TR_ACCESS_PENDING_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
         int devices_h = devices > 0
             ? (int)devices * TR_ACCESS_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
-        int h = 80 + pending_h + 18 + 24 + devices_h + 14 + TR_HOST_OPTIONS_H + TR_FOOTER_H;
+        int denied_h = denied > 0
+            ? (int)denied * TR_ACCESS_DENIED_ROW_H + 2 * TR_ACCESS_PAD_Y : TR_ACCESS_EMPTY_H;
+        int h = 80 + pending_h + 18 + 24 + devices_h + 18 + 24 + denied_h +
+                TR_ACCESS_DENIED_NOTE_GAP + TR_ACCESS_DENIED_NOTE_H +
+                14 + TR_HOST_OPTIONS_H + TR_FOOTER_H;
         if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
         if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
         if (out_w) *out_w = w;
@@ -498,6 +504,8 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
                              ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
         size_t devices = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
                              ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+        size_t denied = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                            ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
         double pending_h = pending > 0
             ? (double)pending * TR_ACCESS_PENDING_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
         l->access_pending_title_y = oy + 54.0;
@@ -507,7 +515,14 @@ void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_sta
         double devices_h = devices > 0
             ? (double)devices * TR_ACCESS_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
         l->access_devices_card = (tr_rect_t){ ox + m, devices_y, cw, devices_h };
-        l->body_content_bottom = devices_y + devices_h;
+        l->access_denied_title_y = devices_y + devices_h + 18.0;
+        double denied_y = l->access_denied_title_y + 24.0;
+        double denied_h = denied > 0
+            ? (double)denied * TR_ACCESS_DENIED_ROW_H + 2.0 * TR_ACCESS_PAD_Y : (double)TR_ACCESS_EMPTY_H;
+        l->access_denied_card = (tr_rect_t){ ox + m, denied_y, cw, denied_h };
+        l->body_content_bottom = denied_y + denied_h +
+                                 (double)TR_ACCESS_DENIED_NOTE_GAP +
+                                 (double)TR_ACCESS_DENIED_NOTE_H;
     }
 
     /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
@@ -598,6 +613,10 @@ tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, doub
     return access_row_rect(&l->access_devices_card, idx, (double)TR_ACCESS_ROW_H, scroll_y);
 }
 
+tr_rect_t tr_panel_access_denied_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
+    return access_row_rect(&l->access_denied_card, idx, (double)TR_ACCESS_DENIED_ROW_H, scroll_y);
+}
+
 /* Pending-row actions sit on a dedicated bottom line: Approve and Deny
  * (right-aligned), keeping the request details readable above them. */
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row) {
@@ -626,6 +645,16 @@ tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row) {
         row->x + row->w - ((double)TR_CARD_PAD - 1.0) - (double)TR_ACCESS_REVOKE_W,
         row->y + 4.0,
         (double)TR_ACCESS_REVOKE_W,
+        (double)TR_ACCESS_BTN_H
+    };
+    return r;
+}
+
+tr_rect_t tr_panel_access_remove_btn_rect(const tr_rect_t *row) {
+    tr_rect_t r = {
+        row->x + row->w - ((double)TR_CARD_PAD - 1.0) - (double)TR_ACCESS_REMOVE_W,
+        row->y + (row->h - (double)TR_ACCESS_BTN_H) * 0.5,
+        (double)TR_ACCESS_REMOVE_W,
         (double)TR_ACCESS_BTN_H
     };
     return r;
@@ -786,6 +815,21 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                 return h;
             }
         }
+        if (rect_contains(l->access_denied_card, x, y) &&
+            y >= l->access_denied_card.y + (double)TR_ACCESS_PAD_Y &&
+            y <= l->access_denied_card.y + l->access_denied_card.h - (double)TR_ACCESS_PAD_Y) {
+            size_t n = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                           ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
+            for (size_t i = 0; i < n; ++i) {
+                tr_rect_t row = tr_panel_access_denied_row_rect(l, i, 0.0);
+                if (!rect_contains(row, x, y)) continue;
+                h.peer_index = (int)i;
+                if (ready && rect_contains(tr_panel_access_remove_btn_rect(&row), x, y)) {
+                    h.kind = TR_HIT_ACCESS_REMOVE_DENIED;
+                }
+                return h;
+            }
+        }
         return h;
     }
 
@@ -861,6 +905,12 @@ bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int
             for (size_t i = 0; i < dn; ++i) {
                 tr_rect_t row = tr_panel_access_device_row_rect(l, i, 0.0);
                 TARGET(TR_HIT_ACCESS_REVOKE, tr_panel_access_revoke_btn_rect(&row), true, (int)i);
+            }
+            size_t bn = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                            ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
+            for (size_t i = 0; i < bn; ++i) {
+                tr_rect_t row = tr_panel_access_denied_row_rect(l, i, 0.0);
+                TARGET(TR_HIT_ACCESS_REMOVE_DENIED, tr_panel_access_remove_btn_rect(&row), true, (int)i);
             }
         }
     }

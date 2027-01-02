@@ -9,15 +9,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AuthStateTest {
-    private class FakeStore : DeviceStore {
-        var devices: List<DeviceRecord> = emptyList()
+    private class FakeStore(
+        var devices: List<DeviceRecord> = emptyList(),
+        var denied: List<String> = emptyList()
+    ) : DeviceStore {
         var failSave = false
         var saves = 0
-        override fun load(): List<DeviceRecord> = devices
-        override fun save(devices: List<DeviceRecord>): Boolean {
+        override fun load(): AuthStoreData = AuthStoreData(devices, denied)
+        override fun save(data: AuthStoreData): Boolean {
             saves++
             if (failSave) return false
-            this.devices = devices.toList()
+            devices = data.devices.toList()
+            denied = data.denied.toList()
             return true
         }
     }
@@ -243,6 +246,163 @@ class AuthStateTest {
 
         val other = pairRequest(auth, peer = ip2)
         assertEquals(202, other.status)
+    }
+
+    @Test
+    fun deniedSourcePersistsAcrossAuthStateRecreationAndRemovalAllowsFreshPrompt() {
+        val store = FakeStore()
+        val (auth, _, _) = newAuth(store)
+        val request = requestId(pairRequest(auth))
+        assertTrue(auth.deny(request))
+        assertTrue(auth.isDenied(ip))
+        assertEquals(listOf(ip), auth.deniedViews())
+        assertEquals(listOf(ip), store.denied)
+
+        val (restarted, _, _) = newAuth(store)
+        assertTrue(restarted.isDenied(ip))
+        assertEquals(listOf(ip), restarted.deniedViews())
+        assertEquals(403, restarted.authInfo(ip, true).status)
+        assertEquals(403, pairRequest(restarted).status)
+        val stillDenied = restarted.pairResult(JSONObject().put("request", request), ip, true)
+        assertEquals(403, stillDenied.status)
+        assertTrue(stillDenied.body.getBoolean("denied"))
+
+        val cleared = restarted.clearDenied(ip)
+        assertTrue(cleared.removed)
+        assertTrue(cleared.persisted)
+        assertFalse(restarted.isDenied(ip))
+        assertTrue(restarted.deniedViews().isEmpty())
+        assertTrue(store.denied.isEmpty())
+        assertEquals(200, restarted.authInfo(ip, true).status)
+
+        // The denied request was already removed from the pending queue, and clearing the
+        // block does not approve or create a trusted device.
+        val old = restarted.pairResult(JSONObject().put("request", request), ip, true)
+        assertEquals(410, old.status)
+        assertEquals(0, restarted.deviceCount())
+        assertEquals(0, restarted.pendingCount())
+
+        // Remove only lets the source ask again: a fresh pair request returns 202 + pending.
+        val fresh = pairRequest(restarted, name = "Fresh")
+        assertEquals(202, fresh.status)
+        assertEquals(1, restarted.pendingCount())
+        val freshResult = restarted.pairResult(JSONObject().put("request", requestId(fresh)), ip, true)
+        assertEquals(202, freshResult.status)
+        assertEquals("pending", freshResult.body.getString("status"))
+        assertEquals(0, restarted.deviceCount())
+
+        val (again, _, _) = newAuth(store)
+        assertFalse(again.isDenied(ip))
+        assertTrue(again.deniedViews().isEmpty())
+        assertEquals(202, pairRequest(again).status)
+    }
+
+    @Test
+    fun clearDeniedOnlyRemovesTheRequestedSourceAndLeavesTrustedAccessAlone() {
+        val store = FakeStore()
+        val (auth, _, _) = newAuth(store)
+        val trustedRequest = requestId(pairRequest(auth, name = "Trusted", peer = ip))
+        val approved = auth.approvePersistent(trustedRequest)
+        assertTrue(approved.ok)
+        val cookie = rawCookie(auth.pairResult(JSONObject().put("request", trustedRequest), ip, true))
+        val grant = auth.authenticate("tr_sess=$cookie", ip, true) as AuthCheck.Allowed
+        assertEquals(1, auth.deviceCount())
+
+        val deniedReqA = requestId(pairRequest(auth, name = "Denied A", peer = ip))
+        assertTrue(auth.deny(deniedReqA))
+        val otherIp = "10.0.0.7"
+        val deniedReqB = requestId(pairRequest(auth, name = "Denied B", peer = otherIp))
+        assertTrue(auth.deny(deniedReqB))
+        assertEquals(listOf(ip, otherIp), auth.deniedViews())
+        assertEquals(403, pairRequest(auth, peer = ip).status)
+        assertEquals(403, pairRequest(auth, peer = otherIp).status)
+        assertTrue(auth.authenticate("tr_sess=$cookie", ip, true) is AuthCheck.Allowed)
+        assertTrue(auth.isGrantActive(grant.grantId))
+
+        val savesBefore = store.saves
+        val cleared = auth.clearDenied(ip)
+        assertTrue(cleared.removed)
+        assertTrue(cleared.persisted)
+        assertEquals(listOf(otherIp), auth.deniedViews())
+        assertEquals(listOf(otherIp), store.denied)
+        assertEquals(1, auth.deviceCount())
+        assertTrue(auth.isGrantActive(grant.grantId))
+        val stillTrusted = auth.authenticate("tr_sess=$cookie", ip, true) as AuthCheck.Allowed
+        assertEquals(grant.grantId, stillTrusted.grantId)
+        assertEquals(savesBefore + 1, store.saves)
+
+        val missing = auth.clearDenied(ip)
+        assertFalse(missing.removed)
+        assertTrue(missing.persisted)
+        assertEquals(savesBefore + 1, store.saves)
+        val blank = auth.clearDenied("")
+        assertFalse(blank.removed)
+        assertTrue(blank.persisted)
+        assertEquals(savesBefore + 1, store.saves)
+
+        assertEquals(403, pairRequest(auth, peer = otherIp).status)
+        val fresh = pairRequest(auth, name = "Fresh A", peer = ip)
+        assertEquals(202, fresh.status)
+        assertEquals(1, auth.pendingCount())
+        assertEquals(1, auth.deviceCount())
+    }
+
+    @Test
+    fun deniedSourceLoadValidatesDeduplicatesAndKeepsNewest64() {
+        val store = FakeStore().apply {
+            denied = listOf("not-an-ip", "10.0.0.1") +
+                (1..66).map { "10.0.4.$it" } +
+                listOf("10.0.4.66", "", "fe80::1%wlan0")
+        }
+        val (auth, _, _) = newAuth(store)
+        val expected = (4..66).map { "10.0.4.$it" } + "fe80::1%wlan0"
+        assertEquals(expected, auth.deniedViews())
+        assertEquals(64, auth.deniedCount())
+    }
+
+    @Test
+    fun deniedSourcesEvictOldestAt64AndSurviveRecreationInOrder() {
+        val store = FakeStore()
+        val (auth, _, _) = newAuth(store)
+        val peers = (1..65).map { "10.0.5.$it" }
+        for (peer in peers) {
+            val req = requestId(pairRequest(auth, name = "Peer", peer = peer))
+            assertTrue(auth.deny(req))
+            assertEquals(0, auth.pendingCount())
+        }
+        val expected = peers.drop(1)
+        assertEquals(64, auth.deniedViews().size)
+        assertEquals(expected, auth.deniedViews())
+        assertEquals(expected, store.denied)
+        assertFalse(auth.isDenied(peers.first()))
+        assertTrue(auth.isDenied(peers.last()))
+
+        val (restarted, _, _) = newAuth(store)
+        assertEquals(expected, restarted.deniedViews())
+        assertFalse(restarted.isDenied(peers.first()))
+        assertTrue(restarted.isDenied(peers.last()))
+        assertEquals(202, pairRequest(restarted, name = "Evicted", peer = peers.first()).status)
+        assertEquals(403, pairRequest(restarted, name = "Still blocked", peer = peers.last()).status)
+    }
+
+    @Test
+    fun clearDeniedSaveFailureUnblocksCurrentStateButLeavesTheStoreBlocked() {
+        val store = FakeStore()
+        val (auth, _, _) = newAuth(store)
+        val req = requestId(pairRequest(auth))
+        assertTrue(auth.deny(req))
+        store.failSave = true
+
+        val cleared = auth.clearDenied(ip)
+        assertTrue(cleared.removed)
+        assertFalse(cleared.persisted)
+        assertFalse(auth.isDenied(ip))
+        assertEquals(listOf(ip), store.denied)
+        assertEquals(202, pairRequest(auth).status)
+
+        val (restarted, _, _) = newAuth(store)
+        assertTrue(restarted.isDenied(ip))
+        assertEquals(403, pairRequest(restarted).status)
     }
 
     @Test

@@ -23,6 +23,12 @@ import java.util.Locale
  * could not be persisted (device store write failure) is reported explicitly: the grant is
  * gone for this sharing period but would return after a restart.
  *
+ * The "Blocked sources" section lists denied source IPs from the same persisted store and
+ * lets the user remove one. Denied sources stay blocked, across Stop/Start sharing and app
+ * restarts, until removed; removing only lets that source ask again and never approves it.
+ * It follows the same live-service/store/idle split as trusted devices, with the store path
+ * preserving trusted devices and the service path preserving live grants and sessions.
+ *
  * While sharing with an initialized auth state this uses the HostService (live grants and
  * owned sessions are cleaned up). When no host service exists it manages the app-private
  * persistent store directly, with no service or HTTP listener started. During a service
@@ -34,11 +40,18 @@ class DevicesActivity : AdminActivity() {
     private lateinit var listView: LinearLayout
     private lateinit var emptyView: TextView
     private lateinit var noticeView: TextView
+    private lateinit var blockedListView: LinearLayout
+    private lateinit var blockedEmptyView: TextView
+    private lateinit var blockedNoticeView: TextView
     private lateinit var lockNoteView: TextView
     private var snapshot: List<DeviceView> = emptyList()
     private var notice = ""
     private var noticeIsError = false
     private var canRevoke = true
+    private var blockedSnapshot: List<String> = emptyList()
+    private var blockedNotice = ""
+    private var blockedNoticeIsError = false
+    private var canRemoveBlocked = true
     private val deviceAdmin by lazy { DeviceAdmin(DeviceStores.open(filesDir)) }
 
     private val tick = object : Runnable {
@@ -86,6 +99,23 @@ class DevicesActivity : AdminActivity() {
         root.addView(emptyView)
         listView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(listView)
+        root.addView(label(getString(R.string.blocked_sources_title), 26f, TEXT, bold = true).apply {
+            setPadding(0, dp(28), 0, 0)
+        })
+        root.addView(label(getString(R.string.blocked_sources_storage_note), 14f, MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+        root.addView(label(getString(R.string.blocked_sources_remove_note), 14f, MUTED).apply {
+            setPadding(0, dp(4), 0, 0)
+        })
+        blockedNoticeView = label("", 14f, MUTED).apply { setPadding(0, dp(10), 0, 0) }
+        root.addView(blockedNoticeView)
+        blockedEmptyView = label("", 15f, MUTED).apply {
+            setPadding(0, dp(20), 0, 0)
+        }
+        root.addView(blockedEmptyView)
+        blockedListView = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(blockedListView)
         scroll.addView(root)
         return scroll
     }
@@ -105,6 +135,17 @@ class DevicesActivity : AdminActivity() {
             canRevoke = can
             rebuild(views, can)
         }
+        val blocked = try {
+            if (svc != null && authReady) svc.deniedViews() else deviceAdmin.deniedViews()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val canBlocked = svc == null || authReady
+        if (blocked != blockedSnapshot || canBlocked != canRemoveBlocked) {
+            blockedSnapshot = blocked
+            canRemoveBlocked = canBlocked
+            rebuildBlocked(blocked, canBlocked)
+        }
         val serviceStarting = svc != null && !authReady
         noticeView.text = when {
             notice.isNotEmpty() -> notice
@@ -112,12 +153,21 @@ class DevicesActivity : AdminActivity() {
             else -> ""
         }
         noticeView.setTextColor(if (notice.isNotEmpty() && noticeIsError) ERROR_COLOR else MUTED)
+        blockedNoticeView.text = blockedNotice
+        blockedNoticeView.setTextColor(if (blockedNotice.isNotEmpty() && blockedNoticeIsError) ERROR_COLOR else MUTED)
         lockNoteView.text = if (noDeviceLock()) {
             "No screen lock set: revoking without device authentication."
         } else {
             ""
         }
         emptyView.visibility = if (views.isEmpty()) View.VISIBLE else View.GONE
+        if (blocked.isEmpty()) {
+            blockedEmptyView.text = getString(R.string.blocked_sources_empty)
+            blockedEmptyView.visibility = View.VISIBLE
+        } else {
+            blockedEmptyView.text = ""
+            blockedEmptyView.visibility = View.GONE
+        }
     }
 
     private fun rebuild(views: List<DeviceView>, canRevoke: Boolean) {
@@ -177,6 +227,77 @@ class DevicesActivity : AdminActivity() {
                 }
             }
             .show()
+    }
+
+    private fun rebuildBlocked(blocked: List<String>, canRemove: Boolean) {
+        blockedListView.removeAllViews()
+        for (ip in blocked) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(CARD)
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+            }
+            card.addView(label(ip, 16f, TEXT, bold = true))
+            val remove = Button(this).apply {
+                text = getString(R.string.blocked_sources_remove_button)
+                setTextColor(android.graphics.Color.WHITE)
+                backgroundTintList = android.content.res.ColorStateList.valueOf(ACCENT)
+                textSize = 13f
+                isEnabled = canRemove
+                alpha = if (canRemove) 1f else 0.5f
+                setOnClickListener { removeBlocked(ip) }
+            }
+            card.addView(remove, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) })
+            blockedListView.addView(card)
+        }
+    }
+
+    private fun removeBlocked(ip: String) {
+        val svc = HostRuntime.service
+        if (svc != null) {
+            if (!svc.hasAuthState()) {
+                blockedNotice = getString(R.string.blocked_sources_starting)
+                blockedNoticeIsError = true
+                adminLog("ui_clear_denied source=$ip unavailable=service_auth")
+                refresh()
+                return
+            }
+            val r = svc.clearDenied(ip)
+            if (r == null) {
+                blockedNotice = getString(R.string.blocked_sources_starting)
+                blockedNoticeIsError = true
+                adminLog("ui_clear_denied source=$ip unavailable=missing_auth")
+                refresh()
+                return
+            }
+            adminLog("ui_clear_denied source=$ip removed=${r.removed} persisted=${r.persisted}")
+            blockedNotice = when {
+                r.persisted && !r.removed -> getString(R.string.blocked_sources_missing)
+                r.persisted && r.removed -> getString(R.string.blocked_sources_removed)
+                r.removed -> getString(R.string.blocked_sources_save_failed)
+                else -> getString(R.string.blocked_sources_remove_failed)
+            }
+            blockedNoticeIsError = !r.persisted
+            refresh()
+            return
+        }
+        // No host service: idle direct-store path. There are no live grants or pending entries.
+        val r = deviceAdmin.clearDenied(ip)
+        adminLog("ui_clear_denied source=$ip removed=${r.removed} persisted=${r.persisted} idle=true")
+        blockedNotice = when {
+            r.persisted && !r.removed -> getString(R.string.blocked_sources_missing)
+            r.persisted && r.removed -> getString(R.string.blocked_sources_removed)
+            else -> getString(R.string.blocked_sources_remove_failed)
+        }
+        blockedNoticeIsError = !r.persisted
+        refresh()
     }
 
     private fun revoke(d: DeviceView) {

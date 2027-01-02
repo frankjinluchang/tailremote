@@ -57,6 +57,7 @@ struct DirectAuth {
 
     http::DirectTls tls;
     std::wstring credentialsPath;
+    std::wstring deniedPath;
     std::vector<Credential> trusted;
     std::vector<Pending> pending;
     std::vector<AuthDenied> denied;
@@ -66,6 +67,7 @@ struct DirectAuth {
 
     bool load(const std::wstring& dir);
     bool save() const;
+    bool saveDenied() const;
     void resetSessions();
     void resetTransport(AuthTransport transport);
 };

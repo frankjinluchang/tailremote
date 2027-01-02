@@ -99,7 +99,10 @@ class InputProbeActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.rgb(245, 247, 250))
-            setPadding(dp(24), dp(24), dp(24), dp(12))
+            // The CI emulator is 320x640 at 160 dpi (1 px = 1 dp). Keep the bottom
+            // padding clear of the gesture/navigation bar when the ScrollView below
+            // absorbs the remaining height instead of using a fixed 280 dp height.
+            setPadding(dp(24), dp(24), dp(24), dp(32))
             isFocusable = true
             isFocusableInTouchMode = true
         }
@@ -129,7 +132,7 @@ class InputProbeActivity : Activity() {
         }
         root.addView(tap, LinearLayout.LayoutParams(
             LinearLayoutParams.MATCH_PARENT,
-            dp(124)
+            dp(96)
         ))
         tapTarget = tap
 
@@ -187,7 +190,8 @@ class InputProbeActivity : Activity() {
         scroll.addView(rows)
         root.addView(scroll, LinearLayout.LayoutParams(
             LinearLayoutParams.MATCH_PARENT,
-            dp(280)
+            0,
+            1f
         ))
         scrollView = scroll
 
@@ -226,6 +230,7 @@ class InputProbeActivity : Activity() {
 
         setContentView(root)
         rootView = root
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateTargets() }
         root.requestFocus()
         edit.clearFocus()
         root.post { updateTargets() }
@@ -254,14 +259,27 @@ class InputProbeActivity : Activity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) updateTargets()
+    }
+
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         backPressed = true
         super.onBackPressed()
     }
 
+    private fun markNotReady() {
+        ready = false
+        targetsJson = JSONObject()
+    }
+
     private fun updateTargets() {
-        if (!resumed) return
+        if (!resumed) {
+            markNotReady()
+            return
+        }
         val dw: Int
         val dh: Int
         try {
@@ -278,9 +296,13 @@ class InputProbeActivity : Activity() {
                 dh = dm.heightPixels
             }
         } catch (_: Throwable) {
+            markNotReady()
             return
         }
-        if (dw <= 1 || dh <= 1) return
+        if (dw <= 1 || dh <= 1) {
+            markNotReady()
+            return
+        }
         displayWidth = dw
         displayHeight = dh
 
@@ -306,10 +328,14 @@ class InputProbeActivity : Activity() {
                 .put("ny", normalized(cy, dh))
         }
 
-        val tap = targetOf(tapTarget) ?: return
-        val drag = targetOf(seekBar) ?: return
-        val scroll = targetOf(scrollView) ?: return
-        val edit = targetOf(editText) ?: return
+        val tap = targetOf(tapTarget)
+        val drag = targetOf(seekBar)
+        val scroll = targetOf(scrollView)
+        val edit = targetOf(editText)
+        if (tap == null || drag == null || scroll == null || edit == null) {
+            markNotReady()
+            return
+        }
         try {
             val left = drag.getInt("left")
             val right = drag.getInt("right")
@@ -322,6 +348,7 @@ class InputProbeActivity : Activity() {
                 .put("toNx", normalized(toX, dw))
                 .put("toNy", normalized(cy, dh))
         } catch (_: Throwable) {
+            markNotReady()
             return
         }
         val targets = JSONObject()

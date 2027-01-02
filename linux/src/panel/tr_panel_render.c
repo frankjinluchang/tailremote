@@ -355,6 +355,63 @@ static void access_draw_device_rows(const tr_gfx_t *g, cairo_t *cr, const tr_lay
     }
 }
 
+static void access_draw_denied_rows(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                    const tr_palette_t *pal, const tr_panel_state_t *st,
+                                    double scroll_y, tr_hit_t hovered, tr_hit_t pressed) {
+    const tr_text_style_t f_peer = { "Inter, Sans", 13.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_sub = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_pbtn = { "Inter, Sans", 11.5, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+    size_t n = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                   ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
+    bool any_busy = st->access_busy_id[0] != '\0';
+    bool ready = st->host_running && st->access_enabled && !any_busy;
+
+    for (size_t i = 0; i < n; ++i) {
+        const tr_panel_access_denied_t *rec = &st->access_denied[i];
+        tr_rect_t row = tr_panel_access_denied_row_rect(l, i, 0.0);
+        if (row.y + row.h - scroll_y < l->body_viewport.y ||
+            row.y - scroll_y > l->host_options.y) continue;
+
+        bool row_hot = (hovered.kind == TR_HIT_ACCESS_REMOVE_DENIED && hovered.peer_index == (int)i);
+        if (row_hot) {
+            tr_panel_set_color(g, cr, pal->hover);
+            g->rectangle(cr, row.x, row.y, row.w, row.h);
+            g->fill(cr);
+        }
+        if (i > 0) {
+            tr_panel_draw_hline(g, cr, row.x + 60.0, row.x + row.w - ((double)TR_CARD_PAD - 1.0),
+                                row.y + 0.5, pal->divider);
+        }
+
+        double tile_x = row.x + ((double)TR_CARD_PAD - 1.0);
+        double tile_y = row.y + 11.0;
+        tr_panel_fill_stroke_rounded_rect(g, cr, tile_x, tile_y, 34.0, 34.0, 9.0,
+                                          pal->warning_bg, tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), 0.0);
+        tr_panel_draw_icon_device(g, cr, tile_x + 17.0, tile_y + 17.0, true, pal->warning);
+
+        tr_rect_t rm = tr_panel_access_remove_btn_rect(&row);
+        double text_x = row.x + 60.0;
+        double label_w = rm.x - text_x - 12.0;
+        if (label_w < 60.0) label_w = 60.0;
+        tr_panel_draw_text_box(g, cr, rec->ip[0] ? rec->ip : "Unknown address",
+                               text_x, row.y + 7.0, label_w, 19.0, &f_peer, pal->fg);
+        char line2[64];
+        snprintf(line2, sizeof(line2), "Transport: %s",
+                 rec->transport[0] ? rec->transport : "unknown");
+        tr_panel_draw_text_box(g, cr, line2, text_x, row.y + 26.0, label_w, 16.0,
+                               &f_sub, pal->fg_secondary);
+
+        char busy_key[96];
+        snprintf(busy_key, sizeof(busy_key), "%s|%s", rec->transport, rec->ip);
+        bool busy_here = any_busy && strcmp(st->access_busy_id, busy_key) == 0;
+        bool removing = busy_here && st->access_busy_kind == TR_ACCESS_ACT_REMOVE_DENIED;
+        bool rm_hot = ready && hovered.kind == TR_HIT_ACCESS_REMOVE_DENIED && hovered.peer_index == (int)i;
+        bool rm_prs = ready && pressed.kind == TR_HIT_ACCESS_REMOVE_DENIED && pressed.peer_index == (int)i;
+        access_draw_btn(g, cr, rm, removing ? "Removing" : "Remove", TR_ACCESS_BTN_SECONDARY,
+                        !ready, rm_hot, rm_prs, &f_pbtn, pal);
+    }
+}
+
 static void access_draw_pending_card(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
                                      const tr_palette_t *pal, const tr_panel_state_t *st,
                                      double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
@@ -404,6 +461,29 @@ static void access_draw_devices_card(const tr_gfx_t *g, cairo_t *cr, const tr_la
     g->restore(cr);
 }
 
+static void access_draw_denied_card(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
+                                    const tr_palette_t *pal, const tr_panel_state_t *st,
+                                    double scroll_y, tr_hit_t hovered, tr_hit_t pressed) {
+    tr_rect_t card = l->access_denied_card;
+    tr_panel_draw_card(g, cr, card, pal);
+    g->save(cr);
+    tr_panel_path_rounded_rect(g, cr, card.x + 1.0, card.y + (double)TR_ACCESS_PAD_Y,
+                               card.w - 2.0, card.h - 2.0 * (double)TR_ACCESS_PAD_Y,
+                               (double)TR_CARD_RADIUS - 3.0);
+    g->clip(cr);
+    size_t n = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                   ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
+    if (n == 0) {
+        const tr_text_style_t f_empty = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_CENTER, TR_PANGO_ELLIPSIZE_END };
+        tr_panel_draw_text_box(g, cr, "No blocked sources",
+                               card.x + 16.0, card.y + card.h * 0.5 - 12.0,
+                               card.w - 32.0, 24.0, &f_empty, pal->fg_muted);
+    } else {
+        access_draw_denied_rows(g, cr, l, pal, st, scroll_y, hovered, pressed);
+    }
+    g->restore(cr);
+}
+
 static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t *l,
                                const tr_palette_t *pal, const tr_panel_state_t *st,
                                double scroll_y, tr_hit_t hovered, tr_hit_t pressed,
@@ -412,6 +492,8 @@ static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t
                     ? st->access_pending_count : TR_PANEL_ACCESS_MAX_PENDING;
     size_t dn = st->access_device_count <= TR_PANEL_ACCESS_MAX_DEVICES
                     ? st->access_device_count : TR_PANEL_ACCESS_MAX_DEVICES;
+    size_t bn = st->access_denied_count <= TR_PANEL_ACCESS_MAX_DENIED
+                    ? st->access_denied_count : TR_PANEL_ACCESS_MAX_DENIED;
     double title_x = l->content_x + (double)TR_OUTER_MARGIN + 2.0;
     double right_x = l->content_x + l->content_w - (double)TR_OUTER_MARGIN;
 
@@ -441,6 +523,24 @@ static void render_access_body(const tr_gfx_t *g, cairo_t *cr, const tr_layout_t
     (void)access_draw_section_title(g, cr, title_x, l->access_devices_title_y,
                                     "Approved Devices", devices_badge, false, pal);
     access_draw_devices_card(g, cr, l, pal, st, scroll_y, hovered, pressed, now_epoch);
+
+    char denied_badge[32];
+    if (bn == 1) snprintf(denied_badge, sizeof(denied_badge), "1 blocked");
+    else snprintf(denied_badge, sizeof(denied_badge), "%zu blocked", bn);
+    (void)access_draw_section_title(g, cr, title_x, l->access_denied_title_y,
+                                    "Blocked Sources", denied_badge, false, pal);
+    access_draw_denied_card(g, cr, l, pal, st, scroll_y, hovered, pressed);
+    const tr_text_style_t f_note = { "Inter, Sans", 11.0, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    double note_y = l->access_denied_card.y + l->access_denied_card.h +
+                    (double)TR_ACCESS_DENIED_NOTE_GAP;
+    tr_panel_draw_text_box(g, cr,
+                           "Blocked sources are stored on disk until removed.",
+                           l->access_denied_card.x + 2.0, note_y,
+                           l->access_denied_card.w - 4.0, 15.0, &f_note, pal->fg_muted);
+    tr_panel_draw_text_box(g, cr,
+                           "Remove only lets the source ask again. It does not approve.",
+                           l->access_denied_card.x + 2.0, note_y + 15.0,
+                           l->access_denied_card.w - 4.0, 15.0, &f_note, pal->fg_muted);
 }
 
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,

@@ -41,6 +41,7 @@ object HostStats {
     @Volatile var activeSessionCount: Int = 0
     @Volatile var pendingApprovalCount: Int = 0
     @Volatile var trustedDeviceCount: Int = 0
+    @Volatile var deniedSourceCount: Int = 0
     @Volatile var hostKey: String = ""
     @Volatile var captureResizes: Int = 0
     @Volatile var displayChangedNotifies: Int = 0
@@ -154,6 +155,7 @@ object HostStats {
         o.put("activeSessionCount", activeSessionCount)
         o.put("pendingApprovalCount", pendingApprovalCount)
         o.put("trustedDeviceCount", trustedDeviceCount)
+        o.put("deniedSourceCount", deniedSourceCount)
         o.put("hostKey", hostKey)
         o.put("captureResizes", captureResizes)
         o.put("displayChangedNotifies", displayChangedNotifies)

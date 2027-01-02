@@ -181,9 +181,9 @@ class DirectProtocol(unittest.TestCase):
         return result
 
     def pair_request(self, *, tls=False, tailnet=False, source="127.0.0.1",
-                     device=DEVICE, status=202):
+                     device=DEVICE, status=202, req_headers=None):
         _, data, _ = self.call("/api/pair-request", device, tls=tls, tailnet=tailnet,
-                               source=source, status=status)
+                               source=source, status=status, headers=req_headers)
         if status == 202:
             self.assertRegex(data["request"], r"^[0-9a-f]{64}$")
             self.assertRegex(data["code"], r"^[A-Z]{6}$")
@@ -191,13 +191,13 @@ class DirectProtocol(unittest.TestCase):
         return data
 
     def wait_result(self, handle, *, tls=False, tailnet=False, source="127.0.0.1",
-                    expected=200, timeout=3.0):
+                    expected=200, timeout=3.0, req_headers=None):
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
             status, data, headers = self.call(
                 "/api/pair-result", {"request": handle["request"]}, tls=tls,
-                tailnet=tailnet, source=source, status=None)
+                tailnet=tailnet, source=source, status=None, headers=req_headers)
             last = (status, data)
             if status != 202:
                 self.assertEqual(status, expected, (handle, data))
@@ -206,11 +206,11 @@ class DirectProtocol(unittest.TestCase):
         self.fail(f"pair-result never left pending: {last}")
 
     def prompt_decide(self, handle, char, *, tls=False, tailnet=False,
-                      source="127.0.0.1", expected=200):
+                      source="127.0.0.1", expected=200, req_headers=None):
         self.proc.stdin.write(char.encode())
         self.proc.stdin.flush()
         return self.wait_result(handle, tls=tls, tailnet=tailnet, source=source,
-                                expected=expected)
+                                expected=expected, req_headers=req_headers)
 
     def session(self, set_cookie):
         self.assertIsNotNone(set_cookie)
@@ -218,6 +218,29 @@ class DirectProtocol(unittest.TestCase):
 
     def pending_json(self):
         return json.loads(self.cli(["access", "pending", "--json"]).stdout)
+
+    def denied_store_file(self):
+        return self.root / "denied-sources.json"
+
+    def denied_store_rows(self):
+        path = self.denied_store_file()
+        self.assertTrue(path.is_file(), "denied-source store missing")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        doc = json.loads(path.read_text())
+        self.assertEqual(set(doc), {"v", "denied"})
+        self.assertEqual(doc["v"], 1)
+        rows = doc["denied"]
+        self.assertIsInstance(rows, list)
+        for row in rows:
+            self.assertEqual(set(row), {"ip", "transport"})
+            self.assertIn(row["transport"], ("serve", "direct"))
+        return rows
+
+    def assert_denied_store(self, expected):
+        rows = self.denied_store_rows()
+        self.assertEqual(len(rows), len(expected))
+        self.assertEqual({(row["transport"], row["ip"]) for row in rows},
+                         set(expected))
 
     def approve_device(self, *, tls=False, tailnet=False):
         handle = self.pair_request(tls=tls, tailnet=tailnet)
@@ -467,6 +490,407 @@ class DirectProtocol(unittest.TestCase):
             self.call("/api/auth-info", tls=True, source="127.0.0.4")
             self.pair_request(tls=True, source="127.0.0.4")
             self.call("/api/auth-info", tailnet=True)
+
+    def test_denied_list_and_remove(self):
+        with self.host():
+            self.assertFalse(self.denied_store_file().exists())
+            approved_cookie = self.approve_device(tls=True)
+            self.call("/api/device", tls=True, cookie=approved_cookie)
+
+            # Direct deny through the prompt; the pair-result consumes the
+            # tombstone but leaves the persisted blocked-source entry.
+            h3 = self.pair_request(tls=True, source="127.0.0.3")
+            data, _ = self.prompt_decide(h3, "n", tls=True, source="127.0.0.3",
+                                         expected=403)
+            self.assertTrue(data.get("denied"))
+
+            # Queue pending requests and deny via the admin API so their
+            # Decision=Deny tombstones are still present.
+            h4 = self.pair_request(tls=True, source="127.0.0.4")
+            s13_headers = {"X-Forwarded-For": "100.64.0.13"}
+            s12_headers = {"X-Forwarded-For": "100.64.0.12"}
+            s13 = self.pair_request(tailnet=True, req_headers=s13_headers)
+            s12 = self.pair_request(tailnet=True, req_headers=s12_headers)
+            for handle in (h4, s13, s12):
+                self.admin_call(
+                    "POST", f"/api/access/pending/{handle['request']}/deny", {},
+                    status=200)
+
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [
+                {"ip": "100.64.0.12", "transport": "serve"},
+                {"ip": "100.64.0.13", "transport": "serve"},
+                {"ip": "127.0.0.3", "transport": "direct"},
+                {"ip": "127.0.0.4", "transport": "direct"},
+            ])
+            self.assert_denied_store({
+                ("serve", "100.64.0.12"),
+                ("serve", "100.64.0.13"),
+                ("direct", "127.0.0.3"),
+                ("direct", "127.0.0.4"),
+            })
+            for row in access["denied"]:
+                self.assertEqual(set(row), {"ip", "transport"})
+            for key in ("enabled", "limits", "pending", "devices"):
+                self.assertIn(key, access)
+
+            human = self.cli(["access", "list"]).stdout
+            self.assertIn("Blocked sources: 4", human)
+            self.assertIn("address: 127.0.0.4", human)
+            listing = json.loads(self.cli(["access", "list", "--json"]).stdout)
+            self.assertEqual(listing["denied"], access["denied"])
+
+            for path, opts in (
+                ("/api/auth-info", {"tls": True, "source": "127.0.0.3"}),
+                ("/api/auth-info", {"tls": True, "source": "127.0.0.4"}),
+                ("/api/auth-info", {"tailnet": True, "headers": s13_headers}),
+                ("/api/auth-info", {"tailnet": True, "headers": s12_headers}),
+            ):
+                self.call(path, **opts, status=403)
+            self.call("/api/device", tls=True, cookie=approved_cookie)
+
+            # The queued admin deny remains visible on its old handle until
+            # the blocked source is removed.
+            self.call("/api/pair-result", {"request": h4["request"]}, tls=True,
+                      source="127.0.0.4", status=403)
+
+            remove_path = "/api/access/denied/remove"
+            for body in (None, [], {}, {"ip": "127.0.0.4"},
+                         {"transport": "direct"},
+                         {"ip": "127.0.0.4", "transport": "direct", "extra": True},
+                         {"ip": 127, "transport": "direct"},
+                         {"ip": "127.0.0.4", "transport": "tcp"},
+                         {"ip": "", "transport": "direct"},
+                         {"ip": "127.0.0.4", "transport": 1}):
+                _, error, _ = self.admin_call("POST", remove_path, body, status=400)
+                self.assertEqual(error, {"error": "Invalid deny-list request."})
+            for method in ("GET", "DELETE"):
+                _, error, _ = self.admin_call(method, remove_path, None, status=405)
+                self.assertEqual(error, {"error": "Method not allowed."})
+            _, error, _ = self.admin_call(
+                "POST", remove_path,
+                {"ip": "127.0.0.99", "transport": "direct"}, status=404)
+            self.assertEqual(error, {"error": "Unknown denied source."})
+            _, error, _ = self.admin_call(
+                "POST", remove_path,
+                {"ip": "127.0.0.4", "transport": "serve"}, status=404)
+            self.assertEqual(error, {"error": "Unknown denied source."})
+
+            # Admin-only route: TCP listeners reject it with 404.
+            self.call(remove_path, {"ip": "127.0.0.4", "transport": "direct"},
+                      tls=True, status=404)
+            self.call(remove_path, {"ip": "127.0.0.4", "transport": "direct"},
+                      tailnet=True, status=404)
+
+            _, removed, _ = self.admin_call(
+                "POST", remove_path, {"ip": "127.0.0.4", "transport": "direct"},
+                status=200)
+            self.assertEqual(removed, {"ok": True})
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [
+                {"ip": "100.64.0.12", "transport": "serve"},
+                {"ip": "100.64.0.13", "transport": "serve"},
+                {"ip": "127.0.0.3", "transport": "direct"},
+            ])
+            self.assert_denied_store({
+                ("serve", "100.64.0.12"),
+                ("serve", "100.64.0.13"),
+                ("direct", "127.0.0.3"),
+            })
+
+            # The stale tombstone is gone, so the old handle yields 410 and the
+            # source can start a fresh request and receive a fresh prompt.
+            self.call("/api/pair-result", {"request": h4["request"]}, tls=True,
+                      source="127.0.0.4", status=410)
+            fresh = self.pair_request(tls=True, source="127.0.0.4")
+            self.assertNotEqual(fresh["request"], h4["request"])
+            _, access, _ = self.admin_call("GET", "/api/access")
+            pending_ids = [row["id"] for row in access["pending"]]
+            self.assertIn(fresh["request"], pending_ids)
+            self.assertNotIn(h4["request"], pending_ids)
+            self.call("/api/auth-info", tls=True, source="127.0.0.4")
+            # Removal alone did not approve the source.
+            self.call("/api/device", tls=True, source="127.0.0.4", status=401)
+            data, headers = self.prompt_decide(fresh, "y", tls=True, source="127.0.0.4")
+            self.assertIs(data.get("ok"), True)
+            fresh_cookie = self.session(headers.get("set-cookie"))
+            self.call("/api/device", tls=True, source="127.0.0.4", cookie=fresh_cookie)
+            self.call("/api/device", tls=True, cookie=approved_cookie)
+
+            # Removing one direct entry leaves the same address blocked on
+            # Serve, other blocked sources intact, and unrelated pending rows
+            # untouched.
+            other = self.pair_request(tls=True, source="127.0.0.5")
+            _, removed, _ = self.admin_call(
+                "POST", remove_path, {"ip": "127.0.0.3", "transport": "direct"},
+                status=200)
+            self.assertEqual(removed, {"ok": True})
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual([row["id"] for row in access["pending"]],
+                             [other["request"]])
+            self.call("/api/auth-info", tls=True, source="127.0.0.3")
+            self.call("/api/auth-info", tailnet=True, headers=s13_headers, status=403)
+            self.call("/api/auth-info", tailnet=True, headers=s12_headers, status=403)
+
+            self.admin_call(
+                "POST", remove_path, {"ip": "100.64.0.13", "transport": "serve"},
+                status=200)
+            self.call("/api/auth-info", tailnet=True, headers=s13_headers)
+            self.call("/api/auth-info", tailnet=True, headers=s12_headers, status=403)
+
+            _, removed, _ = self.admin_call(
+                "POST", remove_path, {"ip": "100.64.0.12", "transport": "serve"},
+                status=200)
+            self.assertEqual(removed, {"ok": True})
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [])
+            self.assert_denied_store(set())
+            self.call("/api/auth-info", tailnet=True, headers=s12_headers)
+            _, error, _ = self.admin_call(
+                "POST", remove_path, {"ip": "127.0.0.4", "transport": "direct"},
+                status=404)
+            self.assertEqual(error, {"error": "Unknown denied source."})
+            self.call("/api/device", tls=True, cookie=approved_cookie)
+
+    def test_denied_sources_persist_across_restart(self):
+        with self.host():
+            self.assertEqual(
+                self.cli(["access", "denied", "list"]).stdout,
+                "Blocked sources: 0\nNo blocked sources.\n")
+            self.assertEqual(
+                self.cli(["access", "denied", "list", "--json"]).stdout,
+                '{"denied":[]}\n')
+            direct_cookie = self.approve_device(tls=True)
+            serve_cookie = self.approve_device(tailnet=True)
+            self.call("/api/device", tls=True, cookie=direct_cookie)
+            self.call("/api/device", tailnet=True, cookie=serve_cookie)
+
+            h_direct = self.pair_request(tls=True, source="127.0.0.7")
+            data, _ = self.prompt_decide(h_direct, "n", tls=True,
+                                         source="127.0.0.7", expected=403)
+            self.assertTrue(data.get("denied"))
+            serve_headers = {"X-Forwarded-For": "100.64.0.7"}
+            h_serve = self.pair_request(tailnet=True, req_headers=serve_headers)
+            self.admin_call("POST", f"/api/access/pending/{h_serve['request']}/deny",
+                            {}, status=200)
+            self.assert_denied_store({
+                ("serve", "100.64.0.7"),
+                ("direct", "127.0.0.7"),
+            })
+
+        # A new host process on the same config directory loads the entries.
+        self.assert_denied_store({
+            ("serve", "100.64.0.7"),
+            ("direct", "127.0.0.7"),
+        })
+        with self.host():
+            _, access, _ = self.admin_call("GET", "/api/access")
+            expected = [
+                {"ip": "100.64.0.7", "transport": "serve"},
+                {"ip": "127.0.0.7", "transport": "direct"},
+            ]
+            self.assertEqual(access["denied"], expected)
+            self.call("/api/auth-info", tls=True, source="127.0.0.7", status=403)
+            self.call("/api/pair-request", DEVICE, tls=True, source="127.0.0.7",
+                      status=403)
+            self.call("/api/auth-info", tailnet=True, headers=serve_headers, status=403)
+            self.call("/api/pair-request", DEVICE, tailnet=True, headers=serve_headers,
+                      status=403)
+            # Approved devices and cookies are independent of the deny store.
+            self.call("/api/device", tls=True, cookie=direct_cookie)
+            self.call("/api/device", tailnet=True, cookie=serve_cookie)
+
+            self.assertEqual(
+                self.cli(["access", "denied", "list"]).stdout,
+                "Blocked sources: 2\n"
+                "  - address: 100.64.0.7\n"
+                "    transport: serve\n"
+                "  - address: 127.0.0.7\n"
+                "    transport: direct\n")
+            self.assertEqual(
+                self.cli(["access", "denied", "list", "--json"]).stdout,
+                '{"denied":[{"ip":"100.64.0.7","transport":"serve"},'
+                '{"ip":"127.0.0.7","transport":"direct"}]}\n')
+            full_list = self.cli(["access", "list"]).stdout
+            self.assertIn("Blocked sources: 2\n", full_list)
+            self.assertIn("  - address: 100.64.0.7\n    transport: serve\n", full_list)
+            self.assertIn("  - address: 127.0.0.7\n    transport: direct\n", full_list)
+            self.assertEqual(
+                json.loads(self.cli(["access", "list", "--json"]).stdout)["denied"],
+                expected)
+
+    def test_denied_cli_remove_and_restart(self):
+        with self.host():
+            handle = self.pair_request(tls=True, source="127.0.0.7")
+            self.prompt_decide(handle, "n", tls=True, source="127.0.0.7",
+                               expected=403)
+            old_handle = handle["request"]
+            self.assert_denied_store({("direct", "127.0.0.7")})
+        with self.host():
+            self.call("/api/auth-info", tls=True, source="127.0.0.7", status=403)
+            for args, needle in (
+                (["access", "denied", "remove", "127.0.0.7"],
+                 "Invalid deny-list request."),
+                (["access", "denied", "remove", "127.0.0.7", "--transport", "tcp"],
+                 "Invalid deny-list request."),
+                (["access", "denied", "remove", "--transport", "direct"],
+                 "Invalid deny-list request."),
+                (["access", "denied", "remove", "127.0.0.99",
+                  "--transport", "direct"], "Unknown denied source."),
+                (["access", "denied", "remove", "127.0.0.7",
+                  "--transport", "serve"], "Unknown denied source."),
+                (["access", "denied", "bogus"], "Unknown access denied subcommand."),
+                (["access", "denied"], "Missing access denied subcommand."),
+            ):
+                res = self.cli(args, check=False)
+                self.assertEqual(res.returncode, 1, (args, res.stdout, res.stderr))
+                self.assertEqual(res.stdout, "")
+                self.assertIn(needle, res.stderr)
+
+            # Failed removals leave memory and disk untouched.
+            self.assert_denied_store({("direct", "127.0.0.7")})
+            self.call("/api/auth-info", tls=True, source="127.0.0.7", status=403)
+            res = self.cli(["access", "denied", "remove", "127.0.0.7",
+                            "--transport", "direct"])
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(
+                res.stdout,
+                "Removed blocked source 127.0.0.7 (transport: direct).\n")
+            self.assert_denied_store(set())
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [])
+            self.call("/api/auth-info", tls=True, source="127.0.0.7")
+
+            # Removal does not approve the source and leaves the old handle
+            # expired. The source can ask again and gets a fresh prompt.
+            self.call("/api/device", tls=True, source="127.0.0.7", status=401)
+            self.call("/api/pair-result", {"request": old_handle}, tls=True,
+                      source="127.0.0.7", status=410)
+            fresh = self.pair_request(tls=True, source="127.0.0.7")
+            self.assertNotEqual(fresh["request"], old_handle)
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertIn(fresh["request"], [row["id"] for row in access["pending"]])
+            data, headers = self.prompt_decide(fresh, "y", tls=True,
+                                               source="127.0.0.7")
+            self.assertIs(data.get("ok"), True)
+            self.call("/api/device", tls=True, source="127.0.0.7",
+                      cookie=self.session(headers.get("set-cookie")))
+            self.assert_denied_store(set())
+
+            serve_headers = {"X-Forwarded-For": "100.64.0.7"}
+            h_serve = self.pair_request(tailnet=True, req_headers=serve_headers)
+            self.admin_call("POST", f"/api/access/pending/{h_serve['request']}/deny",
+                            {}, status=200)
+            self.assert_denied_store({("serve", "100.64.0.7")})
+            res = self.cli(["access", "denied", "remove", "100.64.0.7",
+                            "--transport", "serve", "--json"])
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, '{"ok":true}\n')
+            self.assert_denied_store(set())
+
+        # The removal is durable: a fresh host process sees no blocked entries.
+        with self.host():
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [])
+            self.call("/api/auth-info", tailnet=True, headers=serve_headers)
+            self.assertEqual(
+                self.cli(["access", "denied", "list"]).stdout,
+                "Blocked sources: 0\nNo blocked sources.\n")
+
+    def test_denied_store_malformed_and_cap(self):
+        store = self.denied_store_file()
+        store.write_text("{not valid json")
+        with self.host():
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [])
+            self.call("/api/auth-info", tls=True, source="127.0.0.30")
+            # The next denial replaces the corrupt file with a valid store.
+            handle = self.pair_request(tls=True, source="127.0.0.30")
+            data, _ = self.prompt_decide(handle, "n", tls=True,
+                                         source="127.0.0.30", expected=403)
+            self.assertTrue(data.get("denied"))
+            self.assert_denied_store({("direct", "127.0.0.30")})
+
+        # Unknown versions and malformed roots are ignored as a whole.
+        for doc in (
+            {"v": 2, "denied": [{"ip": "127.0.0.31", "transport": "direct"}]},
+            [],
+            {"v": 1},
+            {"v": "1", "denied": [{"ip": "127.0.0.31", "transport": "direct"}]},
+            {"v": 1, "denied": {"ip": "127.0.0.31", "transport": "direct"}},
+        ):
+            store.write_text(json.dumps(doc))
+            with self.host():
+                _, access, _ = self.admin_call("GET", "/api/access")
+                self.assertEqual(access["denied"], [])
+                self.call("/api/auth-info", tls=True, source="127.0.0.31")
+
+        # Symlinked or oversized stores are rejected and never followed.
+        target = self.root / "denied-target.json"
+        target.write_text(json.dumps({
+            "v": 1,
+            "denied": [{"ip": "127.0.0.33", "transport": "direct"}],
+        }))
+        store.unlink()
+        store.symlink_to(target)
+        with self.host():
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [])
+            self.call("/api/auth-info", tls=True, source="127.0.0.33")
+        store.unlink()
+        store.write_text(" " * 40000)
+        with self.host():
+            _, access, _ = self.admin_call("GET", "/api/access")
+            self.assertEqual(access["denied"], [])
+
+        # Mixed valid and invalid entries: only valid unique entries load,
+        # capped at the 64-entry table size.
+        valid_many = [{"ip": f"100.64.1.{i}", "transport": "serve"}
+                      for i in range(65)]
+        mixed = [
+            {"ip": "127.0.0.32", "transport": "direct"},
+            {"ip": "127.0.0.32", "transport": "direct"},
+            "not-an-object",
+            {"ip": "127.0.0.33", "transport": "tcp"},
+            {"ip": "127.0.0.34"},
+            {"transport": "direct"},
+            {"ip": "", "transport": "direct"},
+            {"ip": "1" * 64, "transport": "direct"},
+            {"ip": 42, "transport": "direct"},
+            {"ip": "127.0.0.32", "transport": "serve"},
+            {"ip": "127.0.0.35\n", "transport": "direct"},
+        ] + valid_many
+        store.write_text(json.dumps({"v": 1, "denied": mixed}))
+        with self.host():
+            _, access, _ = self.admin_call("GET", "/api/access")
+            rows = access["denied"]
+            self.assertEqual(len(rows), 64)
+            for row in (
+                {"ip": "127.0.0.32", "transport": "direct"},
+                {"ip": "127.0.0.32", "transport": "serve"},
+                {"ip": "100.64.1.0", "transport": "serve"},
+                {"ip": "100.64.1.61", "transport": "serve"},
+            ):
+                self.assertIn(row, rows)
+            for row in (
+                {"ip": "127.0.0.33", "transport": "direct"},
+                {"ip": "127.0.0.34", "transport": "direct"},
+                {"ip": "127.0.0.35\n", "transport": "direct"},
+                {"ip": "100.64.1.62", "transport": "serve"},
+            ):
+                self.assertNotIn(row, rows)
+            # A new denial overwrites the last slot and persists the cap.
+            handle = self.pair_request(tls=True, source="127.0.0.40")
+            data, _ = self.prompt_decide(handle, "n", tls=True,
+                                         source="127.0.0.40", expected=403)
+            self.assertTrue(data.get("denied"))
+            _, access, _ = self.admin_call("GET", "/api/access")
+            rows = access["denied"]
+            self.assertEqual(len(rows), 64)
+            self.assertIn({"ip": "127.0.0.40", "transport": "direct"}, rows)
+            self.assertNotIn({"ip": "100.64.1.61", "transport": "serve"}, rows)
+            self.assertIn({"ip": "100.64.1.60", "transport": "serve"}, rows)
+            self.assertEqual(len(self.denied_store_rows()), 64)
 
     def test_serve_approval_persistent_restart(self):
         with self.host():

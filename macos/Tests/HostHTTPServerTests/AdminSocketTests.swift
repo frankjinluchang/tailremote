@@ -426,6 +426,7 @@ final class AdminSocketTests: XCTestCase {
             ("POST", "/api/displays"),
             ("POST", "/api/wake"),
             ("POST", "/api/access/devices"),
+            ("POST", "/api/access/denied/remove"),
             ("POST", "/api/access/pending/abc123/approve"),
             ("POST", "/api/access/pending/abc123/deny"),
             ("POST", "/api/access/devices/device-1/revoke"),
@@ -451,6 +452,10 @@ final class AdminSocketTests: XCTestCase {
             ("POST", "/api/access"),
             ("GET", "/api/access/devices"),
             ("GET", "/api/access/devices/device-1/revoke"),
+            ("GET", "/api/access/denied/remove"),
+            ("DELETE", "/api/access/denied/remove"),
+            ("POST", "/api/access/denied/remove/"),
+            ("POST", "/api/access/denied/remove/extra"),
             ("POST", "/api/access/devices//revoke"),
             ("POST", "/api/access/pending//approve"),
             ("POST", "/api/access/pending/abc123/unknown"),
@@ -480,6 +485,7 @@ final class AdminSocketTests: XCTestCase {
 
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/access"))
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/access/devices"))
+        XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/access/denied/remove"))
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/direct"))
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/direct/credentials"))
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/update/check"))

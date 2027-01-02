@@ -270,6 +270,9 @@ final class HubViewController: NSViewController {
         accessView.onRevoke = { [weak self] id in
             self?.model.revokeAccess(deviceID: id)
         }
+        accessView.onRemoveDenied = { [weak self] source in
+            self?.model.removeDeniedSource(source)
+        }
 
         model.onChange = { [weak self] state in self?.render(state) }
 

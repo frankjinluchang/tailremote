@@ -193,12 +193,16 @@ enum {
     TR_PEER_ACTION_H   = 28,
     TR_ACCESS_PENDING_ROW_H = 96, /* name, code line, timing, and 2 actions */
     TR_ACCESS_ROW_H         = 92,
+    TR_ACCESS_DENIED_ROW_H  = 56,
     TR_ACCESS_PAD_Y         = 4,
     TR_ACCESS_EMPTY_H       = 64,
     TR_ACCESS_BTN_H         = 28,
     TR_ACCESS_APPROVE_W     = 92,
     TR_ACCESS_DENY_W         = 54,
     TR_ACCESS_REVOKE_W       = 64,
+    TR_ACCESS_REMOVE_W       = 64,
+    TR_ACCESS_DENIED_NOTE_GAP = 8,
+    TR_ACCESS_DENIED_NOTE_H   = 34,
 };
 
 typedef struct {
@@ -236,6 +240,7 @@ typedef enum {
     TR_HIT_ACCESS_APPROVE,       /* peer_index = pending index */
     TR_HIT_ACCESS_DENY,          /* peer_index = pending index */
     TR_HIT_ACCESS_REVOKE,        /* peer_index = device index */
+    TR_HIT_ACCESS_REMOVE_DENIED, /* peer_index = denied index */
     TR_HIT_UPDATE_SHEET_BACKDROP,
     TR_HIT_UPDATE_SHEET_CARD,
     TR_HIT_UPDATE_SHEET_NOW,
@@ -285,6 +290,8 @@ typedef struct {
     tr_rect_t access_pending_card;
     double access_devices_title_y;
     tr_rect_t access_devices_card;
+    double access_denied_title_y;
+    tr_rect_t access_denied_card;
     double body_content_bottom;
 
     tr_rect_t footer;
@@ -323,9 +330,11 @@ tr_rect_t tr_panel_peer_action_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn);
 tr_rect_t tr_panel_access_pending_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_access_device_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
+tr_rect_t tr_panel_access_denied_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_access_approve_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_deny_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_access_revoke_btn_rect(const tr_rect_t *row);
+tr_rect_t tr_panel_access_remove_btn_rect(const tr_rect_t *row);
 double tr_panel_max_content_scroll(const tr_layout_t *l);
 bool tr_panel_scrollbar(const tr_layout_t *l, double scroll_y, tr_rect_t *track, tr_rect_t *thumb);
 tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,

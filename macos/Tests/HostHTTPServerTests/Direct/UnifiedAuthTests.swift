@@ -145,6 +145,30 @@ final class UnifiedAuthTests: XCTestCase {
         return WireResponse(status: http.statusCode, headers: headers, body: data)
     }
 
+    func adminCall(
+        _ method: String,
+        _ path: String,
+        body: Data? = nil,
+        headers: [String: String] = [:]
+    ) async throws -> WireResponse {
+        let instance = try XCTUnwrap(server)
+        let adminValue = await instance.adminSocketURL
+        let adminURL = try XCTUnwrap(adminValue)
+        let response = try AdminHTTPClient.request(
+            method: method,
+            path: path,
+            body: body,
+            timeout: 5,
+            socketPath: adminURL.path,
+            headers: headers
+        )
+        return WireResponse(status: response.status, headers: response.headers, body: response.body)
+    }
+
+    private func deniedRequestBody(ip: String, transport: String) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["ip": ip, "transport": transport])
+    }
+
     func pair(_ decision: PairChoice, tls: Bool = true) async throws -> WireResponse {
         peer.withLock { $0 = nil }
         choice.withLock { $0 = nil }
@@ -310,6 +334,293 @@ final class UnifiedAuthTests: XCTestCase {
         XCTAssertTrue(snapshot.devices.isEmpty)
         let local = await MainActor.run { host.directDenyList.contains("127.0.0.1") }
         XCTAssertTrue(local)
+    }
+
+    func testAccessDeniedListAdminContract() async throws {
+        try await start()
+        defer { denyList.clear() }
+
+        let initial = try await call("access", local: true)
+        XCTAssertEqual(initial.status, 200)
+        let initialDenied = try XCTUnwrap(initial.json["denied"] as? [[String: Any]])
+        XCTAssertTrue(initialDenied.isEmpty)
+
+        denyList.insert("192.168.1.20", transport: .direct)
+        denyList.insert("100.64.0.9", transport: .direct)
+        denyList.insert("100.64.0.7", transport: .serve)
+        denyList.insert("100.64.0.9", transport: .serve)
+
+        let listed = try await call("access", local: true)
+        XCTAssertEqual(listed.status, 200)
+        let rows = try XCTUnwrap(listed.json["denied"] as? [[String: Any]])
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(rows.compactMap { $0["transport"] as? String }, ["serve", "serve", "direct", "direct"])
+        XCTAssertEqual(
+            rows.compactMap { $0["ip"] as? String },
+            ["100.64.0.7", "100.64.0.9", "100.64.0.9", "192.168.1.20"]
+        )
+        for row in rows {
+            XCTAssertEqual(Set(row.keys), Set(["ip", "transport"]))
+        }
+
+        var invalidBodies: [(String, Data?)] = [
+            ("no body", nil),
+            ("empty body", Data()),
+            ("invalid JSON", Data("not json".utf8)),
+            ("non-object JSON", Data("[]".utf8)),
+            ("null JSON", Data("null".utf8)),
+            ("string JSON", Data("\"source\"".utf8)),
+            ("missing ip", Data("{\"transport\":\"direct\"}".utf8)),
+            ("missing transport", Data("{\"ip\":\"192.168.1.20\"}".utf8)),
+            ("extra key", Data("{\"ip\":\"192.168.1.20\",\"transport\":\"direct\",\"extra\":1}".utf8)),
+            ("numeric ip", Data("{\"ip\":123,\"transport\":\"direct\"}".utf8)),
+            ("boolean transport", Data("{\"ip\":\"192.168.1.20\",\"transport\":true}".utf8)),
+            ("empty ip", Data("{\"ip\":\"\",\"transport\":\"direct\"}".utf8)),
+            ("unknown transport", Data("{\"ip\":\"192.168.1.20\",\"transport\":\"unattended\"}".utf8)),
+            ("padded transport", Data("{\"ip\":\"192.168.1.20\",\"transport\":\"serve \"}".utf8))
+        ]
+        let overlongBody = try JSONSerialization.data(withJSONObject: [
+            "ip": String(repeating: "1", count: 64),
+            "transport": "direct"
+        ])
+        invalidBodies.append(("overlong ip", overlongBody))
+        for (label, body) in invalidBodies {
+            let response = try await adminCall("POST", "/api/access/denied/remove", body: body)
+            XCTAssertEqual(response.status, 400, label)
+            XCTAssertEqual(response.json["error"] as? String, "Invalid deny-list request.", label)
+        }
+
+        let badContentType = try await adminCall(
+            "POST",
+            "/api/access/denied/remove",
+            body: Data("{\"ip\":\"192.168.1.20\",\"transport\":\"direct\"}".utf8),
+            headers: ["Content-Type": "text/plain"]
+        )
+        XCTAssertEqual(badContentType.status, 400)
+        XCTAssertEqual(badContentType.json["error"] as? String, "Invalid deny-list request.")
+
+        let unknown = try await adminCall(
+            "POST",
+            "/api/access/denied/remove",
+            body: try deniedRequestBody(ip: "192.168.1.20", transport: "serve")
+        )
+        XCTAssertEqual(unknown.status, 404)
+        XCTAssertEqual(unknown.json["error"] as? String, "Unknown denied source.")
+        XCTAssertTrue(denyList.contains("192.168.1.20", transport: .direct))
+        XCTAssertFalse(denyList.contains("192.168.1.20", transport: .serve))
+
+        for method in ["GET", "DELETE", "PUT"] {
+            let response = try await adminCall(method, "/api/access/denied/remove")
+            XCTAssertEqual(response.status, 405, method)
+            XCTAssertEqual(response.json["error"] as? String, "Method not allowed.", method)
+        }
+
+        let directOnly = try await call(
+            "access/denied/remove",
+            ["ip": "192.168.1.20", "transport": "direct"],
+            tls: true
+        )
+        XCTAssertEqual(directOnly.status, 404)
+        let serveOnly = try await call(
+            "access/denied/remove",
+            ["ip": "192.168.1.20", "transport": "direct"],
+            tailnet: true
+        )
+        XCTAssertEqual(serveOnly.status, 404)
+
+        let removed = try await adminCall(
+            "POST",
+            "/api/access/denied/remove",
+            body: try deniedRequestBody(ip: "192.168.1.20", transport: "direct")
+        )
+        XCTAssertEqual(removed.status, 200)
+        XCTAssertEqual(removed.json["ok"] as? Bool, true)
+        XCTAssertEqual(removed.json.count, 1)
+
+        let repeated = try await adminCall(
+            "POST",
+            "/api/access/denied/remove",
+            body: try deniedRequestBody(ip: "192.168.1.20", transport: "direct")
+        )
+        XCTAssertEqual(repeated.status, 404)
+        XCTAssertEqual(repeated.json["error"] as? String, "Unknown denied source.")
+
+        XCTAssertFalse(denyList.contains("192.168.1.20", transport: .direct))
+        XCTAssertFalse(denyList.contains("192.168.1.20", transport: .serve))
+        XCTAssertTrue(denyList.contains("100.64.0.9", transport: .direct))
+        XCTAssertTrue(denyList.contains("100.64.0.7", transport: .serve))
+
+        let after = try await call("access", local: true)
+        let remainingRows = try XCTUnwrap(after.json["denied"] as? [[String: Any]])
+        XCTAssertEqual(remainingRows.compactMap { $0["transport"] as? String }, ["serve", "serve", "direct"])
+        XCTAssertEqual(
+            remainingRows.compactMap { $0["ip"] as? String },
+            ["100.64.0.7", "100.64.0.9", "100.64.0.9"]
+        )
+    }
+
+    func testRemoveDeniedSourceUnblocksPairingWithoutGrantingAccess() async throws {
+        try await start()
+        defer { denyList.clear() }
+
+        let approved = try await pair(.persistent)
+        XCTAssertEqual(approved.status, 200)
+        let approvedCookie = try approved.sessionCookie()
+        let approvedDeviceID = try XCTUnwrap(approved.json["credentialId"] as? String)
+
+        peer.withLock { $0 = nil }
+        choice.withLock { $0 = nil }
+        let request = try await call("pair-request", client, tls: true)
+        XCTAssertEqual(request.status, 202)
+        let deniedHandle = try XCTUnwrap(request.json["request"] as? String)
+        let pending = try await call("pair-result", ["request": deniedHandle], tls: true)
+        XCTAssertEqual(pending.status, 202)
+        choice.withLock { $0 = .deny }
+        var denied: WireResponse?
+        for _ in 0..<400 {
+            let result = try await call("pair-result", ["request": deniedHandle], tls: true)
+            if result.status != 202 {
+                denied = result
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(denied?.status, 403)
+        XCTAssertEqual(denied?.json["denied"] as? Bool, true)
+        XCTAssertTrue(denyList.contains("127.0.0.1", transport: .direct))
+
+        let blockedAgain = try await call("pair-request", client, tls: true)
+        XCTAssertEqual(blockedAgain.status, 403)
+        XCTAssertEqual(blockedAgain.json["denied"] as? Bool, true)
+        let cookieWorksWhileDenied = try await call("device", tls: true, cookie: approvedCookie)
+        XCTAssertEqual(cookieWorksWhileDenied.status, 200)
+
+        let deniedView = try await call("access", local: true)
+        let deniedRows = try XCTUnwrap(deniedView.json["denied"] as? [[String: Any]])
+        XCTAssertTrue(deniedRows.contains {
+            $0["ip"] as? String == "127.0.0.1" && $0["transport"] as? String == "direct"
+        })
+        let beforeRemoval = await server.accessSnapshot()
+        XCTAssertEqual(beforeRemoval.devices.count, 1)
+        XCTAssertEqual(beforeRemoval.devices.first?.id, approvedDeviceID)
+        XCTAssertTrue(beforeRemoval.pending.isEmpty)
+
+        let removalBody = try deniedRequestBody(ip: "127.0.0.1", transport: "direct")
+        let removed = try await adminCall("POST", "/api/access/denied/remove", body: removalBody)
+        XCTAssertEqual(removed.status, 200)
+        XCTAssertEqual(removed.json["ok"] as? Bool, true)
+        XCTAssertFalse(denyList.contains("127.0.0.1", transport: .direct))
+
+        let oldHandle = try await call("pair-result", ["request": deniedHandle], tls: true)
+        XCTAssertEqual(oldHandle.status, 410)
+        let afterRemoval = try await call("access", local: true)
+        let remainingRows = try XCTUnwrap(afterRemoval.json["denied"] as? [[String: Any]])
+        XCTAssertFalse(remainingRows.contains {
+            $0["ip"] as? String == "127.0.0.1" && $0["transport"] as? String == "direct"
+        })
+        let devicesAfterRemoval = try XCTUnwrap(afterRemoval.json["devices"] as? [[String: Any]])
+        XCTAssertEqual(devicesAfterRemoval.count, 1)
+        XCTAssertEqual(devicesAfterRemoval.first?["id"] as? String, approvedDeviceID)
+        let cookieWorksAfterRemoval = try await call("device", tls: true, cookie: approvedCookie)
+        XCTAssertEqual(cookieWorksAfterRemoval.status, 200)
+
+        peer.withLock { $0 = nil }
+        choice.withLock { $0 = nil }
+        let fresh = try await call("pair-request", client, tls: true)
+        XCTAssertEqual(fresh.status, 202)
+        let freshHandle = try XCTUnwrap(fresh.json["request"] as? String)
+        XCTAssertNotEqual(freshHandle, deniedHandle)
+        let freshPending = try await call("pair-result", ["request": freshHandle], tls: true)
+        XCTAssertEqual(freshPending.status, 202)
+        XCTAssertEqual(freshPending.json["status"] as? String, "pending")
+        for _ in 0..<400 {
+            if peer.withLock({ $0 }) != nil { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNotNil(peer.withLock { $0 })
+        let afterFresh = await server.accessSnapshot()
+        XCTAssertEqual(afterFresh.devices.count, 1)
+        XCTAssertEqual(afterFresh.pending.count, 1)
+        XCTAssertEqual(afterFresh.pending.first?.id, freshHandle)
+        XCTAssertEqual(afterFresh.pending.first?.ip, "127.0.0.1")
+        XCTAssertEqual(afterFresh.pending.first?.transport, "direct")
+    }
+
+    func testDeniedSourcesSurviveRestartAndRemovalStaysRemoved() async throws {
+        try await start()
+        let approved = try await pair(.persistent)
+        XCTAssertEqual(approved.status, 200)
+        let approvedCookie = try approved.sessionCookie()
+        let approvedDeviceID = try XCTUnwrap(approved.json["credentialId"] as? String)
+
+        let denied = try await pair(.deny)
+        XCTAssertEqual(denied.status, 403)
+        XCTAssertEqual(denied.json["denied"] as? Bool, true)
+        XCTAssertTrue(denyList.contains("127.0.0.1", transport: .direct))
+
+        let stored = SettingsStore.readDictionary(from: settings)
+        let storedDenied = try XCTUnwrap(stored[DirectCredentials.deniedSourcesKey] as? [[String: Any]])
+        XCTAssertEqual(storedDenied.count, 1)
+        XCTAssertEqual(storedDenied.first?["ip"] as? String, "127.0.0.1")
+        XCTAssertEqual(storedDenied.first?["transport"] as? String, "direct")
+        XCTAssertEqual(Set(storedDenied[0].keys), Set(["ip", "transport"]))
+        let storedDevices = try XCTUnwrap(stored["directCredentials"] as? [[String: Any]])
+        XCTAssertEqual(storedDevices.count, 1)
+
+        await server.stop()
+        XCTAssertFalse(denyList.contains("127.0.0.1", transport: .direct))
+        let afterStop = SettingsStore.readDictionary(from: settings)
+        XCTAssertEqual((afterStop[DirectCredentials.deniedSourcesKey] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((afterStop["directCredentials"] as? [[String: Any]])?.count, 1)
+
+        denyList = DirectDenyList()
+        try await start()
+        XCTAssertTrue(denyList.contains("127.0.0.1", transport: .direct))
+        let blocked = try await call("pair-request", client, tls: true)
+        XCTAssertEqual(blocked.status, 403)
+        XCTAssertEqual(blocked.json["denied"] as? Bool, true)
+        let blockedView = try await call("access", local: true)
+        let blockedRows = try XCTUnwrap(blockedView.json["denied"] as? [[String: Any]])
+        XCTAssertEqual(blockedRows.count, 1)
+        XCTAssertEqual(blockedRows.first?["ip"] as? String, "127.0.0.1")
+        XCTAssertEqual(blockedRows.first?["transport"] as? String, "direct")
+        let blockedSnapshot = await server.accessSnapshot()
+        XCTAssertEqual(blockedSnapshot.denied, [AccessDeniedSource(ip: "127.0.0.1", transport: .direct)])
+        XCTAssertEqual(blockedSnapshot.devices.map(\.id), [approvedDeviceID])
+        let cookieWorksWhileBlocked = try await call("device", tls: true, cookie: approvedCookie)
+        XCTAssertEqual(cookieWorksWhileBlocked.status, 200)
+
+        let removed = try await adminCall(
+            "POST",
+            "/api/access/denied/remove",
+            body: try deniedRequestBody(ip: "127.0.0.1", transport: "direct")
+        )
+        XCTAssertEqual(removed.status, 200)
+        XCTAssertEqual(removed.json["ok"] as? Bool, true)
+        XCTAssertFalse(denyList.contains("127.0.0.1", transport: .direct))
+        XCTAssertNil(SettingsStore.readDictionary(from: settings)[DirectCredentials.deniedSourcesKey])
+        XCTAssertEqual((SettingsStore.readDictionary(from: settings)["directCredentials"] as? [[String: Any]])?.count, 1)
+        let cookieWorksAfterRemoval = try await call("device", tls: true, cookie: approvedCookie)
+        XCTAssertEqual(cookieWorksAfterRemoval.status, 200)
+
+        await server.stop()
+        XCTAssertNil(SettingsStore.readDictionary(from: settings)[DirectCredentials.deniedSourcesKey])
+        denyList = DirectDenyList()
+        try await start()
+        let reloaded = await server.accessSnapshot()
+        XCTAssertTrue(reloaded.denied.isEmpty)
+        XCTAssertEqual(reloaded.devices.map(\.id), [approvedDeviceID])
+        let cookieWorksAfterRestart = try await call("device", tls: true, cookie: approvedCookie)
+        XCTAssertEqual(cookieWorksAfterRestart.status, 200)
+
+        peer.withLock { $0 = nil }
+        choice.withLock { $0 = nil }
+        let fresh = try await call("pair-request", client, tls: true)
+        XCTAssertEqual(fresh.status, 202)
+        let freshHandle = try XCTUnwrap(fresh.json["request"] as? String)
+        let freshPending = try await call("pair-result", ["request": freshHandle], tls: true)
+        XCTAssertEqual(freshPending.status, 202)
+        XCTAssertEqual(freshPending.json["status"] as? String, "pending")
     }
 
     func testPendingQueueCapsAndHeadlessQueue() async throws {

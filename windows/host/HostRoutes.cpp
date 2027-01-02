@@ -795,6 +795,7 @@ bool isAdminRouteAllowed(const Req& r) {
         exact("POST", "/api/wake") || exact("POST", "/api/update/check") ||
         exact("POST", "/api/update/install") || exact("POST", "/api/settings") ||
         exact("POST", "/api/direct") || exact("POST", "/api/access/devices") ||
+        exact("POST", "/api/access/denied/remove") ||
         exact("POST", "/api/pair-prompt") || exact("POST", "/api/displays")) {
         return true;
     }
@@ -820,6 +821,11 @@ bool isAdminRouteAllowed(const Req& r) {
 
 void installAdminGuard(http::Server& srv) {
     srv.set_pre_routing_handler([](Req& r, Res& res) {
+        if (r.path == "/api/access/denied/remove" && r.method != "POST") {
+            res.set_header("Allow", "POST");
+            replyError(res, "Method not allowed.", 405);
+            return http::Server::HandlerResponse::Handled;
+        }
         if (!isAdminRouteAllowed(r)) {
             replyError(res, "Not found.", 404);
             return http::Server::HandlerResponse::Handled;

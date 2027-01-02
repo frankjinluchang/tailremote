@@ -64,6 +64,9 @@ enum AdminRoutePolicy {
                 || parts == ["api", "access", "devices"] {
                 return true
             }
+            if parts == ["api", "access", "denied", "remove"] {
+                return true
+            }
             if parts.count == 5,
                parts[0] == "api", parts[1] == "access", parts[2] == "pending",
                parts[4] == "approve" || parts[4] == "deny",

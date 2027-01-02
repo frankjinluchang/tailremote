@@ -70,7 +70,7 @@ class ApprovalActivity : AdminActivity() {
         root.addView(label("A browser needs your permission to connect to this phone.", 14f, MUTED).apply {
             setPadding(0, dp(4), 0, 0)
         })
-        root.addView(label("Approve trusts this browser and lets it reconnect without asking again; Deny declines this request.", 14f, MUTED).apply {
+        root.addView(label(getString(R.string.approval_deny_note), 14f, MUTED).apply {
             setPadding(0, dp(4), 0, 0)
         })
         lockNoteView = label("", 14f, MUTED).apply { setPadding(0, dp(8), 0, 0) }

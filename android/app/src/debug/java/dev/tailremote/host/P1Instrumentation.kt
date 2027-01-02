@@ -58,6 +58,14 @@ class P1Instrumentation : Instrumentation() {
         // rotation/foreground scenario, so the device flow does not open the
         // trusted-devices screen while the runner is still rotating.
         private const val ROTATION_SCENARIOS_DONE = "dev.tailremote.p1_rotation_scenarios_done"
+        // Blocked-source section wording required by the fork.12 access-management UI.
+        private const val BLOCKED_TITLE = "Blocked sources"
+        private const val BLOCKED_STORAGE_NOTE =
+            "Denied sources are stored on disk and stay blocked until removed."
+        private const val BLOCKED_REMOVE_NOTE =
+            "Remove only lets the source ask again. It does not approve."
+        private const val BLOCKED_EMPTY = "No blocked sources."
+        private const val BLOCKED_REMOVE = "Remove"
     }
 
     private var flowThread: Thread? = null
@@ -173,6 +181,30 @@ class P1Instrumentation : Instrumentation() {
 
     private fun deviceViewsCount(): Int = currentDeviceViews().size
 
+    private fun currentDeniedViews(): List<String> = try {
+        val svc = HostRuntime.service
+        if (svc != null && svc.hasAuthState()) svc.deniedViews()
+        else DeviceAdmin(DeviceStores.open(targetContext.filesDir)).deniedViews()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    private fun deniedStoreViews(): List<String> = try {
+        FileDeviceStore(DeviceStores.file(targetContext.filesDir)).load().denied
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    private fun jsonStrings(o: JSONObject?, key: String): List<String> {
+        val arr = o?.optJSONArray(key) ?: return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val value = arr.opt(i)
+            if (value is String) out.add(value)
+        }
+        return out
+    }
+
     private fun hostServicePresent(): Boolean =
         HostRuntime.service != null || HostRuntime.serviceForeground || HostService.running
 
@@ -219,7 +251,7 @@ class P1Instrumentation : Instrumentation() {
             lastSeen = 1_700_000_060_000L,
             secure = true
         )
-        return store.save(listOf(fixture))
+        return store.save(store.load().copy(devices = listOf(fixture)))
     }
 
     private fun idleStoreCount(): Int = try {
@@ -606,15 +638,32 @@ class P1Instrumentation : Instrumentation() {
         val authReady = svc?.hasAuthState() == true
         val views = currentDeviceViews()
         val first = views.firstOrNull()
-        // The trusted-device rows are rebuilt by the activity's main-thread tick after
-        // creation. Wait briefly for the device name/platform to render; the returned
-        // snapshot is final evidence rather than a sample taken mid-transition.
-        val snap = if (first == null) {
-            snapshotAdminView(act)
-        } else {
-            pollAdminView(act, 6000) { s ->
-                s.texts.any { it.contains(first.name) } && s.texts.any { it.contains(first.platform) }
+        val expectedName = first?.name
+        val expectedPlatform = first?.platform
+        val blocked = currentDeniedViews()
+        val expectedTitle = BLOCKED_TITLE
+        val expectedStorage = BLOCKED_STORAGE_NOTE
+        val expectedRemoveNote = BLOCKED_REMOVE_NOTE
+        val expectedEmpty = BLOCKED_EMPTY
+        val expectedRemove = BLOCKED_REMOVE
+        // The activity's main-thread tick rebuilds both lists after creation. Wait for the
+        // expected content instead of sampling a half-rendered first frame.
+        val snap = pollAdminView(act, 8000) { s ->
+            val t = s.texts.map { it.trim() }
+            val trustedOk = if (expectedName == null || expectedPlatform == null) {
+                true
+            } else {
+                t.any { it.contains(expectedName) } && t.any { it.contains(expectedPlatform) }
             }
+            val titleOk = t.any { it == expectedTitle }
+            val notesOk = t.any { it == expectedStorage } && t.any { it == expectedRemoveNote }
+            val blockedOk = if (blocked.isEmpty()) {
+                t.any { it == expectedEmpty }
+            } else {
+                blocked.all { ip -> t.any { it.contains(ip) } } &&
+                    t.count { it == expectedRemove } >= blocked.size
+            }
+            trustedOk && titleOk && notesOk && blockedOk
         }
         val flags = snap.flags
         val filterCount = snap.filterCount
@@ -627,6 +676,16 @@ class P1Instrumentation : Instrumentation() {
         o.put("deviceViews", views.size)
         o.put("nameShown", first != null && texts.any { it.contains(first.name) })
         o.put("platformShown", first != null && texts.any { it.contains(first.platform) })
+        o.put("blockedViews", blocked.size)
+        o.put("blocked", JSONArray(blocked))
+        o.put("blockedTitleShown", texts.any { it.trim() == expectedTitle })
+        o.put("blockedStorageNoteShown", texts.any { it.trim() == expectedStorage })
+        o.put("blockedRemoveNoteShown", texts.any { it.trim() == expectedRemoveNote })
+        o.put("blockedStorageNote", texts.firstOrNull { it.trim() == expectedStorage }?.trim() ?: "")
+        o.put("blockedRemoveNote", texts.firstOrNull { it.trim() == expectedRemoveNote }?.trim() ?: "")
+        o.put("blockedEmptyShown", texts.any { it.trim() == expectedEmpty })
+        o.put("blockedIpsShown", blocked.isNotEmpty() && blocked.all { ip -> texts.any { it.contains(ip) } })
+        o.put("blockedRemoveButtons", texts.count { it.trim() == expectedRemove })
         o.put("textCount", texts.size)
         o.put("sourceIsStore", !authReady)
         o.put("authReady", authReady)
@@ -1288,14 +1347,25 @@ class P1Instrumentation : Instrumentation() {
                 runOnMainSync { (HostRuntime.approvalActivity as? Activity)?.finish() }
                 waitUntil(4000) { HostRuntime.approvalActivity == null }
             }
+            val deniedNow = currentDeniedViews()
+            val deniedStoreNow = deniedStoreViews()
+            if (deniedNow.isEmpty() || deniedNow != deniedStoreNow) {
+                throw IllegalStateException(
+                    "denied source was not persisted (live=$deniedNow store=$deniedStoreNow)"
+                )
+            }
             evidence.put(
                 "deny",
                 JSONObject()
                     .put("attempts", denyAttempts)
                     .put("pendingAfter", pendingCount())
                     .put("trustedDevices", HostStats.trustedDeviceCount)
+                    .put("blockedSources", deniedNow.size)
+                    .put("blocked", JSONArray(deniedNow))
+                    .put("blockedStore", JSONArray(deniedStoreNow))
+                    .put("hostStatBlocked", HostStats.deniedSourceCount)
             )
-            Log.i(TAG, "STAGE p1_phase deny_done attempts=$denyAttempts pending=${pendingCount()}")
+            Log.i(TAG, "STAGE p1_phase deny_done attempts=$denyAttempts pending=${pendingCount()} blocked=${deniedNow.size}")
 
             // Snapshot the main flow's device-side stats before the TLS restart test.
             val snap = HostStats.toJson()
@@ -1303,6 +1373,26 @@ class P1Instrumentation : Instrumentation() {
 
             // Give the viewer time to see the denied message, screenshot and fetch /p0/debug.
             sleep(14000)
+
+            // ---- Phase 6b: active Devices UI lists the blocked source ----
+            if (!openDevicesUi(automation)) throw IllegalStateException("DevicesActivity did not open (blocked active)")
+            val blockedActive = inspectDevicesUi(automation)
+            evidence.put("blockedActive", blockedActive)
+            Log.i(TAG, "STAGE p1_blocked_active $blockedActive")
+            if (blockedActive.optInt("blockedViews", 0) != 1 ||
+                !blockedActive.optBoolean("blockedIpsShown", false) ||
+                blockedActive.optInt("blockedRemoveButtons", 0) != 1 ||
+                !blockedActive.optBoolean("authReady", false) ||
+                blockedActive.optBoolean("sourceIsStore", true) ||
+                blockedActive.optBoolean("blockedEmptyShown", true) ||
+                !blockedActive.optBoolean("blockedStorageNoteShown", false) ||
+                !blockedActive.optBoolean("blockedRemoveNoteShown", false)
+            ) {
+                throw IllegalStateException("active Devices UI did not list the blocked source: $blockedActive")
+            }
+            runOnMainSync { (HostRuntime.devicesActivity as? Activity)?.finish() }
+            waitUntil(6000) { HostRuntime.devicesActivity == null }
+            waitUntil(5000) { HostRuntime.activityResumed }
 
             // ---- Phase 7: TLS identity survives Stop -> Start (stable hostKey) ----
             // The approval screen has already auto-finished; home is in front. Do NOT send
@@ -1319,10 +1409,95 @@ class P1Instrumentation : Instrumentation() {
             }
             // Give MainActivity's 500 ms ticker time to reset consentRequested and re-enable Start.
             sleep(2500)
+
+            // ---- Phase 7a: the blocked source persisted while idle; remove it from the UI ----
+            if (!openDevicesUi(automation)) throw IllegalStateException("DevicesActivity did not open (blocked idle)")
+            val blockedIdle = inspectDevicesUi(automation)
+            evidence.put("blockedIdle", blockedIdle)
+            val blockedIdleStore = deniedStoreViews()
+            evidence.put("blockedIdleStore", JSONObject().put("denied", JSONArray(blockedIdleStore)))
+            Log.i(TAG, "STAGE p1_blocked_idle $blockedIdle")
+            if (blockedIdle.optInt("blockedViews", 0) != 1 ||
+                !blockedIdle.optBoolean("blockedIpsShown", false) ||
+                blockedIdle.optInt("blockedRemoveButtons", 0) != 1 ||
+                !blockedIdle.optBoolean("sourceIsStore", false) ||
+                blockedIdle.optBoolean("servicePresent", true) ||
+                blockedIdle.optBoolean("blockedEmptyShown", true) ||
+                !blockedIdle.optBoolean("blockedStorageNoteShown", false) ||
+                !blockedIdle.optBoolean("blockedRemoveNoteShown", false) ||
+                blockedIdleStore != deniedNow
+            ) {
+                throw IllegalStateException(
+                    "idle Devices UI did not show the persisted blocked source: $blockedIdle store=$blockedIdleStore deniedAtStop=$deniedNow"
+                )
+            }
+            if (hostServicePresent() || HostRuntime.httpReady || httpListenerOpen()) {
+                throw IllegalStateException(
+                    "blocked idle phase has a service or listener (service=${hostServicePresent()} http=${HostRuntime.httpReady} listener=${httpListenerOpen()})"
+                )
+            }
+            if (!clickText(automation, "Blocked Remove", 8000) { it.trim().equals(BLOCKED_REMOVE, ignoreCase = true) }) {
+                throw IllegalStateException("Blocked sources Remove button not found")
+            }
+            if (!waitUntil(12000) {
+                    currentDeniedViews().isEmpty() && deniedStoreViews().isEmpty() &&
+                        HostRuntime.service == null && !HostRuntime.serviceForeground
+                }
+            ) {
+                throw IllegalStateException(
+                    "idle remove did not clear the blocked store (views=${currentDeniedViews()} store=${deniedStoreViews()})"
+                )
+            }
+            val blockedIdleAfter = inspectDevicesUi(automation)
+            evidence.put("blockedIdleAfterRemove", blockedIdleAfter)
+            val blockedEmptyTexts = waitForNodeTexts(automation, 8000) {
+                it.trim().equals(BLOCKED_EMPTY, ignoreCase = true)
+            }
+            val blockedIdleRemove = JSONObject()
+                .put("removed", true)
+                .put("blockedAfter", currentDeniedViews().size)
+                .put("storeDeniedAfter", deniedStoreViews().size)
+                .put(
+                    "emptyShown",
+                    blockedIdleAfter.optBoolean("blockedEmptyShown", false) &&
+                        blockedEmptyTexts.any { it.trim().equals(BLOCKED_EMPTY, ignoreCase = true) }
+                )
+                .put("blockedViewsAfter", blockedIdleAfter.optInt("blockedViews", -1))
+                .put("removeButtonsAfter", blockedIdleAfter.optInt("blockedRemoveButtons", -1))
+                .put("servicePresent", hostServicePresent())
+                .put("httpReady", HostRuntime.httpReady)
+                .put("listenerOpen", httpListenerOpen())
+                .put("idle", true)
+            evidence.put("blockedIdleRemove", blockedIdleRemove)
+            Log.i(TAG, "STAGE p1_blocked_idle_remove $blockedIdleRemove")
+            if (blockedIdleAfter.optInt("blockedViews", -1) != 0 ||
+                blockedIdleAfter.optInt("blockedRemoveButtons", -1) != 0 ||
+                !blockedIdleAfter.optBoolean("blockedEmptyShown", false) ||
+                !blockedIdleAfter.optBoolean("sourceIsStore", false) ||
+                blockedIdleAfter.optBoolean("servicePresent", true)
+            ) {
+                throw IllegalStateException("idle blocked UI did not settle to the empty state: $blockedIdleAfter")
+            }
+            runOnMainSync { (HostRuntime.devicesActivity as? Activity)?.finish() }
+            waitUntil(6000) { HostRuntime.devicesActivity == null }
+            waitUntil(5000) { HostRuntime.activityResumed }
+
             if (!startSharingViaUi(automation)) throw IllegalStateException("second Start sharing via UI/consent failed")
             if (!waitUntil(60000) { HostStats.captureActive && HostRuntime.httpReady }) {
                 throw IllegalStateException("capture/http not ready after restart (lastError=${HostStats.lastError})")
             }
+            if (!waitUntil(10000) {
+                    val a = HostRuntime.service
+                    a != null && a.hasAuthState() && a.deniedViews().isEmpty() &&
+                        deniedStoreViews().isEmpty() && HostStats.deniedSourceCount == 0
+                }
+            ) {
+                throw IllegalStateException(
+                    "removed blocked source returned after Start sharing (service=${HostRuntime.service?.deniedViews()} store=${deniedStoreViews()} stat=${HostStats.deniedSourceCount})"
+                )
+            }
+            val blockedAfterStart = HostRuntime.service?.deniedViews() ?: emptyList()
+            val blockedStoreAfterStart = deniedStoreViews()
             val secondHostKey = HostStats.hostKey
             evidence.put(
                 "tlsRestart",
@@ -1333,8 +1508,15 @@ class P1Instrumentation : Instrumentation() {
                     .put("consentRequestsAfter", HostStats.consentRequests)
                     .put("captureActive", HostStats.captureActive)
                     .put("httpReady", HostRuntime.httpReady)
+                    .put("blockedAfterStart", JSONArray(blockedAfterStart))
+                    .put("blockedStoreAfterStart", JSONArray(blockedStoreAfterStart))
+                    .put("hostStatBlockedAfterStart", HostStats.deniedSourceCount)
             )
-            Log.i(TAG, "STAGE p1_tls_restart first=$firstHostKey second=$secondHostKey stable=${firstHostKey == secondHostKey}")
+            Log.i(
+                TAG,
+                "STAGE p1_tls_restart first=$firstHostKey second=$secondHostKey stable=${firstHostKey == secondHostKey} " +
+                    "blocked=${blockedAfterStart.size} storeBlocked=${blockedStoreAfterStart.size}"
+            )
 
             // ---- Phase 8: Settings screen (FLAG_SECURE) ----
             if (!openSettingsUi(automation)) throw IllegalStateException("SettingsActivity did not open")
@@ -1357,6 +1539,11 @@ class P1Instrumentation : Instrumentation() {
             val devicesUiEv = evidence.optJSONObject("devicesUi") ?: JSONObject()
             val revokeEv = evidence.optJSONObject("revoke") ?: JSONObject()
             val denyEv = evidence.optJSONObject("deny") ?: JSONObject()
+            val blockedActiveEv = evidence.optJSONObject("blockedActive") ?: JSONObject()
+            val blockedIdleEv = evidence.optJSONObject("blockedIdle") ?: JSONObject()
+            val blockedIdleStoreEv = evidence.optJSONObject("blockedIdleStore") ?: JSONObject()
+            val blockedIdleAfterEv = evidence.optJSONObject("blockedIdleAfterRemove") ?: JSONObject()
+            val blockedIdleRemoveEv = evidence.optJSONObject("blockedIdleRemove") ?: JSONObject()
             val settingsEv = evidence.optJSONObject("settingsUi") ?: JSONObject()
             val tlsEv = evidence.optJSONObject("tlsRestart") ?: JSONObject()
             val idleAccessEv = evidence.optJSONObject("idleAccess") ?: JSONObject()
@@ -1432,6 +1619,17 @@ class P1Instrumentation : Instrumentation() {
             assertions.put(
                 "idleDevicesObscuredTouchFilter",
                 idleDevicesEv.optBoolean("obscuredFilter", false) && idleDevicesEv.optBoolean("statsObscuredFilter", false)
+            )
+            assertions.put(
+                "idleDevicesShowEmptyBlockedSection",
+                idleDevicesEv.optBoolean("blockedTitleShown", false) &&
+                    idleDevicesEv.optBoolean("blockedStorageNoteShown", false) &&
+                    idleDevicesEv.optBoolean("blockedRemoveNoteShown", false) &&
+                    idleDevicesEv.optString("blockedStorageNote", "") == BLOCKED_STORAGE_NOTE &&
+                    idleDevicesEv.optString("blockedRemoveNote", "") == BLOCKED_REMOVE_NOTE &&
+                    idleDevicesEv.optBoolean("blockedEmptyShown", false) &&
+                    idleDevicesEv.optInt("blockedViews", -1) == 0 &&
+                    idleDevicesEv.optInt("blockedRemoveButtons", -1) == 0
             )
             assertions.put("idleRevokeConfirmed", idleRevokeEv.optBoolean("confirmed", false))
             assertions.put(
@@ -1539,11 +1737,82 @@ class P1Instrumentation : Instrumentation() {
             assertions.put("devicesUiObscuredTouchFilter", devicesUiEv.optBoolean("obscuredFilter", false) && devicesUiEv.optBoolean("statsObscuredFilter", false))
             assertions.put("devicesUiListsTrustedDevice", devicesUiEv.optBoolean("nameShown", false) && devicesUiEv.optBoolean("platformShown", false))
             assertions.put(
+                "devicesUiShowsEmptyBlockedSectionWhileSharing",
+                devicesUiEv.optBoolean("blockedTitleShown", false) &&
+                    devicesUiEv.optBoolean("blockedStorageNoteShown", false) &&
+                    devicesUiEv.optBoolean("blockedRemoveNoteShown", false) &&
+                    devicesUiEv.optString("blockedStorageNote", "") == BLOCKED_STORAGE_NOTE &&
+                    devicesUiEv.optString("blockedRemoveNote", "") == BLOCKED_REMOVE_NOTE &&
+                    devicesUiEv.optBoolean("blockedEmptyShown", false) &&
+                    devicesUiEv.optInt("blockedViews", -1) == 0 &&
+                    devicesUiEv.optInt("blockedRemoveButtons", -1) == 0
+            )
+            assertions.put(
                 "revokeRemovedDeviceAndEndedSessions",
                 revokeEv.optInt("trustedDevicesAfter", -1) == 0 && revokeEv.optInt("deviceViewsAfter", -1) == 0 &&
                     revokeEv.optInt("liveSessionsAfter", -1) == 0
             )
             assertions.put("denyClearedPending", denyEv.optInt("pendingAfter", -1) == 0 && denyEv.optInt("attempts", 0) >= 1)
+            val deniedAtDeny = jsonStrings(denyEv, "blocked")
+            val deniedStoreAtDeny = jsonStrings(denyEv, "blockedStore")
+            assertions.put(
+                "denyBlockedSourceStored",
+                denyEv.optInt("blockedSources", -1) == 1 &&
+                    deniedAtDeny.size == 1 &&
+                    deniedStoreAtDeny == deniedAtDeny &&
+                    denyEv.optInt("hostStatBlocked", -1) == deniedAtDeny.size
+            )
+            assertions.put(
+                "blockedSourceListedActiveDevicesUi",
+                blockedActiveEv.optInt("blockedViews", 0) == 1 &&
+                    blockedActiveEv.optBoolean("blockedIpsShown", false) &&
+                    blockedActiveEv.optInt("blockedRemoveButtons", 0) == 1 &&
+                    blockedActiveEv.optBoolean("authReady", false) &&
+                    !blockedActiveEv.optBoolean("sourceIsStore", true) &&
+                    blockedActiveEv.optBoolean("servicePresent", false) &&
+                    !blockedActiveEv.optBoolean("blockedEmptyShown", true) &&
+                    blockedActiveEv.optString("blockedStorageNote", "") == BLOCKED_STORAGE_NOTE &&
+                    blockedActiveEv.optString("blockedRemoveNote", "") == BLOCKED_REMOVE_NOTE &&
+                    jsonStrings(blockedActiveEv, "blocked") == deniedAtDeny
+            )
+            val idleBlocked = jsonStrings(blockedIdleEv, "blocked")
+            val idleBlockedStore = jsonStrings(blockedIdleStoreEv, "denied")
+            assertions.put(
+                "blockedSourcePersistedWhileIdle",
+                blockedIdleEv.optInt("blockedViews", 0) == 1 &&
+                    blockedIdleEv.optBoolean("blockedIpsShown", false) &&
+                    blockedIdleEv.optInt("blockedRemoveButtons", 0) == 1 &&
+                    blockedIdleEv.optBoolean("sourceIsStore", false) &&
+                    !blockedIdleEv.optBoolean("authReady", true) &&
+                    !blockedIdleEv.optBoolean("servicePresent", true) &&
+                    !blockedIdleEv.optBoolean("blockedEmptyShown", true) &&
+                    blockedIdleEv.optString("blockedStorageNote", "") == BLOCKED_STORAGE_NOTE &&
+                    blockedIdleEv.optString("blockedRemoveNote", "") == BLOCKED_REMOVE_NOTE &&
+                    idleBlocked == deniedAtDeny &&
+                    idleBlockedStore == deniedAtDeny
+            )
+            assertions.put(
+                "blockedSourceRemovedWhileIdle",
+                blockedIdleRemoveEv.optBoolean("removed", false) &&
+                    blockedIdleRemoveEv.optBoolean("emptyShown", false) &&
+                    blockedIdleRemoveEv.optInt("blockedAfter", -1) == 0 &&
+                    blockedIdleRemoveEv.optInt("storeDeniedAfter", -1) == 0 &&
+                    blockedIdleRemoveEv.optBoolean("idle", false) &&
+                    !blockedIdleRemoveEv.optBoolean("servicePresent", true) &&
+                    !blockedIdleRemoveEv.optBoolean("httpReady", true) &&
+                    !blockedIdleRemoveEv.optBoolean("listenerOpen", true) &&
+                    blockedIdleAfterEv.optInt("blockedViews", -1) == 0 &&
+                    blockedIdleAfterEv.optInt("blockedRemoveButtons", -1) == 0 &&
+                    blockedIdleAfterEv.optBoolean("blockedEmptyShown", false) &&
+                    blockedIdleAfterEv.optBoolean("sourceIsStore", false) &&
+                    !blockedIdleAfterEv.optBoolean("servicePresent", true)
+            )
+            assertions.put(
+                "blockedSourceStaysRemovedAfterStart",
+                jsonStrings(tlsEv, "blockedAfterStart").isEmpty() &&
+                    jsonStrings(tlsEv, "blockedStoreAfterStart").isEmpty() &&
+                    tlsEv.optInt("hostStatBlockedAfterStart", -1) == 0
+            )
             assertions.put("settingsUiSecureFlag", settingsEv.optBoolean("secureFlag", false) && settingsEv.optBoolean("statsSecure", false))
             assertions.put("settingsUiRendered", settingsEv.optBoolean("hasSettingsTitle", false) && settingsEv.optBoolean("hasSave", false) && settingsEv.optBoolean("hasPortField", false))
             assertions.put("hostKeyStableAcrossRestart", tlsEv.optBoolean("stable", false) && tlsEv.optBoolean("captureActive", false) && tlsEv.optBoolean("httpReady", false))

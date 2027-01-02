@@ -33,7 +33,8 @@ int tr_prompt_dialog(int argc, char **argv) {
     title(dialog, "TailRemote");
     position(dialog, 1);
     details(dialog, "IP: %s\nPairing code: %s\nApproving trusts this device until it is revoked.\n"
-            "Denying blocks this IP until TailRemote restarts.",
+            "Denying stores this IP as a blocked source on disk until it is removed.\n"
+            "Removing it only lets the source ask again. It does not approve.",
             argv[3], argv[4]);
     buttons(dialog, "Approve", TR_PROMPT_TRUST, "Deny", TR_PROMPT_DENY, NULL);
     add_class(style(button(dialog, TR_PROMPT_TRUST)), "suggested-action");

@@ -16,9 +16,10 @@ constexpr int kAccessRowHeight = 50;
 constexpr int kAccessRowPitch = 54;
 constexpr int kAccessHeaderHeight = 24;
 constexpr int kAccessEmptyHeight = 28;
+constexpr int kAccessHintHeight = 19;
 
 struct AccessRowDef {
-    int kind = 0; // 0 = pending, 1 = device
+    int kind = 0; // 0 = pending, 1 = device, 2 = blocked source
     int index = -1;
     int topDip = 0;
 };
@@ -29,6 +30,10 @@ struct AccessContentLayout {
     int pendingEmptyDip = -1;
     int devicesHeaderDip = 0;
     int devicesEmptyDip = -1;
+    int deniedHeaderDip = 0;
+    int deniedHintDip = 0;
+    int deniedStoredHintDip = 0;
+    int deniedEmptyDip = -1;
     int totalHeightDip = 0;
 };
 
@@ -55,6 +60,22 @@ AccessContentLayout buildAccessContent(const AccessSnapshot &snapshot) {
     } else {
         for (int i = 0; i < int(snapshot.devices.size()); ++i) {
             out.rows.push_back({1, i, y});
+            y += kAccessRowPitch;
+        }
+    }
+    y += 10;
+    out.deniedHeaderDip = y;
+    y += kAccessHeaderHeight;
+    out.deniedHintDip = y;
+    y += kAccessHintHeight;
+    out.deniedStoredHintDip = y;
+    y += kAccessHintHeight;
+    if (snapshot.denied.empty()) {
+        out.deniedEmptyDip = y;
+        y += kAccessEmptyHeight;
+    } else {
+        for (int i = 0; i < int(snapshot.denied.size()); ++i) {
+            out.rows.push_back({2, i, y});
             y += kAccessRowPitch;
         }
     }
@@ -90,6 +111,11 @@ bool accessPendingSelected() {
 bool accessDeviceSelected() {
     return dialogs.accessSelectedKind == 1 && dialogs.accessSelected >= 0 &&
            dialogs.accessSelected < int(dialogs.access.devices.size());
+}
+
+bool accessDeniedSelected() {
+    return dialogs.accessSelectedKind == 2 && dialogs.accessSelected >= 0 &&
+           dialogs.accessSelected < int(dialogs.access.denied.size());
 }
 
 bool accessAtDeviceLimit() {
@@ -184,6 +210,8 @@ void layoutAccessButtons(HWND w, int clientW, int clientH, int dpi) {
     } else if (accessPendingSelected()) {
         place(accessApproveBtn, actionW);
         place(accessDenyBtn, actionW);
+    } else if (accessDeniedSelected()) {
+        place(accessRemoveBtn, actionW);
     }
 }
 
@@ -193,6 +221,7 @@ void syncAccessButtons(HWND w) {
     GetClientRect(w, &cr);
     const bool pendingSel = accessPendingSelected();
     const bool deviceSel = accessDeviceSelected();
+    const bool deniedSel = accessDeniedSelected();
     const bool canAct = !dialogs.accessBusy && !dialogs.accessError && dialogs.accessLoaded && dialogs.access.enabled;
     const bool atCap = accessAtDeviceLimit();
     auto sync = [&](HWND h, bool show, bool enable) {
@@ -203,6 +232,7 @@ void syncAccessButtons(HWND w) {
     sync(accessApproveBtn, pendingSel, pendingSel && canAct && !atCap);
     sync(accessDenyBtn, pendingSel, pendingSel && canAct);
     sync(accessRevokeBtn, deviceSel, deviceSel && canAct);
+    sync(accessRemoveBtn, deniedSel, deniedSel && canAct);
     sync(accessRefreshBtn, true, !dialogs.accessBusy);
     sync(accessCloseBtn, true, !dialogs.accessActing);
     layoutAccessButtons(w, cr.right, cr.bottom, GetDpiForWindow(w));
@@ -311,6 +341,10 @@ void paintAccessWindow(HWND w) {
                 auto emptyText = [&](int dip, const std::wstring &text) {
                     drawText(text, theme.fmtSmall.Get(), pad, rowTop(dip), textW, pxf(20.0f), theme.muted);
                 };
+                auto hintText = [&](int dip, const std::wstring &text) {
+                    drawText(text, theme.fmtSmall.Get(), pad, rowTop(dip), textW,
+                             pxf(float(kAccessHintHeight)), theme.muted);
+                };
 
                 header(content.pendingHeaderDip,
                        T(tv::i18n::Key::AccessPendingTitle) + L" (" +
@@ -322,6 +356,13 @@ void paintAccessWindow(HWND w) {
                            std::to_wstring(dialogs.access.devices.size()) + L")");
                 if (content.devicesEmptyDip >= 0)
                     emptyText(content.devicesEmptyDip, T(tv::i18n::Key::AccessDevicesEmpty));
+                header(content.deniedHeaderDip,
+                       T(tv::i18n::Key::AccessDeniedTitle) + L" (" +
+                           std::to_wstring(dialogs.access.denied.size()) + L")");
+                hintText(content.deniedHintDip, T(tv::i18n::Key::AccessDeniedHint));
+                hintText(content.deniedStoredHintDip, T(tv::i18n::Key::AccessDeniedStoredHint));
+                if (content.deniedEmptyDip >= 0)
+                    emptyText(content.deniedEmptyDip, T(tv::i18n::Key::AccessDeniedEmpty));
 
                 for (const auto &row : content.rows) {
                     RECT rr{};
@@ -347,6 +388,11 @@ void paintAccessWindow(HWND w) {
                         const auto &d = dialogs.access.devices[row.index];
                         title = pickIdentity(d.name, d.login, {}, d.ip);
                         detail = deviceDetailText(d, title);
+                    } else if (row.kind == 2 && row.index >= 0 &&
+                               row.index < int(dialogs.access.denied.size())) {
+                        const auto &d = dialogs.access.denied[row.index];
+                        title = d.ip;
+                        detail = d.transport;
                     }
                     const float rx = float(rr.left) + pxf(12.0f);
                     const float rw = float(rr.right - rr.left) - pxf(24.0f);
@@ -374,6 +420,7 @@ void startAccessAction(int actionId) {
     if (actionId == AccessApprove && accessAtDeviceLimit())
         return;
     std::wstring path;
+    std::string body = "{}";
     if (actionId == AccessApprove || actionId == AccessDeny) {
         if (!accessPendingSelected()) return;
         const auto &p = dialogs.access.pending[dialogs.accessSelected];
@@ -385,6 +432,14 @@ void startAccessAction(int actionId) {
         const auto &d = dialogs.access.devices[dialogs.accessSelected];
         if (!isValidAccessId(d.id)) return;
         path = L"/api/access/devices/" + d.id + L"/revoke";
+    } else if (actionId == AccessRemove) {
+        if (!accessDeniedSelected()) return;
+        const auto &d = dialogs.access.denied[dialogs.accessSelected];
+        if (d.ip.empty() || (d.transport != L"serve" && d.transport != L"direct")) return;
+        path = L"/api/access/denied/remove";
+        auto doc = tv::MutJsonDoc::object();
+        doc.root().set("ip", utf8(d.ip)).set("transport", utf8(d.transport));
+        body = doc.dump();
     } else {
         return;
     }
@@ -395,8 +450,8 @@ void startAccessAction(int actionId) {
     dialogs.accessBusy = true;
     dialogs.accessActing = true;
     syncAccessButtons(owner);
-    // Access actions carry an empty JSON object; approval is always persistent.
-    const std::string body = "{}";
+    // Pending and device actions carry an empty JSON object. Blocked-source
+    // removal carries only the selected source and never approves it.
     std::thread([main, path, body] {
         auto result = std::make_unique<AccessActionResult>();
         std::string err;
@@ -431,11 +486,15 @@ void accessApplySnapshot(std::unique_ptr<AccessSnapshot> snapshot) {
         return;
     bool keepSelection = false;
     int keepKind = dialogs.accessSelectedKind;
-    std::wstring keepId;
+    std::wstring keepId, keepTransport;
     if (keepKind == 0 && accessPendingSelected())
         keepId = dialogs.access.pending[dialogs.accessSelected].id;
     else if (keepKind == 1 && accessDeviceSelected())
         keepId = dialogs.access.devices[dialogs.accessSelected].id;
+    else if (keepKind == 2 && accessDeniedSelected()) {
+        keepId = dialogs.access.denied[dialogs.accessSelected].ip;
+        keepTransport = dialogs.access.denied[dialogs.accessSelected].transport;
+    }
     keepSelection = !keepId.empty();
     if (!snapshot->ok) {
         dialogs.accessError = true;
@@ -453,9 +512,17 @@ void accessApplySnapshot(std::unique_ptr<AccessSnapshot> snapshot) {
                 for (int i = 0; i < int(dialogs.access.pending.size()); ++i) {
                     if (dialogs.access.pending[i].id == keepId) { found = i; break; }
                 }
-            } else {
+            } else if (keepKind == 1) {
                 for (int i = 0; i < int(dialogs.access.devices.size()); ++i) {
                     if (dialogs.access.devices[i].id == keepId) { found = i; break; }
+                }
+            } else {
+                for (int i = 0; i < int(dialogs.access.denied.size()); ++i) {
+                    if (dialogs.access.denied[i].ip == keepId &&
+                        dialogs.access.denied[i].transport == keepTransport) {
+                        found = i;
+                        break;
+                    }
                 }
             }
             dialogs.accessSelectedKind = keepKind;
@@ -509,10 +576,11 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         dialogs.accessApproveBtn = createButton(AccessApprove, tv::i18n::Key::AccessApprove);
         dialogs.accessDenyBtn = createButton(AccessDeny, tv::i18n::Key::AccessDeny);
         dialogs.accessRevokeBtn = createButton(AccessRevoke, tv::i18n::Key::AccessRevoke);
+        dialogs.accessRemoveBtn = createButton(AccessRemove, tv::i18n::Key::AccessRemove);
         dialogs.accessCloseBtn = createButton(AccessClose, tv::i18n::Key::AccessClose);
         dialogs.accessRefreshBtn = createButton(AccessRefresh, tv::i18n::Key::AccessRefresh);
         for (HWND h : {dialogs.accessApproveBtn, dialogs.accessDenyBtn, dialogs.accessRevokeBtn,
-                       dialogs.accessCloseBtn, dialogs.accessRefreshBtn}) {
+                       dialogs.accessRemoveBtn, dialogs.accessCloseBtn, dialogs.accessRefreshBtn}) {
             if (h) SetWindowSubclass(h, hoverProc, 1, 0);
         }
         SetTimer(w, 1, 2000, nullptr);
@@ -588,7 +656,7 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             accessBeginFetch();
             return 0;
         }
-        if (id == AccessApprove || id == AccessDeny || id == AccessRevoke) {
+        if (id == AccessApprove || id == AccessDeny || id == AccessRevoke || id == AccessRemove) {
             startAccessAction(id);
             return 0;
         }
@@ -606,6 +674,7 @@ LRESULT CALLBACK accessProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         dialogs.accessApproveBtn = nullptr;
         dialogs.accessDenyBtn = nullptr;
         dialogs.accessRevokeBtn = nullptr;
+        dialogs.accessRemoveBtn = nullptr;
         dialogs.accessCloseBtn = nullptr;
         dialogs.accessRefreshBtn = nullptr;
         return 0;

@@ -18,6 +18,7 @@ import android.view.WindowManager
 import dev.tailremote.host.auth.ApproveResult
 import dev.tailremote.host.auth.AuthLog
 import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.auth.ClearDeniedResult
 import dev.tailremote.host.auth.DeviceStores
 import dev.tailremote.host.auth.DeviceView
 import dev.tailremote.host.auth.PendingView
@@ -394,6 +395,7 @@ class HostService : Service() {
         val pending = a?.pendingCount() ?: 0
         HostStats.pendingApprovalCount = pending
         HostStats.trustedDeviceCount = a?.deviceCount() ?: 0
+        HostStats.deniedSourceCount = a?.deniedCount() ?: 0
         if (HostRuntime.sharing) updateSharingNotification(force = false)
         refreshPendingNotification(pending)
     }
@@ -410,7 +412,11 @@ class HostService : Service() {
     fun approvePersistent(request: String): ApproveResult =
         auth?.approvePersistent(request) ?: ApproveResult(false, "Sharing is not running.")
 
-    fun denyRequest(request: String): Boolean = auth?.deny(request) ?: false
+    fun denyRequest(request: String): Boolean {
+        val denied = auth?.deny(request) ?: false
+        if (denied) refreshPeriodicState()
+        return denied
+    }
 
     /** True while the sharing server's AuthState is initialized and authoritative. */
     fun hasAuthState(): Boolean = auth != null
@@ -419,6 +425,31 @@ class HostService : Service() {
         auth?.deviceViews() ?: emptyList()
     } catch (_: Throwable) {
         emptyList()
+    }
+
+    fun deniedViews(): List<String> = try {
+        auth?.deniedViews() ?: emptyList()
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    /**
+     * Remove one blocked source through the live AuthState and persist it. Returns null when
+     * auth is not initialized (service starting/tearing down): the caller must not write the
+     * store directly during that window. Removing a block only lets the source ask again.
+     */
+    fun clearDenied(peerIp: String): ClearDeniedResult? {
+        val a = auth ?: return null
+        val r = a.clearDenied(peerIp)
+        HostLog.stage(
+            if (BuildConfig.DEBUG) {
+                "ui_clear_denied source=$peerIp removed=${r.removed} persisted=${r.persisted}"
+            } else {
+                AuthLog.redact("ui_clear_denied source=$peerIp removed=${r.removed} persisted=${r.persisted}")
+            }
+        )
+        refreshPeriodicState()
+        return r
     }
 
     /**
@@ -634,6 +665,7 @@ class HostService : Service() {
         o.put("session", debugSessionInfo())
         o.put("authPending", auth?.pendingCount() ?: 0)
         o.put("authDevices", auth?.deviceCount() ?: 0)
+        o.put("authDenied", auth?.deniedCount() ?: 0)
         o.put("hostKey", id.hostKey)
         o.put("serverReady", HostRuntime.httpReady)
         o.put("remoteInput", RemoteInputController.debugJson())

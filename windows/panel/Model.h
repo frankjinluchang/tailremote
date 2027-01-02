@@ -43,6 +43,9 @@ struct AccessDevice {
     bool secure = true;
     bool legacyCookie = false;
 };
+struct AccessDenied {
+    std::wstring ip, transport;
+};
 struct AccessSnapshot {
     bool loaded = false;
     bool ok = true;
@@ -51,6 +54,7 @@ struct AccessSnapshot {
     std::string error;
     std::vector<AccessPending> pending;
     std::vector<AccessDevice> devices;
+    std::vector<AccessDenied> denied;
 };
 struct Snapshot {
     std::wstring name, networkError, url;
@@ -245,6 +249,15 @@ inline AccessSnapshot fetchAccess(std::string *errOut = nullptr) {
         item.legacyCookie = d.boolean("legacyCookie", false);
         if (isValidAccessId(item.id))
             out.devices.push_back(std::move(item));
+    });
+    root["denied"].forEachArray([&](tv::JsonVal d) {
+        if (!d.isObject() || out.denied.size() >= 64)
+            return;
+        AccessDenied item;
+        item.ip = wide(d.str("ip"));
+        item.transport = wide(d.str("transport"));
+        if (!item.ip.empty() && (item.transport == L"serve" || item.transport == L"direct"))
+            out.denied.push_back(std::move(item));
     });
     out.loaded = true;
     return out;

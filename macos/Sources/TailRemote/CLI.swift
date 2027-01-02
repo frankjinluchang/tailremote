@@ -83,9 +83,13 @@ enum TailRemoteCLI {
           tailremote direct off              Disable Direct Network listener
           tailremote direct trusted          Alias for `tailremote access devices`
           tailremote direct revoke ID        Alias for `tailremote access revoke ID`
-          tailremote access list [--json]    List pending approvals and approved devices
+          tailremote access list [--json]    List pending approvals, approved devices, and blocked sources
           tailremote access pending [--json] List pending approval requests
           tailremote access devices [--json] List approved devices
+          tailremote access denied list [--json]
+                                             List blocked sources
+          tailremote access denied remove <ip> --transport <serve|direct> [--json]
+                                             Remove a blocked source
           tailremote access approve <id|code> [--json]
                                              Approve a pending request
           tailremote access deny <id|code> [--json]
@@ -452,7 +456,8 @@ enum TailRemoteCLI {
 
     // MARK: - Access administration
 
-    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--json] | deny <id|code> [--json] | revoke <device-id> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
+    private static let accessUsageLine = "Usage: tailremote access list|pending|devices [--json] | approve <id|code> [--json] | deny <id|code> [--json] | revoke <device-id> [--json] | denied list [--json] | denied remove <ip> --transport <serve|direct> [--json] | device add --label <text> --unattended --cookie-out <path> [--json]"
+    private static let accessDeniedUsageLine = "Usage: tailremote access denied list [--json] | denied remove <ip> --transport <serve|direct> [--json]"
     private static let deviceAddUsageLine = "Usage: tailremote access device add --label <text> --unattended --cookie-out <path> [--json]"
 
     private struct AccessFlags {
@@ -516,7 +521,7 @@ enum TailRemoteCLI {
     }
 
     @inline(never)
-    private static func runAccess(args: [String]) -> Int32 {
+    static func runAccess(args: [String]) -> Int32 {
         guard let action = args.first else {
             return failC(accessUsageLine)
         }
@@ -532,6 +537,8 @@ enum TailRemoteCLI {
             return runAccessDecision(rest, approve: true)
         case "deny":
             return runAccessDecision(rest, approve: false)
+        case "denied":
+            return runAccessDenied(rest)
         case "revoke":
             return runAccessRevoke(rest)
         case "device":
@@ -568,12 +575,15 @@ enum TailRemoteCLI {
         }
         let pending = dictsVal(object, "pending")
         let devices = dictsVal(object, "devices")
+        let denied = dictsVal(object, "denied")
         switch mode {
         case .all:
             puts("Pending requests: " + String(pending.count))
             puts("Approved devices: " + String(devices.count))
+            puts("Blocked sources: " + String(denied.count))
             printAccessPending(pending)
             printAccessDevices(devices)
+            printAccessDenied(denied)
         case .pending:
             printAccessPending(pending)
         case .devices:
@@ -622,6 +632,113 @@ enum TailRemoteCLI {
             line += "  created=" + String(created)
             line += lastSeen == 0 ? "  lastSeen=never" : "  lastSeen=" + String(lastSeen)
             out(line)
+        }
+    }
+
+    private static func printAccessDenied(_ denied: [NSDictionary]) {
+        if denied.isEmpty {
+            puts("Blocked sources: none")
+            return
+        }
+        puts("Blocked sources:")
+        for item in denied {
+            let ip = rawStr(item, "ip") ?? ""
+            let transport = rawStr(item, "transport") ?? ""
+            out("  - ip=" + ip + "  transport=" + transport)
+        }
+    }
+
+    @inline(never)
+    private static func runAccessDenied(_ args: [String]) -> Int32 {
+        guard let action = args.first else {
+            return failC(accessDeniedUsageLine)
+        }
+        let rest = Array(args.dropFirst())
+        switch action {
+        case "list":
+            return runAccessDeniedList(rest)
+        case "remove":
+            return runAccessDeniedRemove(rest)
+        default:
+            return failC(accessDeniedUsageLine)
+        }
+    }
+
+    @inline(never)
+    private static func runAccessDeniedList(_ args: [String]) -> Int32 {
+        let flags = parseAccessFlags(args)
+        guard flags.valid, flags.positional.isEmpty else {
+            return failC(accessDeniedUsageLine)
+        }
+        let fetched = fetchAccess("Could not load blocked sources.")
+        if let errorCode = fetched.3 { return errorCode }
+        guard let object = fetched.0 else {
+            return fail("Could not load blocked sources.")
+        }
+        if flags.json {
+            return emitJSONObject(["denied": object["denied"] ?? [Any]()])
+        }
+        printAccessDenied(dictsVal(object, "denied"))
+        return 0
+    }
+
+    @inline(never)
+    private static func runAccessDeniedRemove(_ args: [String]) -> Int32 {
+        var json = false
+        var transport: String?
+        var rawIP: String?
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            if arg == "--json" {
+                json = true
+                index += 1
+            } else if arg == "--transport" {
+                guard transport == nil, index + 1 < args.count else {
+                    return failC(accessDeniedUsageLine)
+                }
+                let value = args[index + 1]
+                guard !value.hasPrefix("-") else {
+                    return failC(accessDeniedUsageLine)
+                }
+                transport = value
+                index += 2
+            } else if arg.hasPrefix("-") {
+                return failC(accessDeniedUsageLine)
+            } else {
+                guard rawIP == nil else {
+                    return failC(accessDeniedUsageLine)
+                }
+                rawIP = arg
+                index += 1
+            }
+        }
+        guard let rawIP = rawIP, let transport = transport else {
+            return failC(accessDeniedUsageLine)
+        }
+        let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else {
+            return failC(accessDeniedUsageLine)
+        }
+        let payload: [String: Any] = ["ip": ip, "transport": transport]
+        guard JSONSerialization.isValidJSONObject(payload),
+              let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+            return fail("Could not encode the remove request.")
+        }
+        switch localRequest(method: "POST", path: "/api/access/denied/remove", body: body) {
+        case .notRunning:
+            return fail(notRunningMsg)
+        case .transportError(let message):
+            return fail(message)
+        case .response(let code, let data):
+            guard code == 200 else {
+                return failAccess(code: code, data: data, fallback: "Could not remove the blocked source.")
+            }
+            if json {
+                return emitJSONData(data ?? Data())
+            }
+            out("Removed blocked source: " + ip + " (" + transport + ").")
+            return 0
         }
     }
 

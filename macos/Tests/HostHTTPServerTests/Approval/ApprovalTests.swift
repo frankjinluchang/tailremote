@@ -144,6 +144,149 @@ final class ApprovalTests: XCTestCase {
         XCTAssertTrue(auth.allowPendingCreation(transport: .serve, ip: "10.0.0.2", now: now))
     }
 
+    func testDenyListSnapshotOrderAndExactRemoval() throws {
+        let denied = DirectDenyList()
+        denied.insert("192.168.1.20", transport: .direct)
+        denied.insert("100.64.0.9", transport: .serve)
+        denied.insert("100.64.0.9", transport: .direct)
+        denied.insert("192.168.1.20", transport: .serve)
+
+        let expected = [
+            AccessDeniedSource(ip: "100.64.0.9", transport: .serve),
+            AccessDeniedSource(ip: "192.168.1.20", transport: .serve),
+            AccessDeniedSource(ip: "100.64.0.9", transport: .direct),
+            AccessDeniedSource(ip: "192.168.1.20", transport: .direct)
+        ]
+        XCTAssertEqual(denied.snapshot(), expected)
+
+        let snapshot = AccessSnapshot(
+            enabled: true,
+            limits: .standard,
+            pending: [],
+            devices: [],
+            denied: denied.snapshot()
+        )
+        let payload = snapshot.jsonPayload
+        let deniedPayload = try XCTUnwrap(payload["denied"] as? [[String: Any]])
+        XCTAssertEqual(deniedPayload.count, 4)
+        XCTAssertEqual(deniedPayload.compactMap { $0["transport"] as? String }, ["serve", "serve", "direct", "direct"])
+        XCTAssertEqual(
+            deniedPayload.compactMap { $0["ip"] as? String },
+            ["100.64.0.9", "192.168.1.20", "100.64.0.9", "192.168.1.20"]
+        )
+        for row in deniedPayload {
+            XCTAssertEqual(Set(row.keys), Set(["ip", "transport"]))
+        }
+
+        let legacy = AccessSnapshot(enabled: true, limits: .standard, pending: [], devices: [])
+        XCTAssertTrue(legacy.denied.isEmpty)
+        let legacyDenied = try XCTUnwrap(legacy.jsonPayload["denied"] as? [[String: Any]])
+        XCTAssertTrue(legacyDenied.isEmpty)
+
+        XCTAssertTrue(denied.remove("100.64.0.9", transport: .serve))
+        XCTAssertFalse(denied.remove("100.64.0.9", transport: .serve))
+        XCTAssertTrue(denied.contains("100.64.0.9", transport: .direct))
+        XCTAssertFalse(denied.contains("100.64.0.9", transport: .serve))
+        XCTAssertFalse(denied.remove("198.51.100.7", transport: .direct))
+        XCTAssertEqual(denied.snapshot().count, 3)
+
+        denied.clear()
+        XCTAssertTrue(denied.snapshot().isEmpty)
+    }
+
+    func testDeniedSourcesPersistWithDevicesAndIgnoreMalformedRows() throws {
+        let store = DirectCredentials(settings: settings)
+        let device = try store.addDevice(
+            name: "iPad",
+            platform: "iPadOS",
+            transport: "direct",
+            ip: "192.168.1.20",
+            login: "",
+            cookieHash: DirectSecret.hash("tls-cookie"),
+            nativeHash: DirectSecret.hash("native-secret"),
+            secure: true,
+            unattended: false
+        )
+        let malformedRows: [Any] = [
+            ["ip": "192.168.1.20", "transport": "direct"] as [String: Any],
+            ["ip": "100.64.0.9", "transport": "serve"] as [String: Any],
+            ["ip": "100.64.0.9", "transport": "serve"] as [String: Any],
+            ["ip": "", "transport": "direct"] as [String: Any],
+            ["ip": "192.168.1.21", "transport": "unattended"] as [String: Any],
+            ["ip": "192.168.1.22"] as [String: Any],
+            ["transport": "serve"] as [String: Any],
+            ["ip": 123, "transport": "direct"] as [String: Any],
+            ["ip": "192.168.1.23", "transport": "direct", "extra": "value"] as [String: Any],
+            "not a row",
+            ["ip": String(repeating: "1", count: 64), "transport": "direct"] as [String: Any]
+        ]
+        try SettingsStore.update(at: settings) { root in
+            root[DirectCredentials.deniedSourcesKey] = malformedRows
+        }
+
+        let reloaded = DirectCredentials(settings: settings)
+        XCTAssertEqual(reloaded.deniedSources, [
+            AccessDeniedSource(ip: "100.64.0.9", transport: .serve),
+            AccessDeniedSource(ip: "192.168.1.20", transport: .direct)
+        ])
+        XCTAssertEqual(reloaded.devices.map(\.id), [device.id])
+        XCTAssertEqual(reloaded.device(id: device.id)?.name, "iPad")
+
+        try reloaded.saveDeniedSource(ip: "192.168.1.20", transport: .serve)
+        XCTAssertEqual(reloaded.deniedSources, [
+            AccessDeniedSource(ip: "100.64.0.9", transport: .serve),
+            AccessDeniedSource(ip: "192.168.1.20", transport: .serve),
+            AccessDeniedSource(ip: "192.168.1.20", transport: .direct)
+        ])
+        let loaded = DirectDenyList()
+        _ = DirectAuth(denied: loaded, loadingDeniedFrom: DirectCredentials(settings: settings))
+        XCTAssertEqual(loaded.snapshot(), reloaded.deniedSources)
+        try reloaded.saveDeniedSource(ip: "192.168.1.20", transport: .serve)
+        XCTAssertEqual(reloaded.deniedSources.count, 3)
+        XCTAssertEqual(reloaded.devices.map(\.id), [device.id])
+
+        let root = SettingsStore.readDictionary(from: settings)
+        let rows = try XCTUnwrap(root[DirectCredentials.deniedSourcesKey] as? [[String: Any]])
+        XCTAssertEqual(rows.count, 3)
+        for row in rows {
+            XCTAssertEqual(Set(row.keys), Set(["ip", "transport"]))
+            XCTAssertTrue(row["ip"] is String)
+            XCTAssertTrue(row["transport"] is String)
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: settings.path)
+        XCTAssertEqual(attrs[.posixPermissions] as? Int, 0o600)
+
+        XCTAssertTrue(try reloaded.removeDeniedSource(ip: "100.64.0.9", transport: .serve))
+        XCTAssertFalse(try reloaded.removeDeniedSource(ip: "100.64.0.9", transport: .serve))
+        XCTAssertEqual(DirectCredentials(settings: settings).deniedSources, [
+            AccessDeniedSource(ip: "192.168.1.20", transport: .serve),
+            AccessDeniedSource(ip: "192.168.1.20", transport: .direct)
+        ])
+        XCTAssertEqual(DirectCredentials(settings: settings).devices.map(\.id), [device.id])
+
+        try SettingsStore.update(at: settings) { root in
+            root[DirectCredentials.deniedSourcesKey] = "malformed"
+        }
+        XCTAssertTrue(DirectCredentials(settings: settings).deniedSources.isEmpty)
+        XCTAssertEqual(DirectCredentials(settings: settings).devices.map(\.id), [device.id])
+        try reloaded.saveDeniedSource(ip: "10.0.0.7", transport: .serve)
+        XCTAssertEqual(DirectCredentials(settings: settings).deniedSources, [
+            AccessDeniedSource(ip: "10.0.0.7", transport: .serve)
+        ])
+
+        XCTAssertTrue(try reloaded.removeDeniedSource(ip: "10.0.0.7", transport: .serve))
+        XCTAssertNil(SettingsStore.readDictionary(from: settings)[DirectCredentials.deniedSourcesKey])
+        XCTAssertTrue(DirectCredentials(settings: settings).deniedSources.isEmpty)
+        XCTAssertEqual(DirectCredentials(settings: settings).devices.map(\.id), [device.id])
+
+        try reloaded.saveDeniedSource(ip: "10.0.0.8", transport: .direct)
+        XCTAssertFalse(try reloaded.removeDeniedSource(ip: "10.0.0.7", transport: .serve))
+        XCTAssertEqual(DirectCredentials(settings: settings).deniedSources, [
+            AccessDeniedSource(ip: "10.0.0.8", transport: .direct)
+        ])
+        XCTAssertEqual(DirectCredentials(settings: settings).devices.map(\.id), [device.id])
+    }
+
     func testGrantTransportIsolationAndRevocation() {
         var auth = DirectAuth(denied: DirectDenyList())
         let direct = DirectAuthorization(credentialID: "device-1", secure: true, transport: .direct)

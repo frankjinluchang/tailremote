@@ -435,7 +435,8 @@ static void run_nack_evicted_keyframe_scenario(void)
             while (tailrtc_recvfrom(peer_sock, rx, sizeof(rx), 0, NULL, NULL) > 0) {}
         }
     }
-    deadline = tailrtc_now_ms() + 2000ULL;
+    deadline = tailrtc_now_ms() +
+               (test_timing_allowance_us(2000ULL * 1000ULL) / 1000ULL);
     while (tailrtc_now_ms() < deadline) {
         tailrtc_stats_t drain_st;
         tailrtc_get_stats(rtc, &drain_st);

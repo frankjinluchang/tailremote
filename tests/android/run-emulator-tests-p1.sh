@@ -116,11 +116,27 @@ MAX_NATIVE_RETRIES=2
 # and only when the failed attempt aborted with exit 134 (known tailrtc timing assertions
 # under emulator load). Timeouts and every other exit remain final; NATIVE_RETRIED counts
 # tests that passed on retry, not attempts.
+# P1 can reach the native tests about 2 s after sys.boot_completed, while P0 starts them
+# about 9 s after boot. Wait out the post-boot storm so the checks run after the window
+# that passed in P0, and opt the emulator run into the bounded timing allowances in
+# tailrtc/tests/test_common.h. Host runs keep the strict limits, and every assertion
+# still checks the same behavior.
+NATIVE_TEST_ENV="TAILRTC_TEST_EMULATOR=1"
+say "waiting for emulator boot load to settle before native tests"
+for _ in $(seq 1 30); do
+  bootanim="$("${ADB[@]}" shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r' || true)"
+  if [ "$bootanim" != "running" ]; then
+    break
+  fi
+  sleep 1
+done
+sleep 8
 if [ -z "$NATIVE_DIR" ] || [ ! -d "$NATIVE_DIR" ]; then
   fail_step "native test binaries not found under $BUILD_DIR"
   echo "native-summary: MISSING" > "$ART/native-summary.txt"
 else
   say "pushing native tests from $NATIVE_DIR"
+  say "native tests: bounded emulator timing allowances enabled"
   "${ADB[@]}" shell "rm -rf $DEVICE_TESTS && mkdir -p $DEVICE_TESTS"
   "${ADB[@]}" push "$NATIVE_DIR/." "$DEVICE_TESTS/" > "$ART/native-push.log" 2>&1 || fail_step "adb push native tests failed"
   "${ADB[@]}" shell "chmod 755 $DEVICE_TESTS/test_*" >> "$ART/native-push.log" 2>&1 || true
@@ -145,7 +161,7 @@ else
           say "retrying $t again (attempt $((attempt - 1)): $last_fail)"
           ;;
       esac
-      timeout 240 "${ADB[@]}" shell "$DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
+      timeout 240 "${ADB[@]}" shell "$NATIVE_TEST_ENV $DEVICE_TESTS/$t; echo TR_EXIT:\$?" > "$log" 2>&1
       host_rc=$?
       tr_exit="$(grep -o 'TR_EXIT:[0-9]\{1,3\}' "$log" | tail -1 | cut -d: -f2)"
       if [ "$host_rc" -eq 124 ]; then
@@ -629,7 +645,8 @@ expected_device_evidence = [
     'idleAccess', 'idleDevices', 'idleRevoke', 'launch', 'startViaUi', 'sharingReady',
     'approvalUiApprove', 'notificationApprove', 'approve',
     'persistentReload', 'multiSession', 'rotationLandscape', 'rotation', 'devicesUi',
-    'revoke', 'approvalUiDeny', 'deny', 'tlsRestart', 'settingsUi', 'h264', 'assertions',
+    'revoke', 'approvalUiDeny', 'deny', 'blockedActive', 'blockedIdle', 'blockedIdleStore',
+    'blockedIdleAfterRemove', 'blockedIdleRemove', 'tlsRestart', 'settingsUi', 'h264', 'assertions',
     'remoteInputSetup', 'inputProbe',
 ]
 completed_device = [k for k in expected_device_evidence if k in device_evidence]
@@ -663,7 +680,8 @@ check('logcat.device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass', s
 check('logcat.idle_device_auth_bypass', len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)) >= 1, len(re.findall(r'STAGE device_auth_bypass reason=Revoke "Idle Firefox"', stage_log)))
 tls_lines = re.findall(r'STAGE tls_identity [^\n]*', stage_log)
 check('logcat.tls_identity_two_starts', len(tls_lines) >= 2 and any('keyReused=true' in l for l in tls_lines[1:]), f"starts={len(tls_lines)}")
-check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve code=', r'STAGE ui_deny', r'STAGE ui_revoke_device']))
+check('logcat.ui_actions', all(re.search(p, stage_log) for p in [r'STAGE ui_approve code=', r'STAGE ui_deny', r'STAGE ui_revoke_device', r'STAGE ui_clear_denied[^\n]*idle=true']))
+check('logcat.blocked_source_ui', all(p in stage_log for p in ['STAGE p1_blocked_active', 'STAGE p1_blocked_idle', 'STAGE p1_blocked_idle_remove']))
 check('logcat.p1_result_ready_ok', 'P1_RESULT_READY ok=true' in stage_log or 'P1_RESULT_READY ok=true' in logcat)
 check('logcat.no_flow_failed', 'STAGE p1_flow_failed' not in stage_log and 'STAGE flow_failed' not in stage_log)
 check('logcat.remote_input_service_connected', len(re.findall(r'STAGE remote_input_service_connected', stage_log)) >= 1, len(re.findall(r'STAGE remote_input_service_connected', stage_log)))

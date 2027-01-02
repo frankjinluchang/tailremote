@@ -1,20 +1,24 @@
 package dev.tailremote.host.auth
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DeviceAdminTest {
-    private class FakeStore(initial: List<DeviceRecord> = emptyList()) : DeviceStore {
-        var devices: List<DeviceRecord> = initial
+    private class FakeStore(
+        var devices: List<DeviceRecord> = emptyList(),
+        var denied: List<String> = emptyList()
+    ) : DeviceStore {
         var failSave = false
         var saves = 0
-        override fun load(): List<DeviceRecord> = devices
-        override fun save(devices: List<DeviceRecord>): Boolean {
+        override fun load(): AuthStoreData = AuthStoreData(devices, denied)
+        override fun save(data: AuthStoreData): Boolean {
             saves++
             if (failSave) return false
-            this.devices = devices.toList()
+            devices = data.devices.toList()
+            denied = data.denied.toList()
             return true
         }
     }
@@ -115,5 +119,114 @@ class DeviceAdminTest {
         assertTrue(retried.persisted)
         assertEquals(listOf(b), store.devices)
         assertEquals(2, store.saves)
+    }
+
+    @Test
+    fun deniedViewsMatchAuthStateFilteringOrderAndCap() {
+        val store = FakeStore(
+            denied = listOf("not-an-ip", "10.0.0.1") +
+                (1..66).map { "10.0.6.$it" } +
+                listOf("10.0.6.66", "", "fe80::1%wlan0")
+        )
+        val auth = AuthState(hostKey = "k", deviceId = "d", store = store)
+        val admin = DeviceAdmin(store)
+        val expected = (4..66).map { "10.0.6.$it" } + "fe80::1%wlan0"
+        assertEquals(expected, admin.deniedViews())
+        assertEquals(auth.deniedViews(), admin.deniedViews())
+        assertEquals(64, admin.deniedViews().size)
+    }
+
+    @Test
+    fun idleClearDeniedPreservesDevicesAndPersistsForLaterSharing() {
+        val a = record("a")
+        val removedIp = "192.168.1.50"
+        val otherIp = "192.168.1.51"
+        val store = FakeStore(devices = listOf(a), denied = listOf(removedIp, otherIp))
+        val admin = DeviceAdmin(store)
+
+        val cleared = admin.clearDenied(removedIp)
+        assertTrue(cleared.removed)
+        assertTrue(cleared.persisted)
+        assertEquals(1, store.saves)
+        assertEquals(listOf(a), store.devices)
+        assertEquals(listOf(otherIp), store.denied)
+        assertEquals(listOf(otherIp), admin.deniedViews())
+        assertEquals(1, admin.deviceCount())
+
+        // Starting sharing creates a new AuthState over the same store: the removed source
+        // stays removed and can ask again; the other source stays blocked.
+        val auth = AuthState(hostKey = "k", deviceId = "d", store = store)
+        assertEquals(listOf(otherIp), auth.deniedViews())
+        assertEquals(1, auth.deviceCount())
+        assertEquals(403, auth.authInfo(otherIp, true).status)
+        val fresh = auth.pairRequest(
+            JSONObject().put("name", "Fresh").put("platform", "web"),
+            removedIp,
+            true
+        )
+        assertEquals(202, fresh.status)
+        assertEquals(1, auth.pendingCount())
+        assertEquals(1, auth.deviceCount())
+    }
+
+    @Test
+    fun idleClearDeniedMissingIsIdempotentAndDoesNotWrite() {
+        val store = FakeStore(denied = listOf("192.168.1.50"))
+        val admin = DeviceAdmin(store)
+
+        val missing = admin.clearDenied("10.0.0.9")
+        assertFalse(missing.removed)
+        assertTrue(missing.persisted)
+        assertEquals(0, store.saves)
+
+        assertTrue(admin.clearDenied("192.168.1.50").removed)
+        assertEquals(1, store.saves)
+        assertTrue(store.denied.isEmpty())
+
+        val second = admin.clearDenied("192.168.1.50")
+        assertFalse(second.removed)
+        assertTrue(second.persisted)
+        assertEquals(1, store.saves)
+        assertTrue(admin.deniedViews().isEmpty())
+    }
+
+    @Test
+    fun idleClearDeniedSaveFailureLeavesEntryBlocked() {
+        val ip = "192.168.1.50"
+        val store = FakeStore(denied = listOf(ip))
+        val admin = DeviceAdmin(store)
+        store.failSave = true
+
+        val failed = admin.clearDenied(ip)
+        assertFalse(failed.removed)
+        assertFalse(failed.persisted)
+        assertEquals(listOf(ip), store.denied)
+        assertEquals(listOf(ip), admin.deniedViews())
+        assertEquals(1, store.saves)
+
+        store.failSave = false
+        val retried = admin.clearDenied(ip)
+        assertTrue(retried.removed)
+        assertTrue(retried.persisted)
+        assertTrue(store.denied.isEmpty())
+        assertEquals(2, store.saves)
+    }
+
+    @Test
+    fun revokeDevicePreservesDeniedSources() {
+        val a = record("a")
+        val ip = "192.168.1.50"
+        val store = FakeStore(devices = listOf(a), denied = listOf(ip))
+        val admin = DeviceAdmin(store)
+
+        val revoked = admin.revokeDevice(a.id)
+        assertTrue(revoked.persisted)
+        assertTrue(store.devices.isEmpty())
+        assertEquals(listOf(ip), store.denied)
+
+        val auth = AuthState(hostKey = "k", deviceId = "d", store = store)
+        assertTrue(auth.isDenied(ip))
+        assertEquals(listOf(ip), auth.deniedViews())
+        assertEquals(0, auth.deviceCount())
     }
 }

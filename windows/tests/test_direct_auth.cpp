@@ -526,14 +526,21 @@ int main() {
 
     // A deny tombstone is per (transport, peer IP) and the gate answers denied
     // addresses with 403 before it would report a revoked cookie as 401. The
-    // deny behavior above is asserted; clear the Direct tombstone so the
-    // revocation checks below exercise 401 on the same loopback peer.
+    // deny behavior above is asserted; remove the Direct entry through the API
+    // (which also updates denied.json) so the revocation checks below exercise
+    // 401 on the same loopback peer.
+    std::string deniedDirectIp;
     {
         std::lock_guard lock(state.mutex);
-        std::erase_if(state.auth.denied, [](const AuthDenied& entry) {
-            return entry.transport == AuthTransport::Direct;
-        });
+        for (const auto& entry : state.auth.denied) {
+            if (entry.transport == AuthTransport::Direct) deniedDirectIp = entry.ip;
+        }
     }
+    CHECK(!deniedDirectIp.empty());
+    auto clearedDirectDenied = localAdmin(
+        "POST", "/api/access/denied/remove",
+        "{\"ip\":\"" + deniedDirectIp + "\",\"transport\":\"direct\"}");
+    CHECK(clearedDirectDenied.status == 200);
     CHECK(lan.send("GET", "/api/control-state").status == 401);
 
     // 8. Revocation removes the device, invalidates its cookie, and closes its sessions.

@@ -97,6 +97,7 @@ bool tr_auth_authorize(tr_host_t *host, tailhttp_conn_t *conn, tailhttp_req_t *r
                        tr_auth_transport_t transport, bool local_status, uint64_t *gen);
 bool tr_auth_poll_locked(tr_host_t *host);
 void tr_auth_reap_locked(tr_host_t *host);
+void tr_auth_load_denied(tr_host_t *host);
 bool tr_auth_valid_locked(tr_host_t *host, const char *id, tr_auth_transport_t transport,
                           const char *ip);
 void tr_auth_reset_transport_locked(tr_host_t *host, tr_auth_transport_t transport);
@@ -123,3 +124,7 @@ int tr_direct_credentials(const char *revoke);
 bool tr_host_generate_random_hex(char *out, size_t bytes);
 bool tr_auth_sha256_hex(const char *secret, char out[65]);
 int64_t tr_auth_now_sec(void);
+
+/* Blocked-source store (denied-sources.json, 0600, atomic write). */
+bool tr_denied_store_save(const tr_auth_denied_t *entries, size_t count);
+size_t tr_denied_store_load(tr_auth_denied_t *out, size_t cap);
