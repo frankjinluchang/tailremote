@@ -169,6 +169,10 @@ fi
 # P0 autoApprove now persists a trusted device; clear app data so repeated local runs
 # start from a fresh store and do not accumulate toward the 64-device cap.
 "${ADB[@]}" shell pm clear dev.tailremote.host >/dev/null 2>&1 || true
+# System-playback capture needs RECORD_AUDIO (microphone is never captured). Grant it
+# after pm clear, which resets runtime grants. The P0 harness bypasses the product
+# permission dialog by calling beginSharing() directly.
+"${ADB[@]}" shell pm grant dev.tailremote.host android.permission.RECORD_AUDIO >/dev/null 2>&1 || true
 "${ADB[@]}" shell svc power stayon true >/dev/null 2>&1 || true
 "${ADB[@]}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
 "${ADB[@]}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
@@ -199,6 +203,7 @@ timeout 480 "${ADB[@]}" shell am instrument -w -r \
   -e p0MaxEdge 1280 \
   -e p0Fps 30 \
   -e p0Bitrate 4000000 \
+  -e p0AudioTone 440 \
   dev.tailremote.host/dev.tailremote.host.P0Instrumentation > "$ART/instrument.log" 2>&1 &
 INSTR_PID=$!
 
@@ -350,7 +355,7 @@ fi
 
 # ---------------------------------------------------------------- summary / assertions
 python3 - "$ART" "$NATIVE_PASS" "$NATIVE_FAIL" "$NATIVE_RETRIED" <<'PY'
-import json, os, sys
+import json, os, re, sys
 art, npass, nfail, nretried = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 def load(name):
     p = os.path.join(art, name)
@@ -397,6 +402,15 @@ check('device.keyframes_sent', (stats.get('keyframesSent') or 0) > 0, stats.get(
 check('device.first_keyframe_recorded', stats.get('firstKeyframeNalTypes') not in (None, ''), stats.get('firstKeyframeNalTypes'))
 check('device.sdp_profile_recorded', bool(stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId')), stats.get('answerProfileLevelId') or stats.get('sdpProfileLevelId'))
 check('device.sps_recorded', stats.get('spsLevelIdc', -1) != -1 or stats.get('firstKeyframeInBandSpsPps') is True, f"inband={stats.get('firstKeyframeInBandSpsPps')} sps={stats.get('spsProfileIdc')}/{stats.get('spsConstraint')}/{stats.get('spsLevelIdc')}")
+rtc_stats = res.get('rtcStats', '') if isinstance(res, dict) else ''
+check('device.audio_permission', stats.get('audioPermissionGranted') is True, stats.get('audioPermissionGranted'))
+check('device.audio_capture_active', stats.get('audioCaptureActive') is True, stats.get('audioCaptureActive'))
+check('device.audio_negotiated', (stats.get('audioNegotiatedSessions') or 0) >= 1, stats.get('audioNegotiatedSessions'))
+check('device.audio_pcm_frames', (stats.get('audioPcmFrames') or 0) > 0, stats.get('audioPcmFrames'))
+check('device.audio_packets_encoded', (stats.get('audioPacketsEncoded') or 0) > 0, stats.get('audioPacketsEncoded'))
+check('device.audio_packets_sent', (stats.get('audioSessionPacketsSent') or 0) > 0, stats.get('audioSessionPacketsSent'))
+check('device.rtc_audio_enabled', re.search(r'(?:^|;)audio_enabled=1(?:;|$)', rtc_stats) is not None, rtc_stats)
+check('device.rtc_audio_packets', re.search(r'(?:^|;)audio_pkts=[1-9][0-9]*(?:;|$)', rtc_stats) is not None, rtc_stats)
 
 # Viewer-side result
 vassert = view.get('assertions', {}) if isinstance(view, dict) else {}

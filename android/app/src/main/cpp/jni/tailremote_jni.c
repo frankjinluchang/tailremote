@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "tailrtc.h"
+#include "TailOpus.h"
 
 #define TAG "TailRemote"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -367,6 +368,161 @@ Java_dev_tailremote_host_rtc_RtcNative_nativeHandleOffer(JNIEnv *env, jobject th
     return out;
 }
 
+JNIEXPORT jstring JNICALL
+Java_dev_tailremote_host_rtc_RtcNative_nativeRenegotiateOffer(JNIEnv *env, jobject thiz,
+                                                               jlong handle, jstring offer_sdp,
+                                                               jobjectArray host_ips)
+{
+    (void)thiz;
+    p0_rtc_t *p = p0_from_handle(handle);
+    if (!p || !p->rtc || !offer_sdp) {
+        return NULL;
+    }
+    const char *offer = (*env)->GetStringUTFChars(env, offer_sdp, NULL);
+    if (!offer) {
+        p0_clear_exc(env);
+        return NULL;
+    }
+
+    const char *ips[8];
+    char ipbuf[8][64];
+    size_t ipc = 0;
+    if (host_ips) {
+        jsize n = (*env)->GetArrayLength(env, host_ips);
+        if (n > 8) {
+            n = 8;
+        }
+        for (jsize i = 0; i < n; i++) {
+            jstring s = (jstring)(*env)->GetObjectArrayElement(env, host_ips, i);
+            if (!s) {
+                p0_clear_exc(env);
+                continue;
+            }
+            const char *u = (*env)->GetStringUTFChars(env, s, NULL);
+            if (u) {
+                snprintf(ipbuf[ipc], sizeof(ipbuf[ipc]), "%s", u);
+                ips[ipc] = ipbuf[ipc];
+                ipc++;
+                (*env)->ReleaseStringUTFChars(env, s, u);
+            } else {
+                p0_clear_exc(env);
+            }
+            (*env)->DeleteLocalRef(env, s);
+        }
+    }
+    if (ipc == 0) {
+        snprintf(ipbuf[0], sizeof(ipbuf[0]), "127.0.0.1");
+        ips[0] = ipbuf[0];
+        ipc = 1;
+    }
+
+    char answer[16384];
+    answer[0] = '\0';
+    int rc = tailrtc_renegotiate_offer(p->rtc, offer, ips, ipc, answer, sizeof(answer));
+    (*env)->ReleaseStringUTFChars(env, offer_sdp, offer);
+    if (rc != 0) {
+        LOGE("nativeRenegotiateOffer: tailrtc_renegotiate_offer rc=%d ips=%zu", rc, ipc);
+        return NULL;
+    }
+    jstring out = (*env)->NewStringUTF(env, answer);
+    if (!out) {
+        p0_clear_exc(env);
+    }
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_tailremote_host_rtc_RtcNative_nativeSendAudioPacket(JNIEnv *env, jobject thiz,
+                                                             jlong handle, jbyteArray opus,
+                                                             jint rtp_timestamp)
+{
+    (void)thiz;
+    p0_rtc_t *p = p0_from_handle(handle);
+    if (!p || !p->rtc || !opus) {
+        return -1;
+    }
+    jsize len = (*env)->GetArrayLength(env, opus);
+    if (len < 1 || len > 1200) {
+        return -1;
+    }
+    jbyte *bytes = (*env)->GetByteArrayElements(env, opus, NULL);
+    if (!bytes) {
+        p0_clear_exc(env);
+        return -1;
+    }
+    int rc = tailrtc_send_audio_packet(p->rtc, (const uint8_t *)bytes, (size_t)len,
+                                       (uint32_t)rtp_timestamp);
+    (*env)->ReleaseByteArrayElements(env, opus, bytes, JNI_ABORT);
+    /*
+     * tailrtc_send_audio_packet() returns 0 on success and a negative error code on
+     * failure (see tailrtc.h). The Kotlin session manager treats a positive result as
+     * "accepted" and counts non-positive results as drops, so translate the documented
+     * success value to 1 here. The engine also returns 0 when the transport is not
+     * connected or audio is not enabled; SessionManager only calls this for an active,
+     * negotiated session, so that should only happen in a disconnect race.
+     */
+    return rc == 0 ? 1 : (jint)rc;
+}
+
+JNIEXPORT jlong JNICALL
+Java_dev_tailremote_host_rtc_RtcNative_nativeAudioEncoderCreate(JNIEnv *env, jobject thiz)
+{
+    (void)env;
+    (void)thiz;
+    TailOpusEncoder *st = tailopus_create(48000, 2, 128000);
+    return (jlong)(intptr_t)st;
+}
+
+JNIEXPORT jint JNICALL
+Java_dev_tailremote_host_rtc_RtcNative_nativeAudioEncoderEncode(JNIEnv *env, jobject thiz,
+                                                                jlong encoder,
+                                                                jshortArray pcm,
+                                                                jbyteArray out)
+{
+    (void)thiz;
+    TailOpusEncoder *st = (TailOpusEncoder *)(intptr_t)encoder;
+    if (!st || !pcm || !out) {
+        return -1;
+    }
+    jsize pcm_len = (*env)->GetArrayLength(env, pcm);
+    jsize out_len = (*env)->GetArrayLength(env, out);
+    if (pcm_len != 1920 || out_len < 4) {
+        return -1;
+    }
+    if (out_len > 1200) {
+        out_len = 1200;
+    }
+    int16_t samples[1920];
+    (*env)->GetShortArrayRegion(env, pcm, 0, 1920, samples);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return -1;
+    }
+    uint8_t packet[1200];
+    int rc = tailopus_encode_i16(st, samples, 960, packet, (int)out_len);
+    if (rc <= 0 || rc > out_len) {
+        return -1;
+    }
+    (*env)->SetByteArrayRegion(env, out, 0, (jsize)rc, (const jbyte *)packet);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return -1;
+    }
+    return (jint)rc;
+}
+
+JNIEXPORT void JNICALL
+Java_dev_tailremote_host_rtc_RtcNative_nativeAudioEncoderDestroy(JNIEnv *env, jobject thiz,
+                                                                 jlong encoder)
+{
+    (void)env;
+    (void)thiz;
+    TailOpusEncoder *st = (TailOpusEncoder *)(intptr_t)encoder;
+    if (st) {
+        tailopus_destroy(st);
+    }
+}
+
 JNIEXPORT jint JNICALL
 Java_dev_tailremote_host_rtc_RtcNative_nativeSendVideoFrame(JNIEnv *env, jobject thiz, jlong handle,
                                                             jbyteArray data, jlong pts_us,
@@ -443,12 +599,13 @@ Java_dev_tailremote_host_rtc_RtcNative_nativeStats(JNIEnv *env, jobject thiz, jl
     if (p && p->rtc) {
         tailrtc_get_stats(p->rtc, &st);
     }
-    char buf[1024];
+    char buf[1280];
     snprintf(buf, sizeof(buf),
              "connected=%d;ice=%d;dtls=%d;sctp=%d;dc=%d;packets=%llu;bytes=%llu;frames=%llu;"
              "keyframes=%llu;pli=%llu;fir=%llu;nack=%llu;rtx_pkts=%llu;rtt_ms=%.1f;"
              "target_bps=%u;avail_bps=%u;codec=%d;pt=%u;rtx_pt=%u;twcc_ext=%u;"
-             "profile=%s;fmtp_len=%u",
+             "profile=%s;fmtp_len=%u;audio_enabled=%d;audio_pt=%u;audio_stereo=%d;"
+             "audio_pkts=%llu;audio_bytes=%llu",
              st.connected, st.ice_connected, st.dtls_connected, st.sctp_connected,
              st.datachannel_open, (unsigned long long)st.packets_sent,
              (unsigned long long)st.bytes_sent, (unsigned long long)st.frames_sent,
@@ -458,7 +615,10 @@ Java_dev_tailremote_host_rtc_RtcNative_nativeStats(JNIEnv *env, jobject thiz, jl
              (unsigned)st.target_bitrate_bps, (unsigned)st.available_outgoing_bitrate_bps,
              (int)st.negotiated_codec, (unsigned)st.negotiated_video_pt,
              (unsigned)st.negotiated_rtx_pt, (unsigned)st.negotiated_twcc_ext_id,
-             st.negotiated_profile_level_id, (unsigned)strlen(st.negotiated_fmtp));
+             st.negotiated_profile_level_id, (unsigned)strlen(st.negotiated_fmtp),
+             st.audio_enabled, (unsigned)st.negotiated_audio_pt, st.audio_stereo,
+             (unsigned long long)st.audio_packets_sent,
+             (unsigned long long)st.audio_bytes_sent);
     jstring out = (*env)->NewStringUTF(env, buf);
     if (!out) {
         p0_clear_exc(env);

@@ -23,7 +23,8 @@ Android emulator:
   pattern.
 
 The debug CI APK is still not a release build: it has no publisher release signing and
-no remote input/audio yet (those are P2/P3). The push-triggered release lane publishes
+no remote input yet (remote input remains P2/P3); Android host system-playback audio is
+implemented in fork.10 (see below). The push-triggered release lane publishes
 a separate release-variant APK signed with the public, non-secret CI key for
 install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design is in
 `tmp/android-host-design.md` (task-114) and the P1 status/evidence report is in
@@ -39,6 +40,10 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
    `web/` viewer (served from APK assets) over a minimal Direct HTTPS server.
 3. A second viewer session (page reload) reconnects without a second consent prompt.
 4. H.264 profile/level negotiation and CSD/SPS/PPS behavior are recorded as evidence.
+5. With `RECORD_AUDIO` granted and the debug-only `p0AudioTone=440` source, the P0 host
+   negotiates audio through tailrtc and sends encoded Opus packets after a viewer
+   connects (the P0 runner asserts the capture, negotiation and send counters). The
+   same run still proves video, consent and reload behavior.
 
 ## What P1 adds
 
@@ -126,6 +131,75 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
     revoke (debug bypass), an emptied store, and no service or HTTP listener. `android-p0.yml` is
     unchanged and stays green.
 
+## System playback audio (fork.10)
+
+The Android host can share the phone's **system playback** (media, games and
+unknown-usage audio) with the existing viewer. It never captures the microphone.
+
+- **Permission and consent**: `MainActivity` requests `RECORD_AUDIO` with the
+  notification permission on Start and proceeds to screen-capture consent regardless of
+  the result. Denial or a previously denied permission never blocks video sharing; the
+  main screen reports `Audio: off (microphone permission denied - video still shares)`.
+  `AndroidManifest.xml` declares `RECORD_AUDIO`; there is no
+  `FOREGROUND_SERVICE_MICROPHONE` permission and the service keeps the
+  `mediaProjection` foreground type. Playback capture reuses the same
+  `MediaProjection` token as the VirtualDisplay and requires the normal screen-capture
+  consent.
+- **Capture and encoding**: `PlaybackAudioCapture` builds an
+  `AudioPlaybackCaptureConfiguration` for `USAGE_MEDIA`, `USAGE_GAME` and
+  `USAGE_UNKNOWN`, opens an `AudioRecord` at 48 kHz stereo PCM16 and accumulates
+  exactly 960 stereo frames (20 ms) per packet (`PcmFrameAssembler`). Packets are
+  encoded by the shared C11 `shared/TailOpus.c` encoder at 128 kbps (`OpusEncoder` and
+  JNI) with a monotonic 48 kHz RTP timestamp reset at each capture start
+  (`AudioRtpClock`). One capture/encoder is shared for the whole sharing period; frames
+  are fanned out with the session-manager handle lock held so a concurrent session
+  destroy cannot race a native send.
+- **Gating and lifecycle**: A connected session receives audio only when it wanted
+  audio (the initial offer's `audio` flag, or a successful late enable) and the engine
+  reported `audio_enabled=1`. Capture starts only after permission, projection consent,
+  an approved connected session and audio negotiation. It stops on the last audio
+  session's disconnect/delete/reap/revoke, on `endAll`/Stop sharing, and on projection
+  `onStop`; a read/format failure fails closed to video-only and updates status/logs.
+- **API**: `POST /api/offer` passes the validated `audio` boolean through to
+  `SessionManager.createSession`. `POST /api/sessions/<id>/audio` parses `{"sdp": ...}`
+  with the offer body and SDP limits, keeps the owner and same-origin checks, rechecks
+  the session/grant, renegotiates an existing session, applies relay candidate/port
+  rewriting and H.264 profile alignment, and returns `{"sdp": answer}` (400 for invalid
+  body, engine failure or unavailable capture; 404 for unknown/not-owned sessions; 405
+  for non-POST). `/api/status` adds a backward-compatible `audio` object (supported,
+  available, buildSupported, capturing, permissionGranted, mode `system-playback`,
+  codec `opus`, sample rate/channels, source, session counters, packetsSent/Dropped and
+  lastError). The ongoing notification shows `+ audio` while capture is active.
+- **Privacy**: Capture exists only while sharing with an approved, connected session
+  that requested and negotiated audio, and uses the same DTLS-SRTP path as video. Apps
+  that opt out, DRM/protected content, alarms/notifications/system sounds, voice calls
+  and other user profiles are not captured and appear silent. Android may still show
+  the system microphone permission prompt and a privacy/recording indicator because
+  playback capture is gated by `RECORD_AUDIO`; the microphone is never opened. The host
+  does not play captured audio locally, so there is no feedback loop.
+- **Tests and emulator proof**: JVM tests cover `PcmFrameAssembler`/RTP clock,
+  `OpusEncoder`, the `RECORD_AUDIO` manifest declaration and no microphone service,
+  `HostStats` audio fields, Router audio validation/status contracts, and
+  SessionManager audio gating, late renegotiation, relay/profile rewriting, fan-out and
+  handle-lock serialization. `android/tests-native/test_tailopus.c` checks 960-frame
+  48 kHz stereo encoding to 1..1200 bytes with TOC `0xFC`. The P0 runner grants
+  `RECORD_AUDIO` after clearing app data and passes the debug-only `p0AudioTone=440`
+  source; that source generates a deterministic 48 kHz stereo sine and feeds the same
+  assembler, Opus encoder and `SessionManager.onAudioPacket` path instead of
+  `AudioRecord` (gated on `BuildConfig.DEBUG`). P0 asserts capture active, audio
+  negotiated, packets encoded/sent and `rtcStats` `audio_enabled=1`/`audio_pkts>0`, and
+  the headless viewer asserts `RTCPeerConnection.getStats()` inbound audio reports with
+  packets/bytes in both rounds, in addition to its video/reload proof. P1 grants
+  `RECORD_AUDIO` up front and keeps its existing video, approval and rotation assertions.
+- **Limits**: The CI emulator runs with `-noaudio`, so the required CI path uses the
+  synthetic tone rather than real `AudioPlaybackCapture`. Real device/capture behavior,
+  format negotiation, the microphone/privacy indicator, background/locked-screen
+  capture and headset/Bluetooth routing still need a physical-device check. The web
+  viewer is unchanged and does not read `status.audio`; with permission denied, an
+  initial `audio:true` offer negotiates a silent track but the host starts no capture.
+  `RECORD_AUDIO` is requested again on later Start attempts until granted; a grant made
+  while sharing is already active does not retroactively start capture.
+
 ## Layout
 
 | Path | Purpose |
@@ -139,16 +213,16 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
 | `app/src/main/java/dev/tailremote/host/auth/` | Approval state machine, device store, log redaction |
 | `app/src/main/java/dev/tailremote/host/net/` | HTTP parser, TLS listener, router, static assets, TLS identity + Keystore-wrapped store |
 | `app/src/main/java/dev/tailremote/host/rtc/` | JNI wrapper, multi-session manager, H.264 SDP alignment, relay slots |
-| `app/src/main/java/dev/tailremote/host/capture/` | MediaProjection → MediaCodec capture, geometry helpers, rotation/resize |
-| `app/src/main/cpp/jni/tailremote_jni.c` | JNI bridge over the unchanged `tailrtc` C API |
-| `app/src/main/cpp/CMakeLists.txt` | Builds `tailrtc` sources + `libtailremote_host.so` |
+| `app/src/main/java/dev/tailremote/host/capture/` | MediaProjection → MediaCodec capture, geometry helpers, rotation/resize, system-playback audio capture, PCM frame assembly and the Opus wrapper |
+| `app/src/main/cpp/jni/tailremote_jni.c` | JNI bridge over the unchanged `tailrtc` C API plus the shared `TailOpus` encoder |
+| `app/src/main/cpp/CMakeLists.txt` | Builds `tailrtc` sources, the shared `TailOpus` library and `libtailremote_host.so` |
 | `app/src/debug/java/dev/tailremote/host/P0Instrumentation.kt` | P0 CI driver: test pattern, auto-approve, waits, evidence JSON |
 | `app/src/debug/java/dev/tailremote/host/P1Instrumentation.kt` | P1 CI driver: real Start/approval/trust/revoke/deny/rotation/restart/settings flow |
 | `scripts/build-mbedtls-android.sh` | Mbed TLS 3.6.4 cross-build (existing tailrtc config, SHA pinned) |
-| `scripts/build-native-tests.sh` | Builds the 8 upstream `tailrtc` C tests for Android |
-| `tests-native/CMakeLists.txt` | `add_subdirectory(tailrtc)` for tests with `-Wno-error` |
+| `scripts/build-native-tests.sh` | Builds the 8 upstream `tailrtc` C tests plus `test_tailopus` for Android |
+| `tests-native/CMakeLists.txt` | `add_subdirectory(tailrtc)` for tests with `-Wno-error`, plus `test_tailopus` |
 | `../tests/android/` | UDP relay, P0/P1 CDP viewer E2E, P0/P1 emulator runners, build verifier |
-| `../.github/workflows/android-p0.yml`, `android-p1.yml` | Two-job CI workflows (P0 lane unchanged) |
+| `../.github/workflows/android-p0.yml`, `android-p1.yml` | Two-job CI workflows (APK/native build job + emulator job) |
 
 ## Toolchain (pinned)
 
@@ -169,13 +243,18 @@ node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.
 bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.sh
 ```
 
-The JVM unit tests (93) cover the approval/auth state machine, HTTP parser
+The JVM unit tests (112) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
 device-auth policy (debug-only bypass, no-lock direct path, secure-lock requirement, and
-fail-closed unknown keyguard), plus shared store-only device management
+fail-closed unknown keyguard), shared store-only device management
 (`DeviceAdminTest`: validation/dedup/ordering, targeted revoke, idempotent missing id,
-write failure) and the `USE_BIOMETRIC` manifest declaration (`ManifestPermissionsTest`).
+write failure), and the Android audio path: PCM frame assembly/RTP clock, the Opus
+wrapper, `HostStats` audio fields, the `RECORD_AUDIO` declaration with no microphone
+service, router audio body/owner/method/unavailable contracts, and SessionManager audio
+gating, late renegotiation, relay/profile rewriting, fan-out and handle-lock
+serialization. `ManifestPermissionsTest` also pins `USE_BIOMETRIC` and the absence of a
+microphone foreground service.
 No private release signing material is committed:
 debug builds use the local auto-generated debug keystore. The only intentionally
 committed signing material is the public, non-secret CI keystore under
@@ -185,16 +264,23 @@ as a publisher identity. `android/.gitignore` excludes `build/`, `.gradle/`, `.c
 
 ## How the emulator proof works
 
-**P0** (`tests/android/run-emulator-tests.sh`, `android-p0.yml`): pushes/runs the 8 C tests,
-installs the APK, starts two UDP relay pairs (slot 0 + slot 1), starts
-`P0Instrumentation` (`autoApprove=true`, test pattern), forwards `tcp:17444 -> tcp:7444`,
-starts headless Chrome and `viewer-e2e.mjs` (blue test pattern render, reload/reconnect
-without re-consent), then collects `p0-results.json`, `viewer-result.json`, screenshots,
-logcat, `dumpsys` and computes `summary.txt`.
+**P0** (`tests/android/run-emulator-tests.sh`, `android-p0.yml`): pushes/runs the 9 C
+tests (8 upstream `tailrtc` tests + `test_tailopus`), installs the APK, grants
+`RECORD_AUDIO`, starts two UDP relay pairs (slot 0 + slot 1), starts
+`P0Instrumentation` (`autoApprove=true`, test pattern, `p0AudioTone=440`), forwards
+`tcp:17444 -> tcp:7444`, starts headless Chrome and `viewer-e2e.mjs` (blue test pattern
+render, reload/reconnect without re-consent), then collects `p0-results.json`,
+`viewer-result.json`, screenshots, logcat, `dumpsys` and computes `summary.txt`. The P0
+summary checks the audio permission, capture active, negotiation, PCM frames, encoded
+and sent packets, plus `rtcStats` `audio_enabled=1` and `audio_pkts>0` (the debug-only
+tone feeds the same encoder and session path). It also checks the viewer's inbound RTP
+audio reports (`round1AudioReceived`/`round2AudioReceived`) in both rounds. The required
+CI path therefore does not exercise a real `AudioPlaybackCapture`; that remains a
+physical-device check.
 
 **P1** (`tests/android/run-emulator-tests-p1.sh`, `android-p1.yml`): same device setup
-(native tests, install, wake, notifications permission grant, two UDP relay pairs, logcat
-capture) then:
+(native tests, install, wake, notifications and `RECORD_AUDIO` grants, two UDP relay
+pairs, logcat capture) then:
 
 1. starts `P1Instrumentation` (`autoApprove=false`, `deviceAuthBypass=true` debug harness);
    it seeds one trusted-device fixture, checks the idle main screen (count from the store,
@@ -250,6 +336,13 @@ before the host taps Approve.
   handles, viewer names and device/grant ids are redacted from logs in release builds.
 - The approval notification never contains the code or viewer name, and sets a generic
   lockscreen `publicVersion` with `VISIBILITY_PRIVATE`.
+- System-playback audio reuses the same `MediaProjection` consent and DTLS-SRTP session
+  as video; it starts only for an approved, connected session that requested and
+  negotiated audio, and raw PCM/Opus leaves the app only to those sessions. The
+  microphone is never opened (`AudioPlaybackCapture` only), and `AndroidManifest.xml`
+  has no microphone foreground-service permission or type. Status exposes capability
+  and counters, not captured content. The CI path uses the debug-only synthetic tone
+  (gated on `BuildConfig.DEBUG`), not the microphone or a bypass of consent.
 - Approve and revoke require device auth on a secure-lock device (strong biometric or
   device credential). The bypass (`DeviceAuthPolicy`) requires `BuildConfig.DEBUG &&
   harnessActive && deviceAuthBypass` and is only set by `P1Instrumentation`. Without a
@@ -281,8 +374,9 @@ before the host taps Approve.
 
 ## Not shipped yet (P2/P3)
 
-- Remote input / DataChannel control, audio (`/api/sessions/<id>/audio` still 400),
-  multiple displays, clipboard/file transfer, release signing and update checks.
+- Remote input / DataChannel control, microphone audio (only system playback is shared;
+  the microphone is never captured), multiple displays, clipboard/file transfer, release
+  signing and update checks.
 - A UI test for editing/saving settings (form validation is unit-tested and the screen
   is opened under `FLAG_SECURE` in CI; the harness keeps the form read-only).
 - Release packaging, VPN/tailnet discovery helpers, and desktop-parity admin routes

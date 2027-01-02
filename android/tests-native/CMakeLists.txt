@@ -44,3 +44,12 @@ foreach(t test_sdp test_stun test_rtp_packetizer test_dtls_srtp test_bwe test_sc
         target_compile_options(${t} PRIVATE -Wno-error)
     endif()
 endforeach()
+
+# TailOpus encoder check (48 kHz stereo PCM16, 960 samples, 128 kbps) used by the
+# Android host JNI audio path. It has no tailrtc/mbedtls dependency.
+add_executable(test_tailopus
+    "${REPO_ROOT}/shared/TailOpus.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_tailopus.c")
+target_include_directories(test_tailopus PRIVATE "${REPO_ROOT}/shared")
+target_compile_options(test_tailopus PRIVATE -Wno-error)
+target_link_libraries(test_tailopus PRIVATE m)

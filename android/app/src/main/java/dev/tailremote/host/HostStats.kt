@@ -49,6 +49,29 @@ object HostStats {
     @Volatile var devicesUiSecure: Boolean = false
     @Volatile var devicesUiObscuredFilter: Boolean = false
     @Volatile var settingsUiSecure: Boolean = false
+    // Audio capture evidence. Permission counters are safe to read in release; /p0/debug
+    // and the result files only exist in debug builds / instrumentation.
+    @Volatile var audioPermissionRequested: Boolean = false
+    @Volatile var audioPermissionGranted: Boolean = false
+    @Volatile var audioAvailable: Boolean = false
+    @Volatile var audioCaptureAvailable: Boolean = false
+    @Volatile var audioCaptureActive: Boolean = false
+    @Volatile var audioCaptureStarts: Int = 0
+    @Volatile var audioCaptureStops: Int = 0
+    @Volatile var audioPcmFrames: Long = 0
+    @Volatile var audioPacketsEncoded: Long = 0
+    @Volatile var audioPacketsEncodedDropped: Long = 0
+    @Volatile var audioPacketsDispatched: Long = 0
+    @Volatile var audioPacketsDispatchedDropped: Long = 0
+    @Volatile var audioBytesDispatched: Long = 0
+    @Volatile var audioSessionPacketsSent: Long = 0
+    @Volatile var audioSessionPacketsDropped: Long = 0
+    @Volatile var audioNegotiatedSessions: Int = 0
+    @Volatile var audioActiveSessions: Int = 0
+    @Volatile var audioSource: String = ""
+    @Volatile var audioLastRtpTimestamp: Int = 0
+    @Volatile var audioLastStage: String = ""
+    @Volatile var audioLastError: String = ""
 
     private val sessionIds = ArrayList<String>()
     private val streamingIds = ArrayList<String>()
@@ -111,6 +134,27 @@ object HostStats {
         o.put("devicesUiSecure", devicesUiSecure)
         o.put("devicesUiObscuredFilter", devicesUiObscuredFilter)
         o.put("settingsUiSecure", settingsUiSecure)
+        o.put("audioPermissionRequested", audioPermissionRequested)
+        o.put("audioPermissionGranted", audioPermissionGranted)
+        o.put("audioAvailable", audioAvailable)
+        o.put("audioCaptureAvailable", audioCaptureAvailable)
+        o.put("audioCaptureActive", audioCaptureActive)
+        o.put("audioCaptureStarts", audioCaptureStarts)
+        o.put("audioCaptureStops", audioCaptureStops)
+        o.put("audioPcmFrames", audioPcmFrames)
+        o.put("audioPacketsEncoded", audioPacketsEncoded)
+        o.put("audioPacketsEncodedDropped", audioPacketsEncodedDropped)
+        o.put("audioPacketsDispatched", audioPacketsDispatched)
+        o.put("audioPacketsDispatchedDropped", audioPacketsDispatchedDropped)
+        o.put("audioBytesDispatched", audioBytesDispatched)
+        o.put("audioSessionPacketsSent", audioSessionPacketsSent)
+        o.put("audioSessionPacketsDropped", audioSessionPacketsDropped)
+        o.put("audioNegotiatedSessions", audioNegotiatedSessions)
+        o.put("audioActiveSessions", audioActiveSessions)
+        o.put("audioSource", audioSource)
+        o.put("audioLastRtpTimestamp", audioLastRtpTimestamp)
+        o.put("audioLastStage", audioLastStage)
+        o.put("audioLastError", audioLastError)
         o.put("relayMode", HostConfig.relayMode)
         o.put("relayGuestPort", HostConfig.relayGuestPort)
         o.put("relayBrowserPort", HostConfig.relayBrowserPort)

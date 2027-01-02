@@ -68,6 +68,8 @@ const FLAT_DEBUG_2 = {
 
 const ROUND_1 = { video: { width: 320, height: 640, currentTime: 1.39, paused: false }, bg: [15, 96, 157] };
 const ROUND_2 = { video: { width: 320, height: 640, currentTime: 0.8, paused: false }, bg: [15, 96, 157] };
+const AUDIO_1 = { pcs: 1, audioReceivers: 1, inboundAudioReports: 1, packetsReceived: 42, bytesReceived: 4200 };
+const AUDIO_2 = { pcs: 1, audioReceivers: 1, inboundAudioReports: 1, packetsReceived: 21, bytesReceived: 2100 };
 const CODECS = { h264: true };
 
 test('flat /p0/debug shape (current host) yields all-true assertions after round 2', () => {
@@ -75,6 +77,8 @@ test('flat /p0/debug shape (current host) yields all-true assertions after round
     codecs: CODECS,
     round1: ROUND_1,
     round2: ROUND_2,
+    audio1: AUDIO_1,
+    audio2: AUDIO_2,
     debug1: FLAT_DEBUG_1,
     debug2: FLAT_DEBUG_2,
   });
@@ -95,6 +99,8 @@ test('flat /p0/debug shape (current host) yields all-true assertions after round
     'rtcDtlsConnected',
     'rtcSctpConnected',
     'rtcFramesSent',
+    'round1AudioReceived',
+    'round2AudioReceived',
   ]);
   assert.equal(Object.values(assertions).every(Boolean), true);
   assert.equal(debugStats(FLAT_DEBUG_2).offerCount, 2);
@@ -112,6 +118,8 @@ test('stats wrapper shape (older/mock payloads) is still accepted', () => {
     codecs: CODECS,
     round1: ROUND_1,
     round2: ROUND_2,
+    audio1: AUDIO_1,
+    audio2: AUDIO_2,
     debug1: wrapped1,
     debug2: wrapped2,
   });
@@ -130,6 +138,8 @@ test('missing/invalid debug payloads fail assertions without throwing', () => {
     codecs: null,
     round1: null,
     round2: null,
+    audio1: null,
+    audio2: null,
     debug1: undefined,
     debug2: { error: 'Unknown session.' },
   });
@@ -137,6 +147,8 @@ test('missing/invalid debug payloads fail assertions without throwing', () => {
   assert.equal(assertions.round2OffersAtLeast2, false);
   assert.equal(assertions.consentRequestsOnce, false);
   assert.equal(assertions.rtcConnected, false);
+  assert.equal(assertions.round1AudioReceived, false);
+  assert.equal(assertions.round2AudioReceived, false);
   assert.deepEqual(debugStats(null), {});
   assert.equal(debugRtcStats(null), '');
   assert.equal(streamingSessionCount(null), 0);
@@ -147,4 +159,19 @@ test('test-pattern colour check', () => {
   assert.equal(isTestBlue([16, 96, 160]), true);
   assert.equal(isTestBlue([200, 200, 200]), false);
   assert.equal(isTestBlue(null), false);
+});
+
+test('viewer audio assertions require received packets and bytes in both rounds', () => {
+  const assertions = buildViewerAssertions({
+    codecs: CODECS,
+    round1: ROUND_1,
+    round2: ROUND_2,
+    // A negotiated audio receiver with no RTP must not satisfy the assertion.
+    audio1: { pcs: 1, audioReceivers: 1, inboundAudioReports: 1, packetsReceived: 0, bytesReceived: 0 },
+    audio2: AUDIO_2,
+    debug1: FLAT_DEBUG_1,
+    debug2: FLAT_DEBUG_2,
+  });
+  assert.equal(assertions.round1AudioReceived, false);
+  assert.equal(assertions.round2AudioReceived, true);
 });

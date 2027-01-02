@@ -33,6 +33,8 @@ object HostConfig {
     @Volatile var harnessActive: Boolean = false
     /** Debug harness only: skip the system device-auth prompt for Approve / revoke. */
     @Volatile var deviceAuthBypass: Boolean = false
+    /** Debug harness only: >0 feeds a deterministic 48 kHz stereo sine instead of AudioRecord. */
+    @Volatile var audioToneHz: Int = 0
 
     /** Emulator-only UDP relay harness: engine talks to relayGuestPort, browser to relayBrowserPort. */
     val relayMode: Boolean
@@ -58,5 +60,6 @@ object HostConfig {
         relaySlots = 1
         expectSessions = 2
         timeoutSec = 180
+        audioToneHz = 0
     }
 }

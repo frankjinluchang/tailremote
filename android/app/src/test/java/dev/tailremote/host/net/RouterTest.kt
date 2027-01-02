@@ -6,6 +6,7 @@ import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.auth.DeviceStore
 import dev.tailremote.host.rtc.SessionApi
 import dev.tailremote.host.rtc.SessionBusyException
+import dev.tailremote.host.rtc.AudioUnavailableException
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -30,17 +31,33 @@ class RouterTest {
         var busy = false
         var failOffer = false
         var createCalls = 0
+        var lastAudioFlag: Boolean? = null
+        var renegotiateCalls = 0
+        var lastAudioOffer: String? = null
+        var failAudio = false
+        var audioUnavailable = false
+        var audioAnswer = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
         /** Test hook run after authentication and before the new session is inserted. */
         var onCreate: ((ownerGrantId: String) -> Unit)? = null
 
-        override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
+        override fun createSession(offerSdp: String, ownerGrantId: String, audio: Boolean): JSONObject {
             createCalls++
+            lastAudioFlag = audio
             onCreate?.invoke(ownerGrantId)
             if (busy) throw SessionBusyException()
             if (failOffer) throw IllegalStateException("bad offer")
             val id = (next++).toString(16).padStart(32, '0')
             sessions[id] = ownerGrantId
             return JSONObject().put("sessionID", id).put("sdp", "v=0\r\no=- test\r\n")
+        }
+
+        override fun renegotiateAudio(sessionId: String, ownerGrantId: String, offerSdp: String): String? {
+            renegotiateCalls++
+            lastAudioOffer = offerSdp
+            if (audioUnavailable) throw AudioUnavailableException()
+            if (failAudio) throw IllegalStateException("bad audio offer")
+            if (sessions[sessionId] != ownerGrantId) return null
+            return audioAnswer
         }
 
         override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean {
@@ -307,7 +324,17 @@ class RouterTest {
 
         // Session routes work for the owner (details covered in sessionRoutesEnforceOwnership).
         assertEquals(200, fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookie, headers = sameOrigin)).status)
-        assertEquals(400, fx.router.handle(req("POST", "/api/sessions/$sid/audio", cookie = cookie, headers = sameOrigin)).status)
+        val audioOk = fx.router.handle(
+            req(
+                "POST",
+                "/api/sessions/$sid/audio",
+                JSONObject().put("sdp", "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n").toString(),
+                cookie = cookie,
+                headers = sameOrigin
+            )
+        )
+        assertEquals(200, audioOk.status)
+        assertTrue(body(audioOk).getString("sdp").startsWith("v=0"))
 
         // Session delete requires an authenticated owner + same-origin signal.
         assertEquals(401, fx.router.handle(req("DELETE", "/api/sessions/$sid", headers = sameOrigin)).status)
@@ -406,6 +433,7 @@ class RouterTest {
     @Test
     fun sessionRoutesEnforceOwnershipAndMethod() {
         val fx = fixture()
+        val audioBody = JSONObject().put("sdp", "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n").toString()
         val cookieA = trustCookie(fx, peer = ip, name = "A")
         val cookieB = trustCookie(fx, peer = ip2, name = "B")
         val offerA = offer(fx, cookieA, peer = ip)
@@ -427,9 +455,9 @@ class RouterTest {
         val stream = fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookieA, headers = sameOrigin))
         assertEquals(200, stream.status)
         assertTrue(body(stream).getBoolean("ok"))
-        val audio = fx.router.handle(req("POST", "/api/sessions/$sid/audio", cookie = cookieA, headers = sameOrigin))
-        assertEquals(400, audio.status)
-        assertTrue(body(audio).getString("error").contains("Audio"))
+        val audio = fx.router.handle(req("POST", "/api/sessions/$sid/audio", audioBody, cookieA, sameOrigin))
+        assertEquals(200, audio.status)
+        assertEquals(fx.sessions.audioAnswer, body(audio).getString("sdp"))
         val stats = fx.router.handle(req("GET", "/api/sessions/$sid/stats", cookie = cookieA))
         assertEquals(200, stats.status)
         assertEquals("connected=1;frames=3", body(stats).getString("stats"))
@@ -570,6 +598,7 @@ class RouterTest {
         // Accepted variations: extra fields are ignored, displayID may be omitted, audio may be true.
         val ok1 = fx.router.handle(req("POST", "/api/offer", JSONObject().put("sdp", "v=0").toString(), cookie, sameOrigin))
         assertEquals(200, ok1.status)
+        assertEquals(false, fx.sessions.lastAudioFlag)
         val ok2 = fx.router.handle(
             req(
                 "POST", "/api/offer",
@@ -579,6 +608,7 @@ class RouterTest {
             )
         )
         assertEquals(200, ok2.status)
+        assertEquals(true, fx.sessions.lastAudioFlag)
 
         // Busy policy -> 409; bad negotiation -> 400.
         fx.sessions.busy = true
@@ -592,6 +622,86 @@ class RouterTest {
         assertEquals("SDP offer negotiation failed.", body(failed).getString("error"))
         fx.sessions.failOffer = false
         assertEquals(200, offer(fx, cookie).status)
+    }
+
+    // ---------------------------------------------------------------- late audio
+
+    @Test
+    fun audioRenegotiationEndpoint() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+        val created = offer(
+            fx,
+            cookie,
+            bodyObj = JSONObject().put("sdp", "v=0").put("audio", true)
+        )
+        assertEquals(200, created.status)
+        assertEquals(true, fx.sessions.lastAudioFlag)
+        val sid = body(created).getString("sessionID")
+        val valid = JSONObject()
+            .put("sdp", "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n")
+            .toString()
+
+        // The route keeps the normal auth + same-origin gates and requires POST.
+        assertEquals(
+            401,
+            fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, headers = sameOrigin)).status
+        )
+        assertEquals(
+            403,
+            fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie = cookie)).status
+        )
+        assertEquals(
+            405,
+            fx.router.handle(req("GET", "/api/sessions/$sid/audio", cookie = cookie)).status
+        )
+
+        // Same body/SDP validation and limits as /api/offer.
+        for (raw in listOf(
+            "",
+            "not-json",
+            "[]",
+            JSONObject().put("sdp", "").toString(),
+            JSONObject().put("sdp", 5).toString(),
+            JSONObject().put("sdp", "x".repeat(Router.MAX_SDP_CHARS + 1)).toString()
+        )) {
+            val r = fx.router.handle(req("POST", "/api/sessions/$sid/audio", raw, cookie, sameOrigin))
+            assertEquals("body=${raw.take(40)}", 400, r.status)
+            assertTrue(body(r).has("error"))
+        }
+        assertEquals(0, fx.sessions.renegotiateCalls)
+
+        // A successful renegotiation returns the answer SDP (the viewer reads answer.sdp),
+        // not an ok-only body, and forwards the exact offer under the internal grant id.
+        val ok = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie, sameOrigin))
+        assertEquals(200, ok.status)
+        assertEquals(fx.sessions.audioAnswer, body(ok).getString("sdp"))
+        assertFalse(body(ok).has("ok"))
+        assertEquals(1, fx.sessions.renegotiateCalls)
+        assertEquals(
+            JSONObject(valid).getString("sdp"),
+            fx.sessions.lastAudioOffer
+        )
+
+        // Engine failure -> 400; unavailable capture -> specific 400 the viewer can mute on.
+        fx.sessions.failAudio = true
+        val failed = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie, sameOrigin))
+        assertEquals(400, failed.status)
+        assertEquals("Audio negotiation failed.", body(failed).getString("error"))
+        fx.sessions.failAudio = false
+        fx.sessions.audioUnavailable = true
+        val unavailable = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie, sameOrigin))
+        assertEquals(400, unavailable.status)
+        assertEquals("Audio capture unavailable.", body(unavailable).getString("error"))
+        fx.sessions.audioUnavailable = false
+
+        // Unknown session -> 404 before body validation/renegotiation.
+        assertEquals(
+            404,
+            fx.router.handle(
+                req("POST", "/api/sessions/" + "0".repeat(32) + "/audio", valid, cookie, sameOrigin)
+            ).status
+        )
     }
 
     // ---------------------------------------------------------------- misc / debug

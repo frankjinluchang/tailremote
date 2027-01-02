@@ -24,6 +24,7 @@ import dev.tailremote.host.auth.PendingView
 import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.capture.CaptureController
 import dev.tailremote.host.capture.CaptureGeometry
+import dev.tailremote.host.capture.PlaybackAudioCapture
 import dev.tailremote.host.net.AndroidAssetSource
 import dev.tailremote.host.net.AndroidKeyProtector
 import dev.tailremote.host.net.DirectServer
@@ -66,6 +67,8 @@ class HostService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var capture: CaptureController? = null
     @Volatile private var sessions: SessionManager? = null
+    @Volatile private var audio: PlaybackAudioCapture? = null
+    @Volatile private var projection: MediaProjection? = null
     @Volatile private var server: DirectServer? = null
     @Volatile private var identity: TlsIdentity? = null
     @Volatile private var auth: AuthState? = null
@@ -134,6 +137,7 @@ class HostService : Service() {
     fun beginSharing(projection: MediaProjection) {
         if (started || stopping) return
         started = true
+        this.projection = projection
         deviceId = loadOrCreateDeviceId()
         val (w, h, density) = realDisplaySize()
         displayWidth = w
@@ -146,11 +150,32 @@ class HostService : Service() {
             "capture_config display=${w}x${h} density=$density capture=${captureWidth}x${captureHeight} fps=${HostConfig.fps} bitrate=${HostConfig.maxBitrate} tailnetOnly=${HostConfig.tailnetOnly}"
         )
 
+        // Per-sharing-period audio controller reference captured by the session and
+        // capture callbacks. It is assigned immediately below, before any HTTP route can
+        // create a session, and cannot leak across a later sharing start.
+        var audioRef: PlaybackAudioCapture? = null
         val sessionMgr = SessionManager(
             keyframeRequester = { capture?.requestKeyframe() },
-            bitrateSetter = { bps -> capture?.setBitrate(bps) }
+            bitrateSetter = { bps -> capture?.setBitrate(bps) },
+            onAudioActiveChanged = { active -> audioRef?.setActive(active) },
+            audioAvailable = { audioRef?.available == true }
         )
         sessions = sessionMgr
+        val audioCap = PlaybackAudioCapture(
+            context = applicationContext,
+            projection = projection,
+            onPacket = { opus, rtpTs -> sessionMgr.onAudioPacket(opus, rtpTs) },
+            shouldCapture = { sessionMgr.hasActiveAudio() },
+            onFatalError = { reason ->
+                mainHandler.post { audioRef?.failClosed(reason) }
+            }
+        )
+        audioRef = audioCap
+        audio = audioCap
+        HostStats.audioCaptureAvailable = audioCap.available
+        HostStats.audioCaptureActive = false
+        HostStats.audioLastError = ""
+        HostStats.audioLastStage = "audio_idle"
         val cap = CaptureController(
             onFrame = { frame -> sessionMgr.onFrame(frame) },
             onStopped = { mainHandler.post { stopSharing("projection_stopped") } },
@@ -177,6 +202,10 @@ class HostService : Service() {
         HostStats.projectionStarts = HostStats.projectionStarts + 1
         HostStats.stage = "capture_started"
         HostStats.lastError = ""
+        HostLog.stage(
+            "audio_status permission=${HostStats.audioPermissionGranted} available=${audioCap.available} " +
+                "source=system-playback"
+        )
         HostRuntime.onSharingStarted()
         updateSharingNotification(force = true)
         registerDisplayFallback()
@@ -275,6 +304,17 @@ class HostService : Service() {
             srv?.stop()
         } catch (_: Throwable) {
         }
+        // Explicit audio stop alongside the session-state callback; idempotent and
+        // fail-closed. Clear the field first so a racing session-state notification cannot
+        // restart capture while sharing is being torn down.
+        val audioCap = audio
+        audio = null
+        try {
+            audioCap?.close()
+        } catch (_: Throwable) {
+        }
+        HostStats.audioCaptureActive = false
+        HostStats.audioCaptureAvailable = false
         val ss = sessions
         sessions = null
         try {
@@ -290,6 +330,7 @@ class HostService : Service() {
         started = false
         auth = null
         identity = null
+        projection = null
         HostRuntime.clearPendingProjection()
         HostRuntime.serviceStopped = true
         HostRuntime.serviceForeground = false
@@ -329,6 +370,10 @@ class HostService : Service() {
     private fun refreshPeriodicState() {
         val s = sessions
         val a = auth
+        val audioCap = audio
+        HostStats.audioCaptureActive = audioCap?.capturing == true
+        HostStats.audioCaptureAvailable = audioCap?.available == true
+        HostStats.audioAvailable = audioCap?.available == true
         HostStats.activeSessionCount = s?.activeCount() ?: 0
         val pending = a?.pendingCount() ?: 0
         HostStats.pendingApprovalCount = pending
@@ -471,6 +516,12 @@ class HostService : Service() {
         val s = sessions
         val debug = s?.debugInfo()
         val active = s?.activeCount() ?: 0
+        val audioCap = audio
+        val audioAvailable = audioCap?.available == true
+        val audioCapturing = audioCap?.capturing == true
+        HostStats.audioCaptureActive = audioCapturing
+        HostStats.audioCaptureAvailable = audioAvailable
+        HostStats.audioAvailable = audioAvailable
         val display = JSONObject()
             .put("id", "main")
             .put("name", "Phone screen")
@@ -513,6 +564,25 @@ class HostService : Service() {
         root.put("language", "en")
         root.put("codecs", JSONArray().put("H264"))
         root.put("screenRecording", HostStats.captureActive)
+        root.put(
+            "audio",
+            JSONObject()
+                .put("supported", audioAvailable)
+                .put("available", audioAvailable)
+                .put("buildSupported", true)
+                .put("capturing", audioCapturing)
+                .put("permissionGranted", HostStats.audioPermissionGranted)
+                .put("mode", "system-playback")
+                .put("codec", "opus")
+                .put("sampleRate", 48000)
+                .put("channels", 2)
+                .put("source", if (HostStats.audioSource.isEmpty()) "playback" else HostStats.audioSource)
+                .put("activeSessions", debug?.optInt("audioActiveSessions", HostStats.audioActiveSessions) ?: HostStats.audioActiveSessions)
+                .put("negotiatedSessions", debug?.optInt("audioNegotiatedSessions", HostStats.audioNegotiatedSessions) ?: HostStats.audioNegotiatedSessions)
+                .put("packetsSent", HostStats.audioSessionPacketsSent)
+                .put("packetsDropped", HostStats.audioSessionPacketsDropped)
+                .put("lastError", if (HostStats.audioLastError.isEmpty()) JSONObject.NULL else HostStats.audioLastError)
+        )
         root.put("accessibility", false)
         root.put("stylus", false)
         root.put("supportsQualityMode", false)
@@ -602,7 +672,8 @@ class HostService : Service() {
             "Starting…"
         } else {
             val n = sessions?.activeCount() ?: 0
-            "Sharing screen — $n viewer" + (if (n == 1) "" else "s")
+            val audio = if (HostStats.audioCaptureActive) " + audio" else ""
+            "Sharing screen$audio — $n viewer" + (if (n == 1) "" else "s")
         }
         if (!force && text == lastNotifText) return
         lastNotifText = text

@@ -203,6 +203,10 @@ fi
 # so the test does not depend on the OEM permission dialog. Instrumentation still handles
 # the dialog if it appears.
 "${ADB[@]}" shell pm grant dev.tailremote.host android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+# System-playback capture permission (microphone never captured). Granting it avoids a
+# runtime dialog between Start sharing and the MediaProjection consent screen; denial is
+# still handled by the product path without blocking video.
+"${ADB[@]}" shell pm grant dev.tailremote.host android.permission.RECORD_AUDIO >/dev/null 2>&1 || true
 "${ADB[@]}" logcat -c >/dev/null 2>&1 || true
 
 # Background logcat capture so STAGE lines survive a buffer wrap.

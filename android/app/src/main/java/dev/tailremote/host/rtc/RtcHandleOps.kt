@@ -18,6 +18,7 @@ internal interface RtcHandleOps {
     fun setTailscaleOnly(handle: Long, enabled: Boolean)
     fun setBitrateLimits(handle: Long, minBps: Int, maxBps: Int)
     fun handleOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String?
+    fun renegotiateOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String?
     fun localPort(handle: Long): Int
     fun sendVideoFrame(
         handle: Long,
@@ -27,6 +28,8 @@ internal interface RtcHandleOps {
         sps: ByteArray?,
         pps: ByteArray?
     ): Int
+    /** Returns 1 when the packet was queued, 0 when not ready, or a negative error code. */
+    fun sendAudioPacket(handle: Long, opus: ByteArray, rtpTs: Int): Int
     fun stats(handle: Long): String
     fun destroy(handle: Long)
 }
@@ -46,6 +49,9 @@ internal object JniRtcHandleOps : RtcHandleOps {
     override fun handleOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String? =
         RtcNative.nativeHandleOffer(handle, offerSdp, hostIps)
 
+    override fun renegotiateOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String? =
+        RtcNative.nativeRenegotiateOffer(handle, offerSdp, hostIps)
+
     override fun localPort(handle: Long): Int = RtcNative.nativeLocalPort(handle)
 
     override fun sendVideoFrame(
@@ -56,6 +62,9 @@ internal object JniRtcHandleOps : RtcHandleOps {
         sps: ByteArray?,
         pps: ByteArray?
     ): Int = RtcNative.nativeSendVideoFrame(handle, data, ptsUs, keyframe, sps, pps)
+
+    override fun sendAudioPacket(handle: Long, opus: ByteArray, rtpTs: Int): Int =
+        RtcNative.nativeSendAudioPacket(handle, opus, rtpTs)
 
     override fun stats(handle: Long): String = RtcNative.nativeStats(handle)
 

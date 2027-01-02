@@ -5,6 +5,7 @@ import dev.tailremote.host.auth.AuthCheck
 import dev.tailremote.host.auth.AuthState
 import dev.tailremote.host.rtc.SessionApi
 import dev.tailremote.host.rtc.SessionBusyException
+import dev.tailremote.host.rtc.AudioUnavailableException
 import org.json.JSONObject
 
 /**
@@ -114,7 +115,7 @@ class Router(
             // Every approval grants persistent trust: offers simply open another session up
             // to the host policy limit. The offer has already been authenticated above.
             return try {
-                val answer = sessions.createSession(sdp, grant.grantId)
+                val answer = sessions.createSession(sdp, grant.grantId, audio == true)
                 val sessionId = answer.optString("sessionID", "")
                 if (!auth.isGrantActive(grant.grantId)) {
                     // The device was revoked while this offer was being negotiated. Do not
@@ -152,7 +153,27 @@ class Router(
                 }
                 "audio" -> {
                     if (method != "POST") return methodNotAllowed("POST")
-                    json(400, JSONObject().put("error", "Audio capture is not implemented."))
+                    val body = parseJsonObject(req.body, OFFER_BODY_MAX)
+                        ?: return json(400, err("Invalid JSON body."))
+                    val sdp = body.opt("sdp") as? String ?: ""
+                    if (sdp.isEmpty()) return json(400, err("Missing sdp."))
+                    if (sdp.length > MAX_SDP_CHARS) return json(400, err("SDP offer too large."))
+                    val answer = try {
+                        sessions.renegotiateAudio(sid, grant.grantId, sdp)
+                            ?: return json(404, err("Unknown session."))
+                    } catch (_: AudioUnavailableException) {
+                        return json(400, err("Audio capture unavailable."))
+                    } catch (_: Throwable) {
+                        return json(400, err("Audio negotiation failed."))
+                    }
+                    // A revoke racing the renegotiation must not hand a usable answer to
+                    // a dead grant; endSessionsForOwner removes the session under its own
+                    // lock, so re-check both the grant and the session here.
+                    if (!auth.isGrantActive(grant.grantId) || !sessions.ownsSession(sid, grant.grantId)) {
+                        json(403, err("Approval required."))
+                    } else {
+                        json(200, JSONObject().put("sdp", answer))
+                    }
                 }
                 "stats" -> {
                     if (method != "GET") return methodNotAllowed("GET")

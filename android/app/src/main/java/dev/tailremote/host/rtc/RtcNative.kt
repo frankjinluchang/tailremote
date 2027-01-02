@@ -26,6 +26,7 @@ object RtcNative {
     external fun nativeSetTailscaleOnly(handle: Long, enabled: Boolean)
     external fun nativeSetBitrateLimits(handle: Long, minBps: Int, maxBps: Int)
     external fun nativeHandleOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String?
+    external fun nativeRenegotiateOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String?
     external fun nativeLocalPort(handle: Long): Int
     external fun nativeSendVideoFrame(
         handle: Long,
@@ -37,4 +38,8 @@ object RtcNative {
     ): Int
     external fun nativeStats(handle: Long): String
     external fun nativeSendDataChannel(handle: Long, text: String): Int
+    external fun nativeSendAudioPacket(handle: Long, opus: ByteArray, rtpTimestamp: Int): Int
+    external fun nativeAudioEncoderCreate(): Long
+    external fun nativeAudioEncoderEncode(encoder: Long, pcm: ShortArray, out: ByteArray): Int
+    external fun nativeAudioEncoderDestroy(encoder: Long)
 }

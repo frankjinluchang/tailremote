@@ -205,6 +205,55 @@ const SNAP_EXPR = `(() => {
   return out;
 })()`;
 
+// Installed before any page script so the viewer's RTCPeerConnection objects are
+// observable without changing web/. The Proxy preserves the constructor's static
+// helpers and prototype while recording each instance created by the page.
+const RTC_PROBE_SCRIPT = `(() => {
+  if (window.__trP0Pcs) return;
+  window.__trP0Pcs = [];
+  if (typeof RTCPeerConnection === 'undefined') return;
+  const Native = RTCPeerConnection;
+  window.RTCPeerConnection = new Proxy(Native, {
+    construct(target, args, newTarget) {
+      const pc = Reflect.construct(target, args, newTarget);
+      window.__trP0Pcs.push(pc);
+      return pc;
+    },
+  });
+})();`;
+
+const AUDIO_STATS_EXPR = `(async () => {
+  const pcs = Array.isArray(window.__trP0Pcs) ? window.__trP0Pcs : [];
+  const out = {
+    pcs: pcs.length,
+    audioReceivers: 0,
+    inboundAudioReports: 0,
+    packetsReceived: 0,
+    bytesReceived: 0,
+    errors: [],
+  };
+  for (const pc of pcs) {
+    if (!pc || pc.connectionState === 'closed') continue;
+    try {
+      for (const receiver of (pc.getReceivers ? pc.getReceivers() : [])) {
+        if (receiver && receiver.track && receiver.track.kind === 'audio') out.audioReceivers++;
+      }
+      const stats = await pc.getStats();
+      stats.forEach((report) => {
+        if (report.type === 'inbound-rtp' &&
+            (report.kind === 'audio' || report.mediaType === 'audio')) {
+          out.inboundAudioReports++;
+          out.packetsReceived += Number(report.packetsReceived || 0);
+          out.bytesReceived += Number(report.bytesReceived || 0);
+        }
+      });
+    } catch (e) {
+      out.errors.push(String(e));
+    }
+  }
+  return out;
+})()`;
+
 async function waitForVideo(cdp, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   let last = null;
@@ -229,6 +278,29 @@ async function waitForVideo(cdp, timeoutMs) {
     await sleep(1500);
   }
   throw new Error('video did not render the Android test pattern in time; last=' + JSON.stringify(last));
+}
+
+// Poll the viewer's inbound audio RTP stats. Returns the last snapshot even on timeout so
+// the result JSON records the failure instead of aborting before the summary.
+async function waitForAudio(cdp, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    try {
+      const stats = await evalValue(cdp, AUDIO_STATS_EXPR);
+      last = stats;
+      if (stats && stats.inboundAudioReports > 0 && stats.packetsReceived > 0 &&
+          stats.bytesReceived > 0) {
+        return stats;
+      }
+      log('waiting audio: ' + JSON.stringify(stats));
+    } catch (e) {
+      last = { error: String(e) };
+      log('waiting audio: evaluate error ' + String(e));
+    }
+    await sleep(1000);
+  }
+  return last || { error: 'audio stats were never evaluated' };
 }
 
 async function screenshot(cdp, name) {
@@ -269,6 +341,11 @@ try {
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
   try {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: RTC_PROBE_SCRIPT });
+  } catch (e) {
+    result.errors.push('RTCPeerConnection probe: ' + e.message);
+  }
+  try {
     await cdp.send('Security.setIgnoreCertificateErrors', { ignore: true });
   } catch (e) {
     result.errors.push('Security.setIgnoreCertificateErrors: ' + e.message);
@@ -305,9 +382,10 @@ try {
   const round1 = await waitForVideo(cdp, 150000);
   await sleep(3000);
   const debug1 = await fetchJsonRetry(debugUrl);
+  const audio1 = await waitForAudio(cdp, 30000);
   const shot1 = await screenshot(cdp, 'viewer-round1.png');
-  result.rounds.round1 = { snapshot: round1, debug: debug1, screenshot: shot1 };
-  log(`round1 ready: video=${round1.video?.width}x${round1.video?.height} bg=${JSON.stringify(round1.bg)} offers=${debugStats(debug1).offerCount} streaming=${streamingSessionCount(debug1)}`);
+  result.rounds.round1 = { snapshot: round1, audio: audio1, debug: debug1, screenshot: shot1 };
+  log(`round1 ready: video=${round1.video?.width}x${round1.video?.height} bg=${JSON.stringify(round1.bg)} offers=${debugStats(debug1).offerCount} streaming=${streamingSessionCount(debug1)} audio=${JSON.stringify(audio1)}`);
 
   // Round 2: reload, expect a fresh session without a new consent request.
   await cdp.send('Page.reload', { ignoreCache: true });
@@ -329,14 +407,17 @@ try {
     await sleep(1000);
   }
   if (!debug2) debug2 = await fetchJsonRetry(debugUrl, 3, 4000);
+  const audio2 = await waitForAudio(cdp, 30000);
   const shot2 = await screenshot(cdp, 'viewer-round2.png');
-  result.rounds.round2 = { snapshot: round2, debug: debug2, screenshot: shot2 };
-  log(`round2 ready: video=${round2.video?.width}x${round2.video?.height} bg=${JSON.stringify(round2.bg)} offers=${debugStats(debug2).offerCount} streaming=${streamingSessionCount(debug2)}`);
+  result.rounds.round2 = { snapshot: round2, audio: audio2, debug: debug2, screenshot: shot2 };
+  log(`round2 ready: video=${round2.video?.width}x${round2.video?.height} bg=${JSON.stringify(round2.bg)} offers=${debugStats(debug2).offerCount} streaming=${streamingSessionCount(debug2)} audio=${JSON.stringify(audio2)}`);
 
   result.assertions = buildViewerAssertions({
     codecs: result.codecs,
     round1,
     round2,
+    audio1,
+    audio2,
     debug1,
     debug2,
   });

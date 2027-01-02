@@ -1,6 +1,7 @@
 package dev.tailremote.host
 
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.io.File
 
@@ -17,6 +18,20 @@ class ManifestPermissionsTest {
             "android.permission.USE_BIOMETRIC must be declared for BiometricPrompt device auth",
             manifest.contains("android.permission.USE_BIOMETRIC")
         )
+    }
+
+    @Test
+    fun manifestDeclaresRecordAudioForPlaybackCaptureWithoutMicrophoneService() {
+        val manifest = manifestText()
+        assertTrue(
+            "android.permission.RECORD_AUDIO is required for system-playback capture",
+            manifest.contains("android.permission.RECORD_AUDIO")
+        )
+        // v1 is playback only: no microphone FGS type/permission, and sharing stays a
+        // mediaProjection foreground service (RECORD_AUDIO denial never blocks video).
+        assertFalse(manifest.contains("FOREGROUND_SERVICE_MICROPHONE"))
+        assertFalse(manifest.contains("android:foregroundServiceType=\"microphone\""))
+        assertTrue(manifest.contains("android:foregroundServiceType=\"mediaProjection\""))
     }
 
     private fun manifestText(): String {

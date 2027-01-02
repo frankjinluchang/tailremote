@@ -32,7 +32,7 @@ export function isTestBlue(rgb) {
   return Math.abs(rgb[0] - 16) <= 45 && Math.abs(rgb[1] - 96) <= 45 && Math.abs(rgb[2] - 160) <= 45;
 }
 
-export function buildViewerAssertions({ codecs, round1, round2, debug1, debug2 }) {
+export function buildViewerAssertions({ codecs, round1, round2, audio1, audio2, debug1, debug2 }) {
   const d1 = debugStats(debug1);
   const d2 = debugStats(debug2);
   const streaming1 = Array.isArray(d1.streamingSessionIds) ? d1.streamingSessionIds : [];
@@ -55,5 +55,9 @@ export function buildViewerAssertions({ codecs, round1, round2, debug1, debug2 }
     rtcDtlsConnected: /(?:^|;)dtls=1(?:;|$)/.test(rtc2),
     rtcSctpConnected: /(?:^|;)sctp=1(?:;|$)/.test(rtc2),
     rtcFramesSent: /frames=[1-9][0-9]*(?:;|$)/.test(rtc2),
+    round1AudioReceived: (audio1?.inboundAudioReports ?? 0) > 0 &&
+      (audio1?.packetsReceived ?? 0) > 0 && (audio1?.bytesReceived ?? 0) > 0,
+    round2AudioReceived: (audio2?.inboundAudioReports ?? 0) > 0 &&
+      (audio2?.packetsReceived ?? 0) > 0 && (audio2?.bytesReceived ?? 0) > 0,
   };
 }

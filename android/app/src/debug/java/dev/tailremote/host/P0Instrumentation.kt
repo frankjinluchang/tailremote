@@ -47,10 +47,11 @@ class P0Instrumentation : Instrumentation() {
         HostConfig.fps = argInt(args, "p0Fps", 30)
         HostConfig.maxBitrate = argInt(args, "p0Bitrate", 4_000_000)
         HostConfig.relaySlots = argInt(args, "p0RelaySlots", 1)
+        HostConfig.audioToneHz = argInt(args, "p0AudioTone", 0)
         HostConfig.harnessActive = true
         Log.i(
             TAG,
-            "STAGE instrumentation_create autoApprove=${HostConfig.autoApprove} relay=${HostConfig.relayMode} guest=${HostConfig.relayGuestPort} browser=${HostConfig.relayBrowserPort} port=${HostConfig.httpPort} expectSessions=${HostConfig.expectSessions} timeout=${HostConfig.timeoutSec} maxEdge=${HostConfig.captureMaxEdge} relaySlots=${HostConfig.relaySlots}"
+            "STAGE instrumentation_create autoApprove=${HostConfig.autoApprove} relay=${HostConfig.relayMode} guest=${HostConfig.relayGuestPort} browser=${HostConfig.relayBrowserPort} port=${HostConfig.httpPort} expectSessions=${HostConfig.expectSessions} timeout=${HostConfig.timeoutSec} maxEdge=${HostConfig.captureMaxEdge} relaySlots=${HostConfig.relaySlots} audioToneHz=${HostConfig.audioToneHz}"
         )
         // Instrumentation.onCreate runs on the main thread and nothing calls onStart() for us.
         // start() spawns the instrumentation thread, which invokes onStart() -> runFlow().
@@ -157,6 +158,37 @@ class P0Instrumentation : Instrumentation() {
                 TAG,
                 "STAGE target_sessions_reached streaming=${HostStats.streamingCount()} offers=${HostStats.offerCount} frames=${HostStats.framesSent} keyframes=${HostStats.keyframesSent}"
             )
+            if (HostConfig.audioToneHz > 0) {
+                val audioDeadline = System.currentTimeMillis() + 30000L
+                while (System.currentTimeMillis() < audioDeadline) {
+                    if (HostStats.audioPermissionGranted &&
+                        HostStats.audioCaptureActive &&
+                        HostStats.audioNegotiatedSessions > 0 &&
+                        HostStats.audioPacketsEncoded > 0 &&
+                        HostStats.audioSessionPacketsSent > 0
+                    ) {
+                        break
+                    }
+                    Thread.sleep(100)
+                }
+                if (!(HostStats.audioCaptureActive && HostStats.audioPacketsEncoded > 0 &&
+                        HostStats.audioSessionPacketsSent > 0)
+                ) {
+                    throw IllegalStateException(
+                        "synthetic audio did not start/send (permission=${HostStats.audioPermissionGranted} " +
+                            "available=${HostStats.audioCaptureAvailable} active=${HostStats.audioCaptureActive} " +
+                            "negotiated=${HostStats.audioNegotiatedSessions} encoded=${HostStats.audioPacketsEncoded} " +
+                            "sent=${HostStats.audioSessionPacketsSent} lastError=${HostStats.audioLastError})"
+                    )
+                }
+                Log.i(
+                    TAG,
+                    "STAGE audio_ready permission=${HostStats.audioPermissionGranted} " +
+                        "active=${HostStats.audioCaptureActive} negotiated=${HostStats.audioNegotiatedSessions} " +
+                        "encoded=${HostStats.audioPacketsEncoded} sent=${HostStats.audioSessionPacketsSent} " +
+                        "bytes=${HostStats.audioBytesDispatched} source=${HostStats.audioSource}"
+                )
+            }
         } catch (t: Throwable) {
             failure = t.javaClass.simpleName + ": " + t.message
             Log.e(TAG, "STAGE flow_failed $failure")
@@ -222,6 +254,13 @@ class P0Instrumentation : Instrumentation() {
         assertions.put("captureStillActive", HostStats.captureActive)
         assertions.put("framesSent", HostStats.framesSent > 0)
         assertions.put("keyframesSent", HostStats.keyframesSent > 0)
+        if (HostConfig.audioToneHz > 0) {
+            assertions.put("audioPermissionGranted", HostStats.audioPermissionGranted)
+            assertions.put("audioCaptureActive", HostStats.audioCaptureActive)
+            assertions.put("audioNegotiated", HostStats.audioNegotiatedSessions > 0)
+            assertions.put("audioPacketsEncoded", HostStats.audioPacketsEncoded > 0)
+            assertions.put("audioPacketsSent", HostStats.audioSessionPacketsSent > 0)
+        }
         root.put("assertions", assertions)
         val text = root.toString()
         Log.i(TAG, "P0_RESULT_JSON $text")

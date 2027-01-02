@@ -41,7 +41,7 @@ class MainActivity : Activity() {
         /** Debug-harness mode: show the P0 blue test pattern instead of the product home. */
         const val EXTRA_TEST_PATTERN = "p0_test_pattern"
         private const val REQ_CONSENT = 1001
-        private const val REQ_NOTIF = 1002
+        private const val REQ_START_PERMISSIONS = 1002
         private const val BG = 0xFF0E1620.toInt()
         private const val TEXT = 0xFFEAF2F8.toInt()
         private const val MUTED = 0xFF9FB6C9.toInt()
@@ -147,6 +147,14 @@ class MainActivity : Activity() {
         root.addView(label("TailRemote", 30f, TEXT).apply { setTypeface(typeface, Typeface.BOLD) })
         root.addView(label("Share this phone's screen with a browser", 15f, MUTED).apply {
             setPadding(0, dp(4), 0, 0)
+        })
+        root.addView(label(
+            "Audio shares this phone's system playback (media) only — the microphone is never captured. " +
+                "Android asks for microphone permission for playback capture; denying it still shares video.",
+            12f,
+            MUTED
+        ).apply {
+            setPadding(0, dp(8), 0, 0)
         })
 
         statusView = label("Not sharing", 22f, TEXT).apply {
@@ -277,11 +285,23 @@ class MainActivity : Activity() {
         if (!HostConfig.harnessActive) {
             HostConfig.applySettings(HostSettings.load(this))
         }
+        val audioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        HostStats.audioPermissionGranted = audioGranted
+        val missing = ArrayList<String>()
+        if (!audioGranted) missing.add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isNotEmpty()) {
             pendingStartAfterPermission = true
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+            if (!audioGranted) {
+                HostStats.audioPermissionRequested = true
+                HostLog.stage("audio_permission_request")
+            }
+            requestPermissions(missing.toTypedArray(), REQ_START_PERMISSIONS)
             return
         }
         beginSharing()
@@ -300,7 +320,11 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTIF) {
+        if (requestCode == REQ_START_PERMISSIONS) {
+            val audioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            HostStats.audioPermissionGranted = audioGranted
+            HostLog.stage("start_permissions_result audioGranted=$audioGranted continue=true")
             val start = pendingStartAfterPermission
             pendingStartAfterPermission = false
             if (start) beginSharing()
@@ -389,8 +413,18 @@ class MainActivity : Activity() {
         }
         if (testPattern) return
         val viewers = HostStats.activeSessionCount
+        val audioPermission = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        HostStats.audioPermissionGranted = audioPermission
+        val audioStatus = when {
+            HostStats.audioCaptureActive -> "Audio: capturing system playback"
+            audioPermission && sharing -> "Audio: system playback (waiting for an audio-enabled viewer)"
+            audioPermission -> "Audio: system playback only"
+            else -> "Audio: off (microphone permission denied — video still shares)"
+        }
         detailView.text = "Viewers: $viewers  ·  Port: ${HostConfig.httpPort}  ·  ${HostConfig.fps} fps  ·  long edge ${HostConfig.captureMaxEdge}px" +
-            (if (HostConfig.tailnetOnly) "  ·  tailnet only" else "")
+            (if (HostConfig.tailnetOnly) "  ·  tailnet only" else "") +
+            "\n$audioStatus"
         urlView.text = if (sharing && ready) {
             HostService.hostUrls(HostConfig.httpPort).joinToString("\n")
         } else {

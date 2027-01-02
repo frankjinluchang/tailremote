@@ -42,7 +42,9 @@ class SessionManager private constructor(
     private val maxSessions: () -> Int,
     private val relaySlotCount: () -> Int,
     private val reapDelayMs: Long,
-    private val rtc: RtcHandleOps
+    private val rtc: RtcHandleOps,
+    private val onAudioActiveChanged: (Boolean) -> Unit,
+    private val audioAvailable: () -> Boolean
 ) : SessionApi {
     constructor(
         keyframeRequester: () -> Unit,
@@ -50,7 +52,9 @@ class SessionManager private constructor(
         onSessionEnded: (ownerGrantId: String, sessionId: String) -> Unit = { _, _ -> },
         maxSessions: () -> Int = { HostConfig.maxSessions },
         relaySlotCount: () -> Int = { HostConfig.relaySlots },
-        reapDelayMs: Long = 10_000L
+        reapDelayMs: Long = 10_000L,
+        onAudioActiveChanged: (Boolean) -> Unit = {},
+        audioAvailable: () -> Boolean = { true }
     ) : this(
         keyframeRequester,
         bitrateSetter,
@@ -58,12 +62,17 @@ class SessionManager private constructor(
         maxSessions,
         relaySlotCount,
         reapDelayMs,
-        JniRtcHandleOps
+        JniRtcHandleOps,
+        onAudioActiveChanged,
+        audioAvailable
     )
 
     companion object {
         private const val HEX = "0123456789abcdef"
         private val PROFILE_RE = Regex("(?:^|;)profile=([0-9a-fA-F]{6})(?:;|$)")
+        private val AUDIO_ENABLED_RE = Regex("(?:^|;)audio_enabled=([01])(?:;|$)")
+        private val AUDIO_PT_RE = Regex("(?:^|;)audio_pt=([0-9]+)(?:;|$)")
+        private val AUDIO_STEREO_RE = Regex("(?:^|;)audio_stereo=([01])(?:;|$)")
 
         /** JVM-test entry point: injects a fake native handle implementation. */
         internal fun forTest(
@@ -73,7 +82,9 @@ class SessionManager private constructor(
             onSessionEnded: (ownerGrantId: String, sessionId: String) -> Unit = { _, _ -> },
             maxSessions: () -> Int = { HostConfig.maxSessions },
             relaySlotCount: () -> Int = { HostConfig.relaySlots },
-            reapDelayMs: Long = 10_000L
+            reapDelayMs: Long = 10_000L,
+            onAudioActiveChanged: (Boolean) -> Unit = {},
+            audioAvailable: () -> Boolean = { true }
         ): SessionManager = SessionManager(
             keyframeRequester,
             bitrateSetter,
@@ -81,7 +92,9 @@ class SessionManager private constructor(
             maxSessions,
             relaySlotCount,
             reapDelayMs,
-            rtc
+            rtc,
+            onAudioActiveChanged,
+            audioAvailable
         )
     }
 
@@ -100,6 +113,10 @@ class SessionManager private constructor(
         @Volatile var streamingNoted: Boolean = false
         @Volatile var disconnectedAtMs: Long = 0L
         @Volatile var closed: Boolean = false
+        @Volatile var audioWanted: Boolean = false
+        @Volatile var audioNegotiated: Boolean = false
+        @Volatile var audioStereo: Boolean = false
+        @Volatile var audioPt: Int = 0
         val reapScheduled = AtomicBoolean(false)
     }
 
@@ -107,6 +124,9 @@ class SessionManager private constructor(
     private val random = SecureRandom()
     private val sessions = LinkedHashMap<String, Session>()
     private val usedSlots = HashSet<Int>()
+    private val audioStateExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "tailremote-audio-state").apply { isDaemon = true }
+    }
     /**
      * Set by [endAll] (sharing stopped): sessions may no longer be created. This closes the
      * stop-sharing TOCTOU where an in-flight offer's createSession runs after endAll removed
@@ -137,6 +157,7 @@ class SessionManager private constructor(
             HostStats.rtcConnectedCount = HostStats.rtcConnectedCount + 1
             HostLog.stage("rtc_connected session=${s.id}")
             keyframeRequester()
+            scheduleAudioStateNotify()
         }
 
         override fun onRtcDisconnected() {
@@ -146,6 +167,7 @@ class SessionManager private constructor(
             s.disconnectedAtMs = System.currentTimeMillis()
             HostLog.stage("rtc_disconnected session=${s.id} wasConnected=$wasConnected")
             scheduleReap(s)
+            scheduleAudioStateNotify()
         }
 
         override fun onRtcKeyframeRequest() {
@@ -172,9 +194,9 @@ class SessionManager private constructor(
         }
     }
 
-    override fun createSession(offerSdp: String, ownerGrantId: String): JSONObject {
+    override fun createSession(offerSdp: String, ownerGrantId: String, audio: Boolean): JSONObject {
         var newSessionId = ""
-        synchronized(lock) {
+        val out = synchronized(lock) {
             // Sharing has stopped and this manager was discarded: never create a handle
             // after endAll (otherwise the new session would survive Stop sharing).
             if (ended) throw SessionBusyException("Sharing is not running.")
@@ -191,6 +213,7 @@ class SessionManager private constructor(
             val id = nextSessionId()
             val ref = AtomicReference<Session?>()
             val s = Session(id, ownerGrantId, slot, System.currentTimeMillis(), ref)
+            s.audioWanted = audio
             ref.set(s)
             val listener = SessionListener(ref)
             val h = try {
@@ -247,6 +270,9 @@ class SessionManager private constructor(
                     HostStats.spsLevelIdc
                 )
                 val answer = aligned.sdp
+                s.audioNegotiated = audioEnabledIn(engineStats)
+                s.audioStereo = audioStereoIn(engineStats)
+                s.audioPt = audioPtIn(engineStats)
                 s.handle = h
                 sessions[id] = s
                 if (relay) usedSlots.add(slot)
@@ -269,7 +295,7 @@ class SessionManager private constructor(
                 val out = JSONObject()
                 out.put("sessionID", id)
                 out.put("sdp", answer)
-                return out
+                out
             } catch (t: Throwable) {
                 s.closed = true
                 s.handle = 0L
@@ -279,6 +305,87 @@ class SessionManager private constructor(
                 throw t
             }
         }
+        // Capture start/stop is always evaluated after releasing `lock`: the callback may
+        // start/stop AudioRecord and join the capture thread, which itself calls
+        // onAudioPacket and needs this lock.
+        scheduleAudioStateNotify()
+        return out
+    }
+
+    /**
+     * Late audio enable for an existing connected session. Owner is re-checked under the
+     * handle lock (the router's earlier check is only a fast path). Offer and answer get
+     * the same relay/port/profile post-processing as the initial negotiation.
+     */
+    override fun renegotiateAudio(sessionId: String, ownerGrantId: String, offerSdp: String): String? {
+        // Call the host's availability predicate before taking `lock`: the capture
+        // controller may hold its own lock while asking SessionManager whether an audio
+        // session is still active.
+        if (!audioAvailable()) throw AudioUnavailableException()
+        val answer = synchronized(lock) {
+            val s = sessions[sessionId] ?: return null
+            if (s.ownerGrantId != ownerGrantId) return null
+            val h = s.handle
+            if (h == 0L) return null
+            val relay = HostConfig.relayMode
+            val guestPort = if (relay) {
+                HostConfig.relayGuestPort + s.relaySlot * RelaySlots.RELAY_PORT_STRIDE
+            } else {
+                0
+            }
+            val browserPort = if (relay) {
+                HostConfig.relayBrowserPort + s.relaySlot * RelaySlots.RELAY_PORT_STRIDE
+            } else {
+                0
+            }
+            val offerForEngine = if (relay) rewriteOfferForRelay(offerSdp, guestPort) else offerSdp
+            val hostIps: Array<String> = if (relay) {
+                arrayOf("127.0.0.1")
+            } else {
+                val ips = advertisedIps()
+                if (ips.isEmpty()) arrayOf("127.0.0.1") else ips.toTypedArray()
+            }
+            val answer0: String? = try {
+                rtc.renegotiateOffer(h, offerForEngine, hostIps)
+            } catch (t: Throwable) {
+                HostLog.error("STAGE renegotiate_audio_exception session=${s.id} ${t.javaClass.simpleName}: ${t.message}")
+                null
+            }
+            if (answer0 == null) throw IllegalStateException("tailrtc_renegotiate_offer failed")
+            val localPort = rtc.localPort(h)
+            val answerRaw = if (relay) {
+                rewriteAnswerForRelay(answer0, localPort, browserPort)
+            } else {
+                answer0
+            }
+            val engineStats = try {
+                rtc.stats(h)
+            } catch (_: Throwable) {
+                ""
+            }
+            val engineProfile = PROFILE_RE.find(engineStats)?.groupValues?.get(1)?.lowercase()
+                ?: H264Sdp.profileLevelIdOf(answerRaw)
+            val aligned = H264Sdp.alignAnswerProfile(
+                answerRaw,
+                HostStats.spsProfileIdc,
+                HostStats.spsConstraint,
+                HostStats.spsLevelIdc
+            )
+            s.audioWanted = true
+            s.audioNegotiated = audioEnabledIn(engineStats)
+            s.audioStereo = audioStereoIn(engineStats)
+            s.audioPt = audioPtIn(engineStats)
+            HostStats.sdpProfileLevelId = engineProfile
+            HostStats.answerProfileLevelId = aligned.profileLevelId.ifEmpty { H264Sdp.profileLevelIdOf(aligned.sdp) }
+            HostLog.stage(
+                "audio_renegotiated session=${s.id} owner=$ownerGrantId relay=$relay slot=${s.relaySlot} " +
+                    "localPort=$localPort audioEnabled=${s.audioNegotiated} audioPt=${s.audioPt} " +
+                    "offerLen=${offerSdp.length} answerLen=${aligned.sdp.length}"
+            )
+            aligned.sdp
+        }
+        scheduleAudioStateNotify()
+        return answer
     }
 
     override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean {
@@ -290,6 +397,7 @@ class SessionManager private constructor(
         }
         destroySession(s)
         onSessionEnded(ownerGrantId, sessionId)
+        scheduleAudioStateNotify()
         return true
     }
 
@@ -307,6 +415,7 @@ class SessionManager private constructor(
             destroySession(s)
             onSessionEnded(ownerGrantId, s.id)
         }
+        scheduleAudioStateNotify()
         return removed.size
     }
 
@@ -321,6 +430,13 @@ class SessionManager private constructor(
         for (s in removed) {
             destroySession(s)
             onSessionEnded(s.ownerGrantId, s.id)
+        }
+        // Deliver the final inactive state, then stop accepting notifications. The
+        // service also stops its AudioRecord explicitly in stopSharing.
+        scheduleAudioStateNotify()
+        try {
+            audioStateExecutor.shutdown()
+        } catch (_: Throwable) {
         }
         try {
             scheduler.shutdownNow()
@@ -373,6 +489,42 @@ class SessionManager private constructor(
         HostStats.displayChangedNotifies = HostStats.displayChangedNotifies + 1
         HostLog.stage("display_resize_notify sessions=$count")
         keyframeRequester()
+    }
+
+    /**
+     * Fan an encoded Opus packet out to every connected session that wanted and actually
+     * negotiated audio. Runs on the audio capture thread and always holds `lock` while
+     * dereferencing a native handle, so a concurrent destroySession cannot free it.
+     * Returns how many session handles accepted the packet.
+     */
+    fun onAudioPacket(opus: ByteArray, rtpTs: Int): Int {
+        if (opus.isEmpty() || opus.size > 1200) {
+            HostStats.audioSessionPacketsDropped += 1
+            return 0
+        }
+        return synchronized(lock) {
+            var sent = 0
+            var dropped = 0
+            for (s in sessions.values) {
+                if (!audioActiveLocked(s)) continue
+                val rc = try {
+                    rtc.sendAudioPacket(s.handle, opus, rtpTs)
+                } catch (t: Throwable) {
+                    HostLog.error("STAGE send_audio_exception session=${s.id} ${t.javaClass.simpleName}: ${t.message}")
+                    dropped++
+                    continue
+                }
+                if (rc <= 0) {
+                    dropped++
+                    if (rc < 0) HostStats.audioLastError = "nativeSendAudioPacket rc=$rc"
+                } else {
+                    sent++
+                }
+            }
+            if (sent > 0) HostStats.audioSessionPacketsSent += sent.toLong()
+            if (dropped > 0) HostStats.audioSessionPacketsDropped += dropped.toLong()
+            sent
+        }
     }
 
     fun onFrame(frame: EncodedFrame) {
@@ -435,7 +587,12 @@ class SessionManager private constructor(
         o.put("relaySlotLimit", if (HostConfig.relayMode) maxOf(1, relaySlotCount()) else 0)
         val active = JSONArray()
         val arr = JSONArray()
+        var audioActive = 0
+        var audioNegotiated = 0
         for (s in sessions.values) {
+            val isAudioActive = audioActiveLocked(s)
+            if (isAudioActive) audioActive++
+            if (s.audioNegotiated) audioNegotiated++
             active.put(s.id)
             arr.put(
                 JSONObject()
@@ -446,8 +603,17 @@ class SessionManager private constructor(
                     .put("relaySlot", s.relaySlot)
                     .put("createdAt", s.createdAtMs)
                     .put("disconnected", s.disconnectedAtMs > 0L && !s.connected)
+                    .put("audioWanted", s.audioWanted)
+                    .put("audioNegotiated", s.audioNegotiated)
+                    .put("audioActive", isAudioActive)
+                    .put("audioPt", s.audioPt)
+                    .put("audioStereo", s.audioStereo)
             )
         }
+        HostStats.audioActiveSessions = audioActive
+        HostStats.audioNegotiatedSessions = audioNegotiated
+        o.put("audioActiveSessions", audioActive)
+        o.put("audioNegotiatedSessions", audioNegotiated)
         o.put("activeSessionIds", active)
         o.put("sessions", arr)
         val ids = JSONArray()
@@ -457,6 +623,60 @@ class SessionManager private constructor(
     }
 
     // ---- internals ----
+
+    private fun audioActiveLocked(s: Session): Boolean =
+        !s.closed && s.connected && s.audioWanted && s.audioNegotiated && s.handle != 0L
+
+    /** True while at least one connected session has audio enabled; safe for status/UI. */
+    fun hasActiveAudio(): Boolean = synchronized(lock) {
+        sessions.values.any { audioActiveLocked(it) }
+    }
+
+    fun audioActiveSessionCount(): Int = synchronized(lock) {
+        sessions.values.count { audioActiveLocked(it) }
+    }
+
+    private fun audioEnabledIn(stats: String): Boolean =
+        AUDIO_ENABLED_RE.find(stats)?.groupValues?.get(1) == "1"
+
+    private fun audioStereoIn(stats: String): Boolean =
+        AUDIO_STEREO_RE.find(stats)?.groupValues?.get(1) == "1"
+
+    private fun audioPtIn(stats: String): Int =
+        AUDIO_PT_RE.find(stats)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    /**
+     * Schedule audio start/stop evaluation on a private single-thread executor. Ordering
+     * is serialized, and the latest session state is computed when the task runs, so an
+     * older "start" notification can never restart capture after a newer "stop".
+     */
+    private fun scheduleAudioStateNotify() {
+        try {
+            audioStateExecutor.execute { emitAudioState() }
+        } catch (_: Throwable) {
+            // Manager already ended (executor shut down); endAll already delivered false.
+        }
+    }
+
+    private fun emitAudioState() {
+        var active = false
+        var activeCount = 0
+        var negotiated = 0
+        synchronized(lock) {
+            for (s in sessions.values) {
+                if (audioActiveLocked(s)) activeCount++
+                if (s.audioNegotiated) negotiated++
+            }
+            active = activeCount > 0
+        }
+        HostStats.audioActiveSessions = activeCount
+        HostStats.audioNegotiatedSessions = negotiated
+        try {
+            onAudioActiveChanged(active)
+        } catch (t: Throwable) {
+            HostLog.error("STAGE audio_state_callback_failed ${t.javaClass.simpleName}: ${t.message}", t)
+        }
+    }
 
     /**
      * Removes from the map and frees the relay slot. The caller frees the handle afterwards
@@ -527,6 +747,7 @@ class SessionManager private constructor(
         HostLog.stage("session_reaped session=${r.id}")
         destroySession(r)
         onSessionEnded(r.ownerGrantId, r.id)
+        scheduleAudioStateNotify()
     }
 
     private fun advertisedIps(): List<String> {

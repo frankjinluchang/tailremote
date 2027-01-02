@@ -9,6 +9,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
 set(TAILRTC_DIR "${REPO_ROOT}/tailrtc")
 set(ANDROID_DIR "${REPO_ROOT}/android")
+set(SHARED_DIR "${REPO_ROOT}/shared")
 set(MBEDTLS_CACHE "${ANDROID_DIR}/.cxx/mbedtls")
 
 if(NOT DEFINED ANDROID_ABI)
@@ -63,10 +64,18 @@ target_compile_options(tailrtc_android PRIVATE -Wall -Wextra)
 add_library(tailremote_host SHARED "jni/tailremote_jni.c")
 target_include_directories(tailremote_host
     PRIVATE "${TAILRTC_DIR}/include" "${TAILRTC_DIR}/src" "${MBEDTLS_PREFIX}/include"
-            "${CMAKE_CURRENT_SOURCE_DIR}/jni")
+            "${CMAKE_CURRENT_SOURCE_DIR}/jni" "${SHARED_DIR}")
 target_compile_options(tailremote_host PRIVATE -Wall -Wextra)
+
+# Self-contained C11 Opus encoder shared with the Linux/macOS/Windows hosts. It is
+# only used by the host JNI bridge; no new third-party library is introduced.
+add_library(tailopus STATIC "${SHARED_DIR}/TailOpus.c")
+target_include_directories(tailopus PUBLIC "${SHARED_DIR}")
+target_compile_options(tailopus PRIVATE -Wall -Wextra)
+
 target_link_libraries(tailremote_host PRIVATE
     tailrtc_android
+    tailopus
     "${MBEDTLS_PREFIX}/lib/libmbedtls.a"
     "${MBEDTLS_PREFIX}/lib/libmbedx509.a"
     "${MBEDTLS_PREFIX}/lib/libmbedcrypto.a"

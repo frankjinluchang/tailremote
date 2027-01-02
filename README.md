@@ -31,6 +31,10 @@ TailRemote is a native remote desktop host for macOS, Windows, and Linux (Waylan
 - **Match-my-screen defaults to 1x.** Match and auto-match no longer choose Retina mode from the viewer's `devicePixelRatio`; Match sends 1x by default while the explicit 1x/2x Retina choice remains available.
 - **Touch-gesture wheel flag.** Custom two-finger scroll and its inertia sends set the `0x04` touch-gesture marker bit in the binary wheel frame; ordinary DOM and virtual wheel events leave it clear.
 
+### Android host
+
+- **System-playback audio only.** The Android host can share the phone's system playback (media, games, and unknown-usage audio) with an approved viewer; it never captures the microphone. `RECORD_AUDIO` is requested at Start, and denial leaves screen sharing working video-only. Capture starts only after permission and screen-capture consent, and once an approved, connected session has negotiated audio. It stops when the last audio-enabled session ends, on Stop sharing, or when the projection stops. Apps that opt out, voice calls, DRM/protected content, non-media usages such as alarms, notifications, and system sounds, and other user profiles are not captured. One capture is shared across audio-enabled sessions, and Android remains view-only: remote input and control are not implemented. See [android/README.md](android/README.md) for details.
+
 ### Local-admin hardening and tooling
 
 - **Stricter browser-origin and settings-override checks.** Same-origin matching is strict: a missing or empty `Origin` no longer counts as a match. State-changing authenticated browser requests must carry a matching `Origin` or `Sec-Fetch-Site: same-origin` (local admin-socket and CLI requests are exempt), and settings-path overrides are validated before use.

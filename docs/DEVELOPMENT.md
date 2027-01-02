@@ -206,3 +206,19 @@ The dedicated [Windows AF_UNIX ACL proof workflow](../.github/workflows/afunix-a
 ```
 
 To run the proof locally, use an elevated PowerShell in a throwaway Windows VM (the temporary users and profiles are test-only). `-AutoUsers` creates and removes two temporary standard users; for an existing account pair, pass `-AuthorizedUser`/`-AuthorizedPassword` and `-SecondUser`/`-SecondPassword` instead. The script writes `spike-<timestamp>.log` plus an `artifacts/` directory (logs, `summary.txt`, and `inspect-acl.txt`) beside itself, and `-Keep` preserves the inspected work directory under `%ProgramData%\TailRemoteAfunixSpike-*`. Never use `-AutoUsers` on a production machine.
+
+### Android
+
+The Android host toolchain and build commands are in [android/README.md](../android/README.md). Local build and unit checks:
+
+```sh
+(cd android && ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug)
+(cd android && bash scripts/build-native-tests.sh x86_64)
+node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.test.mjs
+```
+
+The fork's Android audio path is covered by JVM tests for `PcmFrameAssembler`/RTP timestamps, `OpusEncoder`, `HostStats` audio fields, the `RECORD_AUDIO` manifest declaration with no microphone service, router audio validation and status, and `SessionManager` audio gating, late renegotiation, relay/profile rewriting, fan-out, and handle-lock serialization. The native suite adds `test_tailopus` (960-frame 48 kHz stereo, TOC `0xFC`, 1 to 1200 bytes).
+
+The [P0 runner](../tests/android/run-emulator-tests.sh) clears app data, grants `RECORD_AUDIO`, and passes the debug-only `p0AudioTone=440` source; the synthetic tone feeds the same frame assembler, Opus encoder, and `SessionManager` send path instead of `AudioRecord`. P0 asserts host audio counters, engine `audio_enabled=1`/`audio_pkts>0`, and viewer inbound audio RTP in both rounds. The [P1 runner](../tests/android/run-emulator-tests-p1.sh) grants `RECORD_AUDIO` up front and keeps its existing video, approval, and rotation proof. The synthetic tone is gated by `BuildConfig.DEBUG` and is never enabled in release builds.
+
+The CI emulators in [android-p0.yml](../.github/workflows/android-p0.yml) and [android-p1.yml](../.github/workflows/android-p1.yml) run with `-noaudio`, so the audio proof uses the P0 synthetic tone rather than real `AudioPlaybackCapture`. Real capture and format negotiation, the microphone permission prompt and privacy/recording indicator, background/locked-screen capture, opt-out apps, DRM/protected content, calls, and headset/Bluetooth routing remain physical-device checks.

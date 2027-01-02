@@ -87,6 +87,12 @@ class SessionManagerHandleLockingTest {
                 ANSWER
             }
 
+        override fun renegotiateOffer(handle: Long, offerSdp: String, hostIps: Array<String>): String? =
+            synchronized(mu) {
+                noteUse(handle, destroyed)
+                ANSWER
+            }
+
         override fun localPort(handle: Long): Int = synchronized(mu) {
             noteUse(handle, destroyed)
             5000
@@ -124,6 +130,12 @@ class SessionManagerHandleLockingTest {
             synchronized(mu) { statsInFlight-- }
             return STATS
         }
+
+        override fun sendAudioPacket(handle: Long, opus: ByteArray, rtpTs: Int): Int =
+            synchronized(mu) {
+                noteUse(handle, destroyed)
+                1
+            }
 
         override fun destroy(handle: Long) {
             synchronized(mu) {
