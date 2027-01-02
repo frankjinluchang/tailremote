@@ -45,16 +45,36 @@ collision and filename sanitization behavior is also checked. The retired six-le
 code login, `/T/` and `/t/` links, shared Direct token and `rotateToken` behavior are
 covered as negative cases only.
 
+Fork.13 adds `test_session_token_and_control_gates`: the offer token and its
+`Cache-Control: no-store` header, token non-disclosure in status and host logs,
+local/admin versus remote session-ID exposure, missing/partial/wrong/
+cross-grant/path-mismatch binding, controller-only versus own-session routes,
+display-mode session binding, Serve and Direct wake, the retired
+`/api/control-state`, local-only install, exact `gatedDenials`/counter deltas and
+stale-token deletion. The admin-route separation test now asserts exactly the
+four added transfer routes and still-denied admin paths. Positive functional
+uploads run over the admin channel because this Python harness cannot establish
+an RTC-connected holder; remote gated routes are covered by token/holder
+negative cases, while the portable arbiter test covers the lease and holder
+logic.
+
 The suite requires immediate final responses for rejected Expect requests and
 connection closure after ambiguous framing or rejection with an unread body.
 Unpadded fixed-length and chunked pipelines verify that prefetched bytes survive
 request boundaries. The fixture uses a loopback Direct listener. It cannot exercise
 the production SYSTEM tailscaled peer check.
 
-Additional Windows unit tests run under CTest: `test_direct_auth` (Direct
+Additional Windows unit tests run under CTest: `test_control_arbiter` (exact
+control frames, label sanitizer, lease/epoch/auto-grant, Take/Release/
+disconnect, rate limits, SAS and host-action gates) and `test_session_token`
+(64-hex token generation, validation, constant-time equality and zeroization),
+added by fork.13; `test_direct_auth` (Direct
 TLS-only gate, approval queue, persistent/deny/revoke plus legacy scope rejection,
 credential exchange,
-unattended cookie Max-Age, Serve gate), `test_host_access` (v1 store is not
+unattended cookie Max-Age, Serve gate, offer tokens and no-store, reload-required
+and own-session token binding, stale-token deletion, retired `/api/control-state`),
+`test_session_bitrate` (control-bound input and release of held input on
+disconnect), `test_host_access` (v1 store is not
 imported, v2 store, persisted deny-store round-trip, malformed-file tolerance,
 64-entry cap, serve-before-direct denied order, TLS SAN/reissue and certificate content/expiry-triggered
 renewal, local admin contract and limits, pending TTL/reap and undelivered-device
@@ -68,13 +88,19 @@ checks) and `test_afunix_http` (raw Winsock HTTP-over-AF_UNIX round trips,
 UTF-8 conversion, header filtering, forced no-store, wildcard dot rejection,
 override parent client validation and error mapping),
 `test_peers_auth` (Serve approval
-including a browser on the host itself, and TLS-only Direct) and
+including a browser on the host itself, TLS-only Direct, and the default 5 s peer
+TTL except for its explicit stale-refresh check), `test_updater_version` (fork
+version ordering, feed policy, and error status with and without a cached
+available version) and
 `test_direct_network` (HTTPS origin-only Direct URLs and mDNS `scheme=https`).
 
 There is no separate `test_http_approval_contract.py`, Playwright
 `test_browser_e2e.py` or `requirements-browser.txt` in this tree; browser approval
 coverage lives in `test_http_contract.py` and the Windows unit tests above, and the
 native panel UI is covered by `tests/gui/windows_ui_smoke.ps1`.
+The smoke script additionally cycles the footer through idle, available, error
+with a cached update and error without one, checking tooltips, layout width, the
+accent versus neutral refresh-circle fill and visible version text.
 
 ## Fixture hooks
 

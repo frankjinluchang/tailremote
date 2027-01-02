@@ -107,7 +107,6 @@ class FakeElement {
 
 const opened = [];
 const fetchCalls = [];
-const onHostUpdates = [];
 const navigations = [];
 
 const store = new Map();
@@ -212,7 +211,6 @@ const panels = installPanels({
   getLatestRtcStats: () => null,
   scheduleHide() {},
   clearHideTimer() {},
-  onHostUpdate: (next) => onHostUpdates.push(next),
   showToast() {},
   restoreStageFocus() {},
 });
@@ -229,7 +227,6 @@ function resetHarness() {
   updateButton.disabled = false;
   opened.length = 0;
   fetchCalls.length = 0;
-  onHostUpdates.length = 0;
   navigations.length = 0;
 }
 
@@ -264,6 +261,7 @@ test('notify-only update shows View Release and opens releaseUrl without POSTing
 
   assert.equal(updateButton.title, 'Update available: v2.6.1-fork.3');
   assert.equal(updateButton.getAttribute('aria-label'), 'Update available');
+  assert.equal(updateButton.dataset.hasUpdate, 'true');
 
   // Host-only update state: rendering the pill/panel must not touch the
   // network or navigate on its own.
@@ -280,31 +278,69 @@ test('notify-only update shows View Release and opens releaseUrl without POSTing
 
   assert.deepEqual(opened, [[RELEASE_URL, '_blank', 'noopener,noreferrer']]);
   assert.deepEqual(fetchCalls, [], 'notify-only mode must never POST /api/update/install');
-  assert.deepEqual(onHostUpdates, []);
   assert.deepEqual(navigations, [], 'View Release must not navigate the viewer itself');
 });
 
-test('autoInstall true and legacy updates keep the Update Host install flow', async () => {
+test('autoInstall true and legacy updates are also notify-only with View Release', async () => {
+  const fallbackUrl = 'https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1';
   for (const update of [
     { current: '2.6.0', available: '2.6.1', state: 'available' },
+    { current: '2.6.0', available: '2.6.1', state: 'available', autoInstall: true },
     { current: '2.6.0', available: '2.6.1', state: 'available', autoInstall: true, releaseUrl: RELEASE_URL },
   ]) {
     resetHarness();
     openUpdatePanel(update);
 
-    assert.equal(updateButton.title, 'Update host to v2.6.1');
-    assert.equal(updateButton.getAttribute('aria-label'), 'Update host');
+    assert.equal(updateButton.title, 'Update available: v2.6.1');
+    assert.equal(updateButton.getAttribute('aria-label'), 'Update available');
+    assert.equal(updateButton.dataset.hasUpdate, 'true');
 
-    const installButton = findButton(panelContent, 'Update Host');
-    assert.ok(installButton, 'legacy install action must remain');
-    assert.equal(findButton(panelContent, 'View Release'), null);
+    const viewRelease = findButton(panelContent, 'View Release');
+    assert.ok(viewRelease, 'remote web must always render View Release');
+    assert.equal(findButton(panelContent, 'Update Host'), null, 'install action must not be reachable');
 
-    await installButton.click();
+    await viewRelease.click();
 
-    assert.deepEqual(opened, [], 'install flow must not open the release page');
-    assert.deepEqual(fetchCalls, [{ input: '/api/update/install', method: 'POST' }]);
-    assert.deepEqual(onHostUpdates, [{ current: '2.6.0', available: '2.6.1-fork.3', state: 'available' }]);
+    assert.deepEqual(opened, [[update.releaseUrl ?? fallbackUrl, '_blank', 'noopener,noreferrer']]);
+    assert.deepEqual(fetchCalls, [], 'remote web must never POST /api/update/install');
   }
+});
+
+test('update pill states: idle hidden, neutral no-cache error, cached error keeps update accent', () => {
+  resetHarness();
+  panels.refreshUpdate({ current: '2.6.0', state: 'idle' });
+  assert.equal(updateButton.hidden, true, 'idle update pill stays hidden');
+  assert.equal(updateButton.dataset.state, 'idle');
+  assert.equal(updateButton.dataset.hasUpdate, 'false');
+
+  resetHarness();
+  panels.refreshUpdate({ current: '2.6.0', state: 'error', error: 'Update check failed.' });
+  assert.equal(updateButton.hidden, false, 'an update check error must be visible');
+  assert.equal(updateButton.dataset.state, 'error');
+  assert.equal(updateButton.dataset.hasUpdate, 'false');
+  assert.equal(updateButton.title, 'Host update failed.');
+  assert.equal(updateButton.getAttribute('aria-label'), 'Host update failed.');
+
+  resetHarness();
+  panels.refreshUpdate({ current: '2.6.0', available: '2.6.1-fork.3', state: 'error', error: 'Update check failed.' });
+  assert.equal(updateButton.hidden, false);
+  assert.equal(updateButton.dataset.state, 'error');
+  assert.equal(updateButton.dataset.hasUpdate, 'true');
+  assert.equal(updateButton.title, 'Update available: v2.6.1-fork.3');
+  assert.equal(updateButton.getAttribute('aria-label'), 'Update available');
+});
+
+test('update pill has distinct up-arrow and neutral refresh icons with data-has-update styling', () => {
+  const index = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(WEB_DIR, 'style.css'), 'utf8');
+  assert.match(index, /id="updateButton"[\s\S]*class="icon update-idle"[\s\S]*class="icon update-check"[\s\S]*class="icon update-progress"/,
+    'update button must keep up-arrow, refresh, and progress icons');
+  assert.match(css, /#toolbar #updateButton\[data-has-update='true'\]\s*\{[^}]*color:\s*#86efac/,
+    'cached/available updates keep the green up-arrow accent');
+  assert.match(css, /#toolbar #updateButton \.update-check\s*\{[^}]*display:\s*block/,
+    'neutral refresh icon is shown when no cached update exists');
+  assert.doesNotMatch(css, /#toolbar #updateButton\[data-state=['"]error['"]\]/,
+    'error state must not apply red styling by default');
 });
 
 test('unsafe or non-https releaseUrl is never opened and never falls back to install', () => {

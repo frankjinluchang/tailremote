@@ -1,4 +1,4 @@
-export const I18N_VERSION = '290a99cc889f';
+export const I18N_VERSION = 'df28769f2011';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -82,7 +82,6 @@ const EN_DICT = {
   "conn.noDisplay": "No display connected on this device.",
   "conn.desktopUnavailable": "Sign in to your Linux desktop to start streaming.",
   "conn.desktopRoot": "Sign in to your Linux desktop and run TailRemote as your regular user instead of root.",
-  "conn.activeOtherTab": "This display is active in another tab.",
   "conn.noWebRTC": "This browser cannot show the remote desktop. Try another browser.",
   "conn.directionSwitched": "Control switched to the other desktop.",
   "conn.lost": "Connection lost.",
@@ -196,6 +195,19 @@ const EN_DICT = {
   "update.reconnectingSub": "Reconnecting automatically once the host restarts.",
   "update.completedToast": "Host updated to v{version}",
   "update.failed": "Host update failed.",
+  "control.connecting": "Connecting…",
+  "control.youControl": "You have control",
+  "control.watchOnly": "Watch-only: {label} is controlling",
+  "control.noController": "No one is controlling",
+  "control.take": "Take",
+  "control.release": "Release",
+  "control.anotherViewer": "Another viewer",
+  "control.denied": "You do not have control.",
+  "control.takenToast": "You have control.",
+  "control.releasedToast": "You released control.",
+  "control.lostToast": "You no longer have control.",
+  "control.takeControlToUnlock": "Take control to unlock",
+  "control.reloadRequired": "Reload the viewer to use this action."
 };
 
 const packs = Object.create(null);
@@ -358,7 +370,8 @@ export function t(key, vars) {
   let text = (table && table[key]) ?? (Object.prototype.hasOwnProperty.call(EN_DICT, key) ? EN_DICT[key] : key);
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
-      text = text.replaceAll('{' + k + '}', String(v));
+      // Function replacement keeps '$&', "$'", etc. in labels literal.
+      text = text.replaceAll('{' + k + '}', () => String(v));
     }
   }
   return text;
@@ -484,6 +497,12 @@ export function localizeError(raw, code, status) {
   }
   if (code === 'session-locked') {
     return t('conn.sessionLocked');
+  }
+  if (code === 'control-required') {
+    return t('control.denied');
+  }
+  if (code === 'viewer-reload-required' || code === 'viewer-update-required') {
+    return t('control.reloadRequired');
   }
   const msg = typeof raw === 'string' ? raw.trim() : '';
   if (/^could not identify physical monitor\.?$/i.test(msg)) {

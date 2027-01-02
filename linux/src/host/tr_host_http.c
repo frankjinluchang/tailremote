@@ -15,6 +15,8 @@ static bool is_loopback_ip(const char *ip) {
 
 static bool method_changes_state(const tailhttp_req_t *req) {
     if (!req || !req->method[0]) return false;
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/drop-target") == 0)
+        return true;
     return strcmp(req->method, "POST") == 0 || strcmp(req->method, "DELETE") == 0 ||
            strcmp(req->method, "PUT") == 0 || strcmp(req->method, "PATCH") == 0;
 }
@@ -130,6 +132,7 @@ static bool admin_route_allowed(const tailhttp_req_t *req) {
     if (post && (!strcmp(p, "/api/access/devices") || !strcmp(p, "/api/direct") ||
                  !strcmp(p, "/api/embedded-cursor") || !strcmp(p, "/api/scroll-direction") ||
                  !strcmp(p, "/api/wake") || !strcmp(p, "/api/update/install") ||
+                 !strcmp(p, "/api/unlock") ||
                  !strcmp(p, "/api/displays") || !strcmp(p, "/api/displays/virtual") ||
                  !strcmp(p, "/api/access/denied/remove")))
         return true;
@@ -169,6 +172,9 @@ static bool tcp_admin_only_route(const tailhttp_req_t *req) {
     const char *m = req->method;
     if (!strcmp(p, "/api/access") || !strncmp(p, "/api/access/", 12) ||
         !strcmp(p, "/api/direct/credentials") || !strncmp(p, "/api/direct/credentials/", 24))
+        return true;
+    if (!strcmp(p, "/api/update/install")) return true;
+    if (!strcmp(p, "/api/control-state"))
         return true;
     return strcmp(m, "POST") == 0 &&
            (!strcmp(p, "/api/direct") || !strcmp(p, "/api/embedded-cursor") ||
@@ -429,6 +435,10 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             tr_host_handle_update_install(host, conn);
             return;
         }
+        if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/unlock") == 0) {
+            tr_host_handle_unlock(host, conn, req, false);
+            return;
+        }
         if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/direct") == 0) {
             if (host->cfg.direct_mode) {
                 tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
@@ -546,7 +556,14 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/unlock") == 0) {
-        tr_host_handle_unlock(host, conn, req);
+        bool pre_session = !tr_host_is_local_request(host, req, is_direct_req) &&
+                           tr_host_control_unlock_pre_session(host);
+        if (!pre_session &&
+            !tr_host_control_gate(host, conn, req, is_direct_req, true, NULL,
+                                  TR_CONTROL_ACTION_UNLOCK, false)) {
+            return;
+        }
+        tr_host_handle_unlock(host, conn, req, pre_session);
         return;
     }
 
@@ -570,19 +587,16 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
 
-    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/update/install") == 0) {
-        tr_host_handle_update_install(host, conn);
-        return;
-    }
-
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/wake") == 0) {
+        if (is_direct_req) {
+            tailhttp_send_error(conn, 403, "Tailnet access required.", NULL, false);
+            return;
+        }
+        if (!tr_host_control_gate(host, conn, req, is_direct_req, true, NULL,
+                                  TR_CONTROL_ACTION_WAKE, true)) {
+            return;
+        }
         tr_host_handle_wake(host, conn, req, is_direct_req, false);
-        return;
-    }
-
-    if ((strcmp(req->method, "GET") == 0 || strcmp(req->method, "POST") == 0) &&
-        strcmp(req->path, "/api/control-state") == 0) {
-        tr_host_handle_control_state(host, conn, req, is_direct_req);
         return;
     }
 
@@ -597,17 +611,31 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->path, "/api/displays") == 0 || strncmp(req->path, "/api/displays/", 14) == 0) {
+        if (strcmp(req->method, "GET") != 0 &&
+            !tr_host_control_gate(host, conn, req, is_direct_req, true, NULL,
+                                  TR_CONTROL_ACTION_DISPLAY, false)) {
+            return;
+        }
         tr_host_handle_displays(host, conn, req, is_direct_req);
         return;
     }
 
     if (strcmp(req->path, "/api/drop-target") == 0) {
+        if (!tr_host_control_gate(host, conn, req, is_direct_req, true, NULL,
+                                  TR_CONTROL_ACTION_DROP_TARGET, false)) {
+            return;
+        }
         tr_host_handle_drop_target(host, conn, req);
         return;
     }
 
     if (strcmp(req->path, "/api/clipboard") == 0) {
-        bool writing = strcmp(req->method, "POST") == 0;
+        bool writing = strcmp(req->method, "GET") != 0;
+        if (writing &&
+            !tr_host_control_gate(host, conn, req, is_direct_req, true, NULL,
+                                  TR_CONTROL_ACTION_CLIPBOARD, false)) {
+            return;
+        }
         if (writing) tr_transfer_clipboard_begin(host->transfer);
         tr_host_handle_clipboard(host, conn, req);
         if (writing) tr_transfer_clipboard_suppress(host->transfer);
@@ -615,6 +643,10 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/files/upload") == 0) {
+        if (!tr_host_control_gate(host, conn, req, is_direct_req, true, NULL,
+                                  TR_CONTROL_ACTION_UPLOAD, false)) {
+            return;
+        }
         tr_host_handle_upload(host, conn, req);
         return;
     }

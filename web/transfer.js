@@ -1,4 +1,5 @@
 import { t } from './i18n.js';
+import { sessionAuthHeaders } from './api.js';
 import { installClipboard } from './transfer-clipboard.js';
 import { createTransferQueue } from './transfer-queue.js';
 
@@ -96,7 +97,7 @@ async function collectDroppedItems(entries, fallbackFiles) {
   return { items, topLevelNames };
 }
 
-export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostName, restoreStageFocus }) {
+export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostName, restoreStageFocus, canControl = () => true }) {
   let toastTimer = null;
   let toastHideTimer = null;
   let stageInteractionSeq = 0;
@@ -266,9 +267,10 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     hideTransferToast,
     showClipboardSurface,
     restoreStageFocus: restoreToastFocus,
+    canControl,
   });
   const enqueueDropJob = createTransferQueue(showTransferToast, (files, autoPaste) =>
-    clipboard.commitDroppedFiles(files, autoPaste, stageInteractionSeq));
+    clipboard.commitDroppedFiles(files, autoPaste, stageInteractionSeq), canControl);
 
   // Non-blocking compact bottom drop dock + dynamic cursor-following target badge
   const dropDock = $('dropDock');
@@ -365,14 +367,17 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   }
 
   async function fetchDropTarget(norm, displayId, signal) {
+    if (!canControl()) return null;
     const params = new URLSearchParams({
       x: norm.x.toFixed(4),
       y: norm.y.toFixed(4),
     });
     if (displayId) params.set('display', displayId);
-    const res = await fetch('/api/drop-target?' + params.toString(), {
+    const path = '/api/drop-target?' + params.toString();
+    const res = await fetch(path, {
       cache: 'no-store',
       signal,
+      headers: sessionAuthHeaders(path, 'GET'),
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -394,7 +399,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   }
 
   async function runDropProbe(clientX, clientY) {
-    if (dragDepth === 0 || hoveringDock || probeInFlight) return;
+    if (dragDepth === 0 || hoveringDock || probeInFlight || !canControl()) return;
     const norm = clientToNormalized(clientX, clientY);
     if (!norm) {
       probedTarget = null;
@@ -427,7 +432,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   }
 
   function scheduleDropProbe(clientX, clientY) {
-    if (hoveringDock) return;
+    if (hoveringDock || !canControl()) return;
     const dx = clientX - lastProbeX;
     const dy = clientY - lastProbeY;
     const distSq = dx * dx + dy * dy;
@@ -478,7 +483,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
 
   let lastDragPointerMoveAt = 0;
   function syncDragHoverPointer(clientX, clientY) {
-    if (hoveringDock) return;
+    if (hoveringDock || !canControl()) return;
     const now = performance.now();
     if (now - lastDragPointerMoveAt < 16) return;
     const norm = clientToNormalized(clientX, clientY);
@@ -497,6 +502,10 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   window.addEventListener('dragenter', (e) => {
     if (!hasFiles(e) || !getCurrent()) return;
     e.preventDefault();
+    if (!canControl()) {
+      clearDragVisuals();
+      return;
+    }
     dragDepth++;
     dropDock.hidden = false;
     stage.classList.add('drag-active');
@@ -508,6 +517,10 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   window.addEventListener('dragover', (e) => {
     if (!hasFiles(e) || !getCurrent()) return;
     e.preventDefault();
+    if (!canControl()) {
+      clearDragVisuals();
+      return;
+    }
     e.dataTransfer.dropEffect = 'copy';
     lastDragClient = { x: e.clientX, y: e.clientY };
     highlightZone(e.target);
@@ -523,6 +536,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     if (dragDepth === 0) clearDragVisuals();
   });
   async function probeDropTargetOnce(norm, displayId, timeoutMs = DROP_FINAL_PROBE_TIMEOUT_MS) {
+    if (!canControl()) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -537,6 +551,11 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
   window.addEventListener('drop', async (e) => {
     if (!hasFiles(e) || !getCurrent()) return;
     e.preventDefault();
+    if (!canControl()) {
+      clearDragVisuals();
+      showTransferToast(t('control.denied'), { autoHideMs: 3000 });
+      return;
+    }
     // Synchronously snapshot DataTransfer entries/files and drop coordinates before any await.
     const entries = Array.from(e.dataTransfer?.items || [])
       .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
@@ -638,6 +657,11 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     }
   });
 
+  function refreshControl() {
+    if (!canControl()) clearDragVisuals();
+    else enqueueDropJob.pump?.();
+  }
+
   return {
     showToast: (text, opts) =>
       showTransferToast(text, typeof opts === 'number' ? { autoHideMs: opts } : (opts || {})),
@@ -647,5 +671,6 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     syncClipboardBeforePaste: clipboard.syncClipboardBeforePaste,
     noteRemoteClipboardAction: clipboard.noteRemoteClipboardAction,
     handleRemoteMessage: clipboard.handleRemoteMessage,
+    refreshControl,
   };
 }

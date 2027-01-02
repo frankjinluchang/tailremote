@@ -95,6 +95,9 @@ final class HostHTTPServerTests: XCTestCase {
             }
         }, downloadLookup: { token in
             token == "known" ? (download, "文件 café.png") : nil
+        }, uploadGate: { request in
+            guard request.headers["x-tailremote-session-token"] == "deny-upload" else { return nil }
+            return .error("Reload the viewer to use this action.", status: 403, code: "viewer-reload-required")
         }, tailscaleProxyVerifier: { _, _, _ in true },
            adminSocketURL: adminEndpoint.url,
            settings: root.appendingPathComponent("settings.json"))
@@ -317,6 +320,21 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertNotNil(response.json["error"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: uploads.appendingPathComponent("malformed.bin").path))
         XCTAssertEqual(try request().status, 200)
+    }
+
+    func testUploadGateRejectsBeforeUploadSideEffects() throws {
+        let name = "gate-blocked.bin"
+        let body = Data("blocked".utf8)
+        let response = try request("/api/files/upload", method: "POST", headers: [
+            "Origin": origin,
+            "X-Filename": name,
+            "X-TailRemote-Session": "session-1",
+            "X-TailRemote-Session-Token": "deny-upload"
+        ], body: body)
+        XCTAssertEqual(response.status, 403)
+        XCTAssertEqual(response.json["error"] as? String, "Reload the viewer to use this action.")
+        XCTAssertEqual(response.json["code"] as? String, "viewer-reload-required")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: uploads.appendingPathComponent(name).path))
     }
 
     func testLowercaseUploadHeadersPreserveFilenameAndBody() throws {

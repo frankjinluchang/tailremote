@@ -658,6 +658,9 @@ MutJsonVal& MutJsonVal::set(const char* key, std::string_view v) {
 MutJsonVal& MutJsonVal::set(const char* key, const std::string& v) {
     return set(key, detail::JsonNode::makeString(v));
 }
+MutJsonVal& MutJsonVal::setNull(const char* key) {
+    return set(key, detail::JsonNode::makeNull());
+}
 
 void MutJsonVal::erase(const char* key) {
     if (!val_ || val_->kind != detail::JsonKind::Object || !key) return;

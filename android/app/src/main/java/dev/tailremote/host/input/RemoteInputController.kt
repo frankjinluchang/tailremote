@@ -14,6 +14,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import dev.tailremote.host.HostLog
 import dev.tailremote.host.HostRuntime
 import dev.tailremote.host.HostStats
+import dev.tailremote.host.control.ControlArbiter
+import dev.tailremote.host.control.ControlDelivery
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
@@ -41,6 +43,10 @@ object RemoteInputController {
     @Volatile private var worker: Handler? = null
     private var workerThread: HandlerThread? = null
     @Volatile private var slopPx: Float = 24f
+    /** Process-global input-control arbiter attached by HostService; null = fail closed. */
+    @Volatile private var arbiter: ControlArbiter? = null
+    /** Worker-side sender wired by HostService to the current SessionManager. */
+    @Volatile private var controlSender: ((ControlDelivery) -> Unit)? = null
 
     @Volatile private var displayWidth: Int = 0
     @Volatile private var displayHeight: Int = 0
@@ -109,6 +115,38 @@ object RemoteInputController {
         ensureWorker()
     }
 
+    /** Attach the process-global control arbiter (called from HostService.onCreate). */
+    fun attachArbiter(control: ControlArbiter) {
+        arbiter = control
+    }
+
+    /** Wire the ordered post-cancel delivery sink; called on the input worker only. */
+    fun setControlSender(sender: ((ControlDelivery) -> Unit)?) {
+        controlSender = sender
+    }
+
+    /**
+     * Arbiter delivery sink: called while the arbiter lock is held, so only enqueue on the
+     * single input worker. Runs cancel first, then sends, preserving FIFO with transition
+     * order and keeping datachannel sends off the arbiter lock.
+     */
+    fun postControlDelivery(delivery: ControlDelivery) {
+        val h = worker ?: ensureWorker()
+        h.post { handleControlDelivery(delivery) }
+    }
+
+    private fun handleControlDelivery(delivery: ControlDelivery) {
+        delivery.cancelReason?.let { cancelInput(it) }
+        val sender = controlSender
+        if (sender != null) {
+            try {
+                sender(delivery)
+            } catch (t: Throwable) {
+                HostLog.error("STAGE control_delivery_failed ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+    }
+
     @Synchronized
     private fun ensureWorker(): Handler {
         worker?.let { return it }
@@ -138,6 +176,7 @@ object RemoteInputController {
     fun onServiceLost() {
         serviceRef = null
         allowed = false
+        arbiter?.clearLease(ControlArbiter.CANCEL_ALLOW_OFF)
         val ctx = appContext
         if (ctx != null) {
             try {
@@ -173,7 +212,10 @@ object RemoteInputController {
             return false
         }
         if (changed) HostLog.stage("remote_input_allow allowed=$allow")
-        if (!allow) ensureWorker().post { cancelInput("allow_off") }
+        if (!allow) {
+            arbiter?.clearLease(ControlArbiter.CANCEL_ALLOW_OFF)
+            ensureWorker().post { cancelInput("allow_off") }
+        }
         return true
     }
 
@@ -296,6 +338,15 @@ object RemoteInputController {
             recordSuppression(RemoteInputPolicy.NOT_SHARING)
             return
         }
+        val control = arbiter ?: return
+        // Atomic holder gate + drop counter for every binary input frame. Non-holder frames
+        // never reach decode, mapping, text edits, global actions or gesture dispatch.
+        control.withHolder(sessionId, countDropped = true) {
+            handleFrameHeld(sessionId, payload)
+        }
+    }
+
+    private fun handleFrameHeld(sessionId: String, payload: ByteArray) {
         val reason = gateReason(sessionId)
         if (reason != RemoteInputPolicy.OK) {
             recordSuppression(reason)
@@ -702,6 +753,13 @@ object RemoteInputController {
         }
         val pendingX = active.pendingX
         val pendingY = active.pendingY
+        val held = arbiter?.withHolder(active.sessionId, countDropped = false) { true } == true
+        if (!held) {
+            // The lease moved away while this segment was in flight: release the held pointer
+            // with a terminal continuation, never a new drag segment for a non-holder.
+            cancelActiveGesture(ControlArbiter.CANCEL_CHANGED)
+            return
+        }
         if (pendingX != null && pendingY != null) {
             val reason = gateReason(active.sessionId)
             if (reason != RemoteInputPolicy.OK) {
@@ -930,19 +988,30 @@ object RemoteInputController {
 
     private fun handleTick() {
         val now = SystemClock.uptimeMillis()
+        val control = arbiter
         for ((sessionId, state) in mappers.toList()) {
-            val beforeUnsupported = state.mapper.unsupportedKeyCount
-            val commands = state.mapper.tick(now, allowWheelSwipe = activeGesture == null)
-            val delta = state.mapper.unsupportedKeyCount - beforeUnsupported
-            if (delta > 0) HostStats.remoteUnsupportedKeys = HostStats.remoteUnsupportedKeys + delta
-            processCommands(sessionId, commands)
+            val held = control?.withHolder(sessionId, countDropped = false) {
+                val beforeUnsupported = state.mapper.unsupportedKeyCount
+                val commands = state.mapper.tick(now, allowWheelSwipe = activeGesture == null)
+                val delta = state.mapper.unsupportedKeyCount - beforeUnsupported
+                if (delta > 0) HostStats.remoteUnsupportedKeys = HostStats.remoteUnsupportedKeys + delta
+                processCommands(sessionId, commands)
+                true
+            }
+            // A non-holder (or an unattached arbiter) gets no tick-driven hold/wheel input.
+            if (held != true) resetMapper(sessionId)
         }
         val active = activeGesture
         if (active is ActiveGesture.Drag) {
-            val reason = gateReason(active.sessionId)
-            if (reason != RemoteInputPolicy.OK) {
-                recordSuppression(reason)
-                cancelInput(reason)
+            val stillHolder = control?.withHolder(active.sessionId, countDropped = false) { true } == true
+            if (!stillHolder) {
+                cancelInput(ControlArbiter.CANCEL_CHANGED)
+            } else {
+                val reason = gateReason(active.sessionId)
+                if (reason != RemoteInputPolicy.OK) {
+                    recordSuppression(reason)
+                    cancelInput(reason)
+                }
             }
         }
         scheduleTickIfNeeded()

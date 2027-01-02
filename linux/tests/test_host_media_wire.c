@@ -182,6 +182,11 @@ bool tr_input_handle_wire(tr_input_t *in, tr_wire_seq_t *seq,
     pthread_mutex_unlock(&in->lock);
     return ok;
 }
+bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req,
+                              bool is_direct_req) {
+    (void)host; (void)req; (void)is_direct_req;
+    return false;
+}
 
 void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
     rec_mouse_move(in, norm_x, norm_y);
@@ -267,10 +272,6 @@ uint64_t tr_host_now_ms(void) { return 0; }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
 
-void tailhttp_pacer_session_started(void) {}
-void tailhttp_pacer_session_ended(void) {}
-void tailhttp_pacer_note_congestion(void) {}
-
 static void write_le16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xffu);
     p[1] = (uint8_t)((v >> 8) & 0xffu);
@@ -288,6 +289,7 @@ static void write_le_f32(uint8_t *p, float v) {
 int main(void) {
     tr_host_t host = {0};
     pthread_mutex_init(&host.mu, NULL);
+    tr_control_arbiter_init(&host.control);
     tr_session_t s;
     memset(&s, 0, sizeof(s));
     s.host = &host;
@@ -295,7 +297,14 @@ int main(void) {
     pthread_mutex_init(&s.capture_mu, NULL);
     atomic_init(&s.cursor_shape, UINT8_MAX);
     atomic_init(&s.clipboard_reset, false);
+    atomic_init(&s.tearing_down, false);
+    atomic_init(&s.ctrl_closing, false);
     tr_stylus_uinput_init(&s.stylus);
+    pthread_mutex_lock(&host.control.mu);
+    host.control.live[0] = &s;
+    host.control.live_count = 1;
+    host.control.holder = &s;
+    pthread_mutex_unlock(&host.control.mu);
     int dummy_rtc = 1;
     struct tr_input dummy_input = {0};
     pthread_mutex_init(&dummy_input.lock, NULL);
@@ -413,6 +422,27 @@ int main(void) {
     CHECK(g_rec.text_calls == 0);
     CHECK(g_rec.magnify_calls == 0);
 
+    /* Holder input passes the atomic control gate; a non-holder's binary
+     * input frame is dropped without touching the input backend. */
+    reset_rec();
+    uint8_t move_frame[10] = { TR_WIRE_OP_MOUSE_MOVE, 0u, 0x80u, 0x00u,
+                               0x80u, 0x00u, 1u, 0u, 0u, 0u };
+    tr_host_media_on_datachannel_message(&s, move_frame, sizeof(move_frame));
+    CHECK(g_rec.mouse_move_calls == 1);
+    CHECK(s.pointer_seq.has_seq && s.pointer_seq.last_seq == 1u);
+    pthread_mutex_lock(&host.control.mu);
+    host.control.holder = NULL;
+    pthread_mutex_unlock(&host.control.mu);
+    reset_rec();
+    move_frame[6] = 2u;
+    tr_host_media_on_datachannel_message(&s, move_frame, sizeof(move_frame));
+    CHECK(g_rec.mouse_move_calls == 0);
+    CHECK(host.control.input_dropped_not_controller == 1u);
+    CHECK(s.pointer_seq.last_seq == 1u);
+    pthread_mutex_lock(&host.control.mu);
+    host.control.holder = &s;
+    pthread_mutex_unlock(&host.control.mu);
+
     reset_rec();
     atomic_store(&s.force_idr, false);
     tr_host_media_on_datachannel_message(&s, (const uint8_t *)"request-keyframe", 16);
@@ -474,6 +504,7 @@ int main(void) {
     pthread_mutex_destroy(&dummy_input.lock);
     pthread_mutex_destroy(&s.capture_mu);
     pthread_mutex_destroy(&s.media_mu);
+    tr_control_arbiter_destroy(&host.control);
     pthread_mutex_destroy(&host.mu);
     puts("test_host_media_wire: all checks passed");
     return 0;

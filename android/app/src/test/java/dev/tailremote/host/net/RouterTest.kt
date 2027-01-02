@@ -15,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
 
 class RouterTest {
     private class MemoryStore : DeviceStore {
@@ -30,11 +31,13 @@ class RouterTest {
 
     private class FakeSessions : SessionApi {
         val sessions = LinkedHashMap<String, String>()
+        val tokens = LinkedHashMap<String, String>()
         private var next = 1
         var busy = false
         var failOffer = false
         var createCalls = 0
         var lastAudioFlag: Boolean? = null
+        var lastLabel: String? = null
         var renegotiateCalls = 0
         var lastAudioOffer: String? = null
         var failAudio = false
@@ -43,15 +46,26 @@ class RouterTest {
         /** Test hook run after authentication and before the new session is inserted. */
         var onCreate: ((ownerGrantId: String) -> Unit)? = null
 
-        override fun createSession(offerSdp: String, ownerGrantId: String, audio: Boolean): JSONObject {
+        override fun createSession(
+            offerSdp: String,
+            ownerGrantId: String,
+            audio: Boolean,
+            label: String
+        ): JSONObject {
             createCalls++
             lastAudioFlag = audio
+            lastLabel = label
             onCreate?.invoke(ownerGrantId)
             if (busy) throw SessionBusyException()
             if (failOffer) throw IllegalStateException("bad offer")
             val id = (next++).toString(16).padStart(32, '0')
+            val token = "a" + (id + id).drop(1)
             sessions[id] = ownerGrantId
-            return JSONObject().put("sessionID", id).put("sdp", "v=0\r\no=- test\r\n")
+            tokens[id] = token
+            return JSONObject()
+                .put("sessionID", id)
+                .put("sdp", "v=0\r\no=- test\r\n")
+                .put("sessionToken", token)
         }
 
         override fun renegotiateAudio(sessionId: String, ownerGrantId: String, offerSdp: String): String? {
@@ -66,6 +80,7 @@ class RouterTest {
         override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean {
             if (sessions[sessionId] == ownerGrantId) {
                 sessions.remove(sessionId)
+                tokens.remove(sessionId)
                 return true
             }
             return false
@@ -74,9 +89,13 @@ class RouterTest {
         override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean =
             sessions[sessionId] == ownerGrantId
 
+        override fun verifySessionToken(sessionId: String, ownerGrantId: String, token: String): Boolean =
+            sessions[sessionId] == ownerGrantId && tokens[sessionId] == token
+
         override fun endSessionsForOwner(ownerGrantId: String): Int {
             val ids = sessions.filter { it.value == ownerGrantId }.keys.toList()
             ids.forEach { sessions.remove(it) }
+            tokens.keys.removeAll { it !in sessions }
             return ids.size
         }
 
@@ -95,7 +114,8 @@ class RouterTest {
         val store: MemoryStore,
         val auth: AuthState,
         val sessions: FakeSessions,
-        val router: Router
+        val router: Router,
+        val reloadDenials: AtomicInteger
     )
 
     private val host = "phone.local:7444"
@@ -118,7 +138,8 @@ class RouterTest {
         store: MemoryStore = MemoryStore(),
         autoApprove: Boolean = false,
         debug: Boolean = false,
-        debugPayload: JSONObject? = null
+        debugPayload: JSONObject? = null,
+        reloadDenials: AtomicInteger = AtomicInteger()
     ): Fixture {
         val sessions = FakeSessions()
         val auth = AuthState(
@@ -135,9 +156,10 @@ class RouterTest {
             sessions = sessions,
             statusProvider = { JSONObject().put("platform", "android").put("name", "Android test") },
             debugProvider = { debugPayload ?: JSONObject() },
-            debugEnabled = debug
+            debugEnabled = debug,
+            onViewerReloadRequired = { reloadDenials.incrementAndGet() }
         )
-        return Fixture(store, auth, sessions, router)
+        return Fixture(store, auth, sessions, router, reloadDenials)
     }
 
     private fun req(
@@ -205,6 +227,15 @@ class RouterTest {
         peer: String = ip,
         bodyObj: JSONObject = offerBody
     ): HttpResponse = fx.router.handle(req("POST", "/api/offer", bodyObj.toString(), cookie, headers, peer))
+
+    private fun sessionHeaders(
+        fx: Fixture,
+        sid: String,
+        extra: Map<String, String> = sameOrigin
+    ): Map<String, String> = extra + mapOf(
+        "x-tailremote-session" to sid,
+        "x-tailremote-session-token" to (fx.sessions.tokens[sid] ?: "")
+    )
 
     // ---------------------------------------------------------------- static shell
 
@@ -319,6 +350,11 @@ class RouterTest {
         assertEquals(200, first.status)
         val sid = body(first).getString("sessionID")
         assertTrue(body(first).getString("sdp").startsWith("v=0"))
+        val token = body(first).getString("sessionToken")
+        assertEquals(64, token.length)
+        assertTrue(token.matches(Regex("^[0-9a-f]{64}$")))
+        assertEquals("no-store", first.headers.first { it.first == "Cache-Control" }.second)
+        assertEquals("Chrome on Linux", fx.sessions.lastLabel)
         assertEquals(1, fx.sessions.sessions.size)
         // The session is bound to the internal grant id, not to the raw cookie.
         val owner = fx.sessions.sessions[sid]!!
@@ -326,14 +362,15 @@ class RouterTest {
         assertTrue(owner.matches(Regex("^[0-9a-f]{32}$")))
 
         // Session routes work for the owner (details covered in sessionRoutesEnforceOwnership).
-        assertEquals(200, fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookie, headers = sameOrigin)).status)
+        val sh = sessionHeaders(fx, sid)
+        assertEquals(200, fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookie, headers = sh)).status)
         val audioOk = fx.router.handle(
             req(
                 "POST",
                 "/api/sessions/$sid/audio",
                 JSONObject().put("sdp", "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n").toString(),
                 cookie = cookie,
-                headers = sameOrigin
+                headers = sh
             )
         )
         assertEquals(200, audioOk.status)
@@ -345,8 +382,11 @@ class RouterTest {
             403,
             fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = mapOf("origin" to "https://evil.example"))).status
         )
-        assertEquals(403, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie)).status)
-        val del = fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = sameOrigin))
+        val untokened = fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = sameOrigin))
+        assertEquals(403, untokened.status)
+        assertEquals("Reload the viewer to use this action.", body(untokened).getString("error"))
+        assertEquals("viewer-reload-required", body(untokened).getString("code"))
+        val del = fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = sh))
         assertEquals(200, del.status)
         assertTrue(body(del).getBoolean("ok"))
         assertTrue(fx.sessions.sessions.isEmpty())
@@ -387,8 +427,8 @@ class RouterTest {
         assertEquals(2, fx.sessions.sessions.size)
         assertTrue(fx.sessions.sessions.values.all { it == fx.sessions.sessions.values.first() })
         // Same persistent grant owns both and may delete both.
-        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sidA", cookie = cookie, headers = sameOrigin)).status)
-        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sidB", cookie = cookie, headers = sameOrigin)).status)
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sidA", cookie = cookie, headers = sessionHeaders(fx, sidA))).status)
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sidB", cookie = cookie, headers = sessionHeaders(fx, sidB))).status)
         // Deleting sessions does not remove the persistent grant.
         assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookie)).status)
 
@@ -443,40 +483,112 @@ class RouterTest {
         assertEquals(200, offerA.status)
         val sid = body(offerA).getString("sessionID")
 
-        // B cannot see, stream, stop or inspect A's session.
+        // B cannot see, stream, stop or inspect A's session (a supplied token is still A's,
+        // so B's grant ownership check fails with viewer-reload-required).
         for ((method, path, headers) in listOf(
             Triple("DELETE", "/api/sessions/$sid", sameOrigin),
             Triple("POST", "/api/sessions/$sid/stream", sameOrigin),
             Triple("POST", "/api/sessions/$sid/audio", sameOrigin),
             Triple("GET", "/api/sessions/$sid/stats", emptyMap())
         )) {
-            val r = fx.router.handle(req(method, path, cookie = cookieB, headers = headers, peer = ip2))
-            assertEquals("$method $path", 404, r.status)
-            assertEquals("Unknown session.", body(r).getString("error"))
+            val r = fx.router.handle(
+                req(method, path, cookie = cookieB, headers = sessionHeaders(fx, sid, headers), peer = ip2)
+            )
+            assertEquals("$method $path", 403, r.status)
+            assertEquals("Reload the viewer to use this action.", body(r).getString("error"))
+            assertEquals("viewer-reload-required", body(r).getString("code"))
         }
         // A can use all of them.
-        val stream = fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookieA, headers = sameOrigin))
+        val sh = sessionHeaders(fx, sid)
+        val stream = fx.router.handle(req("POST", "/api/sessions/$sid/stream", cookie = cookieA, headers = sh))
         assertEquals(200, stream.status)
         assertTrue(body(stream).getBoolean("ok"))
-        val audio = fx.router.handle(req("POST", "/api/sessions/$sid/audio", audioBody, cookieA, sameOrigin))
+        val audio = fx.router.handle(req("POST", "/api/sessions/$sid/audio", audioBody, cookie = cookieA, headers = sh))
         assertEquals(200, audio.status)
         assertEquals(fx.sessions.audioAnswer, body(audio).getString("sdp"))
-        val stats = fx.router.handle(req("GET", "/api/sessions/$sid/stats", cookie = cookieA))
+        val stats = fx.router.handle(req("GET", "/api/sessions/$sid/stats", cookie = cookieA, headers = sh))
         assertEquals(200, stats.status)
         assertEquals("connected=1;frames=3", body(stats).getString("stats"))
         // Wrong methods for owned routes.
-        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid/stream", cookie = cookieA)).status)
-        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid/audio", cookie = cookieA)).status)
-        assertEquals(405, fx.router.handle(req("POST", "/api/sessions/$sid/stats", cookie = cookieA, headers = sameOrigin)).status)
-        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid", cookie = cookieA)).status)
+        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid/stream", cookie = cookieA, headers = sh)).status)
+        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid/audio", cookie = cookieA, headers = sh)).status)
+        assertEquals(405, fx.router.handle(req("POST", "/api/sessions/$sid/stats", cookie = cookieA, headers = sh)).status)
+        assertEquals(405, fx.router.handle(req("GET", "/api/sessions/$sid", cookie = cookieA, headers = sh)).status)
         // Unknown sub-route and unknown session.
-        assertEquals(404, fx.router.handle(req("GET", "/api/sessions/$sid/bogus", cookie = cookieA)).status)
-        assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/" + "0".repeat(32), cookie = cookieA, headers = sameOrigin)).status)
+        assertEquals(404, fx.router.handle(req("GET", "/api/sessions/$sid/bogus", cookie = cookieA, headers = sh)).status)
+        val unknown = fx.router.handle(
+            req("DELETE", "/api/sessions/" + "0".repeat(32), cookie = cookieA, headers = sameOrigin)
+        )
+        assertEquals(403, unknown.status)
+        assertEquals("viewer-reload-required", body(unknown).getString("code"))
         assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/bad%2Fid", cookie = cookieA, headers = sameOrigin)).status)
         // Owner delete succeeds, then the session is gone.
-        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sameOrigin)).status)
-        assertEquals(404, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sameOrigin)).status)
+        assertEquals(200, fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sh)).status)
+        val afterDelete = fx.router.handle(req("DELETE", "/api/sessions/$sid", cookie = cookieA, headers = sh))
+        assertEquals(403, afterDelete.status)
+        assertEquals("viewer-reload-required", body(afterDelete).getString("code"))
         assertEquals(200, fx.router.handle(req("GET", "/api/status", cookie = cookieA)).status)
+    }
+
+    @Test
+    fun sessionTokenBindingRequiresBothExactHeadersBeforeMethodOrOwnership() {
+        val fx = fixture()
+        val cookie = trustCookie(fx)
+        val offered = offer(fx, cookie)
+        assertEquals(200, offered.status)
+        val sid = body(offered).getString("sessionID")
+        val token = body(offered).getString("sessionToken")
+        assertTrue(token.matches(Regex("^[0-9a-f]{64}$")))
+        assertFalse("token is a per-session secret, not the session id", token == sid)
+        val base = mapOf(
+            "x-tailremote-session" to sid,
+            "x-tailremote-session-token" to token
+        )
+        fun stats(headers: Map<String, String>, cookieValue: String = cookie, peer: String = ip): HttpResponse =
+            fx.router.handle(req("GET", "/api/sessions/$sid/stats", cookie = cookieValue, headers = headers, peer = peer))
+        var expected = 0
+        fun expectReload(label: String, response: HttpResponse) {
+            expected++
+            assertEquals(label, 403, response.status)
+            assertEquals(label, "Reload the viewer to use this action.", body(response).getString("error"))
+            assertEquals(label, "viewer-reload-required", body(response).getString("code"))
+            assertEquals(label, expected, fx.reloadDenials.get())
+        }
+
+        expectReload("missing both", stats(emptyMap()))
+        expectReload("missing token", stats(mapOf("x-tailremote-session" to sid)))
+        expectReload("missing session", stats(mapOf("x-tailremote-session-token" to token)))
+        expectReload("empty token", stats(base + ("x-tailremote-session-token" to "")))
+        expectReload("wrong token", stats(base + ("x-tailremote-session-token" to "f".repeat(64))))
+        expectReload("uppercase token", stats(base + ("x-tailremote-session-token" to token.uppercase())))
+        expectReload("short token", stats(base + ("x-tailremote-session-token" to token.take(63))))
+        expectReload("whitespace token", stats(base + ("x-tailremote-session-token" to token + " ")))
+        expectReload("path/header mismatch", stats(base + ("x-tailremote-session" to "0".repeat(32))))
+
+        // Another grant that knows the session id and token still cannot bind to it.
+        val cookieB = trustCookie(fx, peer = ip2, name = "Other browser")
+        expectReload("foreign grant", stats(base, cookieValue = cookieB, peer = ip2))
+        // Binding is checked before the route's method dispatch: a GET on the base route
+        // with missing headers is 403 reload-required, not 405.
+        val wrongMethod = fx.router.handle(req("GET", "/api/sessions/$sid", cookie = cookie, headers = emptyMap()))
+        expectReload("binding before method", wrongMethod)
+
+        // The exact headers work, including case-insensitive HTTP header names.
+        assertEquals(200, stats(base).status)
+        val upper = mapOf(
+            "X-TailRemote-Session" to sid,
+            "X-TailRemote-Session-Token" to token
+        )
+        assertEquals(200, stats(upper).status)
+        assertEquals(expected, fx.reloadDenials.get())
+
+        // A closed session's token no longer binds.
+        assertTrue(fx.sessions.tokens.containsKey(sid))
+        val deleted = fx.router.handle(
+            req("DELETE", "/api/sessions/$sid", cookie = cookie, headers = base + sameOrigin)
+        )
+        assertEquals(200, deleted.status)
+        expectReload("closed session", stats(base))
     }
 
     // ---------------------------------------------------------------- CSRF / origin
@@ -684,6 +796,7 @@ class RouterTest {
         assertEquals(200, created.status)
         assertEquals(true, fx.sessions.lastAudioFlag)
         val sid = body(created).getString("sessionID")
+        val sh = sessionHeaders(fx, sid)
         val valid = JSONObject()
             .put("sdp", "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n")
             .toString()
@@ -695,11 +808,11 @@ class RouterTest {
         )
         assertEquals(
             403,
-            fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie = cookie)).status
+            fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie = cookie, headers = sameOrigin)).status
         )
         assertEquals(
             405,
-            fx.router.handle(req("GET", "/api/sessions/$sid/audio", cookie = cookie)).status
+            fx.router.handle(req("GET", "/api/sessions/$sid/audio", cookie = cookie, headers = sh)).status
         )
 
         // Same body/SDP validation and limits as /api/offer.
@@ -711,7 +824,7 @@ class RouterTest {
             JSONObject().put("sdp", 5).toString(),
             JSONObject().put("sdp", "x".repeat(Router.MAX_SDP_CHARS + 1)).toString()
         )) {
-            val r = fx.router.handle(req("POST", "/api/sessions/$sid/audio", raw, cookie, sameOrigin))
+            val r = fx.router.handle(req("POST", "/api/sessions/$sid/audio", raw, cookie = cookie, headers = sh))
             assertEquals("body=${raw.take(40)}", 400, r.status)
             assertTrue(body(r).has("error"))
         }
@@ -719,7 +832,7 @@ class RouterTest {
 
         // A successful renegotiation returns the answer SDP (the viewer reads answer.sdp),
         // not an ok-only body, and forwards the exact offer under the internal grant id.
-        val ok = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie, sameOrigin))
+        val ok = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie = cookie, headers = sh))
         assertEquals(200, ok.status)
         assertEquals(fx.sessions.audioAnswer, body(ok).getString("sdp"))
         assertFalse(body(ok).has("ok"))
@@ -731,19 +844,19 @@ class RouterTest {
 
         // Engine failure -> 400; unavailable capture -> specific 400 the viewer can mute on.
         fx.sessions.failAudio = true
-        val failed = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie, sameOrigin))
+        val failed = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie = cookie, headers = sh))
         assertEquals(400, failed.status)
         assertEquals("Audio negotiation failed.", body(failed).getString("error"))
         fx.sessions.failAudio = false
         fx.sessions.audioUnavailable = true
-        val unavailable = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie, sameOrigin))
+        val unavailable = fx.router.handle(req("POST", "/api/sessions/$sid/audio", valid, cookie = cookie, headers = sh))
         assertEquals(400, unavailable.status)
         assertEquals("Audio capture unavailable.", body(unavailable).getString("error"))
         fx.sessions.audioUnavailable = false
 
-        // Unknown session -> 404 before body validation/renegotiation.
+        // Unknown session -> binding failure before method/body validation.
         assertEquals(
-            404,
+            403,
             fx.router.handle(
                 req("POST", "/api/sessions/" + "0".repeat(32) + "/audio", valid, cookie, sameOrigin)
             ).status

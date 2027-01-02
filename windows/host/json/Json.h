@@ -122,6 +122,7 @@ public:
     MutJsonVal& set(const char* key, const char* v);
     MutJsonVal& set(const char* key, std::string_view v);
     MutJsonVal& set(const char* key, const std::string& v);
+    MutJsonVal& setNull(const char* key);
 
     void erase(const char* key);
 

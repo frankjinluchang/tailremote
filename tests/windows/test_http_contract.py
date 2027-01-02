@@ -484,6 +484,10 @@ class HTTPContract(unittest.TestCase):
         self.wait_direct(p)
         return p, cfg
     def upload(self, name, body, chunked=False, **kw):
+        # Positive functional uploads run on the local/admin channel; remote
+        # token+holder gating is covered by the negative remote tests.
+        if 'port' not in kw:
+            kw['port'] = self.admin_port
         h = {'Origin': self.origin, 'X-Filename': name}; h.update(kw.pop('headers', {}))
         if chunked:
             h['Transfer-Encoding'] = 'chunked'
@@ -491,6 +495,21 @@ class HTTPContract(unittest.TestCase):
         r = self.request('/api/files/upload', 'POST', h, body, **kw)
         self.assertEqual(r[0], 200, r)
         return json.loads(r[2])
+    @staticmethod
+    def offer_sdp():
+        return "\r\n".join([
+            "v=0", "o=- 6003 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 104", "c=IN IP4 127.0.0.1",
+            "a=ice-ufrag:candufrag", "a=ice-pwd:candpassword123456789012",
+            "a=fingerprint:sha-256 " + ":".join(["11"] * 32),
+            "a=setup:actpass", "a=mid:0", "a=recvonly", "a=rtcp-mux",
+            "a=rtpmap:104 H264/90000", "a=fmtp:104 packetization-mode=1;profile-level-id=640032", ""
+        ])
+    @staticmethod
+    def session_headers(sid, token, **extra):
+        headers = {'X-TailRemote-Session': sid, 'X-TailRemote-Session-Token': token}
+        headers.update(extra)
+        return headers
     def test_fragmented_headers_sequential_keepalive(self):
         with Wire(self.port) as c:
             for b in self.header(): c.send(bytes([b]))
@@ -508,8 +527,8 @@ class HTTPContract(unittest.TestCase):
             self.assertEqual(self.proc.wait(timeout=4), 0)
     def test_expect_continue(self):
         b = payload(65536)
-        with Wire(self.port) as c:
-            c.send(self.header('/api/files/upload', 'POST', {'Origin': self.origin, 'X-Filename': 'expect.bin', 'Expect': '100-continue'}, b))
+        with Wire(self.admin_port) as c:
+            c.send(self.header('/api/files/upload', 'POST', {'Origin': self.origin, 'X-Filename': 'expect.bin', 'Expect': '100-continue'}, b, port=self.admin_port))
             self.assertEqual(c.response()[0], 100)
             c.send(b); self.assertEqual(c.response()[0], 200)
         self.assertEqual((self.files / 'expect.bin').read_bytes(), b)
@@ -527,21 +546,21 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(r['size'], len(b)); self.assertEqual((self.files / 'large.bin').read_bytes(), b)
     def test_lowercase_headers_filename_destination(self):
         b = b'lowercase headers'
-        r = self.request('/api/files/upload', 'POST', {'origin': self.origin, 'x-filename': 'lower.bin', 'x-destination': 'Downloads'}, b)
+        r = self.request('/api/files/upload', 'POST', {'origin': self.origin, 'x-filename': 'lower.bin', 'x-destination': 'Downloads'}, b, port=self.admin_port)
         self.assertEqual(r[0], 200); self.assertEqual(json.loads(r[2]), {'name': 'lower.bin', 'path': 'lower.bin', 'destination': 'downloads', 'size': len(b)})
         self.assertEqual((self.files / 'lower.bin').read_bytes(), b)
     def test_malformed_chunk_cleanup(self):
-        with Wire(self.port) as c:
-            c.send(self.header('/api/files/upload', 'POST', {'Origin': self.origin, 'X-Filename': 'bad.bin', 'Transfer-Encoding': 'chunked'}))
+        with Wire(self.admin_port) as c:
+            c.send(self.header('/api/files/upload', 'POST', {'Origin': self.origin, 'X-Filename': 'bad.bin', 'Transfer-Encoding': 'chunked'}, port=self.admin_port))
             c.send(b'3\r\nabc\r\ninvalid\r\n')
             r = c.response(); self.assertEqual(r[0], 500)
             self.assertEqual(json.loads(r[2])["error"], "File upload failed")
         self.wait(lambda: not (self.files / 'bad.bin').exists()); self.assertEqual(self.request()[0], 200)
     def interrupted(self, chunked=False, reset=False):
-        name = 'partial.bin'; file = self.files / name; c = Wire(self.port)
+        name = 'partial.bin'; file = self.files / name; c = Wire(self.admin_port)
         h = {'Origin': self.origin, 'X-Filename': name}
         h.update({'Transfer-Encoding': 'chunked'} if chunked else {'Content-Length': str(8*1024*1024)})
-        c.send(self.header('/api/files/upload', 'POST', h))
+        c.send(self.header('/api/files/upload', 'POST', h, port=self.admin_port))
         c.send((b'10000\r\n' if chunked else b'') + payload(65536) + (b'\r\n' if chunked else b''))
         self.wait(lambda: file.exists() and file.stat().st_size > 0)
         c.close(reset); self.wait(lambda: not file.exists())
@@ -714,7 +733,10 @@ class HTTPContract(unittest.TestCase):
         cookie = self.session(result)
         self.assertEqual(self.request('/api/device', headers=cookie, port=p, tls=True)[0], 200)
         data = payload(131073)
-        self.upload('tls.bin', data, port=p, tls=True, headers=dict(cookie, Origin=f'https://127.0.0.1:{p}'))
+        # Remote Direct uploads require a token-bound session; positive
+        # functional upload runs on the admin channel, while Direct keeps the
+        # HTTPS download and the negative upload gates.
+        self.upload('tls.bin', data)
         self.assertEqual((self.files/'tls.bin').read_bytes(), data)
         (self.files/'文件 café.png').write_bytes(data)
         download = self.request('/api/files/download?token=known', headers=cookie, port=p, tls=True)
@@ -1037,28 +1059,190 @@ class HTTPContract(unittest.TestCase):
         def sessions():
             return [row['id'] for row in status()['sessions']]
         display = status()['displays'][0]['id']
-        sdp = "\r\n".join([
-            "v=0", "o=- 6003 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0",
-            "m=video 9 UDP/TLS/RTP/SAVPF 104", "c=IN IP4 127.0.0.1",
-            "a=ice-ufrag:candufrag", "a=ice-pwd:candpassword123456789012",
-            "a=fingerprint:sha-256 " + ":".join(["11"] * 32),
-            "a=setup:actpass", "a=mid:0", "a=recvonly", "a=rtcp-mux",
-            "a=rtpmap:104 H264/90000", "a=fmtp:104 packetization-mode=1;profile-level-id=640032", ""
-        ])
         def offer(cookie, client):
-            result = self.api(port, 'offer', dict(displayID=display, clientId=client, sdp=sdp, fps=30), True, **cookie)
+            result = self.api(port, 'offer', dict(displayID=display, clientId=client, sdp=self.offer_sdp(), fps=30), True, **cookie)
             self.assertEqual(result[0], 200, result)
-            return json.loads(result[2])['sessionID']
-        first = offer(a, 'viewer-a')
+            self.assertEqual(result[1].get('cache-control'), 'no-store')
+            doc = json.loads(result[2])
+            self.assertRegex(doc['sessionToken'], r'^[0-9a-f]{64}$')
+            return doc['sessionID'], doc['sessionToken']
+        first, first_token = offer(a, 'viewer-a')
         self.assertEqual(sessions(), [first])
-        second = offer(b, 'viewer-b')
-        self.assertEqual(sessions(), [second])
+        second, second_token = offer(b, 'viewer-b')
+        # Multi-client: a new viewer must not displace sessions sharing or
+        # differing in clientId; both offers coexist.
+        self.assertCountEqual(sessions(), [first, second])
+        self.assertNotEqual(first_token, second_token)
+        self.assertNotEqual(first_token, first)
         path = '/api/sessions/' + second
-        self.assertEqual(self.request(path + '/stats', headers=a, port=port, tls=True)[0], 404)
-        self.assertEqual(self.request(path, 'DELETE', dict(a, Origin=f'https://127.0.0.1:{port}'), port=port, tls=True)[0], 404)
-        self.assertEqual(self.request(path + '/stats', headers=b, port=port, tls=True)[0], 200)
-        window = offer(b, 'viewer-b')
-        self.assertCountEqual(sessions(), [second, window])
+        origin = f'https://127.0.0.1:{port}'
+        # Old-viewer calls (no token headers) fail reload-required. Own-session
+        # stats are watch-only and succeed; another grant's token or cookie
+        # cannot inspect or delete the session.
+        self.assertEqual(self.request(path + '/stats', headers=b, port=port, tls=True)[0], 403)
+        self.assertEqual(self.request(path + '/stats',
+                                      headers={**b, **self.session_headers(second, second_token)},
+                                      port=port, tls=True)[0], 200)
+        self.assertEqual(self.request(path + '/stats',
+                                      headers={**a, **self.session_headers(second, second_token)},
+                                      port=port, tls=True)[0], 403)
+        self.assertEqual(self.request(path + '/stats',
+                                      headers={**b, **self.session_headers(second, first_token)},
+                                      port=port, tls=True)[0], 403)
+        self.assertEqual(self.request(path, 'DELETE',
+                                      {**a, 'Origin': origin, **self.session_headers(second, second_token)},
+                                      port=port, tls=True)[0], 403)
+        self.assertEqual(self.request(path, 'DELETE',
+                                      {**b, 'Origin': origin, **self.session_headers(second, second_token)},
+                                      port=port, tls=True)[0], 200)
+        self.assertEqual(self.request(path + '/stats',
+                                      headers={**b, **self.session_headers(second, second_token)},
+                                      port=port, tls=True)[0], 403)
+        window, window_token = offer(b, 'viewer-b')
+        self.assertCountEqual(sessions(), [first, window])
+        # Remote status omits session ids and carries inputControl; admin status
+        # retains ids.
+        remote = json.loads(self.request('/api/status', headers=b, port=port, tls=True)[2])
+        self.assertIn('inputControl', remote)
+        for row in remote['sessions']:
+            self.assertNotIn('id', row)
+    def test_session_token_and_control_gates(self):
+        port, _ = self.enable()
+        paired = self.pair_admin(port, platform='Windows', name='Laptop')
+        cookie = self.session(paired)
+        origin = f'https://127.0.0.1:{port}'
+        admin_status = json.loads(self.admin('/api/status')[2])
+        initial = admin_status['inputControl']
+        self.assertEqual(set(initial), {'epoch', 'controller', 'counters'})
+        self.assertIsNone(initial['controller'])
+        self.assertEqual(initial['epoch'], 0)
+        self.assertEqual(set(initial['counters']['gatedDenials']),
+                         {'unlock', 'wake', 'clipboard', 'upload', 'dropTarget', 'display'})
+        display = admin_status['displays'][0]['id']
+        offer_result = self.api(port, 'offer',
+                                dict(displayID=display, clientId='viewer', sdp=self.offer_sdp(), fps=30),
+                                True, **cookie)
+        self.assertEqual(offer_result[0], 200, offer_result)
+        self.assertEqual(offer_result[1].get('cache-control'), 'no-store')
+        offer = json.loads(offer_result[2])
+        self.assertRegex(offer['sessionToken'], r'^[0-9a-f]{64}$')
+        self.assertNotEqual(offer['sessionToken'], offer['sessionID'])
+        sid, token = offer['sessionID'], offer['sessionToken']
+        admin_status = json.loads(self.admin('/api/status')[2])
+        self.assertIn(sid, [row['id'] for row in admin_status['sessions']])
+        self.assertNotIn(token, json.dumps(admin_status))
+        remote_status = json.loads(self.request('/api/status', headers=cookie, port=port, tls=True)[2])
+        self.assertIn('inputControl', remote_status)
+        self.assertEqual(remote_status['inputControl']['controller'], None)
+        for row in remote_status['sessions']:
+            self.assertNotIn('id', row)
+        self.assertNotIn(token, json.dumps(remote_status))
+        self.assertNotIn(token, (self.root / 'host.log').read_text(encoding='utf-8', errors='replace'))
+
+        path = '/api/sessions/' + sid
+        before = self.admin('/api/status')[2]
+        before = json.loads(before)['inputControl']['counters']
+        bad_headers = [
+            {},
+            {'X-TailRemote-Session': sid},
+            {'X-TailRemote-Session-Token': token},
+            {'X-TailRemote-Session': sid, 'X-TailRemote-Session-Token': '0' * 64},
+            {'X-TailRemote-Session': sid, 'X-TailRemote-Session-Token': token.upper()},
+            {'X-TailRemote-Session': sid, 'X-TailRemote-Session-Token': token + '0'},
+            {'X-TailRemote-Session': 'missing', 'X-TailRemote-Session-Token': token},
+        ]
+        for headers in bad_headers:
+            r = self.request(path + '/stats', headers={**cookie, **headers}, port=port, tls=True)
+            self.assertEqual(r[0], 403, r)
+            self.assertEqual(json.loads(r[2])['code'], 'viewer-reload-required')
+        r = self.request('/api/sessions/' + sid + 'x/stats',
+                         headers={**cookie, **self.session_headers(sid, token)},
+                         port=port, tls=True)
+        self.assertEqual(r[0], 403, r)
+        self.assertEqual(json.loads(r[2])['code'], 'viewer-reload-required')
+        r = self.request(path + '/stats', headers={**cookie, **self.session_headers(sid, token)},
+                         port=port, tls=True)
+        self.assertEqual(r[0], 200, r)
+
+        modes = ('clipboard', 'upload', 'dropTarget', 'dropTarget', 'wake', 'display', 'display', 'display')
+        actions = [
+            ('POST', '/api/clipboard', {'Origin': origin, 'Content-Type': 'application/json'},
+             b'{"text":"blocked"}'),
+            ('POST', '/api/files/upload', {'Origin': origin, 'X-Filename': 'blocked.bin'}, b'blocked'),
+            ('GET', '/api/drop-target?x=0.5&y=0.5', {'Sec-Fetch-Site': 'same-origin'}, b''),
+            ('POST', '/api/drop-target', {'Origin': origin, 'Content-Type': 'application/json'},
+             b'{"x":0.5,"y":0.5}'),
+            ('POST', '/api/wake', {'Origin': origin, 'Content-Type': 'application/json'},
+             b'{"mac":"00:00:00:00:00:00"}'),
+            ('POST', '/api/displays', {'Origin': origin, 'Content-Type': 'application/json'}, b'{}'),
+            ('DELETE', '/api/displays/virtual', {'Origin': origin}, b''),
+            ('POST', '/api/displays/' + display + '/mode',
+             {'Origin': origin, 'Content-Type': 'application/json'},
+             json.dumps({'sessionID': sid, 'restore': True}).encode()),
+        ]
+        for (method, action_path, headers, body), action_name in zip(actions, modes):
+            r = self.request(action_path, method, {**cookie, **headers}, body, port=port, tls=True)
+            self.assertEqual(r[0], 403, r)
+            self.assertEqual(json.loads(r[2])['code'], 'viewer-reload-required')
+            r = self.request(action_path, method,
+                             {**cookie, **headers, **self.session_headers(sid, token)},
+                             body, port=port, tls=True)
+            self.assertEqual(r[0], 403, r)
+            self.assertEqual(json.loads(r[2])['code'], 'control-required', action_name)
+        self.assertFalse((self.files / 'blocked.bin').exists())
+        for body in [
+            json.dumps({'sessionID': 'another-session', 'restore': True}).encode(),
+            json.dumps({'sessionID': 123, 'restore': True}).encode(),
+        ]:
+            r = self.request('/api/displays/' + display + '/mode', 'POST',
+                             {**cookie, 'Origin': origin, 'Content-Type': 'application/json',
+                              **self.session_headers(sid, token)},
+                             body, port=port, tls=True)
+            self.assertEqual(r[0], 403, r)
+            self.assertEqual(json.loads(r[2])['code'], 'viewer-reload-required')
+        # Direct wake keeps its existing 403 (never reaches the token gate);
+        # Serve wake needs a token, so old viewers reload before any WoL.
+        r = self.request('/api/wake', 'POST',
+                         {**cookie, 'Origin': origin, **self.session_headers(sid, token)},
+                         b'{"mac":"00:00:00:00:00:00"}', port=port, tls=True)
+        self.assertEqual(r[0], 403, r)
+        self.assertEqual(json.loads(r[2])['error'], 'Tailnet access required.')
+        r = self.request('/api/wake', 'POST',
+                         {'Origin': self.origin, 'Content-Type': 'application/json'},
+                         b'{"mac":"00:00:00:00:00:00"}', port=self.port)
+        self.assertEqual(r[0], 403, r)
+        self.assertEqual(json.loads(r[2])['code'], 'viewer-reload-required')
+        # Retired control-state and local-only update install.
+        self.assertEqual(self.request('/api/control-state', port=port, tls=True)[0], 401)
+        self.assertEqual(self.request('/api/control-state', headers=cookie, port=port, tls=True)[0], 404)
+        self.assertEqual(self.request('/api/control-state', port=self.port)[0], 404)
+        self.assertEqual(self.admin('/api/control-state')[0], 404)
+        self.assertEqual(self.request('/api/update/install', 'POST', {'Origin': origin}, b'{}',
+                                      port=port, tls=True)[0], 401)
+        self.assertEqual(self.request('/api/update/install', 'POST',
+                                      {**cookie, 'Origin': origin}, b'{}', port=port, tls=True)[0], 404)
+        self.assertEqual(self.request('/api/update/install', 'POST', {'Origin': self.origin}, b'{}',
+                                      port=self.port)[0], 404)
+        self.assertEqual(self.admin('/api/update/install', 'POST', {'Origin': origin}, b'{}')[0], 409)
+
+        after = json.loads(self.admin('/api/status')[2])['inputControl']['counters']
+        self.assertEqual(after['reloadRequiredDenials'] - before['reloadRequiredDenials'], 19)
+        expected_gated = {'unlock': 0, 'wake': 1, 'clipboard': 1, 'upload': 1,
+                          'dropTarget': 2, 'display': 3}
+        for key, value in expected_gated.items():
+            self.assertEqual(after['gatedDenials'][key] - before['gatedDenials'][key], value, key)
+        for key in ('inputDroppedNotController', 'controlTakeovers', 'controlReleases',
+                    'invalidControlFrames', 'rateLimited'):
+            self.assertEqual(after[key], before[key], key)
+        r = self.request(path, 'DELETE',
+                         {**cookie, 'Origin': origin, **self.session_headers(sid, token)},
+                         port=port, tls=True)
+        self.assertEqual(r[0], 200, r)
+        r = self.request(path + '/stats', headers={**cookie, **self.session_headers(sid, token)},
+                         port=port, tls=True)
+        self.assertEqual(r[0], 403, r)
+        self.assertNotIn(sid, [row['id'] for row in json.loads(self.admin('/api/status')[2])['sessions']])
+
     def test_direct_bootstrap_cookie_and_auth(self):
         p, _ = self.enable()
         plain = self.request('/api/auth-info', port=p)
@@ -1103,7 +1287,15 @@ class HTTPContract(unittest.TestCase):
             self.assertEqual(r[0], 401, r); self.assertTrue(json.loads(r[2])['authRequired'])
         for h in [cookie, dict(cookie, Origin='https://wrong.test'), dict(cookie, Origin=f'http://127.0.0.1:{p}')]:
             self.assertEqual(self.request('/api/files/upload', 'POST', h, b'x', port=p, tls=True)[0], 403)
-        self.upload('direct.bin', b, headers=dict(cookie, Origin=origin), port=p, tls=True)
+        # A cookie-only Direct upload is an old-viewer call: no session token,
+        # so it must reload and must not stage the file.
+        r = self.request('/api/files/upload', 'POST', dict(cookie, Origin=origin), b, port=p, tls=True)
+        self.assertEqual(r[0], 403, r)
+        self.assertEqual(json.loads(r[2])['code'], 'viewer-reload-required')
+        self.assertFalse((self.files/'direct.bin').exists())
+        # Positive functional upload coverage runs on the local/admin channel;
+        # remote download remains a tokenless read-only GET.
+        self.upload('direct.bin', b, headers=dict(cookie, Origin=origin))
         self.assertEqual((self.files/'direct.bin').read_bytes(), b)
         self.assertEqual(self.request('/api/files/download?token=known', headers=cookie, port=p, tls=True)[2], b)
     def test_direct_wrong_empty_rotated_cookie(self):
@@ -1191,14 +1383,14 @@ class HTTPContract(unittest.TestCase):
             self.assertNotIn('error', direct)
         self.direct(enabled=False)
     def test_api_body_limits(self):
-        # /api/settings lives on the admin channel; an exactly-at-limit body
-        # reaches the handler and fails JSON parsing (400). /api/clipboard is a
-        # TCP Serve route with a 4 MiB limit.
+        # Both routes live on the local/admin channel. An exactly-at-limit body
+        # reaches the handler and fails JSON parsing (400); one byte over is
+        # rejected with 413 before the handler.
         for path,limit,accepted,port in [('/api/settings',512*1024,400,self.admin_port),
-                                         ('/api/clipboard',4*1024*1024,400,self.port)]:
+                                         ('/api/clipboard',4*1024*1024,400,self.admin_port)]:
             r=self.post(path,b' '*limit,port=port); self.assertEqual(r[0],accepted)
-            with Wire(self.port) as c:
-                c.send(self.header(path,'POST',{'Origin':self.origin,'Content-Length':str(limit+1)}))
+            with Wire(port) as c:
+                c.send(self.header(path,'POST',{'Origin':self.origin,'Content-Length':str(limit+1)},port=port))
                 self.assertEqual(c.response()[0],413)
     def test_chunked_api_and_malformed_auth_json(self):
         p,_ = self.enable()
@@ -1207,12 +1399,12 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.post('/api/auth',b'{',headers={'Origin':f'https://127.0.0.1:{p}'},port=p,tls=True)[0],400)
     def test_coalesced_keepalive(self):
         body = b'abc'
-        upload = self.header('/api/files/upload', 'POST', {'Origin': self.origin}, body)
-        with Wire(self.port) as c:
-            c.send(self.header('/app.js') + upload + body + self.header('/api/device', headers={'Connection':'close'}))
-            self.assertEqual(c.response()[2],b'fixture:app.js')
+        upload = self.header('/api/files/upload', 'POST', {'Origin': self.origin}, body, port=self.admin_port)
+        with Wire(self.admin_port) as c:
+            c.send(upload + body + self.header('/api/status', headers={'Connection':'close'}, port=self.admin_port))
             r = c.response(); self.assertEqual(r[0],200); self.assertEqual(json.loads(r[2])['size'],3)
-            self.assertEqual(c.response()[0],200)
+            status = c.response(); self.assertEqual(status[0],200)
+            self.assertIn('inputControl', json.loads(status[2]))
             with self.assertRaises(EOFError): c.response()
     def assert_rejected(self, connection, status):
         actual, headers, _ = connection.response()
@@ -1272,12 +1464,12 @@ class HTTPContract(unittest.TestCase):
             self.assert_rejected(c, 400)
             self.assertFalse((self.files/'duplicate.bin').exists())
     def test_chunk_extensions_trailers_and_pipeline(self):
-        with Wire(self.port) as c:
+        with Wire(self.admin_port) as c:
             h = self.header('/api/files/upload', 'POST', {'Origin':self.origin,'Transfer-Encoding':'chunked',
-                            'X-Filename':'extended.bin'})
-            c.send(h + b'3;name=value\r\nabc\r\n0\r\nX-Checksum: ok\r\n\r\n' + self.header())
+                            'X-Filename':'extended.bin'}, port=self.admin_port)
+            c.send(h + b'3;name=value\r\nabc\r\n0\r\nX-Checksum: ok\r\n\r\n' + self.header('/api/status', port=self.admin_port))
             self.assertEqual(c.response()[0], 200)
-            self.assertEqual(c.response()[2], self.index)
+            status = c.response(); self.assertEqual(status[0], 200); self.assertIn('inputControl', json.loads(status[2]))
             self.assertEqual((self.files/'extended.bin').read_bytes(), b'abc')
     def test_direct_api_body_limit_and_origin(self):
         p,_=self.enable(); origin=f'https://127.0.0.1:{p}'
@@ -1334,6 +1526,8 @@ class HTTPContract(unittest.TestCase):
             ('GET', '/api/access/denied/remove', b''),
             ('DELETE', '/api/access/denied/remove', b''),
             ('POST', '/api/access/pending/' + '0' * 64 + '/approve', b'{}'),
+            ('GET', '/api/control-state', b''),
+            ('POST', '/api/update/install', b'{}'),
         ]:
             with self.subTest(tcp_absent=path):
                 self.assertEqual(self.request(path, method, {'Origin': self.origin}, body)[0], 404)
@@ -1392,6 +1586,27 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(r[0], 400, r)
         self.assertNotIn('set-cookie', r[1])
         self.assertEqual(r[1].get('cache-control'), 'no-store')
+        # Option A allowlist additions: exactly the four transfer routes.
+        # Clipboard is reached (invalid JSON -> 400); the body-limit test
+        # covers the same route at 4 MB. Upload, drop-target, and update
+        # install are functional on the local/admin channel.
+        r = self.admin('/api/clipboard', 'POST', hostile, b'{')
+        self.assertEqual(r[0], 400, r)
+        self.assertNotIn('set-cookie', r[1])
+        self.assertEqual(r[1].get('cache-control'), 'no-store')
+        r = self.admin('/api/drop-target?x=0.5&y=0.5', 'GET', hostile)
+        self.assertEqual(r[0], 200, r)
+        self.assertIn('kind', json.loads(r[2]))
+        r = self.admin('/api/drop-target', 'POST', hostile, b'{"x":0.5,"y":0.5}')
+        self.assertEqual(r[0], 200, r)
+        self.assertIn('kind', json.loads(r[2]))
+        upload = self.upload('admin-route.bin', b'admin-route')
+        self.assertEqual(upload['name'], 'admin-route.bin')
+        self.assertEqual((self.files / 'admin-route.bin').read_bytes(), b'admin-route')
+        r = self.admin('/api/update/install', 'POST', hostile, b'{}')
+        self.assertEqual(r[0], 409, r)
+        r = self.admin('/api/control-state', 'POST', hostile, b'{}')
+        self.assertEqual(r[0], 404, r)
         for method in ('GET', 'DELETE'):
             r = self.admin('/api/access/denied/remove', method, hostile, b'')
             self.assertEqual(r[0], 405, r)
@@ -1402,8 +1617,13 @@ class HTTPContract(unittest.TestCase):
             ('POST', '/api/pair-request', b'{}'),
             ('POST', '/api/offer', b'{}'),
             ('GET', '/api/sessions/x', b''),
+            ('GET', '/api/sessions/x/stats', b''),
             ('GET', '/api/control-state', b''),
-            ('POST', '/api/clipboard', b'{}'),
+            ('POST', '/api/control-state', b'{}'),
+            ('GET', '/api/clipboard', b''),
+            ('GET', '/api/files/upload', b''),
+            ('GET', '/api/files/download?token=known', b''),
+            ('GET', '/api/drop-target/extra', b''),
             ('GET', '/api/accessevil', b''),
             ('POST', '/api/access/devices/', b'{}'),
             ('POST', '/api/access/devices/a/b/revoke', b'{}'),

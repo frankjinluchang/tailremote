@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "Inicia sesión en tu escritorio Linux para empezar a transmitir.",
   "conn.desktopRoot": "Inicia sesión en tu escritorio Linux y ejecuta TailRemote con tu cuenta habitual en lugar de root.",
   "conn.noWebRTC": "Este navegador no puede mostrar el escritorio remoto. Prueba con otro navegador.",
-  "conn.activeOtherTab": "Esta pantalla está activa en otra pestaña.",
   "conn.directionSwitched": "El control cambió al otro escritorio.",
   "conn.lost": "Conexión perdida.",
   "unlock.title": "Desbloquea tu escritorio",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "Actualizando host a v{version}…",
   "update.reconnectingSub": "Se reconectará automáticamente cuando el host se reinicie.",
   "update.completedToast": "Host actualizado a v{version}",
-  "update.failed": "Error al actualizar el host."
+  "update.failed": "Error al actualizar el host.",
+  "control.connecting": "Conectando…",
+  "control.youControl": "Tienes el control",
+  "control.watchOnly": "Solo visualización: {label} tiene el control",
+  "control.noController": "Nadie tiene el control",
+  "control.take": "Tomar",
+  "control.release": "Soltar",
+  "control.anotherViewer": "Otro espectador",
+  "control.denied": "No tienes el control.",
+  "control.takenToast": "Tienes el control.",
+  "control.releasedToast": "Has soltado el control.",
+  "control.lostToast": "Ya no tienes el control.",
+  "control.takeControlToUnlock": "Toma el control para desbloquear",
+  "control.reloadRequired": "Recarga el visor para usar esta acción."
 }

@@ -120,8 +120,12 @@ def run_bar_checks(cdp: Any, sid: str, wait_until: Any) -> None:
     def reload_viewer():
         evaluate("window.__beforeBarReload = true")
         cdp.call("Page.reload", session_id=sid)
+        # LOOPBACK_OFFER_JS is an old-style host with no input-control state:
+        # wait for the pending chip to expire so the toolbar width is stable
+        # before asserting drag offsets.
         wait_until(lambda: evaluate("!window.__beforeBarReload && document.getElementById('connection')?.hidden "
-                                    "&& document.getElementById('screen').videoWidth > 0"),
+                                    "&& document.getElementById('screen').videoWidth > 0 "
+                                    "&& document.getElementById('controlStatus')?.hidden === true"),
                    "Viewer did not start loopback playback")
 
     script = cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": LOOPBACK_OFFER_JS}, sid)

@@ -39,6 +39,7 @@ struct MediaTransportSessionSnapshot {
 @MainActor
 final class MediaEngine {
     private let backend: TailRTCBackend
+    let controlArbiter: ControlArbiter
     private var sessions: [String: ActiveSession] = [:]
     private var activity: NSObjectProtocol?
     private nonisolated(unsafe) var screenWakeObserver: NSObjectProtocol?
@@ -150,8 +151,10 @@ final class MediaEngine {
         }
     }
 
-    init(backend: TailRTCBackend = TailRTCBackend(useSystemAudioCapture: true)) {
+    init(backend: TailRTCBackend = TailRTCBackend(useSystemAudioCapture: true),
+         controlArbiter: ControlArbiter = ControlArbiter()) {
         self.backend = backend
+        self.controlArbiter = controlArbiter
     }
 
     var supportedCodecs: [String] { backend.supportedCodecs }
@@ -171,11 +174,11 @@ final class MediaEngine {
             let snap = await session.transport.snapshot()
             guard sessions[id] === session else { continue }
             var summary: [String: Any] = [
-                "id": id,
                 "direct": session.direct,
                 "connectionState": snap.connectionState,
                 "iceState": snap.iceState
             ]
+            if local { summary["id"] = id }
             summary.merge(snap.qualityFields) { _, new in new }
             summary["displayId"] = displayKey(session.displayID)
             if session.capture.nativePixelSize.width > 0 {
@@ -245,21 +248,27 @@ final class MediaEngine {
         case forbidden
     }
 
-    func sessionAccess(sessionID: String, callerIP: String?, direct: Bool, authorization: DirectAuthorization?) -> SessionAccess {
+    func sessionAccess(sessionID: String, token: String?, authorization: DirectAuthorization?) -> SessionAccess {
         guard let session = sessions[sessionID] else { return .notFound }
-        if let authorization {
-            guard authorization.active, session.authorization?.id == authorization.id else { return .forbidden }
-            return .allowed
-        }
-        return .forbidden
+        guard let authorization, authorization.active,
+              session.authorization?.id == authorization.id,
+              let token, session.sessionToken.matches(token) else { return .forbidden }
+        return .allowed
     }
 
     func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, dataSaver: Bool = false,
                 maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
                 preferredCodec: String? = nil, hdr: Bool = false, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil,
-                authorization: DirectAuthorization? = nil, allowLAN: Bool = false, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
+                authorization: DirectAuthorization? = nil, allowLAN: Bool = false, switchDirection: Bool, clientID: String? = nil, trace: Bool = false,
+                controlLabel: String = ControlLabel.defaultLabel) async throws -> (sessionID: String, sdp: String, sessionToken: String) {
         if let authorization, !authorization.active {
             throw PlatformError("Direct access expired.", status: 401)
+        }
+        let sessionToken: SessionToken
+        do {
+            sessionToken = try SessionToken.generate()
+        } catch {
+            throw PlatformError("Could not create a secure session.", status: 500)
         }
         let id = UUID().uuidString
         let transport = try backend.makeSession()
@@ -270,14 +279,21 @@ final class MediaEngine {
         }
         #endif
         let session = ActiveSession(
+            sessionID: id,
             transport: transport,
             capture: capture,
             displayID: displayID,
             viewer: viewer,
             direct: direct,
             ownerClientIP: ownerClientIP, authorization: authorization,
-            clientID: clientID
+            clientID: clientID,
+            controlLabel: ControlLabel.sanitize(controlLabel),
+            sessionToken: sessionToken,
+            arbiter: controlArbiter
         )
+        session.onControlTransition = { [weak self] transition in
+            self?.deliverControlTransition(transition)
+        }
         session.didFinish = { [weak self] in Task { @MainActor in self?.close(sessionID: id) } }
         session.didCaptureStop = { [weak self] in self?.scheduleCaptureRestart() }
         session.didStart = { [weak self] in self?.lastSessionError = nil }
@@ -322,10 +338,7 @@ final class MediaEngine {
                 session.startPreparing(displayID: displayID, fps: fps, limits: limits, maxSize: maxCaptureSize, showCursor: showCursor)
             }
             guard sessions[id] != nil else { throw MediaError("Session closed.") }
-            if let clientID, !clientID.isEmpty {
-                closeOtherClients(keeping: clientID, excluding: id)
-            }
-            return (id, result.sdp)
+            return (id, result.sdp, sessionToken.hexString)
         } catch {
             close(sessionID: id)
             throw error
@@ -429,24 +442,45 @@ final class MediaEngine {
         return result
     }
 
-    private func closeOtherClients(keeping clientID: String, excluding currentID: String) {
-        let displaced = sessions.compactMap { (sessionID, session) -> (String, ActiveSession)? in
-            guard sessionID != currentID, session.clientID != clientID else { return nil }
-            return (sessionID, session)
-        }
-        for (sessionID, session) in displaced {
-            session.sendMessage("session-replaced")
-            close(sessionID: sessionID)
-        }
-    }
-
     func close(sessionID: String) {
         let removed = sessions.removeValue(forKey: sessionID)
+        let transition = controlArbiter.unregister(sessionID: sessionID)
         removed?.shutdown()
         updateActivity()
         if removed != nil && sessions.isEmpty {
             onAllSessionsClosed?()
         }
+        deliverControlTransition(transition)
+    }
+
+    private func deliverControlTransition(_ transition: ControlTransition) {
+        guard !transition.isEmpty else { return }
+        for message in transition.states {
+            sessions[message.sessionID]?.enqueueControlState(message)
+        }
+        for denial in transition.denials {
+            sessions[denial.sessionID]?.enqueueControlDenied(denial)
+        }
+    }
+
+    func isControlHolder(sessionID: String) -> Bool {
+        controlArbiter.isHolder(sessionID: sessionID)
+    }
+
+    func recordControlRequired(action: String) {
+        controlArbiter.recordControlRequired(action: action)
+    }
+
+    func recordReloadRequiredDenial() {
+        controlArbiter.recordReloadRequiredDenial()
+    }
+
+    func allowWake(sessionID: String) -> Bool {
+        controlArbiter.allowWake(sessionID: sessionID)
+    }
+
+    func controlStatusPayload() -> [String: Any] {
+        controlArbiter.controlStatusPayload()
     }
 }
 
@@ -463,12 +497,17 @@ private final class ActiveSession {
     let ownerClientIP: String?
     let authorization: DirectAuthorization?
     let clientID: String?
+    let sessionID: String
+    let controlLabel: String
+    let sessionToken: SessionToken
+    let arbiter: ControlArbiter
     private let controls: PlatformInputSession
 
     var didFinish: (() -> Void)?
     var didCaptureStop: (() -> Void)?
     var didStart: (() -> Void)?
     var didFail: ((Error) -> Void)?
+    var onControlTransition: ((ControlTransition) -> Void)?
 
     private var connected = false
     private var captureStarted = false
@@ -477,8 +516,16 @@ private final class ActiveSession {
     private var lastSwitchTask: Task<Void, Never>?
     private var cursorTask: Task<Void, Never>?
     private var lastCursorShape: String?
+    private var controlQueue: [ControlOutbound] = []
+    private var drainingControlQueue = false
 
-    init(transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, authorization: DirectAuthorization?, clientID: String? = nil) {
+    private enum ControlOutbound {
+        case state(ControlStateMessage)
+        case denied(ControlDeniedMessage)
+    }
+
+    init(sessionID: String, transport: TailRTCSession, capture: MediaCapture, displayID: CGDirectDisplayID, viewer: TSAccess.Node?, direct: Bool, ownerClientIP: String? = nil, authorization: DirectAuthorization?, clientID: String? = nil, controlLabel: String, sessionToken: SessionToken, arbiter: ControlArbiter) {
+        self.sessionID = sessionID
         self.transport = transport
         self.capture = capture
         self.displayID = displayID
@@ -487,6 +534,9 @@ private final class ActiveSession {
         self.ownerClientIP = ownerClientIP
         self.authorization = authorization
         self.clientID = clientID
+        self.controlLabel = controlLabel
+        self.sessionToken = sessionToken
+        self.arbiter = arbiter
         self.controls = PlatformInputSession(display: displayID)
     }
 
@@ -622,6 +672,13 @@ private final class ActiveSession {
     }
 
     func wireCallbacks() {
+        arbiter.register(
+            sessionID: sessionID,
+            ownerGrantID: authorization?.id,
+            label: controlLabel,
+            input: controls
+        )
+        transport.controlInputRoute = ControlInputRoute(arbiter: arbiter, sessionID: sessionID)
         capture.didStop = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed else { return }
@@ -638,13 +695,18 @@ private final class ActiveSession {
         transport.onConnected = { [weak self] in
             guard let self, !self.closed, !self.connected else { return }
             self.connected = true
+            let transition = self.arbiter.markConnected(sessionID: self.sessionID)
+            if !transition.isEmpty { self.onControlTransition?(transition) }
             if self.captureStarted {
                 self.capture.requestKeyframe()
                 self.didStart?()
             }
         }
         transport.onDisconnected = { [weak self] in
-            self?.didFinish?()
+            guard let self else { return }
+            let transition = self.arbiter.markDisconnected(sessionID: self.sessionID)
+            if !transition.isEmpty { self.onControlTransition?(transition) }
+            self.didFinish?()
         }
         controls.onTextFocus = { [weak self] frame in
             Task { @MainActor [weak self] in
@@ -659,10 +721,47 @@ private final class ActiveSession {
         }
         transport.onDataChannelMessage = { [weak self] data in
             guard let self, !self.closed else { return }
+            let transition = self.arbiter.receiveControlText(sessionID: self.sessionID, data: data)
+            if !transition.isEmpty { self.onControlTransition?(transition) }
             if data == Self.pictureReady {
                 self.capture.viewerHasPicture()
             } else if data == Self.requestKeyframe {
                 self.capture.requestKeyframe()
+            }
+        }
+    }
+
+    func enqueueControlState(_ message: ControlStateMessage) {
+        if let index = controlQueue.firstIndex(where: {
+            if case .state = $0 { return true }
+            return false
+        }) {
+            if case .state(let pending) = controlQueue[index], message.epoch < pending.epoch {
+                return
+            }
+            controlQueue[index] = .state(message)
+        } else {
+            controlQueue.append(.state(message))
+        }
+        drainControlQueue()
+    }
+
+    func enqueueControlDenied(_ message: ControlDeniedMessage) {
+        controlQueue.append(.denied(message))
+        drainControlQueue()
+    }
+
+    private func drainControlQueue() {
+        guard !drainingControlQueue else { return }
+        drainingControlQueue = true
+        defer { drainingControlQueue = false }
+        while !controlQueue.isEmpty {
+            let next = controlQueue.removeFirst()
+            switch next {
+            case .state(let message):
+                _ = transport.sendDataChannelText(ControlProtocol.encodeState(message))
+            case .denied(let message):
+                _ = transport.sendDataChannelText(ControlProtocol.encodeDenied(message))
             }
         }
     }
@@ -681,6 +780,7 @@ private final class ActiveSession {
 
     func shutdown() {
         closed = true
+        sessionToken.clear()
         prepareTask?.cancel()
         prepareTask = nil
         cursorTask?.cancel()

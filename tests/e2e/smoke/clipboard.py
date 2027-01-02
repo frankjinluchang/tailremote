@@ -336,9 +336,10 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         # 6a. Plain text roundtrip
         text_res = cdp.evaluate(
             f"""(async () => {{
+              const auth = window.__smoke?.authHeaders?.() || {{}};
               const p = await fetch('/api/clipboard', {{
                 method: 'POST', cache: 'no-store',
-                headers: {{ 'Content-Type': 'application/json' }},
+                headers: {{ 'Content-Type': 'application/json', ...auth }},
                 body: JSON.stringify({{ text: {json.dumps(text_marker)} }}),
               }});
               const g = await fetch('/api/clipboard', {{ cache: 'no-store' }});
@@ -352,9 +353,10 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         # 6b. Rich HTML roundtrip with native clipboard markup verification
         html_res = cdp.evaluate(
             f"""(async () => {{
+              const auth = window.__smoke?.authHeaders?.() || {{}};
               const p = await fetch('/api/clipboard', {{
                 method: 'POST', cache: 'no-store',
-                headers: {{ 'Content-Type': 'application/json' }},
+                headers: {{ 'Content-Type': 'application/json', ...auth }},
                 body: JSON.stringify({{ html: {json.dumps(html_marker)}, text: {json.dumps(html_text)} }}),
               }});
               const g = await fetch('/api/clipboard', {{ cache: 'no-store' }});
@@ -381,6 +383,7 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         # 6c. PNG upload and clipboard commit with native byte verification
         png_res = cdp.evaluate(
             f"""(async () => {{
+              const auth = window.__smoke?.authHeaders?.() || {{}};
               const pngBytes = Uint8Array.from(atob({json.dumps(_SMOKE_PNG_B64)}), c => c.charCodeAt(0));
               const transferId = {json.dumps(transfer_id)};
               const filename = {json.dumps(png_filename)};
@@ -390,6 +393,7 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
                   'X-Filename': encodeURIComponent(filename),
                   'X-Destination': 'clipboard',
                   'X-Transfer-Id': transferId,
+                  ...auth,
                 }},
                 body: pngBytes,
               }});
@@ -397,7 +401,7 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
               const uploadedPath = upData?.path || `${{transferId}}/${{upData?.name || filename}}`;
               const commit = up.ok ? await fetch('/api/clipboard', {{
                 method: 'POST', cache: 'no-store',
-                headers: {{ 'Content-Type': 'application/json' }},
+                headers: {{ 'Content-Type': 'application/json', ...auth }},
                 body: JSON.stringify({{ files: [uploadedPath] }}),
               }}) : {{ ok: false }};
               const g = await fetch('/api/clipboard', {{ cache: 'no-store' }});
@@ -435,9 +439,10 @@ def run_clipboard_smoke(cdp: CDPClient, session_id: str, url: str) -> CheckResul
         # 6d. Remote-internal preservation via live viewer paste/focus sync path
         preserve_res = cdp.evaluate(
             f"""(async () => {{
+              const auth = window.__smoke?.authHeaders?.() || {{}};
               const postCb = (body) => fetch('/api/clipboard', {{
                 method: 'POST', cache: 'no-store',
-                headers: {{ 'Content-Type': 'application/json' }},
+                headers: {{ 'Content-Type': 'application/json', ...auth }},
                 body: JSON.stringify(body),
               }});
               const getCbText = async () => {{

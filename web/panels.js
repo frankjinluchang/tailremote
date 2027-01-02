@@ -112,31 +112,35 @@ export function installPanels({
   getLatestRtcStats,
   scheduleHide,
   clearHideTimer,
-  onHostUpdate,
   showToast,
   restoreStageFocus,
+  canControl = () => true,
 }) {
   installBarDrag(toolbar, clearHideTimer, scheduleHide, restoreStageFocus);
   const content = $('panelContent');
   let activeTrigger = null;
   let disposeStream = null;
   let disposeModes = () => {};
+  let refreshStreamControl = null;
   let syncDataSaverUi = null;
   let syncOpenDisplayPanel = null;
+  let refreshDisplayControl = null;
   let creatingVirtualDisplay = false;
 
   let update = null;
   const updateButton = $('updateButton');
   const busyUpdate = () => ['downloading', 'verifying', 'installing'].includes(update?.state);
-  const notifyOnlyUpdate = () => update?.autoInstall === false;
 
   function applyUpdateButtonLabels() {
     const version = update?.available ? String(update.available) : '';
-    if (notifyOnlyUpdate()) {
-      updateButton.title = version ? t('update.availableTitle', { version }) : t('update.availableAria');
+    if (version) {
+      updateButton.title = t('update.availableTitle', { version });
       updateButton.setAttribute('aria-label', t('update.availableAria'));
+    } else if (update?.state === 'error') {
+      updateButton.title = t('update.failed');
+      updateButton.setAttribute('aria-label', t('update.failed'));
     } else {
-      updateButton.title = t('update.buttonTitle', { version });
+      updateButton.title = t('update.buttonAria');
       updateButton.setAttribute('aria-label', t('update.buttonAria'));
     }
   }
@@ -146,6 +150,7 @@ export function installPanels({
     const state = update?.state || 'available';
     updateButton.hidden = !update || !(update.available || ['available', 'downloading', 'verifying', 'installing', 'error'].includes(state));
     updateButton.dataset.state = state;
+    updateButton.dataset.hasUpdate = update?.available ? 'true' : 'false';
     const pct = Math.round(Math.min(1, Math.max(0, Number(update?.progress) || 0)) * 100);
     updateButton.style.setProperty('--update-progress', state === 'downloading' ? pct : 30);
     applyUpdateButtonLabels();
@@ -177,32 +182,17 @@ export function installPanels({
     }
     if (update.state === 'error') card.append(el('div', update.error ? localizeError(update.error) : t('update.failed'), 'updateError'));
     if (!busyUpdate()) {
-      if (notifyOnlyUpdate()) {
-        // Notify-only policy: the host's install endpoint refuses work, so the
-        // only action is opening the release page in a new tab/window.
-        const releaseUrl = releaseUrlForUpdate(update);
-        const button = el('button', t('update.viewRelease'), 'updatePrimary');
-        button.disabled = !releaseUrl;
-        if (releaseUrl) {
-          button.onclick = () => {
-            window.open(releaseUrl, '_blank', 'noopener,noreferrer');
-          };
-        }
-        card.append(button);
-      } else {
-        const button = el('button', t('update.action'), 'updatePrimary');
-        button.onclick = async () => {
-          button.disabled = true;
-          try {
-            const result = await api('/api/update/install', 'POST');
-            onHostUpdate(result.update);
-            if (result?.ok && result.update?.state === 'available') closePanel();
-          } catch (error) {
-            onHostUpdate({ ...update, state: 'error', error: error.detail || error.message });
-          }
+      // Remote web updates are always notify-only, regardless of the host's
+      // autoInstall flag. The only action is opening the release page.
+      const releaseUrl = releaseUrlForUpdate(update);
+      const button = el('button', t('update.viewRelease'), 'updatePrimary');
+      button.disabled = !releaseUrl;
+      if (releaseUrl) {
+        button.onclick = () => {
+          window.open(releaseUrl, '_blank', 'noopener,noreferrer');
         };
-        card.append(button);
       }
+      card.append(button);
     }
     content.append(card);
   }
@@ -229,6 +219,7 @@ export function installPanels({
     if (activeTrigger) activeTrigger.setAttribute('aria-expanded', 'false');
     disposeStream?.();
     disposeStream = null;
+    refreshStreamControl = null;
     input.releaseAll();
     disposeModes();
     syncDataSaverUi = null;
@@ -250,6 +241,8 @@ export function installPanels({
     disposeModes();
     syncDataSaverUi = null;
     syncOpenDisplayPanel = null;
+    refreshDisplayControl = null;
+    refreshStreamControl = null;
     disposeStream?.();
     disposeStream = null;
     const trigger = activeTrigger;
@@ -312,10 +305,15 @@ export function installPanels({
         if (d.isVirtual) {
           const remove = el('button', null, 'rowIconBtn danger');
           remove.type = 'button';
+          remove.disabled = !canControl();
           remove.title = t('panel.removeVirtual');
           remove.setAttribute('aria-label', t('panel.removeVirtual'));
           remove.append(rowIconSvg('M4.5 4.5l7 7M11.5 4.5l-7 7'));
           remove.onclick = async () => {
+            if (!canControl()) {
+              showToast?.(t('control.denied'), 3000);
+              return;
+            }
             clearDisplayError();
             remove.disabled = true;
             const removalGeneration = getSelectionGeneration();
@@ -358,9 +356,12 @@ export function installPanels({
         const add = el('button', t('panel.addVirtualRow'), 'addVirtualRow');
         add.type = 'button';
         add.title = t('panel.addVirtualTitle');
-        add.disabled = creatingVirtualDisplay;
+        add.disabled = creatingVirtualDisplay || !canControl();
         add.onclick = async () => {
-          if (creatingVirtualDisplay) return;
+          if (creatingVirtualDisplay || !canControl()) {
+            if (!canControl()) showToast?.(t('control.denied'), 3000);
+            return;
+          }
           clearDisplayError();
           creatingVirtualDisplay = true;
           add.disabled = true;
@@ -384,7 +385,7 @@ export function installPanels({
             creatingVirtualDisplay = false;
             if (driverHintTimer) clearTimeout(driverHintTimer);
             const activeAdd = content.querySelector('.addVirtualRow');
-            if (activeAdd) activeAdd.disabled = false;
+            if (activeAdd) activeAdd.disabled = !canControl();
           }
         };
         nodes.push(add);
@@ -431,9 +432,9 @@ export function installPanels({
         if (hdrChanged() || updated.reconnectRequired || !getCurrent()?.id || connState === 'failed' || connState === 'disconnected' || connState === 'closed') return connect();
       };
       if (hostData.platform === 'windows') {
-        disposeModes = windowsDisplayModes(modeHost, getDisplay(), modeChanged, () => getCurrent()?.id);
+        disposeModes = windowsDisplayModes(modeHost, getDisplay(), modeChanged, () => getCurrent()?.id, canControl);
       } else {
-        disposeModes = displayModeControls(modeHost, getDisplay().id, modeChanged, hostData, () => getCurrent()?.id);
+        disposeModes = displayModeControls(modeHost, getDisplay().id, modeChanged, hostData, () => getCurrent()?.id, canControl);
       }
     };
     syncOpenDisplayPanel = (updated) => {
@@ -441,6 +442,15 @@ export function installPanels({
       const activeMeta = listBox.querySelector('.displayRow.active .rowMeta');
       if (activeMeta) activeMeta.textContent = formatDisplayMeta(updated);
       if (!modeHost?.querySelector('fieldset:disabled')) renderModeControls(getHost());
+    };
+    refreshDisplayControl = () => {
+      if (!panel.open || !listBox.isConnected) return;
+      for (const button of listBox.querySelectorAll('.rowIconBtn.danger')) {
+        button.disabled = !canControl();
+      }
+      const add = listBox.querySelector('.addVirtualRow');
+      if (add) add.disabled = creatingVirtualDisplay || !canControl();
+      disposeModes?.refresh?.();
     };
     if (!touchViewer || showModes) {
       content.append(el('div', null, 'panelDivider'));
@@ -595,12 +605,23 @@ export function installPanels({
       copyQuality,
       getLatestRtcStats,
       closePanel,
+      canControl,
     });
     syncDataSaverUi = streamPanel.syncDataSaverUi;
     disposeStream = streamPanel.dispose;
+    refreshStreamControl = streamPanel.refreshControl;
   };
 
-  return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
+  return {
+    closePanel,
+    openDisplayPanel,
+    refreshUpdate,
+    setDataSaver,
+    refreshControl: () => {
+      refreshDisplayControl?.();
+      refreshStreamControl?.();
+    },
+  };
 }
 
 function viewerName() {
@@ -613,9 +634,31 @@ function viewerName() {
   return os ? browser + ' on ' + os : browser;
 }
 
-export function initConnectionAuth({ showConnection, getHost, load }) {
+export function initConnectionAuth({ showConnection, getHost, load, getCurrent = () => null, getControlState = () => null }) {
   const authForm = $('authForm');
   const connection = $('connection');
+  const unlockForm = $('unlockForm');
+  const unlockInput = $('unlockInput');
+  const unlockSubmit = $('unlockSubmit');
+  const unlockHint = $('unlockHint');
+  let unlockSubmitting = false;
+
+  const liveUnlockSession = () => Boolean(getCurrent?.()?.id);
+  const unlockWatchOnly = () => {
+    if (!liveUnlockSession()) return false;
+    const control = getControlState?.();
+    return control?.mode === 'protocol' && control?.youControl === false;
+  };
+  function refreshUnlockControl() {
+    if (unlockForm.hidden) return;
+    const blocked = unlockWatchOnly();
+    unlockInput.disabled = blocked;
+    unlockSubmit.disabled = blocked || unlockSubmitting;
+    if (unlockHint) {
+      unlockHint.textContent = blocked ? t('control.takeControlToUnlock') : '';
+      unlockHint.hidden = !blocked;
+    }
+  }
   const syncAuthViewport = () => {
     const vv = window.visualViewport;
     if (!vv || connection.hidden || (authForm.hidden && $('unlockForm').hidden)) {
@@ -887,17 +930,16 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
     showConnection(t('conn.failed'), true);
   };
 
-  const unlockForm = $('unlockForm');
-  const unlockInput = $('unlockInput');
   const showLocked = (canUnlock = getHost()?.canUnlock) => {
     if (!canUnlock) { showConnection(t('conn.sessionLocked'), true); return; }
     showConnection(t('unlock.title'));
     unlockForm.classList.remove('invalid');
     unlockInput.removeAttribute('aria-invalid');
     $('unlockError').hidden = true;
-    $('unlockSubmit').disabled = false;
+    unlockSubmitting = false;
     unlockForm.hidden = false;
-    setTimeout(() => unlockInput.focus(), 0);
+    refreshUnlockControl();
+    if (!unlockInput.disabled) setTimeout(() => unlockInput.focus(), 0);
   };
   unlockInput.oninput = () => {
     unlockForm.classList.remove('invalid');
@@ -906,14 +948,24 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
   };
   unlockForm.onsubmit = async event => {
     event.preventDefault();
-    if ($('unlockSubmit').disabled) return;
+    if (unlockSubmit.disabled) return;
+    const liveSession = liveUnlockSession();
+    if (liveSession && unlockWatchOnly()) {
+      refreshUnlockControl();
+      return;
+    }
     const password = unlockInput.value;
     unlockInput.value = '';
     if (!password) return;
-    $('unlockSubmit').disabled = true;
+    unlockSubmitting = true;
+    unlockSubmit.disabled = true;
+    unlockInput.disabled = true;
     $('unlockError').hidden = true;
     try {
-      await api('/api/unlock', 'POST', { password });
+      // Locked host state without any live RTC session uses the approved
+      // cookie-only pre-session unlock path. A live session keeps the normal
+      // per-session credential and holder gate.
+      await api('/api/unlock', 'POST', { password }, { includeSessionAuth: liveSession });
       showConnection(t('conn.connecting'));
       await load();
     } catch (error) {
@@ -923,14 +975,18 @@ export function initConnectionAuth({ showConnection, getHost, load }) {
         void unlockForm.offsetWidth;
         unlockForm.classList.add('invalid');
         unlockInput.setAttribute('aria-invalid', 'true');
-        const showMsg = error.status === 429 || error.code === 'unlock-rate-limited';
+        const showMsg = error.status === 429 || error.code?.startsWith('unlock-') ||
+          error.code === 'control-required' || error.code === 'viewer-reload-required' ||
+          error.code === 'viewer-update-required';
         $('unlockError').textContent = showMsg ? error.message : '';
         $('unlockError').hidden = !showMsg;
-        unlockInput.focus();
       }
     } finally {
-      $('unlockSubmit').disabled = false;
+      unlockSubmitting = false;
+      if (!unlockForm.hidden) refreshUnlockControl();
+      else unlockSubmit.disabled = false;
+      if (!unlockForm.hidden && !unlockInput.disabled) unlockInput.focus();
     }
   };
-  return { showAuth, hideAuth, showLocked };
+  return { showAuth, hideAuth, showLocked, refreshUnlockControl };
 }

@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "스트리밍을 시작하려면 Linux 데스크톱에 로그인하세요.",
   "conn.desktopRoot": "Linux 데스크톱에 로그인한 다음 root 대신 일반 사용자 계정으로 TailRemote를 실행하세요.",
   "conn.noWebRTC": "이 브라우저에서는 원격 데스크톱을 표시할 수 없습니다. 다른 브라우저를 사용해 보세요.",
-  "conn.activeOtherTab": "이 디스플레이는 다른 탭에서 사용 중입니다.",
   "conn.directionSwitched": "제어권이 상대 데스크톱으로 전환되었습니다.",
   "conn.lost": "연결이 끊어졌습니다.",
   "unlock.title": "데스크톱 잠금 해제",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "호스트를 v{version}(으)로 업데이트 중…",
   "update.reconnectingSub": "호스트가 재시작되면 자동으로 다시 연결됩니다.",
   "update.completedToast": "호스트가 v{version}(으)로 업데이트되었습니다",
-  "update.failed": "호스트 업데이트에 실패했습니다."
+  "update.failed": "호스트 업데이트에 실패했습니다.",
+  "control.connecting": "연결 중…",
+  "control.youControl": "제어 권한이 있습니다",
+  "control.watchOnly": "보기 전용: {label} 님이 제어 중",
+  "control.noController": "제어하는 사람이 없습니다",
+  "control.take": "가져오기",
+  "control.release": "해제",
+  "control.anotherViewer": "다른 뷰어",
+  "control.denied": "제어 권한이 없습니다.",
+  "control.takenToast": "제어 권한을 가져왔습니다.",
+  "control.releasedToast": "제어 권한을 해제했습니다.",
+  "control.lostToast": "더 이상 제어 권한이 없습니다.",
+  "control.takeControlToUnlock": "잠금을 해제하려면 제어 권한을 가져오세요",
+  "control.reloadRequired": "이 작업을 사용하려면 뷰어를 새로 고침하세요."
 }

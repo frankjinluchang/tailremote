@@ -226,6 +226,7 @@ static void on_rtc_connected(void *userdata) {
     tr_host_refresh_idle_inhibit_locked(s->host);
     pthread_mutex_unlock(&s->host->mu);
     tr_host_sync_sleep_inhibit(s->host);
+    tr_control_on_connected(s);
 }
 
 static void on_rtc_disconnected(void *userdata) {
@@ -243,6 +244,7 @@ static void on_rtc_disconnected(void *userdata) {
     if (in) {
         tr_input_release_all(in);
     }
+    if (s->host) tr_control_on_disconnected(s);
     if (atomic_load(&s->tearing_down)) return;
     pthread_mutex_lock(&s->host->mu);
     tr_host_refresh_idle_inhibit_locked(s->host);
@@ -299,41 +301,56 @@ static void on_rtc_datachannel_open(void *userdata, const char *label) {
 void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, size_t len) {
     if (!s || !data || len == 0 || atomic_load(&s->tearing_down)) return;
 
-    if (data[0] == TR_WIRE_OP_PEN) {
+    if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] <= TR_WIRE_OP_PEN) {
+        bool natural = false;
+        if (data[0] == TR_WIRE_OP_WHEEL && s->host) {
+            pthread_mutex_lock(&s->host->mu);
+            natural = s->host->scroll_direction == TR_SCROLL_DIRECTION_NATURAL;
+            pthread_mutex_unlock(&s->host->mu);
+        }
+        if (!tr_control_input_begin(s)) return;
         tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
-        bool pen_up = false;
-        tr_stylus_uinput_handle(&s->stylus, data, len, in, &pen_up);
-        if (pen_up) tr_host_focus_request(s);
-        return;
-    }
-    if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] < TR_WIRE_OP_PEN) {
+        if (data[0] == TR_WIRE_OP_PEN) {
+            bool pen_up = false;
+            tr_stylus_uinput_handle(&s->stylus, data, len, in, &pen_up);
+            tr_control_input_end(s);
+            if (pen_up) tr_host_focus_request(s);
+            return;
+        }
         tr_wire_input_t frame;
-        if (!tr_wire_parse_input(data, len, &frame)) return;
-        tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
-        if (!in) return;
+        if (!tr_wire_parse_input(data, len, &frame)) {
+            tr_control_input_end(s);
+            return;
+        }
+        if (!in) {
+            tr_control_input_end(s);
+            return;
+        }
         if (frame.op == TR_WIRE_OP_MOUSE_MOVE) {
             tr_wire_seq_t probe = s->pointer_seq;
-            if (!tr_wire_seq_accept_move(&probe, frame.u.mouse_move.seq)) return;
-            if (!tr_stylus_uinput_leave_proximity(&s->stylus, in, true)) return;
+            if (!tr_wire_seq_accept_move(&probe, frame.u.mouse_move.seq)) {
+                tr_control_input_end(s);
+                return;
+            }
+            if (!tr_stylus_uinput_leave_proximity(&s->stylus, in, true)) {
+                tr_control_input_end(s);
+                return;
+            }
         } else if (frame.op == TR_WIRE_OP_MOUSE_DOWN ||
                    frame.op == TR_WIRE_OP_MOUSE_UP ||
                    frame.op == TR_WIRE_OP_WHEEL ||
                    frame.op == TR_WIRE_OP_MAGNIFY) {
             tr_stylus_uinput_leave_proximity(&s->stylus, in, false);
         }
-        if (frame.op == TR_WIRE_OP_WHEEL && !(frame.u.wheel.flags & 0x04u) && s->host) {
+        if (frame.op == TR_WIRE_OP_WHEEL && !(frame.u.wheel.flags & 0x04u) && natural) {
             /* Natural direction (the default) inverts the wheel axes. Touch
              * gestures/inertia (flag 0x04) stay natural regardless. */
-            pthread_mutex_lock(&s->host->mu);
-            bool natural = s->host->scroll_direction == TR_SCROLL_DIRECTION_NATURAL;
-            pthread_mutex_unlock(&s->host->mu);
-            if (natural) {
-                frame.u.wheel.dx = -frame.u.wheel.dx;
-                frame.u.wheel.dy = -frame.u.wheel.dy;
-            }
+            frame.u.wheel.dx = -frame.u.wheel.dx;
+            frame.u.wheel.dy = -frame.u.wheel.dy;
         }
         bool request_focus = false;
         (void)tr_input_handle_wire(in, &s->pointer_seq, &frame, &request_focus);
+        tr_control_input_end(s);
         if (request_focus) {
             tr_host_focus_request(s);
         }
@@ -347,6 +364,7 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
     if (len == 11 && memcmp(data, "video-ready", 11) == 0) {
         return;
     }
+    (void)tr_control_handle_control_text(s, data, len);
 }
 
 static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size_t len) {
@@ -395,6 +413,7 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
     if (!s) return;
     atomic_store(&s->tearing_down, true);
     atomic_store(&s->connected, false);
+    tr_control_session_begin_teardown(s);
     tr_host_focus_stop(s);
     if (s->startup_started) pthread_join(s->startup_thread, NULL);
     pthread_mutex_lock(&s->media_mu);
@@ -442,5 +461,5 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
     pthread_cond_destroy(&s->capture_idle);
     pthread_mutex_destroy(&s->capture_mu);
     pthread_mutex_destroy(&s->media_mu);
-    free(s);
+    tr_session_unref(s);
 }

@@ -762,7 +762,12 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     testTrace(test, "serve: maintenance joined");
     directMdns.stop();
     updaterMgr.setOnStateChanged(nullptr);
-    sessions.clear();
+    {
+        std::lock_guard lock(mutex);
+        for (auto it = sessions.begin(); it != sessions.end(); ) {
+            it = state.endSession(it);
+        }
+    }
     testTrace(test, "serve: sessions cleared");
     if (state.physicalModes) restoreModes();
     testTrace(test, "serve: returning");

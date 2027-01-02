@@ -1,5 +1,6 @@
 import { api, readStorage, writeStorage } from './api.js';
 import { setAudioOffer } from './codec.js';
+import { controlStatusView } from './control.js';
 import { resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget } from './display-mode.js';
 import { installDisplaySwitcher } from './display-switcher.js';
 import { initLanguage, onLanguageChange, t } from './i18n.js';
@@ -77,6 +78,12 @@ function startViewer() {
   const toolbar = $('toolbar');
   const panel = $('panel');
   let host, display, prefs, input, panels, transfer, displaySwitcher, session, overlay;
+  let controlState = null;
+  let awaitingTake = false;
+  let awaitingRelease = false;
+  const controlStatus = $('controlStatus');
+  const controlStatusText = $('controlStatusText');
+  const controlAction = $('controlAction');
   let hideTimer;
   let viewerHz = 60;
   let probeInFlight = false;
@@ -102,9 +109,86 @@ function startViewer() {
     input?.releaseAll?.();
   };
   const getCurrent = () => session?.current;
+  // Pending, legacy, and pre-session states keep old-viewer input/action
+  // behavior; only a protocol watch-only state blocks local actions. The host
+  // remains authoritative for every gated request.
+  const canControl = () => controlState?.canInput !== false;
   const beginSelection = () => ++selectionGeneration;
   const getSelectionGeneration = () => selectionGeneration;
   const isSelectionCurrent = (generation) => generation === selectionGeneration;
+
+  function renderControlStatus() {
+    const model = controlStatusView(controlState, t);
+    if (!model) {
+      controlStatus.hidden = true;
+      controlStatus.dataset.mode = '';
+      controlStatusText.textContent = '';
+      controlStatusText.removeAttribute('title');
+      controlAction.hidden = true;
+      controlAction.textContent = '';
+      controlAction.removeAttribute('data-action');
+      controlAction.removeAttribute('aria-label');
+      controlAction.removeAttribute('title');
+      return;
+    }
+    controlStatus.hidden = false;
+    controlStatus.dataset.mode = controlState.mode;
+    controlStatusText.textContent = model.text;
+    controlStatusText.title = model.text;
+    const hasAction = Boolean(model.action);
+    controlAction.hidden = !hasAction;
+    controlAction.textContent = hasAction ? model.actionLabel : '';
+    if (hasAction) {
+      controlAction.dataset.action = model.action;
+      controlAction.setAttribute('aria-label', model.actionLabel);
+      controlAction.title = model.actionLabel;
+    } else {
+      delete controlAction.dataset.action;
+      controlAction.removeAttribute('aria-label');
+      controlAction.removeAttribute('title');
+    }
+  }
+
+  function syncControlDependentUi() {
+    const addVirtual = $('addVirtualButton');
+    if (addVirtual) addVirtual.disabled = !canControl();
+    overlay?.refreshUnlockControl?.();
+    panels?.refreshControl?.();
+    transfer?.refreshControl?.();
+  }
+
+  function applyControlState(next) {
+    const prev = controlState;
+    controlState = next || null;
+    if (!controlState) {
+      awaitingTake = false;
+      awaitingRelease = false;
+    } else if (controlState.mode === 'protocol') {
+      if (awaitingTake && controlState.youControl) {
+        awaitingTake = false;
+        awaitingRelease = false;
+        transfer?.showToast(t('control.takenToast'), 4000);
+      }
+      if (awaitingRelease && !controlState.youControl) {
+        awaitingRelease = false;
+        awaitingTake = false;
+        transfer?.showToast(t('control.releasedToast'), 4000);
+      } else if (prev?.mode === 'protocol' && prev.youControl && !controlState.youControl && !awaitingRelease) {
+        transfer?.showToast(t('control.lostToast'), 4000);
+      }
+    }
+    renderControlStatus();
+    syncControlDependentUi();
+  }
+
+  function handleControlDenied(denial) {
+    if (!denial) return;
+    if (denial.action === 'release') {
+      awaitingRelease = false;
+      awaitingTake = false;
+    }
+    transfer?.showToast(t('control.denied'), 4000);
+  }
 
   function hostRefreshTier() {
     const rawHost = Number(display?.refreshRate) || 60;
@@ -448,9 +532,17 @@ function startViewer() {
       const curW = isWin ? (next.pixelWidth || next.width) : next.width;
       const curH = isWin ? (next.pixelHeight || next.height) : next.height;
       const curHiDPI = !isWin && (next.pixelWidth || next.width) > next.width;
-      if (curW !== target.width || curH !== target.height || curHiDPI !== target.hiDPI) {
+      const activeSessionId = getCurrent()?.id;
+      if (
+        (curW !== target.width || curH !== target.height || curHiDPI !== target.hiDPI) &&
+        canControl() &&
+        activeSessionId
+      ) {
         try {
-          next = await api('/api/displays/' + encodeURIComponent(next.id) + '/mode', 'POST', target);
+          next = await api('/api/displays/' + encodeURIComponent(next.id) + '/mode', 'POST', {
+            ...target,
+            sessionID: activeSessionId,
+          });
         } catch {
           // Keep current virtual mode if the host cannot apply this geometry.
         }
@@ -529,7 +621,6 @@ function startViewer() {
           prevSession.fps = mode.fps;
           applyViewerFps();
           overlay.refreshHud();
-          session.claimTab(display.id);
           if (overlay.clearPlaybackResume?.() || prevSession.isPlaybackBlocked?.()) {
             overlay.showConnection(host?.name ? t('conn.connectingTo', { name: host.name }) : t('conn.connecting'), false);
             overlay.startSlowConnectDiag(prevSession);
@@ -604,6 +695,8 @@ function startViewer() {
     getInput: () => input,
     getTransfer: () => transfer,
     getOverlay: () => overlay,
+    onControlChange: (state) => applyControlState(state),
+    onControlDenied: (denial) => handleControlDenied(denial),
   });
   overlay = initOverlay({
     getHost,
@@ -613,6 +706,7 @@ function startViewer() {
     session,
     reveal,
     load,
+    getControlState: () => controlState,
   });
 
   $('revealBar').onclick = (e) => {
@@ -642,6 +736,10 @@ function startViewer() {
   };
   $('addVirtualButton').onclick = async () => {
     const button = $('addVirtualButton');
+    if (!canControl()) {
+      transfer?.showToast(t('control.denied'), 3000);
+      return;
+    }
     button.disabled = true;
     const generation = beginSelection();
     try {
@@ -653,11 +751,20 @@ function startViewer() {
       else overlay.showConnection(t('conn.failed'), true, { context: 'Add virtual display', error: error.detail || error.message || String(error) });
       button.hidden = false;
     } finally {
-      button.disabled = false;
+      button.disabled = !canControl();
     }
   };
   toolbar.onpointerenter = () => clearTimeout(hideTimer);
   toolbar.onpointerleave = () => scheduleHide();
+  controlAction.onclick = () => {
+    const active = getCurrent();
+    if (!active?.control) return;
+    if (controlAction.dataset.action === 'take') {
+      if (active.control.take()) awaitingTake = true;
+    } else if (controlAction.dataset.action === 'release') {
+      if (active.control.release()) awaitingRelease = true;
+    }
+  };
   toolbar.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !panel.open) {
       e.preventDefault();
@@ -679,6 +786,7 @@ function startViewer() {
     getDisplay,
     getHostName: () => host?.name || 'host',
     restoreStageFocus,
+    canControl,
   });
   input = installInput({
     zoom,
@@ -693,6 +801,8 @@ function startViewer() {
     cancelPending: () => getCurrent()?.sendInput.cancelPending?.(),
     onBeforePaste: transfer.syncClipboardBeforePaste,
     onRemoteClipboardAction: transfer.noteRemoteClipboardAction,
+    canInput: canControl,
+    onControlBlocked: () => transfer?.showToast(t('control.denied'), 3000),
   });
   panels = installPanels({
     panel,
@@ -730,9 +840,9 @@ function startViewer() {
     getLatestRtcStats: overlay.getLatestRtcStats,
     scheduleHide,
     clearHideTimer: () => clearTimeout(hideTimer),
-    onHostUpdate: overlay.receiveHostUpdate,
     showToast: (msg, ms) => transfer.showToast(msg, ms),
     restoreStageFocus,
+    canControl,
   });
   displaySwitcher = installDisplaySwitcher({
     toolbar,
@@ -779,6 +889,8 @@ function startViewer() {
     refreshBadges();
     if (prefs) refreshSound();
     refreshPin();
+    renderControlStatus();
+    overlay?.refreshUnlockControl?.();
     const activeFS = Boolean(document.fullscreenElement);
     setLabel('full', activeFS ? t('toolbar.exitFullscreen') : t('toolbar.fullscreen'));
     if (panel.open) panels.closePanel();

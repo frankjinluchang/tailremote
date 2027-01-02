@@ -355,6 +355,7 @@ def main() -> int:
                 "autoInstall": False,
                 "releaseUrl": notify_release_url,
             }
+            offers_before_notify_load = len(offer_requests)
             cdp.evaluate(
                 """(() => {
                   window.__notifyOpened = [];
@@ -377,7 +378,13 @@ def main() -> int:
                     " return b && !b.hidden ? b.title : ''; })()",
                     session_id,
                 )
-                if pill_title == "Update available: v1.1.0":
+                # The pill title can already match from the earlier update
+                # check; wait for the reconnect to finish loading the display
+                # and reach its offer before clicking the toolbar icon.
+                if (
+                    pill_title == "Update available: v1.1.0"
+                    and len(offer_requests) > offers_before_notify_load
+                ):
                     break
                 time.sleep(0.05)
             else:

@@ -591,9 +591,18 @@ PRELOAD_SCRIPT = r"""
     pointerSeq: 0,
     peer: null,
     sessionId: null,
+    sessionToken: null,
     channels: {},
     channelErrors: [],
     channelCloses: [],
+    authHeaders() {
+      const s = window.__smoke;
+      if (!s?.sessionId || !s?.sessionToken) return {};
+      return {
+        'X-TailRemote-Session': s.sessionId,
+        'X-TailRemote-Session-Token': s.sessionToken,
+      };
+    },
   };
 
   const origFetch = window.fetch.bind(window);
@@ -612,6 +621,8 @@ PRELOAD_SCRIPT = r"""
         const sid = body?.sessionID || body?.id;
         if (typeof sid === 'string' && sid) {
           window.__smoke.sessionId = sid;
+          window.__smoke.sessionToken =
+            typeof body?.sessionToken === 'string' && body.sessionToken ? body.sessionToken : null;
         }
       }
     } catch (_) {}

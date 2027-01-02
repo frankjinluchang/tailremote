@@ -156,6 +156,11 @@ class SessionManagerAudioTest {
             return 1
         }
 
+        override fun sendDataChannelText(handle: Long, text: String): Int = synchronized(mu) {
+            noteUseLocked(handle)
+            1
+        }
+
         override fun stats(handle: Long): String = synchronized(mu) {
             noteUseLocked(handle)
             statsByHandle[handle] ?: STATS_NO_AUDIO

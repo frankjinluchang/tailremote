@@ -84,11 +84,13 @@ Session::Session(Rtc& rtc, Display display, int fps, int maxBitrate, bool showCu
         timerPeriodActive_ = true;
     }
     http::globalTransferPacer().sessionStarted();
+    startSendLoop();
 }
 
 Session::~Session() {
     closeSession();
     if (textFocus_) textFocus_->stop();
+    stopSendLoop();
     const bool hadTransport = (transport_ != nullptr);
     if (hadTransport) http::globalTransferPacer().sessionEnded();
     loopback_.stop();
@@ -111,7 +113,12 @@ Session::~Session() {
 }
 
 void Session::closeSession() {
-    closed_.store(true, std::memory_order_release);
+    const bool wasClosed = closed_.exchange(true, std::memory_order_acq_rel);
+    if (!wasClosed) {
+        if (auto control = controlArbiter_.lock()) {
+            control->setConnected(controlSessionId_, false);
+        }
+    }
     input_.close();
 }
 
@@ -121,6 +128,11 @@ void Session::onConnectedCb(void* ud) {
     self->connected_.store(true, std::memory_order_release);
     self->connectedAtMs_.store(GetTickCount64(), std::memory_order_release);
     self->stats->forceKeyFrame.store(true, std::memory_order_release);
+    if (!self->closed_.load(std::memory_order_acquire)) {
+        if (auto control = self->controlArbiter_.lock()) {
+            control->setConnected(self->controlSessionId_, true);
+        }
+    }
 }
 
 void Session::onDisconnectedCb(void* ud) {
@@ -164,9 +176,15 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
+    auto control = self->controlArbiter_.lock();
     if (data[0] >= TR_WIRE_OP_MOUSE_MOVE && data[0] <= TR_WIRE_OP_PEN) {
-        self->input_.receiveBinary(data, len);
-        if (self->textFocus_ &&
+        bool accepted = false;
+        if (control) {
+            accepted = control->runInputIfHolder(self->controlSessionId_, [&] {
+                self->input_.receiveBinary(data, len);
+            });
+        }
+        if (accepted && self->textFocus_ &&
             ((len == 11 && data[0] == TR_WIRE_OP_MOUSE_UP && data[2] == 0) ||
              (len == 20 && data[0] == TR_WIRE_OP_PEN && (data[1] & 0x03u) == TR_WIRE_PEN_UP))) {
             self->textFocus_->request(self->input_.bounds());
@@ -188,21 +206,38 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
         return;
     }
     if (msg == "sas") {
-        const uint64_t now = GetTickCount64();
-        uint64_t prev = self->lastSasReqMs_.load(std::memory_order_relaxed);
-        while (prev == 0 || (now >= prev && (now - prev) >= 500ULL)) {
-            const uint64_t next = now == 0 ? 1ULL : now;
-            if (self->lastSasReqMs_.compare_exchange_weak(
-                    prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                self->input_.release();
-                const bool ok = triggerRemoteSas();
+        if (!control) return;
+        const auto outcome = control->handleSas(self->controlSessionId_, [&] {
+            self->input_.release();
+            return triggerRemoteSas();
+        });
+        if (outcome.allowed) {
+            uint8_t frame[2];
+            const size_t n = tr_wire_encode_sas_result(outcome.sasOk, frame);
+            self->sendBinary(frame, n);
+        } else {
+            if (outcome.sendDenied) self->sendMessage(controlDeniedJson("sas", outcome.epoch));
+            if (outcome.sendLegacyFailure) {
                 uint8_t frame[2];
-                const size_t n = tr_wire_encode_sas_result(ok, frame);
+                const size_t n = tr_wire_encode_sas_result(false, frame);
                 self->sendBinary(frame, n);
-                break;
             }
         }
         return;
+    }
+    const auto controlKind = classifyControlFrame(msg);
+    if (controlKind == ControlFrameKind::Invalid) {
+        if (control) control->noteInvalidControlFrame();
+        return;
+    }
+    if (controlKind == ControlFrameKind::Legacy || !control) return;
+    if (controlKind == ControlFrameKind::Hello) {
+        control->handleHello(self->controlSessionId_);
+    } else if (controlKind == ControlFrameKind::Take) {
+        control->handleTake(self->controlSessionId_);
+    } else if (controlKind == ControlFrameKind::Release) {
+        const auto outcome = control->handleRelease(self->controlSessionId_);
+        if (outcome.sendDenied) self->sendMessage(controlDeniedJson("release", outcome.epoch));
     }
 }
 
@@ -515,18 +550,113 @@ void Session::displayChanged() {
     sendMessage("display-configuration-changed");
 }
 
+void Session::setControlSession(std::weak_ptr<ControlArbiter> arbiter, std::string sessionId) {
+    controlArbiter_ = std::move(arbiter);
+    controlSessionId_ = std::move(sessionId);
+}
+
 void Session::sendMessage(const std::string& text) {
-    if (!transport_ || !dcOpen_.load(std::memory_order_acquire)) return;
-    tailrtc_send_datachannel(transport_, text.data(), text.size());
+    if (closed_.load(std::memory_order_acquire) || !dcOpen_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard lock(sendMutex_);
+        if (sendStop_ || closed_.load(std::memory_order_acquire) ||
+            !dcOpen_.load(std::memory_order_acquire)) return;
+        SendItem item;
+        item.kind = SendKind::Text;
+        item.text = text;
+        sendQueue_.push_back(std::move(item));
+    }
+    sendCv_.notify_one();
 }
 
 void Session::sendBinary(const uint8_t* data, size_t len) {
-    if (!transport_ || !dcOpen_.load(std::memory_order_acquire) || !data || len == 0) return;
-    tailrtc_send_datachannel_binary(transport_, data, len);
+    if (!data || len == 0 || closed_.load(std::memory_order_acquire) ||
+        !dcOpen_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard lock(sendMutex_);
+        if (sendStop_ || closed_.load(std::memory_order_acquire) ||
+            !dcOpen_.load(std::memory_order_acquire)) return;
+        SendItem item;
+        item.kind = SendKind::Binary;
+        item.binary.assign(data, data + len);
+        sendQueue_.push_back(std::move(item));
+    }
+    sendCv_.notify_one();
 }
 
 void Session::sendBinary(const std::vector<uint8_t>& data) {
     sendBinary(data.data(), data.size());
+}
+
+void Session::enqueueControlState(uint64_t epoch, std::string json) {
+    if (closed_.load(std::memory_order_acquire) || !dcOpen_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard lock(sendMutex_);
+        if (sendStop_ || closed_.load(std::memory_order_acquire) ||
+            !dcOpen_.load(std::memory_order_acquire)) return;
+        if (hasLastStateEpoch_ && epoch < lastStateEpoch_) return;
+        bool pendingState = false;
+        for (const auto& item : sendQueue_) {
+            if (item.kind == SendKind::ControlState) {
+                pendingState = true;
+                break;
+            }
+        }
+        if (hasLastStateEpoch_ && epoch == lastStateEpoch_ && pendingState) return;
+        for (auto it = sendQueue_.begin(); it != sendQueue_.end();) {
+            if (it->kind == SendKind::ControlState) it = sendQueue_.erase(it);
+            else ++it;
+        }
+        hasLastStateEpoch_ = true;
+        lastStateEpoch_ = epoch;
+        SendItem item;
+        item.kind = SendKind::ControlState;
+        item.epoch = epoch;
+        item.text = std::move(json);
+        sendQueue_.push_back(std::move(item));
+    }
+    sendCv_.notify_one();
+}
+
+void Session::cancelControlInput() {
+    input_.release();
+}
+
+void Session::startSendLoop() {
+    if (sendThread_.joinable()) return;
+    sendThread_ = std::thread([this] { sendLoop(); });
+}
+
+void Session::stopSendLoop() {
+    {
+        std::lock_guard lock(sendMutex_);
+        sendStop_ = true;
+        sendQueue_.clear();
+    }
+    sendCv_.notify_all();
+    if (sendThread_.joinable()) sendThread_.join();
+}
+
+void Session::sendLoop() {
+    std::unique_lock lock(sendMutex_);
+    for (;;) {
+        sendCv_.wait(lock, [this] { return sendStop_ || !sendQueue_.empty(); });
+        if (sendStop_) return;
+        SendItem item = std::move(sendQueue_.front());
+        sendQueue_.pop_front();
+        const bool canSend = transport_ != nullptr && dcOpen_.load(std::memory_order_acquire) &&
+                             !closed_.load(std::memory_order_acquire);
+        tailrtc_t* transport = transport_;
+        lock.unlock();
+        if (canSend) {
+            if (item.kind == SendKind::Binary) {
+                tailrtc_send_datachannel_binary(transport, item.binary.data(), item.binary.size());
+            } else {
+                tailrtc_send_datachannel(transport, item.text.data(), item.text.size());
+            }
+        }
+        lock.lock();
+    }
 }
 
 bool Session::expired() const {

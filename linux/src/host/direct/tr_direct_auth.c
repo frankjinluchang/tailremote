@@ -18,6 +18,7 @@ typedef struct tr_grant {
     char cookie[65];
     char id[33];
     char credential_id[65];
+    char name[129];
     bool tls;
     tr_auth_transport_t transport;
     char ip[64];
@@ -444,6 +445,18 @@ bool tr_auth_valid_locked(tr_host_t *h, const char *id, tr_auth_transport_t tran
     return true;
 }
 
+/* Raw approval-device label for this grant. The control arbiter sanitizes it
+ * when capturing a session at offer time. */
+bool tr_auth_grant_label_locked(tr_host_t *h, const char *id, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (!id || !id[0]) return false;
+    grant_t *g = find_grant(h, id);
+    if (!g || !g->name[0]) return false;
+    snprintf(out, cap, "%s", g->name);
+    return true;
+}
+
 /* ---- device decisions ---- */
 
 static bool generate_code_locked(tr_host_t *h, char out[7]) {
@@ -591,6 +604,7 @@ static bool authenticate_locked(tr_host_t *h, const tailhttp_req_t *req,
     if (!g) { wipe(cookie, sizeof(cookie)); return false; }
     snprintf(g->cookie, sizeof(g->cookie), "%s", cookie);
     snprintf(g->credential_id, sizeof(g->credential_id), "%s", dev.id);
+    snprintf(g->name, sizeof(g->name), "%s", dev.name);
     g->transport = transport;
     g->tls = secure;
     snprintf(g->ip, sizeof(g->ip), "%s", ip);
@@ -732,6 +746,7 @@ static int pair_result_locked(tr_host_t *h, const tailhttp_req_t *req,
     }
     snprintf(g->cookie, sizeof(g->cookie), "%s", match->cookie);
     snprintf(g->credential_id, sizeof(g->credential_id), "%s", match->device_id);
+    snprintf(g->name, sizeof(g->name), "%s", match->name);
     bool native = strcmp(match->platform, "web") != 0 && is_hex64(match->secret);
     if (native) {
         snprintf(res->json, sizeof(res->json),
@@ -777,6 +792,7 @@ static int credential_login_locked(tr_host_t *h, const tailhttp_req_t *req,
     g->tls = secure;
     snprintf(g->ip, sizeof(g->ip), "%s", ip);
     snprintf(g->credential_id, sizeof(g->credential_id), "%s", dev.id);
+    snprintf(g->name, sizeof(g->name), "%s", dev.name);
     strcpy(res->json, "{\"ok\":true}");
     if (!add_cookie_grant_locked(h, g, res)) {
         wipe(g, sizeof(*g)); free(g); return 500;

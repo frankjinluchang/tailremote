@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "Melde dich an deinem Linux-Desktop an, um die Übertragung zu starten.",
   "conn.desktopRoot": "Melde dich an deinem Linux-Desktop an und starte TailRemote mit deinem normalen Benutzerkonto statt als root.",
   "conn.noWebRTC": "Dieser Browser kann den Remote-Desktop nicht anzeigen. Versuchen Sie einen anderen Browser.",
-  "conn.activeOtherTab": "Dieser Bildschirm ist in einem anderen Tab aktiv.",
   "conn.directionSwitched": "Steuerung wurde auf den anderen Desktop übertragen.",
   "conn.lost": "Verbindung unterbrochen.",
   "unlock.title": "Desktop entsperren",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "Host wird auf v{version} aktualisiert…",
   "update.reconnectingSub": "Verbindung wird nach dem Neustart automatisch wiederhergestellt.",
   "update.completedToast": "Host auf v{version} aktualisiert",
-  "update.failed": "Host-Update fehlgeschlagen."
+  "update.failed": "Host-Update fehlgeschlagen.",
+  "control.connecting": "Verbinden…",
+  "control.youControl": "Du hast die Steuerung",
+  "control.watchOnly": "Nur Ansicht: {label} steuert",
+  "control.noController": "Niemand steuert",
+  "control.take": "Übernehmen",
+  "control.release": "Freigeben",
+  "control.anotherViewer": "Ein anderer Betrachter",
+  "control.denied": "Du hast keine Steuerung.",
+  "control.takenToast": "Du hast die Steuerung.",
+  "control.releasedToast": "Du hast die Steuerung freigegeben.",
+  "control.lostToast": "Du hast die Steuerung verloren.",
+  "control.takeControlToUnlock": "Übernimm die Steuerung zum Entsperren",
+  "control.reloadRequired": "Lade den Viewer neu, um diese Aktion zu verwenden."
 }

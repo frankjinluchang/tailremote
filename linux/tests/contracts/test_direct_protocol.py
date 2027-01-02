@@ -23,6 +23,7 @@ del sys.argv[1:3]
 DEVICE = {"name": "iPad", "platform": "iPadOS"}
 TAILNET = {"Host": "desk.ts.net:7443", "X-Forwarded-For": "100.64.0.2"}
 CLEAR_COOKIE = "tr_sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+SERVE_ORIGIN = "https://desk.ts.net:7443"
 PERSISTENT_COOKIE = re.compile(
     r"^tr_sess=([0-9a-f]{64}); Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000; Secure$")
 OFFER_SDP = "\r\n".join([
@@ -70,9 +71,19 @@ class DirectProtocol(unittest.TestCase):
             self.env.pop(name, None)
 
     @contextlib.contextmanager
-    def host(self, mode="on"):
+    def host(self, mode="on", *, connect=False, can_unlock=False,
+             unlock_password=None, unlock_apply_fail=False):
+        env = dict(self.env)
+        if connect:
+            env["TAILREMOTE_TEST_CONNECT"] = "1"
+        if can_unlock:
+            env["TAILREMOTE_TEST_CAN_UNLOCK"] = "1"
+        if unlock_password is not None:
+            env["TAILREMOTE_TEST_UNLOCK_PASSWORD"] = unlock_password
+        if unlock_apply_fail:
+            env["TAILREMOTE_TEST_UNLOCK_APPLY_FAIL"] = "1"
         with subprocess.Popen([HOST, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              env=self.env, cwd=str(REPO_ROOT)) as proc:
+                              env=env, cwd=str(REPO_ROOT)) as proc:
             self.proc = proc
             line = proc.stdout.readline()
             self.assertTrue(line, "host produced no port line")
@@ -249,14 +260,53 @@ class DirectProtocol(unittest.TestCase):
         self.assertNotIn("scope", data)
         return self.session(headers.get("set-cookie"))
 
-    def make_offer(self, *, tls=False, tailnet=False, cookie, client_id="probe"):
+    def approve_via_cli(self, *, tls=False, tailnet=False):
+        handle = self.pair_request(tls=tls, tailnet=tailnet)
+        res = self.cli(["access", "approve", handle["code"]])
+        self.assertIn("Approved pending request", res.stdout)
+        data, headers = self.wait_result(handle, tls=tls, tailnet=tailnet)
+        self.assertIs(data.get("ok"), True)
+        self.assertNotIn("scope", data)
+        return self.session(headers.get("set-cookie"))
+
+    def offer_raw(self, *, tls=False, tailnet=False, cookie, client_id="probe",
+                  body_extra=None, expected=200):
         origin = f"https://127.0.0.1:{self.direct}" if tls else "https://desk.ts.net:7443"
-        status, data, _ = self.call(
-            "/api/offer",
-            {"displayID": "monitor", "clientId": client_id, "sdp": OFFER_SDP, "fps": 30},
-            tls=tls, tailnet=tailnet, cookie=cookie, headers={"Origin": origin})
-        self.assertEqual(status, 200, data)
+        body = {"displayID": "monitor", "clientId": client_id, "sdp": OFFER_SDP, "fps": 30}
+        if body_extra:
+            body.update(body_extra)
+        status, data, headers = self.call(
+            "/api/offer", body,
+            tls=tls, tailnet=tailnet, cookie=cookie, headers={"Origin": origin},
+            status=expected)
+        self.assertEqual(status, expected, data)
+        return data, headers
+
+    def make_offer(self, *, tls=False, tailnet=False, cookie, client_id="probe"):
+        data, _ = self.offer_raw(tls=tls, tailnet=tailnet, cookie=cookie, client_id=client_id)
         return data["sdp"]
+
+    def remote_status(self, cookie, *, tls=False, tailnet=False):
+        _, data, _ = self.call("/api/status", tls=tls, tailnet=tailnet, cookie=cookie)
+        return data
+
+    def local_status(self):
+        _, data, _ = self.admin_call("GET", "/api/status")
+        return data
+
+    @staticmethod
+    def session_headers(sid, token):
+        return {"X-TailRemote-Session": sid, "X-TailRemote-Session-Token": token}
+
+    def wait_for_status(self, cookie, predicate, *, tls=False, tailnet=False, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        last = None
+        while time.monotonic() < deadline:
+            last = self.remote_status(cookie, tls=tls, tailnet=tailnet)
+            if predicate(last):
+                return last
+            time.sleep(0.02)
+        self.fail(f"status condition not reached: {last}")
 
     @staticmethod
     def offer_candidate_ips(sdp):
@@ -1353,6 +1403,451 @@ class DirectProtocol(unittest.TestCase):
             self.assertNotIn(("DNS", "desk.tailnet.ts.net"), sans3)
             self.assertIn(("IP Address", "100.64.0.1"), sans3)
             self.assertIn(("IP Address", "fd7a:115c:a1e0::1"), sans3)
+
+    def test_offer_session_tokens_and_status_shapes(self):
+        with self.host():
+            cookie = self.approve_device(tailnet=True)
+            first, first_headers = self.offer_raw(tailnet=True, cookie=cookie)
+            second, second_headers = self.offer_raw(tailnet=True, cookie=cookie)
+            for data, headers in ((first, first_headers), (second, second_headers)):
+                self.assertEqual(set(data), {"sessionID", "sdp", "sessionToken"})
+                self.assertRegex(data["sessionID"], r"^[0-9a-f]{32}$")
+                self.assertRegex(data["sessionToken"], r"^[0-9a-f]{64}$")
+                self.assertNotEqual(data["sessionID"], data["sessionToken"])
+                self.assertIn("no-store", headers.get("cache-control", ""))
+            self.assertNotEqual(first["sessionID"], second["sessionID"])
+            self.assertNotEqual(first["sessionToken"], second["sessionToken"])
+
+            _, remote, _ = self.call("/api/status", tailnet=True, cookie=cookie)
+            self.assertNotIn("unlockAudit", remote)
+            self.assertEqual(len(remote["sessions"]), 2)
+            for row in remote["sessions"]:
+                self.assertNotIn("id", row)
+            control = remote["inputControl"]
+            self.assertEqual(set(control), {"epoch", "controller", "counters"})
+            self.assertEqual(control["epoch"], 0)
+            self.assertIsNone(control["controller"])
+            self.assertEqual(set(control["counters"]), {
+                "inputDroppedNotController", "controlTakeovers", "controlReleases",
+                "gatedDenials", "reloadRequiredDenials", "invalidControlFrames",
+                "rateLimited"})
+            self.assertEqual(set(control["counters"]["gatedDenials"]), {
+                "unlock", "wake", "clipboard", "upload", "dropTarget", "display"})
+            self.assertEqual(control["counters"], {
+                "inputDroppedNotController": 0, "controlTakeovers": 0,
+                "controlReleases": 0,
+                "gatedDenials": {"unlock": 0, "wake": 0, "clipboard": 0,
+                                 "upload": 0, "dropTarget": 0, "display": 0},
+                "reloadRequiredDenials": 0, "invalidControlFrames": 0,
+                "rateLimited": 0})
+
+            _, local, _ = self.admin_call("GET", "/api/status")
+            self.assertEqual({row["id"] for row in local["sessions"]},
+                             {first["sessionID"], second["sessionID"]})
+            self.assertEqual(local["inputControl"], control)
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 0, "preSessionSuccesses": 0,
+                "preSessionDenials": 0, "preSessionLimited": 0})
+            serialized = json.dumps(remote) + json.dumps(local)
+            for token in (first["sessionToken"], second["sessionToken"]):
+                self.assertNotIn(token, serialized)
+
+    def test_session_http_token_binding_and_own_routes(self):
+        with self.host():
+            cookie_a = self.approve_device(tailnet=True)
+            cookie_b = self.approve_device(tailnet=True)
+            a1, _ = self.offer_raw(tailnet=True, cookie=cookie_a)
+            a2, _ = self.offer_raw(tailnet=True, cookie=cookie_a)
+            b1, _ = self.offer_raw(tailnet=True, cookie=cookie_b)
+            sid1, tok1 = a1["sessionID"], a1["sessionToken"]
+            sid2, tok2 = a2["sessionID"], a2["sessionToken"]
+            sid3, tok3 = b1["sessionID"], b1["sessionToken"]
+            h1 = self.session_headers(sid1, tok1)
+            h2 = self.session_headers(sid2, tok2)
+            h3 = self.session_headers(sid3, tok3)
+            origin = {"Origin": SERVE_ORIGIN}
+
+            def clipboard(headers, *, cookie=cookie_a, status=403):
+                return self.call("/api/clipboard", {"text": "x"}, tailnet=True,
+                                 cookie=cookie, headers={**headers, **origin},
+                                 status=status)
+
+            reload_body = {"error": "Reload the viewer to use this action.",
+                           "code": "viewer-reload-required"}
+            _, data, _ = clipboard({})
+            self.assertEqual(data, reload_body)
+            clipboard({"X-TailRemote-Session": sid1})
+            clipboard({"X-TailRemote-Session-Token": tok1})
+            clipboard({"X-TailRemote-Session": "z" * 32,
+                       "X-TailRemote-Session-Token": tok1})
+            clipboard({"X-TailRemote-Session": sid1,
+                       "X-TailRemote-Session-Token": "a" * 63})
+            clipboard({"X-TailRemote-Session": "0" * 32,
+                       "X-TailRemote-Session-Token": tok1})
+            clipboard({"X-TailRemote-Session": sid2,
+                       "X-TailRemote-Session-Token": tok1})
+            clipboard(h1, cookie=cookie_b)
+
+            # Watch-only sessions may use their own session routes.
+            _, stats, _ = self.call(f"/api/sessions/{sid1}/stats", tailnet=True,
+                                    cookie=cookie_a, headers=h1)
+            self.assertIn("framesEncoded", stats)
+            _, stream, _ = self.call(f"/api/sessions/{sid1}/stream", {},
+                                     tailnet=True, cookie=cookie_a,
+                                     headers={**h1, **origin})
+            self.assertEqual(stream, {})
+            _, _, _ = self.call(f"/api/sessions/{sid1}/display",
+                                {"displayId": "monitor", "fps": 30}, tailnet=True,
+                                cookie=cookie_a, headers={**h1, **origin},
+                                status=None)
+            # Path id must match the token-bound session id.
+            self.call(f"/api/sessions/{sid2}/stats", tailnet=True,
+                      cookie=cookie_a, headers=h1, status=403)
+            self.call(f"/api/sessions/not-a-sid/stats", tailnet=True,
+                      cookie=cookie_a, headers=h1, status=403)
+
+            # Closing another grant's own session is allowed watch-only.
+            _, closed, _ = self.call(f"/api/sessions/{sid3}", method="DELETE",
+                                     tailnet=True, cookie=cookie_b,
+                                     headers={**h3, **origin})
+            self.assertEqual(closed, {})
+            clipboard(h3, cookie=cookie_b)
+            # Closing our second session works too; afterwards its token is dead.
+            _, closed, _ = self.call(f"/api/sessions/{sid2}", method="DELETE",
+                                     tailnet=True, cookie=cookie_a,
+                                     headers={**h2, **origin})
+            self.assertEqual(closed, {})
+            clipboard(h2)
+
+            control = self.local_status()["inputControl"]
+            self.assertEqual(control["epoch"], 0)
+            self.assertIsNone(control["controller"])
+            self.assertEqual(control["counters"], {
+                "inputDroppedNotController": 0, "controlTakeovers": 0,
+                "controlReleases": 0,
+                "gatedDenials": {"unlock": 0, "wake": 0, "clipboard": 0,
+                                 "upload": 0, "dropTarget": 0, "display": 0},
+                "reloadRequiredDenials": 12, "invalidControlFrames": 0,
+                "rateLimited": 0})
+            # Deleted sessions are gone; the surviving owner sees only its own.
+            self.assertEqual([row["id"] for row in self.local_status()["sessions"]],
+                             [sid1])
+            remote = self.remote_status(cookie_a, tailnet=True)
+            self.assertEqual(len(remote["sessions"]), 1)
+            self.assertNotIn("id", remote["sessions"][0])
+
+    def test_holder_watch_only_and_old_viewer_gates(self):
+        with self.host(connect=True):
+            cookie = self.approve_device(tailnet=True)
+            holder, holder_headers = self.offer_raw(tailnet=True, cookie=cookie)
+            sid1, tok1 = holder["sessionID"], holder["sessionToken"]
+            h1 = self.session_headers(sid1, tok1)
+            origin = {"Origin": SERVE_ORIGIN}
+            status = self.wait_for_status(
+                cookie, lambda s: s["inputControl"]["controller"] is not None,
+                tailnet=True)
+            control = status["inputControl"]
+            self.assertEqual(control["epoch"], 1)
+            self.assertEqual(control["controller"]["label"], "iPad")
+            self.assertIsInstance(control["controller"]["sinceMs"], int)
+
+            second, _ = self.offer_raw(tailnet=True, cookie=cookie)
+            sid2, tok2 = second["sessionID"], second["sessionToken"]
+            h2 = self.session_headers(sid2, tok2)
+
+            # Holder passes the gate into each handler.
+            _, _, _ = self.call("/api/clipboard", {"text": "holder"}, tailnet=True,
+                                cookie=cookie, headers={**h1, **origin}, status=None)
+            _, drop, _ = self.call("/api/drop-target?x=0.5&y=0.5", tailnet=True,
+                                   cookie=cookie, headers={**h1, **origin})
+            self.assertIn("kind", drop)
+            _, drag, _ = self.call("/api/drop-target", {"x": 0.5, "y": 0.5},
+                                   tailnet=True, cookie=cookie,
+                                   headers={**h1, **origin})
+            self.assertIn("kind", drag)
+            # GET drop-target is same-origin gated before the control gate.
+            _, no_origin, _ = self.call("/api/drop-target?x=0.5&y=0.5",
+                                        tailnet=True, cookie=cookie,
+                                        headers=h1, status=403)
+            self.assertEqual(no_origin["error"],
+                             "Open this action from TailRemote.")
+            _, same_origin, _ = self.call(
+                "/api/drop-target?x=0.5&y=0.5", tailnet=True, cookie=cookie,
+                headers={**h1, "Sec-Fetch-Site": "same-origin"})
+            self.assertIn("kind", same_origin)
+            self.call("/api/files/upload", raw_body=b"x", tailnet=True,
+                      cookie=cookie, headers={**h1, **origin}, status=None)
+            _, mode, _ = self.call("/api/displays/monitor/mode",
+                                   {"sessionID": sid1, "width": 1280, "height": 720},
+                                   tailnet=True, cookie=cookie,
+                                   headers={**h1, **origin}, status=None)
+            self.assertEqual(mode["error"],
+                             "Display mode changes are only supported on virtual displays.")
+            _, wake, _ = self.call("/api/wake", {"mac": "bad"}, tailnet=True,
+                                   cookie=cookie, headers={**h1, **origin},
+                                   status=400)
+            self.assertIn("Invalid MAC", wake["error"])
+            _, limited, _ = self.call("/api/wake", {"mac": "bad"}, tailnet=True,
+                                      cookie=cookie, headers={**h1, **origin},
+                                      status=429)
+            self.assertEqual(limited, {"error": "Too many wake requests.",
+                                       "code": "rate-limited"})
+            _, unlock, _ = self.call("/api/unlock", {"password": "x"}, tailnet=True,
+                                     cookie=cookie, headers={**h1, **origin},
+                                     status=409)
+            self.assertEqual(unlock["code"], "unlock-unavailable")
+            _, mismatch, _ = self.call("/api/displays/monitor/mode",
+                                       {"sessionID": sid2, "width": 1280, "height": 720},
+                                       tailnet=True, cookie=cookie,
+                                       headers={**h1, **origin}, status=403)
+            self.assertEqual(mismatch["code"], "viewer-reload-required")
+
+            # Watch-only live session: valid binding, control-required.
+            control_required = {"error": "You do not have control.",
+                                "code": "control-required"}
+            for path, body, method in (
+                ("/api/unlock", {"password": "x"}, "POST"),
+                ("/api/wake", {"mac": "bad"}, "POST"),
+                ("/api/clipboard", {"text": "x"}, "POST"),
+                ("/api/clipboard", {"text": "x"}, "PUT"),
+                ("/api/files/upload", b"x", "POST"),
+                ("/api/drop-target?x=0.5&y=0.5", None, "GET"),
+                ("/api/drop-target", {"x": 0.5, "y": 0.5}, "POST"),
+                ("/api/displays", {"width": 1280, "height": 720}, "POST"),
+                ("/api/displays/monitor", None, "DELETE"),
+                ("/api/displays/monitor/mode",
+                 {"width": 1280, "height": 720}, "POST"),
+                ("/api/displays/virtual",
+                 {"width": 1280, "height": 720}, "POST"),
+            ):
+                kwargs = {"tailnet": True, "cookie": cookie,
+                          "headers": {**h2, **origin}, "status": 403}
+                if isinstance(body, bytes):
+                    _, data, _ = self.call(path, raw_body=body, method=method, **kwargs)
+                else:
+                    _, data, _ = self.call(path, body, method=method, **kwargs)
+                self.assertEqual(data, control_required, path)
+
+            # Old viewer: every gated and own-session route requires a reload.
+            reload_body = {"error": "Reload the viewer to use this action.",
+                           "code": "viewer-reload-required"}
+            for path, body, method in (
+                ("/api/unlock", {"password": "x"}, "POST"),
+                ("/api/wake", {"mac": "bad"}, "POST"),
+                ("/api/clipboard", {"text": "x"}, "POST"),
+                ("/api/clipboard", {"text": "x"}, "PUT"),
+                ("/api/files/upload", b"x", "POST"),
+                ("/api/drop-target?x=0.5&y=0.5", None, "GET"),
+                ("/api/drop-target", {"x": 0.5, "y": 0.5}, "POST"),
+                ("/api/displays", {"width": 1280, "height": 720}, "POST"),
+                ("/api/displays/monitor", None, "DELETE"),
+                ("/api/displays/monitor/mode",
+                 {"width": 1280, "height": 720}, "POST"),
+                ("/api/displays/virtual",
+                 {"width": 1280, "height": 720}, "POST"),
+                (f"/api/sessions/{sid1}/stats", None, "GET"),
+                (f"/api/sessions/{sid2}", None, "DELETE"),
+            ):
+                kwargs = {"tailnet": True, "cookie": cookie,
+                          "headers": origin, "status": 403}
+                if isinstance(body, bytes):
+                    _, data, _ = self.call(path, raw_body=body, method=method, **kwargs)
+                else:
+                    _, data, _ = self.call(path, body, method=method, **kwargs)
+                self.assertEqual(data, reload_body, path)
+
+            # Read-only authenticated GETs stay tokenless.
+            _, clip, _ = self.call("/api/clipboard", tailnet=True, cookie=cookie)
+            self.assertIn("text", clip)
+
+            # Direct wake keeps its existing tailnet-only rejection.
+            direct_cookie = self.approve_device(tls=True)
+            _, direct_wake, _ = self.call(
+                "/api/wake", {"mac": "bad"}, tls=True, cookie=direct_cookie,
+                headers={"Origin": f"https://127.0.0.1:{self.direct}"}, status=403)
+            self.assertEqual(direct_wake["error"], "Tailnet access required.")
+
+            local = self.local_status()
+            self.assertEqual(local["inputControl"], {
+                "epoch": 1,
+                "controller": local["inputControl"]["controller"],
+                "counters": {
+                    "inputDroppedNotController": 0, "controlTakeovers": 0,
+                    "controlReleases": 0,
+                    "gatedDenials": {"unlock": 1, "wake": 1, "clipboard": 2,
+                                     "upload": 1, "dropTarget": 2, "display": 4},
+                    "reloadRequiredDenials": 14, "invalidControlFrames": 0,
+                    "rateLimited": 1}})
+            self.assertEqual(local["inputControl"]["controller"]["label"], "iPad")
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 0, "preSessionSuccesses": 0,
+                "preSessionDenials": 0, "preSessionLimited": 0})
+            remote = self.remote_status(cookie, tailnet=True)
+            self.assertEqual(remote["inputControl"], local["inputControl"])
+            self.assertNotIn("unlockAudit", remote)
+            self.assertEqual(len(remote["sessions"]), 2)
+            for row in remote["sessions"]:
+                self.assertNotIn("id", row)
+
+    def test_locked_presession_unlock_flow(self):
+        zero_audit = {"preSessionAttempts": 0, "preSessionSuccesses": 0,
+                      "preSessionDenials": 0, "preSessionLimited": 0}
+        with self.host("locked", can_unlock=True, unlock_password="open-sesame"):
+            cookie = self.approve_via_cli(tailnet=True)
+            local = self.local_status()
+            self.assertTrue(local["sessionLocked"])
+            self.assertTrue(local["canUnlock"])
+            self.assertEqual(local["sessions"], [])
+            self.assertEqual(local["inputControl"]["epoch"], 0)
+            self.assertIsNone(local["inputControl"]["controller"])
+            self.assertEqual(local["unlockAudit"], zero_audit)
+            remote = self.remote_status(cookie, tailnet=True)
+            self.assertNotIn("unlockAudit", remote)
+            self.assertTrue(remote["sessionLocked"])
+            self.assertTrue(remote["canUnlock"])
+            self.assertEqual(remote["sessions"], [])
+
+            locked_offer, _ = self.offer_raw(tailnet=True, cookie=cookie, expected=409)
+            self.assertEqual(locked_offer["code"], "session-locked")
+            self.assertNotIn("sessionToken", locked_offer)
+
+            # Origin guard and authentication run before the pre-session handler.
+            _, data, _ = self.call("/api/unlock", {"password": "open-sesame"},
+                                   tailnet=True, cookie=cookie, status=403)
+            self.assertEqual(data["error"], "Open this action from TailRemote.")
+            _, data, _ = self.call("/api/unlock", {"password": "open-sesame"},
+                                   tailnet=True, cookie=cookie,
+                                   headers={"Origin": "https://evil.example"},
+                                   status=403)
+            self.assertEqual(data["error"], "Open this action from TailRemote.")
+            self.call("/api/unlock", {"password": "open-sesame"}, tailnet=True,
+                      headers={"Origin": SERVE_ORIGIN}, status=401)
+            self.assertEqual(self.local_status()["unlockAudit"], zero_audit)
+
+            _, wrong, _ = self.call("/api/unlock", {"password": "wrong"}, tailnet=True,
+                                    cookie=cookie, headers={"Origin": SERVE_ORIGIN},
+                                    status=401)
+            self.assertEqual(wrong, {"error": "Incorrect password. Try again.",
+                                     "code": "unlock-incorrect"})
+            self.assertEqual(self.local_status()["unlockAudit"], {
+                "preSessionAttempts": 1, "preSessionSuccesses": 0,
+                "preSessionDenials": 1, "preSessionLimited": 0})
+
+            _, ok, headers = self.call(
+                "/api/unlock", {"password": "open-sesame"}, tailnet=True,
+                cookie=cookie, headers={"Sec-Fetch-Site": "same-origin"}, status=200)
+            self.assertEqual(ok, {})
+            self.assertIn("no-store", headers.get("cache-control", ""))
+            self.assertNotIn("set-cookie", headers)
+            local = self.local_status()
+            self.assertFalse(local["sessionLocked"])
+            self.assertEqual(local["sessions"], [])
+            self.assertEqual(local["inputControl"]["epoch"], 0)
+            self.assertIsNone(local["inputControl"]["controller"])
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 2, "preSessionSuccesses": 1,
+                "preSessionDenials": 1, "preSessionLimited": 0})
+
+            # After 200 the normal offer flow creates a session with its token.
+            offer, offer_headers = self.offer_raw(tailnet=True, cookie=cookie)
+            self.assertRegex(offer["sessionID"], r"^[0-9a-f]{32}$")
+            self.assertRegex(offer["sessionToken"], r"^[0-9a-f]{64}$")
+            self.assertIn("no-store", offer_headers.get("cache-control", ""))
+            remote = self.remote_status(cookie, tailnet=True)
+            self.assertFalse(remote["sessionLocked"])
+            self.assertEqual(len(remote["sessions"]), 1)
+            self.assertNotIn("id", remote["sessions"][0])
+            self.assertNotIn("unlockAudit", remote)
+            local = self.local_status()
+            self.assertEqual(len(local["sessions"]), 1)
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 2, "preSessionSuccesses": 1,
+                "preSessionDenials": 1, "preSessionLimited": 0})
+
+    def test_unlock_rate_limits_and_outcomes(self):
+        with self.host("locked", can_unlock=True, unlock_password="open-sesame"):
+            cookie_a = self.approve_via_cli(tailnet=True)
+            cookie_b = self.approve_via_cli(tailnet=True)
+            for _ in range(5):
+                _, data, _ = self.call(
+                    "/api/unlock", {"password": "wrong"}, tailnet=True,
+                    cookie=cookie_a, headers={"Origin": SERVE_ORIGIN}, status=401)
+                self.assertEqual(data["code"], "unlock-incorrect")
+            _, limited, _ = self.call(
+                "/api/unlock", {"password": "open-sesame"}, tailnet=True,
+                cookie=cookie_a, headers={"Origin": SERVE_ORIGIN}, status=429)
+            self.assertEqual(limited, {
+                "error": "Too many attempts. Try again in a minute.",
+                "code": "unlock-limited"})
+            # Per-grant counters: another grant is still allowed to try.
+            _, wrong, _ = self.call(
+                "/api/unlock", {"password": "wrong"}, tailnet=True,
+                cookie=cookie_b, headers={"Origin": SERVE_ORIGIN}, status=401)
+            self.assertEqual(wrong["code"], "unlock-incorrect")
+            _, ok, _ = self.call(
+                "/api/unlock", {"password": "open-sesame"}, tailnet=True,
+                cookie=cookie_b, headers={"Origin": SERVE_ORIGIN}, status=200)
+            self.assertEqual(ok, {})
+            local = self.local_status()
+            self.assertFalse(local["sessionLocked"])
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 8, "preSessionSuccesses": 1,
+                "preSessionDenials": 6, "preSessionLimited": 1})
+            offer, _ = self.offer_raw(tailnet=True, cookie=cookie_b)
+            self.assertRegex(offer["sessionToken"], r"^[0-9a-f]{64}$")
+
+        # Global PAM ceiling: 20 failures across grants limit an untouched grant.
+        with self.host("locked", can_unlock=True, unlock_password="open-sesame"):
+            cookies = [self.approve_via_cli(tailnet=True) for _ in range(5)]
+            for cookie in cookies[:4]:
+                for _ in range(5):
+                    self.call("/api/unlock", {"password": "wrong"}, tailnet=True,
+                              cookie=cookie, headers={"Origin": SERVE_ORIGIN},
+                              status=401)
+            _, limited, _ = self.call(
+                "/api/unlock", {"password": "open-sesame"}, tailnet=True,
+                cookie=cookies[4], headers={"Origin": SERVE_ORIGIN}, status=429)
+            self.assertEqual(limited["code"], "unlock-limited")
+            local = self.local_status()
+            self.assertTrue(local["sessionLocked"])
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 21, "preSessionSuccesses": 0,
+                "preSessionDenials": 20, "preSessionLimited": 1})
+
+        # canUnlock=false: admin sees 409; remote old viewers are gate-rejected.
+        with self.host("locked"):
+            cookie = self.approve_via_cli(tailnet=True)
+            local = self.local_status()
+            self.assertTrue(local["sessionLocked"])
+            self.assertFalse(local["canUnlock"])
+            _, denied, _ = self.admin_call("POST", "/api/unlock",
+                                           {"password": "x"}, status=409)
+            self.assertEqual(denied, {
+                "error": "Unlock this desktop on the host.",
+                "code": "unlock-unavailable"})
+            _, reloaded, _ = self.call(
+                "/api/unlock", {"password": "x"}, tailnet=True, cookie=cookie,
+                headers={"Origin": SERVE_ORIGIN}, status=403)
+            self.assertEqual(reloaded["code"], "viewer-reload-required")
+            self.assertEqual(self.local_status()["unlockAudit"], {
+                "preSessionAttempts": 0, "preSessionSuccesses": 0,
+                "preSessionDenials": 0, "preSessionLimited": 0})
+
+        # PAM succeeds but logind unlock fails: 503 and the host stays locked.
+        with self.host("locked", unlock_password="open-sesame",
+                       unlock_apply_fail=True):
+            cookie = self.approve_via_cli(tailnet=True)
+            _, failed, _ = self.call(
+                "/api/unlock", {"password": "open-sesame"}, tailnet=True,
+                cookie=cookie, headers={"Origin": SERVE_ORIGIN}, status=503)
+            self.assertEqual(failed, {
+                "error": "Could not unlock. Try again.",
+                "code": "unlock-failed"})
+            local = self.local_status()
+            self.assertTrue(local["sessionLocked"])
+            self.assertEqual(local["unlockAudit"], {
+                "preSessionAttempts": 1, "preSessionSuccesses": 0,
+                "preSessionDenials": 1, "preSessionLimited": 0})
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
 #pragma once
 #include "DirectNetwork.h"
 #include "direct/DirectAuth.h"
+#include "rtc/ControlArbiter.h"
 #include "rtc/Session.h"
+#include "SessionToken.h"
 #include "Tailnet.h"
 #include "transfer/Transfer.h"
 #include "updater/Updater.h"
@@ -27,6 +29,7 @@ struct Active {
     bool direct = false;
     std::shared_ptr<Session> session;
     std::string peerIp, clientIp;
+    std::string sessionToken;
 };
 using SessionMap = tv::FlatMap<std::string, Active>;
 struct AuthFailures {
@@ -58,10 +61,13 @@ struct HostState {
     AuthFailures authFailures, pairRequests;
     DirectAuth auth;
     Rtc rtc;
+    std::shared_ptr<ControlArbiter> control = std::make_shared<ControlArbiter>();
     Transfer transfer;
     updater::RemoteManager updaterMgr;
     SessionMap sessions;
     SessionMap::iterator endSession(SessionMap::iterator i) {
+        if (control) control->unregisterSession(i->first);
+        wipeControlSessionToken(i->second.sessionToken);
         return sessions.erase(i);
     }
     bool restorePending = false;
@@ -111,11 +117,27 @@ JsonDoc parseBody(const std::string& text);
 std::string peerIP(const Req& req);
 std::string directPeerIP(const Req& req);
 bool authorizedLocked(const HostState& state, const Req& req);
+std::string controlOwnerOf(const Req& req);
+std::string controlLabelForRequestLocked(const HostState& state, const Req& req);
+enum class ControlBindResult { Ok, ReloadRequired };
+ControlBindResult bindControlSessionLocked(HostState& state, const Req& req,
+                                           std::string_view pathId, std::string& outSessionId);
+enum class ControlGateResult { Allowed, Local, Responded };
+ControlGateResult gateControlAction(HostState& state, const Req& req, Res& res,
+                                    GatedAction action, bool wakeRateLimit = false,
+                                    std::string* outSessionId = nullptr);
+ControlGateResult gateControlBinding(HostState& state, const Req& req, Res& res,
+                                     std::string_view pathId, std::string* outSessionId = nullptr);
+bool enforceControlHolder(HostState& state, std::string_view sessionId, Res& res,
+                          GatedAction action, bool wakeRateLimit = false);
+bool isSameOriginRequest(const Req& req, bool allowFetchMetadata);
+void replyControlError(Res& res, const char* error, const char* code, int status);
 bool checkBodyLimit(const Req& r, Res& res);
 void registerTailnetAuth(http::Server& server, HostState& state);
 bool authGateRequest(HostState& state, Req& r, Res& res, AuthTransport transport);
 void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport transport);
 void expireAuthFailures(HostState& state);
+void registerTransferRoutes(http::Server& srv, bool isDirect, HostState& state, bool admin);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
 enum class RouteSet { TcpServe, TcpDirect, Admin };
 void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, RouteSet set);

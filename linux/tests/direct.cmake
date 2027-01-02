@@ -77,6 +77,7 @@
     tests/contracts/test_direct_device_persistence.c
     ${TR_DIRECT_SOURCES}
     src/host/tr_host.c
+    src/host/tr_host_control.c
     src/host/tr_host_addrs.c
     src/tr_settings.c
     src/tr_json.c

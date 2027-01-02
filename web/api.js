@@ -4,6 +4,66 @@ const CLIENT_ID_KEY = 'tailremote.clientId';
 const CLIENT_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 let cachedClientId = '';
 
+// Per-session credential for token-bound host actions and /api/sessions/{id}
+// routes. It stays in memory for the lifetime of the active session and is
+// never written to storage, cookies, URLs, or logs.
+let sessionAuth = null;
+const GATED_HOST_ROUTES = [
+  { path: /^\/api\/unlock$/, methods: new Set(['POST']) },
+  { path: /^\/api\/wake$/, methods: new Set(['POST']) },
+  { path: /^\/api\/clipboard$/, methods: new Set(['POST']) },
+  { path: /^\/api\/files\/upload$/, methods: new Set(['POST']) },
+  { path: /^\/api\/drop-target$/, methods: new Set(['GET', 'POST']) },
+  { path: /^\/api\/displays$/, methods: new Set(['POST']) },
+  { path: /^\/api\/displays\/[^/]+$/, methods: new Set(['POST', 'DELETE']) },
+  { path: /^\/api\/displays\/[^/]+\/mode$/, methods: new Set(['POST']) },
+];
+
+export function setSessionAuth(sessionId, sessionToken) {
+  if (typeof sessionId !== 'string' || !sessionId || typeof sessionToken !== 'string' || !sessionToken) {
+    sessionAuth = null;
+    return;
+  }
+  sessionAuth = { sessionId, sessionToken };
+}
+
+export function clearSessionAuth(sessionId) {
+  if (!sessionId || sessionAuth?.sessionId === sessionId) sessionAuth = null;
+}
+
+export function sessionAuthHeaderValues(sessionId, sessionToken) {
+  if (typeof sessionId !== 'string' || !sessionId || typeof sessionToken !== 'string' || !sessionToken) return {};
+  return {
+    'X-TailRemote-Session': sessionId,
+    'X-TailRemote-Session-Token': sessionToken,
+  };
+}
+
+function pathOnly(path) {
+  const text = String(path);
+  const end = text.search(/[?#]/);
+  return end === -1 ? text : text.slice(0, end);
+}
+
+export function sessionAuthHeaders(path, method = 'GET') {
+  if (!sessionAuth) return {};
+  const pathname = pathOnly(path);
+  const verb = String(method).toUpperCase();
+  const sessionMatch = /^\/api\/sessions\/([^/]+)(?:\/|$)/.exec(pathname);
+  if (sessionMatch) {
+    let id;
+    try {
+      id = decodeURIComponent(sessionMatch[1]);
+    } catch {
+      return {};
+    }
+    if (id !== sessionAuth.sessionId) return {};
+  } else if (!GATED_HOST_ROUTES.some((route) => route.path.test(pathname) && route.methods.has(verb))) {
+    return {};
+  }
+  return sessionAuthHeaderValues(sessionAuth.sessionId, sessionAuth.sessionToken);
+}
+
 function resolveStorage(kind) {
   if (kind === 'localStorage') return localStorage;
   if (kind === 'sessionStorage') return sessionStorage;
@@ -66,7 +126,7 @@ export function getClientId(storage) {
   return id;
 }
 
-export async function api(path, method = 'GET', body, { signal } = {}) {
+export async function api(path, method = 'GET', body, { signal, includeSessionAuth = true } = {}) {
   if (method === 'GET' && path === '/api/status' && body === undefined && window.__trInitialStatus) {
     const initial = window.__trInitialStatus;
     window.__trInitialStatus = null;
@@ -80,10 +140,12 @@ export async function api(path, method = 'GET', body, { signal } = {}) {
       window.__trStatusFetch = null;
       response = await prefetched;
     } else {
+      const headers = includeSessionAuth ? sessionAuthHeaders(path, method) : {};
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
       response = await fetch(path, {
         method,
         cache: 'no-store',
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
       });

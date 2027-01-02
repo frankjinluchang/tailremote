@@ -119,13 +119,15 @@ final class LocalManagementAuthTests: XCTestCase {
                     headers: ["Origin": origin, oldHeader: legacyKey],
                     body: Data("{}".utf8)
                 ).status,
-                403
+                404
             )
             for (path, method) in [
                 ("/api/access", "GET"),
                 ("/api/access/devices", "POST"),
                 ("/api/direct", "POST"),
-                ("/api/update/check", "POST")
+                ("/api/update/check", "POST"),
+                ("/api/control-state", "GET"),
+                ("/api/control-state", "POST")
             ] {
                 XCTAssertEqual(
                     try send(
@@ -174,6 +176,8 @@ final class LocalManagementAuthTests: XCTestCase {
                 ("/api/access/pending/abc123/approve", "GET"),
                 ("/api/access/devices", "GET"),
                 ("/api/session", "GET"),
+                ("/api/control-state", "GET"),
+                ("/api/control-state", "POST"),
                 ("/index.html", "GET")
             ] {
                 let response = try admin(method, path, body: method == "POST" ? Data("{}".utf8) : nil)

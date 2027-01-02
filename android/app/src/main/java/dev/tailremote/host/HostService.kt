@@ -26,6 +26,7 @@ import dev.tailremote.host.auth.RevokeResult
 import dev.tailremote.host.capture.CaptureController
 import dev.tailremote.host.capture.CaptureGeometry
 import dev.tailremote.host.capture.PlaybackAudioCapture
+import dev.tailremote.host.control.HostControl
 import dev.tailremote.host.input.RemoteInputAccessibilityService
 import dev.tailremote.host.input.RemoteInputController
 import dev.tailremote.host.net.AndroidAssetSource
@@ -102,6 +103,12 @@ class HostService : Service() {
         HostRuntime.service = this
         HostRuntime.serviceStopped = false
         RemoteInputController.init(applicationContext)
+        // The input-control arbiter is process-global; its delivery sink only posts to the
+        // controller's single input worker so state sends stay FIFO and never run under the
+        // arbiter lock.
+        RemoteInputController.attachArbiter(HostControl.arbiter)
+        RemoteInputController.setControlSender { delivery -> sessions?.deliverControl(delivery) }
+        HostControl.attachDeliverySink { delivery -> RemoteInputController.postControlDelivery(delivery) }
         createChannel()
         mainHandler.post(ticker)
     }
@@ -164,7 +171,8 @@ class HostService : Service() {
             onSessionEnded = { _, sessionId -> RemoteInputController.onSessionEnded(sessionId) },
             onAudioActiveChanged = { active -> audioRef?.setActive(active) },
             audioAvailable = { audioRef?.available == true },
-            onInputFrame = { sessionId, data -> RemoteInputController.onSessionFrame(sessionId, data) }
+            onInputFrame = { sessionId, data -> RemoteInputController.onSessionFrame(sessionId, data) },
+            control = HostControl.arbiter
         )
         sessions = sessionMgr
         val audioCap = PlaybackAudioCapture(
@@ -262,7 +270,8 @@ class HostService : Service() {
                     sessions = sessionMgr,
                     statusProvider = { buildStatusJson(id) },
                     debugProvider = { buildDebugJson(id) },
-                    debugEnabled = BuildConfig.DEBUG
+                    debugEnabled = BuildConfig.DEBUG,
+                    onViewerReloadRequired = { HostControl.arbiter.noteReloadRequiredDenial() }
                 )
                 val srv = DirectServer(
                     port = HostConfig.httpPort,
@@ -587,18 +596,14 @@ class HostService : Service() {
             for (i in 0 until sess.length()) {
                 val o = sess.optJSONObject(i) ?: continue
                 sessionsArr.put(
-                    JSONObject()
-                        .put("id", o.optString("id"))
-                        .put("connected", o.optBoolean("connected", false))
+                    JSONObject().put("connected", o.optBoolean("connected", false))
                 )
             }
         } else {
             val ids = debug?.optJSONArray("activeSessionIds") ?: JSONArray()
             for (i in 0 until ids.length()) {
                 sessionsArr.put(
-                    JSONObject()
-                        .put("id", ids.optString(i))
-                        .put("connected", debug?.optBoolean("connected", false) ?: false)
+                    JSONObject().put("connected", debug?.optBoolean("connected", false) ?: false)
                 )
             }
         }
@@ -654,6 +659,7 @@ class HostService : Service() {
         root.put("scrollDirection", "natural")
         root.put("access", JSONObject().put("pendingCount", a?.pendingCount() ?: 0).put("deviceCount", a?.deviceCount() ?: 0))
         root.put("sessions", sessionsArr)
+        root.put("inputControl", HostControl.arbiter.statusJson())
         root.put("update", JSONObject().put("current", BuildConfig.VERSION_NAME))
         root.put("lastSessionError", if (HostStats.lastError.isEmpty()) JSONObject.NULL else HostStats.lastError)
         return root
@@ -669,6 +675,7 @@ class HostService : Service() {
         o.put("hostKey", id.hostKey)
         o.put("serverReady", HostRuntime.httpReady)
         o.put("remoteInput", RemoteInputController.debugJson())
+        o.put("inputControl", HostControl.arbiter.statusJson())
         return o
     }
 

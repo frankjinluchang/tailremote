@@ -309,6 +309,63 @@ final class UpdaterMenuTests: XCTestCase {
         }
     }
 
+    private func footerTextFields(in view: NSView?) -> [NSTextField] {
+        guard let view else { return [] }
+        var result: [NSTextField] = []
+        if let field = view as? NSTextField { result.append(field) }
+        for sub in view.subviews {
+            result.append(contentsOf: footerTextFields(in: sub))
+        }
+        return result
+    }
+
+    func testFooterErrorRetainsVersionAndUsesNeutralIconWithoutCachedRelease() async throws {
+        let message = "Update check failed."
+        XCTAssertNil(updater.lastAvailableRelease)
+        updater.state = .error(message)
+        try await Task.sleep(for: .milliseconds(20))
+
+        delegate.showMainWindow(refreshPeers: false)
+        let hub = try XCTUnwrap(hubViewController)
+        let button = try XCTUnwrap(hub.currentFooterUpdateView as? HubActionControl)
+        XCTAssertEqual(hub.currentFooterUpdateSymbol, "arrow.clockwise")
+        XCTAssertEqual(footerTextFields(in: button).map(\.stringValue), ["v\(updater.currentVersion)"])
+        XCTAssertEqual(button.toolTip, message)
+        XCTAssertEqual(button.customAccessibilityLabel, message)
+        XCTAssertNotNil(button.onClick)
+    }
+
+    func testFooterErrorRetainsVersionAndUsesUpgradeIconWithCachedRelease() async throws {
+        let version = "99.3.0"
+        let message = "Install failed."
+        let manifestData = manifestJSON(version: version)
+        StubUpdaterURLProtocol.installHandler { request, proto in
+            if request.url == AppUpdater.manifestURL {
+                proto.respond(headers: ["Content-Type": "application/json"], data: manifestData)
+                return
+            }
+            proto.respond(status: 404, data: Data())
+        }
+
+        await updater.checkForUpdates(manual: false, showAlerts: false)
+        XCTAssertEqual(updater.lastAvailableRelease?.version, version)
+
+        delegate.showMainWindow(refreshPeers: false)
+        let hub = try XCTUnwrap(hubViewController)
+        XCTAssertEqual(hub.currentFooterUpdateSymbol, "arrow.up.circle.fill")
+        XCTAssertTrue(footerTextFields(in: hub.currentFooterUpdateView).isEmpty)
+
+        updater.state = .error(message)
+        try await Task.sleep(for: .milliseconds(20))
+
+        let button = try XCTUnwrap(hub.currentFooterUpdateView as? HubActionControl)
+        XCTAssertEqual(hub.currentFooterUpdateSymbol, "arrow.up.circle.fill")
+        XCTAssertEqual(footerTextFields(in: button).map(\.stringValue), ["v\(updater.currentVersion)"])
+        XCTAssertEqual(button.toolTip, message)
+        XCTAssertEqual(button.customAccessibilityLabel, message)
+        XCTAssertNotNil(button.onClick)
+    }
+
     func testMenuUpdateAvailableStartsInstallAndShowsProgress() async throws {
         let version = "99.0.0"
         let manifestURL = AppUpdater.manifestURL

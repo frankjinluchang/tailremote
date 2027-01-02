@@ -98,6 +98,11 @@ bool tr_input_handle_wire(tr_input_t *in, tr_wire_seq_t *seq,
     return tr_input_wire_dispatch_locked(
         &in->wire_state, seq, frame, &k_fb_wire_backend, in, out_request_focus);
 }
+bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req,
+                              bool is_direct_req) {
+    (void)host; (void)req; (void)is_direct_req;
+    return false;
+}
 
 void tr_input_release_all(tr_input_t *in) {
     if (in) tr_input_state_release_all(&in->wire_state, NULL, NULL);
@@ -133,10 +138,6 @@ void tr_audio_destroy(tr_audio_t *audio) { (void)audio; }
 uint64_t tr_host_now_ms(void) { return 0; }
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host) { (void)host; }
 void tr_host_sync_sleep_inhibit(tr_host_t *host) { (void)host; }
-
-void tailhttp_pacer_session_started(void) {}
-void tailhttp_pacer_session_ended(void) {}
-void tailhttp_pacer_note_congestion(void) {}
 
 static void write_le16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xffu);
@@ -352,6 +353,7 @@ int main(void) {
     /* 2. Verify regular mouse leaves stylus proximity & non-writable /dev/uinput mouse fallback */
     tr_host_t host = {0};
     pthread_mutex_init(&host.mu, NULL);
+    tr_control_arbiter_init(&host.control);
     tr_session_t s;
     memset(&s, 0, sizeof(s));
     s.host = &host;
@@ -361,6 +363,13 @@ int main(void) {
     s.input = &dummy_input;
     tr_stylus_uinput_init(&s.stylus);
     s.stylus.disable_uinput = true;
+    atomic_init(&s.tearing_down, false);
+    atomic_init(&s.ctrl_closing, false);
+    pthread_mutex_lock(&host.control.mu);
+    host.control.live[0] = &s;
+    host.control.live_count = 1;
+    host.control.holder = &s;
+    pthread_mutex_unlock(&host.control.mu);
 
     reset_fb();
     make_pen(pkt, 0u, false, false, false, false, 32768u, 16384u, 0u, 0, 0, 0u, 0u, 10u);
@@ -407,6 +416,7 @@ int main(void) {
     }
 
     pthread_mutex_destroy(&s.media_mu);
+    tr_control_arbiter_destroy(&host.control);
     pthread_mutex_destroy(&host.mu);
     puts("test_stylus_wire: all checks passed");
     return 0;

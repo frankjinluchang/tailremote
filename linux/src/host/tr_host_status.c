@@ -156,7 +156,7 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         pthread_mutex_unlock(&s->media_mu);
 
         tr_jb_obj_begin(&jb);
-        tr_jb_kv_str(&jb, "id", s->id);
+        if (local) tr_jb_kv_str(&jb, "id", s->id);
         tr_jb_kv_str(&jb, "displayId", display_id);
         for (int j = 0; j < disp_count; ++j) {
             if (strcmp(displays[j].id, display_id)) continue;
@@ -193,6 +193,9 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
         tr_jb_obj_end(&jb);
     }
     tr_jb_arr_end(&jb);
+
+    tr_host_write_input_control_json(&jb, host);
+    if (local) tr_host_write_unlock_audit_json(&jb, host);
 
     if (host->session_locked) {
         tr_jb_kv_str(&jb, "lastSessionErrorCode", "session-locked");

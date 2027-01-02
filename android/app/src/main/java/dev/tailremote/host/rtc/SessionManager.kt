@@ -5,6 +5,12 @@ import dev.tailremote.host.HostLog
 import dev.tailremote.host.HostStats
 import dev.tailremote.host.LocalNet
 import dev.tailremote.host.capture.EncodedFrame
+import dev.tailremote.host.control.ControlArbiter
+import dev.tailremote.host.control.ControlDelivery
+import dev.tailremote.host.control.ControlLabels
+import dev.tailremote.host.control.ControlSend
+import dev.tailremote.host.control.HostControl
+import dev.tailremote.host.control.SessionTokens
 import dev.tailremote.host.input.InputProtocol
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,11 +30,15 @@ import java.util.concurrent.atomic.AtomicReference
  * every connected session.
  *
  * Locking (handle lifetime): `lock` guards the session map, relay slots, per-session
- * keyframe state AND every call into a native tailrtc handle. That includes
- * [RtcHandleOps.stats] (statsFor/currentStats), [RtcHandleOps.sendVideoFrame] (onFrame),
- * offer negotiation (createSession) and [RtcHandleOps.destroy], because nativeDestroy
- * frees the p0_rtc_t: any call on that handle that overlaps or follows destroy is a use
- * after free. Do not move stats, frame sends or destroy outside `lock`.
+ * keyframe state AND every call into a native tailrtc handle except the control-text send
+ * path. That includes [RtcHandleOps.stats] (statsFor/currentStats),
+ * [RtcHandleOps.sendVideoFrame] (onFrame), offer negotiation (createSession) and
+ * [RtcHandleOps.destroy], because nativeDestroy frees the p0_rtc_t: any call on that
+ * handle that overlaps or follows destroy is a use after free. Do not move stats, frame
+ * sends or destroy outside `lock`. Control-text delivery is the deliberate exception:
+ * [deliverControl] snapshots live recipients under `lock`, releases it, and then sends
+ * while holding `deliveryGuard`; destroy also takes `deliveryGuard`, so a send cannot
+ * overlap or follow the free while the input worker never holds the session map lock.
  *
  * tailrtc callbacks arrive on its I/O thread and never take `lock`, never use a handle and
  * never call destroy; a disconnected session is reaped ~[reapDelayMs] later on a private
@@ -46,7 +56,8 @@ class SessionManager private constructor(
     private val rtc: RtcHandleOps,
     private val onAudioActiveChanged: (Boolean) -> Unit,
     private val audioAvailable: () -> Boolean,
-    private val onInputFrame: (sessionId: String, data: ByteArray) -> Unit
+    private val onInputFrame: (sessionId: String, data: ByteArray) -> Unit,
+    private val control: ControlArbiter
 ) : SessionApi {
     constructor(
         keyframeRequester: () -> Unit,
@@ -57,7 +68,8 @@ class SessionManager private constructor(
         reapDelayMs: Long = 10_000L,
         onAudioActiveChanged: (Boolean) -> Unit = {},
         audioAvailable: () -> Boolean = { true },
-        onInputFrame: (sessionId: String, data: ByteArray) -> Unit = { _, _ -> }
+        onInputFrame: (sessionId: String, data: ByteArray) -> Unit = { _, _ -> },
+        control: ControlArbiter = HostControl.arbiter
     ) : this(
         keyframeRequester,
         bitrateSetter,
@@ -68,7 +80,8 @@ class SessionManager private constructor(
         JniRtcHandleOps,
         onAudioActiveChanged,
         audioAvailable,
-        onInputFrame
+        onInputFrame,
+        control
     )
 
     companion object {
@@ -89,7 +102,8 @@ class SessionManager private constructor(
             reapDelayMs: Long = 10_000L,
             onAudioActiveChanged: (Boolean) -> Unit = {},
             audioAvailable: () -> Boolean = { true },
-            onInputFrame: (sessionId: String, data: ByteArray) -> Unit = { _, _ -> }
+            onInputFrame: (sessionId: String, data: ByteArray) -> Unit = { _, _ -> },
+            control: ControlArbiter = ControlArbiter()
         ): SessionManager = SessionManager(
             keyframeRequester,
             bitrateSetter,
@@ -100,7 +114,8 @@ class SessionManager private constructor(
             rtc,
             onAudioActiveChanged,
             audioAvailable,
-            onInputFrame
+            onInputFrame,
+            control
         )
     }
 
@@ -110,7 +125,10 @@ class SessionManager private constructor(
         /** Relay slot in relay mode (0..); -1 when not using the emulator relay. */
         val relaySlot: Int,
         val createdAtMs: Long,
-        val listenerRef: AtomicReference<Session?>
+        val listenerRef: AtomicReference<Session?>,
+        val label: String,
+        /** Per-session CSPRNG token; cleared when the session is removed. Never logged. */
+        var token: String
     ) {
         @Volatile var handle: Long = 0L
         @Volatile var connected: Boolean = false
@@ -127,6 +145,8 @@ class SessionManager private constructor(
     }
 
     private val lock = Any()
+    /** Serializes control-text sends with handle destruction (see class locking note). */
+    private val deliveryGuard = Any()
     private val random = SecureRandom()
     private val sessions = LinkedHashMap<String, Session>()
     private val usedSlots = HashSet<Int>()
@@ -161,6 +181,7 @@ class SessionManager private constructor(
             s.disconnectedAtMs = 0L
             s.reapScheduled.set(false)
             HostStats.rtcConnectedCount = HostStats.rtcConnectedCount + 1
+            control.onConnected(s.id)
             HostLog.stage("rtc_connected session=${s.id}")
             keyframeRequester()
             scheduleAudioStateNotify()
@@ -171,6 +192,7 @@ class SessionManager private constructor(
             val wasConnected = s.connected
             s.connected = false
             s.disconnectedAtMs = System.currentTimeMillis()
+            control.onDisconnected(s.id)
             HostLog.stage("rtc_disconnected session=${s.id} wasConnected=$wasConnected")
             scheduleReap(s)
             scheduleAudioStateNotify()
@@ -198,6 +220,10 @@ class SessionManager private constructor(
                 onInputFrame(s.id, data)
                 return
             }
+            if (s != null && !s.closed && control.handleDataMessage(s.id, data)) {
+                HostLog.stage("dc_message session=${s.id} bytes=${data.size}")
+                return
+            }
             if (String(data, Charsets.UTF_8) == "request-keyframe") {
                 HostStats.keyframeRequests = HostStats.keyframeRequests + 1
                 keyframeRequester()
@@ -208,7 +234,12 @@ class SessionManager private constructor(
         }
     }
 
-    override fun createSession(offerSdp: String, ownerGrantId: String, audio: Boolean): JSONObject {
+    override fun createSession(
+        offerSdp: String,
+        ownerGrantId: String,
+        audio: Boolean,
+        label: String
+    ): JSONObject {
         var newSessionId = ""
         val out = synchronized(lock) {
             // Sharing has stopped and this manager was discarded: never create a handle
@@ -225,8 +256,17 @@ class SessionManager private constructor(
                 -1
             }
             val id = nextSessionId()
+            val token = randomHex(32)
             val ref = AtomicReference<Session?>()
-            val s = Session(id, ownerGrantId, slot, System.currentTimeMillis(), ref)
+            val s = Session(
+                id,
+                ownerGrantId,
+                slot,
+                System.currentTimeMillis(),
+                ref,
+                ControlLabels.sanitize(label),
+                token
+            )
             s.audioWanted = audio
             ref.set(s)
             val listener = SessionListener(ref)
@@ -291,6 +331,8 @@ class SessionManager private constructor(
                 sessions[id] = s
                 if (relay) usedSlots.add(slot)
                 updateOwnerSnapshotLocked()
+                control.registerSession(id, ownerGrantId, s.label)
+                if (s.connected) control.onConnected(id)
                 newSessionId = id
                 HostStats.offerCount = HostStats.offerCount + 1
                 HostStats.noteSession(id)
@@ -309,6 +351,7 @@ class SessionManager private constructor(
                 val out = JSONObject()
                 out.put("sessionID", id)
                 out.put("sdp", answer)
+                out.put("sessionToken", token)
                 out
             } catch (t: Throwable) {
                 s.closed = true
@@ -325,6 +368,13 @@ class SessionManager private constructor(
         scheduleAudioStateNotify()
         return out
     }
+
+    /** Convenience overloads for existing callers/tests (label defaults to the fallback). */
+    fun createSession(offerSdp: String, ownerGrantId: String, audio: Boolean): JSONObject =
+        createSession(offerSdp, ownerGrantId, audio, "")
+
+    fun createSession(offerSdp: String, ownerGrantId: String): JSONObject =
+        createSession(offerSdp, ownerGrantId, false, "")
 
     /**
      * Late audio enable for an existing connected session. Owner is re-checked under the
@@ -417,6 +467,55 @@ class SessionManager private constructor(
 
     override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean = synchronized(lock) {
         sessions[sessionId]?.ownerGrantId == ownerGrantId
+    }
+
+    override fun verifySessionToken(sessionId: String, ownerGrantId: String, token: String): Boolean =
+        synchronized(lock) {
+            val s = sessions[sessionId] ?: return false
+            if (s.closed || s.ownerGrantId != ownerGrantId) return false
+            if (s.token.length != 64 || token.length != 64) return false
+            SessionTokens.constantTimeEquals(s.token, token)
+        }
+
+    private class ControlSendSnapshot(
+        val session: Session,
+        val handle: Long,
+        val text: String,
+        val requireConnected: Boolean
+    )
+
+    /**
+     * Deliver an ordered control batch from the input worker. State sends to each recipient
+     * stay serialized because the worker is single-threaded. Recipients are snapshotted
+     * under `lock`, then the map lock is released before any native send (delivery sends
+     * never run under the session map lock). `deliveryGuard` excludes handle destruction
+     * for the duration of each send; a session closed or disconnected after the snapshot is
+     * skipped in the guarded send. Control text is never logged.
+     */
+    fun deliverControl(delivery: ControlDelivery) {
+        val snapshots = ArrayList<ControlSendSnapshot>(delivery.sends.size)
+        synchronized(lock) {
+            for (send in delivery.sends) {
+                val s = sessions[send.sessionId] ?: continue
+                if (s.closed || s.handle == 0L) continue
+                if (send.requireConnected && !s.connected) continue
+                snapshots.add(ControlSendSnapshot(s, s.handle, send.text, send.requireConnected))
+            }
+        }
+        for (snapshot in snapshots) {
+            synchronized(deliveryGuard) {
+                val s = snapshot.session
+                if (s.closed || s.handle != snapshot.handle) continue
+                if (snapshot.requireConnected && !s.connected) continue
+                try {
+                    rtc.sendDataChannelText(snapshot.handle, snapshot.text)
+                } catch (t: Throwable) {
+                    HostLog.error(
+                        "STAGE send_control_failed session=${s.id} ${t.javaClass.simpleName}: ${t.message}"
+                    )
+                }
+            }
+        }
     }
 
     override fun endSessionsForOwner(ownerGrantId: String): Int {
@@ -699,6 +798,8 @@ class SessionManager private constructor(
     private fun removeLocked(s: Session) {
         sessions.remove(s.id)
         s.closed = true
+        s.token = ""
+        control.onSessionEnded(s.id)
         if (s.relaySlot >= 0) usedSlots.remove(s.relaySlot)
         HostStats.activeSessionCount = sessions.size
         updateOwnerSnapshotLocked()
@@ -713,7 +814,8 @@ class SessionManager private constructor(
     private fun destroyHandleLocked(sessionId: String, h: Long) {
         if (h == 0L) return
         try {
-            rtc.destroy(h)
+            // Control-text sends run outside `lock`; destroy must still exclude them.
+            synchronized(deliveryGuard) { rtc.destroy(h) }
         } catch (t: Throwable) {
             HostLog.error("STAGE native_destroy_failed session=$sessionId ${t.javaClass.simpleName}: ${t.message}", t)
         }

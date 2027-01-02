@@ -66,7 +66,6 @@ struct SlowPeer {
 int main() {
     HostState state;
     state.test = false;
-    state.peerCache.setTtl(std::chrono::milliseconds(100));
     state.net.authority = "win.ts.net:7443";
     state.net.selfIps = {"100.64.0.10"};
     TailnetPeer viewerPeer;
@@ -178,6 +177,9 @@ int main() {
             std::fprintf(stderr, "FAIL: warm probes=%d expected=%d\n", slow.probes.load(), probesPerSweep);
             rc = 1; break;
         }
+        // The default 5s TTL keeps cold/warm/manual deterministic. Concurrent
+        // refresh=1 calls are assumed to coalesce into the in-flight manual
+        // sweep, so only one additional sweep (2 * probesPerSweep) is expected.
         auto manual = adminFixture.request("GET", "/api/peers?refresh=1");
         if (manual.status != 200) {
             std::fprintf(stderr, "FAIL: manual refresh status=%d\n", manual.status);
@@ -191,6 +193,9 @@ int main() {
             std::fprintf(stderr, "FAIL: manual probes=%d expected=%d\n", slow.probes.load(), 2 * probesPerSweep);
             rc = 1; break;
         }
+        // Shorten the TTL only for the stale-refresh check so the previous
+        // sweep is guaranteed to be older than the cache TTL.
+        state.peerCache.setTtl(std::chrono::milliseconds(100));
         Sleep(150);
         auto stale = adminFixture.request("GET", "/api/peers");
         if (stale.status != 200) {

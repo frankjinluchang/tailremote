@@ -26,9 +26,13 @@ import {
   approvalVisible,
   buildContextCookieParams,
   buildViewerAssertionsP1,
+  controlIsHolder,
+  controlIsNone,
+  controlIsWatcher,
   coverageAtLeast,
   coverageWithin,
   debugConnectedSessions,
+  debugInputControl,
   debugInputProbe,
   debugLiveSessions,
   debugRemoteInput,
@@ -65,6 +69,46 @@ const origin = new URL(viewerUrl).origin;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const log = (...parts) => console.log(new Date().toISOString(), ...parts);
+
+// Test-only injection (never part of web/**): capture the viewer's RTCPeerConnection input
+// data channel and binary frames sent on it, so the multi-client P1 proof can replay a
+// former holder's real input frames after a Take and verify the host drops them.
+const DC_PROBE_SOURCE = `(() => {
+  try {
+    if (window.__p1dctest) return;
+    const OrigPC = window.RTCPeerConnection;
+    if (!OrigPC) return;
+    const probe = { channels: {}, sent: [], texts: [] };
+    window.__p1dctest = probe;
+    const origCreate = OrigPC.prototype.createDataChannel;
+    if (typeof origCreate !== 'function') return;
+    OrigPC.prototype.createDataChannel = function(label, options) {
+      const ch = origCreate.call(this, label, options);
+      try {
+        probe.channels[label] = ch;
+        if (label === 'input') {
+          const origSend = ch.send.bind(ch);
+          ch.send = function(data) {
+            try {
+              if (typeof data === 'string') {
+                probe.texts.push(data);
+                if (probe.texts.length > 32) probe.texts.shift();
+              } else if (data && data.byteLength !== undefined) {
+                const u8 = data instanceof ArrayBuffer
+                  ? new Uint8Array(data)
+                  : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+                probe.sent.push(Array.from(u8));
+                if (probe.sent.length > 512) probe.sent.shift();
+              }
+            } catch (_) {}
+            return origSend(data);
+          };
+        }
+      } catch (_) {}
+      return ch;
+    };
+  } catch (_) {}
+})();`;
 
 if (typeof WebSocket === 'undefined') {
   console.error(`Node ${process.version} has no global WebSocket; need Node >= 22`);
@@ -225,6 +269,21 @@ const SNAP_EXPR = `(() => {
       errorVisible: vis(q('authError')),
       instructionsVisible: vis(q('approvalInstructions'))
     },
+    control: (() => {
+      const st = q('controlStatus');
+      const tx = q('controlStatusText');
+      const ac = q('controlAction');
+      return {
+        hidden: st ? st.hidden : null,
+        mode: (st && st.dataset && st.dataset.mode) || '',
+        text: tx ? String(tx.textContent || '').trim() : '',
+        action: {
+          hidden: ac ? ac.hidden : null,
+          action: (ac && ac.dataset && ac.dataset.action) || '',
+          text: ac ? String(ac.textContent || '').trim() : ''
+        }
+      };
+    })(),
     bodyText: (document.body ? document.body.innerText : '').slice(0, 300)
   };
   if (v && v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2) {
@@ -318,6 +377,13 @@ async function screenshot(cdp, name) {
 async function preparePage(cdp) {
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
+  try {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: DC_PROBE_SOURCE }, 15000);
+  } catch (e) {
+    // The probe is required for the multi-client replay assertion; surface a warning here
+    // and let the explicit "capture unavailable" failure explain the missing evidence.
+    log('page probe injection failed: ' + String(e));
+  }
   try {
     await cdp.send('Security.setIgnoreCertificateErrors', { ignore: true });
   } catch {}
@@ -446,6 +512,117 @@ async function waitForInputDebug(label, timeoutMs, predicate, intervalMs = 150) 
       `remote=${JSON.stringify(remote).slice(0, 1600)} ` +
       `error=${lastError ? String(lastError.message || lastError) : ''}`,
   );
+}
+
+/** Poll the viewer DOM control status until it matches the expected role/action. */
+async function waitPageControl(cdp, label, timeoutMs, predicate) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const snap = await snapshotOf(cdp);
+      last = snap;
+      lastError = null;
+      if (predicate(snap && snap.control, snap)) return snap;
+    } catch (e) {
+      lastError = e;
+    }
+    await sleep(200);
+  }
+  throw new Error(
+    `control UI wait failed (${label}) after ${timeoutMs}ms: ` +
+      `control=${JSON.stringify(last && last.control)} ` +
+      `error=${lastError ? String(lastError.message || lastError) : ''}`
+  );
+}
+
+/** Poll /p0/debug until the host-global input-control state satisfies predicate. */
+async function waitForControlDebug(label, timeoutMs, predicate, intervalMs = 200) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let lastControl = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const d = await fetchDebugRetry(1, 4000, 'control');
+      const ic = debugInputControl(d);
+      last = d;
+      lastControl = ic;
+      lastError = null;
+      const hit = predicate(d, ic);
+      if (hit) return { debug: d, control: ic, hit };
+    } catch (e) {
+      lastError = e;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(
+    `control debug wait failed (${label}) after ${timeoutMs}ms: ` +
+      `inputControl=${JSON.stringify(lastControl)} ` +
+      `error=${lastError ? String(lastError.message || lastError) : ''}`
+  );
+}
+
+/** Click the viewer's visible Take/Release control action through its real DOM handler. */
+async function clickControlAction(cdp, action) {
+  const ok = await evalValue(cdp, `(() => {
+    const b = document.getElementById('controlAction');
+    if (!b || b.hidden !== false) return false;
+    if ((b.dataset && b.dataset.action) !== ${JSON.stringify(action)}) return false;
+    b.click();
+    return true;
+  })()`, 15000);
+  if (!ok) throw new Error(`control action ${action} is not available on the page`);
+  return ok;
+}
+
+/**
+ * Read and clear the binary input-channel frames captured by the injected probe. Only
+ * frames with a viewer input opcode (0x01..0x09) are returned as replay candidates.
+ */
+async function readCapturedInputFrames(cdp) {
+  return evalValue(cdp, `(() => {
+    const p = window.__p1dctest;
+    if (!p || !Array.isArray(p.sent)) return { available: false, frames: [] };
+    const frames = p.sent.filter((f) => Array.isArray(f) && f.length > 0 && f[0] >= 1 && f[0] <= 9);
+    p.sent.length = 0;
+    return { available: true, frames };
+  })()`, 15000);
+}
+
+/** Send previously captured raw input-channel frames through the page's real data channel. */
+async function replayCapturedInputFrames(cdp, frames) {
+  return evalValue(cdp, `(() => {
+    const p = window.__p1dctest;
+    const ch = p && p.channels && p.channels.input;
+    if (!ch) return { ok: false, reason: 'missing-input-channel' };
+    if (ch.readyState !== 'open') return { ok: false, reason: 'input-channel-' + String(ch.readyState || '') };
+    const frames = ${JSON.stringify(frames)};
+    for (const f of frames) ch.send(new Uint8Array(f));
+    return { ok: true, sent: frames.length, readyState: ch.readyState };
+  })()`, 15000);
+}
+
+async function screenGeometryOf(cdp) {
+  const geometry = await evalValue(cdp, `(() => {
+    const v = document.getElementById('screen');
+    if (!v) return null;
+    const r = v.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  })()`);
+  return geometry && geometry.width > 0 && geometry.height > 0 ? geometry : null;
+}
+
+function targetPointFrom(geometry, target) {
+  if (!geometry || !target) return null;
+  const nx = Number(target.nx);
+  const ny = Number(target.ny);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) return null;
+  return {
+    x: geometry.left + nx * (geometry.width - 1),
+    y: geometry.top + ny * (geometry.height - 1),
+  };
 }
 
 async function pointerMove(cdp, point, buttons = 0) {
@@ -737,6 +914,33 @@ try {
   };
   log(`P1_PHASE multi_session_done live=${debugLiveSessions(multiDebug).length} connected=${debugConnectedSessions(multiDebug)} offers=${debugStats(multiDebug).offerCount} page2Context=${browserContextId}`);
 
+  // ---- Phase 3a: fork.13 input-control baseline (page1 holder, page2 watch-only) ----
+  {
+    const p1 = await waitPageControl(cdp, 'page1 baseline holder', 30000, (c) => controlIsHolder(c));
+    const p2 = await waitPageControl(page2, 'page2 baseline watcher', 30000, (c) => controlIsWatcher(c));
+    const match = String(p2.control.text || '').match(/^Watch-only: (.+) is controlling$/);
+    const label = match ? match[1] : '';
+    const baseline = await waitForControlDebug(
+      'baseline holder',
+      30000,
+      (d, ic) => !!(ic.controller && ic.controller.label === label) && Number(ic.epoch) >= 1
+    );
+    result.phases.multiControl = {
+      baseline: {
+        page1: p1.control,
+        page2: p2.control,
+        host: baseline.control,
+        label,
+        controllerLabelMatches: !!(baseline.control.controller && baseline.control.controller.label === label),
+        sessions: debugLiveSessions(baseline.debug).map((s) => ({
+          id: typeof s.id === 'string' ? s.id.slice(0, 8) : s.id,
+          connected: s.connected === true,
+        })),
+      },
+    };
+    log(`P1_PHASE multi_control_baseline label=${JSON.stringify(label)} epoch=${baseline.control.epoch} page1=${JSON.stringify(p1.control)} page2=${JSON.stringify(p2.control)}`);
+  }
+
   // ---- Phase 3b: viewer remote control against the debug fixture ----
   // The host opens InputProbeActivity after multi-session is ready and publishes its
   // widget targets/state via /p0/debug. The primary viewer drives real mouse/keyboard
@@ -817,10 +1021,23 @@ try {
     x: inputGeometry.left + t.nx * (inputGeometry.width - 1),
     y: inputGeometry.top + t.ny * (inputGeometry.height - 1),
   });
+  const dragTarget = inputProbe.targets.drag;
+  const dragRightNorm = {
+    nx: Number(dragTarget && dragTarget.right) / Math.max(1, inputDisplay.width - 1),
+    ny: Number(dragTarget && dragTarget.y) / Math.max(1, inputDisplay.height - 1),
+  };
+  if (
+    !Number.isFinite(dragRightNorm.nx) || !Number.isFinite(dragRightNorm.ny) ||
+    dragRightNorm.nx < 0 || dragRightNorm.nx > 1 ||
+    dragRightNorm.ny < 0 || dragRightNorm.ny > 1
+  ) {
+    throw new Error('input probe drag-right target invalid: ' + JSON.stringify({ dragTarget, inputDisplay }));
+  }
   const inputPoints = {
     tap: inputPoint(inputTargets.tap),
     dragFrom: inputPoint(inputTargets.dragFrom),
     dragTo: inputPoint(inputTargets.dragTo),
+    dragRight: inputPoint(dragRightNorm),
     scroll: inputPoint(inputTargets.scroll),
     edit: inputPoint(inputTargets.edit),
   };
@@ -845,14 +1062,51 @@ try {
 
   log(`P1_PHASE input_control_ready frame=${Math.round(inputGeometry.width)}x${Math.round(inputGeometry.height)} tap=${inputTargets.tap.nx.toFixed(3)},${inputTargets.tap.ny.toFixed(3)} bound=${inputRemote.bound} allowed=${inputRemote.allowed} available=${inputRemote.available} editInitiallyFocused=${(inputProbe.state || {}).editFocused === true}`);
 
-  // Tap.
-  await pointerMove(cdp, inputPoints.tap);
-  await pointerButton(cdp, 'mousePressed', inputPoints.tap, 1);
-  await sleep(70);
-  await pointerButton(cdp, 'mouseReleased', inputPoints.tap, 0);
-  const tapWait = await inputStateWait('tap', 20000, (state, probe, remote) =>
-    state.tapCount >= 1 && remote.gestureActive === false);
+  // The InputProbeActivity OPEN transition can still be settling when the probe reports
+  // ready; WindowManager may route the first tap to the outgoing input sink. Give the
+  // window one second, then allow a single bounded retry only if the probe is still
+  // ready/resumed with no observed tap and the host is ready with no gesture active.
+  // The final tap assertion below remains the same 20 s strict wait.
+  await sleep(1000);
+  let firstTapRetry = false;
+  const sendTap = async () => {
+    await pointerMove(cdp, inputPoints.tap);
+    await pointerButton(cdp, 'mousePressed', inputPoints.tap, 1);
+    await sleep(70);
+    await pointerButton(cdp, 'mouseReleased', inputPoints.tap, 0);
+  };
+  const tapPredicate = (state, probe, remote) =>
+    state.tapCount >= 1 && remote.gestureActive === false;
+  await sendTap();
+  try {
+    await inputStateWait('tap observation', 2500, (state) => state.tapCount >= 1);
+  } catch {
+    // The first gesture may have been dropped by the transition. Retry once only under
+    // the failure-analysis conditions; otherwise fall through to the existing strict wait.
+    let retryDebug = null;
+    try {
+      retryDebug = await fetchDebugRetry(2, 4000, 'tapRetry');
+    } catch {}
+    const retryProbe = retryDebug ? debugInputProbe(retryDebug) : {};
+    const retryRemote = retryDebug ? debugRemoteInput(retryDebug) : {};
+    const retryState = retryProbe.state || {};
+    const hostReady = retryRemote.bound === true && retryRemote.allowed === true &&
+      retryRemote.available === true && retryRemote.sharing === true;
+    if (
+      retryDebug !== null && hostReady &&
+      retryProbe.ready === true && retryProbe.resumed === true &&
+      Number(retryState.tapCount || 0) === 0 && retryRemote.gestureActive === false
+    ) {
+      firstTapRetry = true;
+      log(`P1_PHASE input_control_tap_retry ready=${retryProbe.ready} resumed=${retryProbe.resumed} tapCount=${retryState.tapCount ?? 0} gestureActive=${retryRemote.gestureActive} bound=${retryRemote.bound} allowed=${retryRemote.allowed} available=${retryRemote.available} sharing=${retryRemote.sharing}`);
+      await sendTap();
+    }
+  }
+  const tapWait = await inputStateWait('tap', 20000, tapPredicate);
   log(`P1_PHASE input_control_tap tapCount=${tapWait.hit.state.tapCount} gestureActive=${tapWait.hit.remote.gestureActive}`);
+  const capturedTap = await readCapturedInputFrames(cdp);
+  const capturedTapFrames = Array.isArray(capturedTap.frames) ? capturedTap.frames : [];
+  log(`P1_PHASE input_control_capture available=${capturedTap.available} frames=${capturedTapFrames.length} opcodes=${capturedTapFrames.map((f) => f[0]).join(',')}`);
 
   // Long press: hold past the mapper long-press threshold and the 700 ms stroke.
   await pointerMove(cdp, inputPoints.tap);
@@ -925,14 +1179,198 @@ try {
   const textFinalWait = await inputStateWait('text backspace', 15000, (state) => state.text === 'h');
   log(`P1_PHASE input_control_text h=${JSON.stringify(textHWait.hit.state.text)} hi=${JSON.stringify(textHIWait.hit.state.text)} final=${JSON.stringify(textFinalWait.hit.state.text)}`);
 
+  // ---- Phase 3c: multi-client control handover while the probe is still foreground ----
+  // Page1 holds the lease. Start a real in-flight drag, then Take from page2: the old
+  // holder's drag must cancel, page1 becomes watch-only, and replaying real captured page1
+  // input frames after the swap must be dropped without touching the probe. Page2 then
+  // proves real input, releases, retakes, and drives the global Back for this phase.
+  if (!result.phases.multiControl) throw new Error('multi-control baseline missing before handover');
+  log('P1_PHASE multi_control_take_start');
+  // Use the right side of the SeekBar: the original drag already proved progress >= 60,
+  // and a takeover cancel must not pull the probe's final state back below that threshold.
+  await pointerMove(cdp, inputPoints.dragTo);
+  await pointerButton(cdp, 'mousePressed', inputPoints.dragTo, 1);
+  await sleep(80);
+  let lastDragPoint = inputPoints.dragTo;
+  for (let i = 1; i <= 3; i++) {
+    const t = i / 8;
+    lastDragPoint = {
+      x: inputPoints.dragTo.x + (inputPoints.dragRight.x - inputPoints.dragTo.x) * t,
+      y: inputPoints.dragTo.y + (inputPoints.dragRight.y - inputPoints.dragTo.y) * t,
+    };
+    await pointerMove(cdp, lastDragPoint, 1);
+    await sleep(100);
+  }
+  const inflightWait = await waitForInputDebug('in-flight drag', 20000, (d) => {
+    const remote = debugRemoteInput(d);
+    const state = (debugInputProbe(d).state) || {};
+    return remote.gestureActive === true ? { remote, state } : null;
+  });
+  const beforeTakeDebug = await fetchDebugRetry(3, 8000, 'controlBeforeTake');
+  const hcBeforeTake = debugInputControl(beforeTakeDebug);
+  const probeBeforeTake = debugInputProbe(beforeTakeDebug).state || {};
+  log(`P1_PHASE multi_control_inflight gestureActive=${inflightWait.hit.remote.gestureActive} epoch=${hcBeforeTake.epoch} dragProgress=${probeBeforeTake.dragProgress} tapCount=${probeBeforeTake.tapCount}`);
+  await clickControlAction(page2, 'take');
+  const takeHostWait = await waitForControlDebug('take holder', 30000, (d, ic) => {
+    const c = ic.counters || {};
+    return Number(ic.epoch) === Number(hcBeforeTake.epoch) + 1 &&
+      Number(c.controlTakeovers ?? 0) === Number(hcBeforeTake.counters?.controlTakeovers ?? 0) + 1 &&
+      !!ic.controller
+      ? { hostControl: ic }
+      : null;
+  });
+  const takeP1 = await waitPageControl(cdp, 'page1 watch after take', 30000, (c) => controlIsWatcher(c));
+  const takeP2 = await waitPageControl(page2, 'page2 holder after take', 30000, (c) => controlIsHolder(c));
+  const canceledWait = await waitForInputDebug('take cancels gesture', 20000, (d) => {
+    const remote = debugRemoteInput(d);
+    const state = (debugInputProbe(d).state) || {};
+    return remote.gestureActive === false ? { remote, state } : null;
+  });
+  // Clean the local page1 pointer after the host-canceled drag; the release may itself be a
+  // non-holder frame, so measure the replay drop baseline after it settles.
+  await pointerButton(cdp, 'mouseReleased', lastDragPoint, 0);
+  await sleep(300);
+  const preReplayDebug = await fetchDebugRetry(3, 8000, 'controlBeforeReplay');
+  const hcBeforeReplay = debugInputControl(preReplayDebug);
+  const probeBeforeReplay = debugInputProbe(preReplayDebug).state || {};
+  const replayResult = await replayCapturedInputFrames(cdp, capturedTapFrames);
+  if (!replayResult || replayResult.ok !== true) {
+    throw new Error('could not replay captured page1 input frames: ' + JSON.stringify(replayResult));
+  }
+  const droppedTarget = Number(hcBeforeReplay.counters?.inputDroppedNotController ?? 0) + capturedTapFrames.length;
+  const replayHostWait = await waitForControlDebug('watcher replay dropped', 20000, (d, ic) => {
+    const c = ic.counters || {};
+    return capturedTapFrames.length >= 1 &&
+      Number(c.inputDroppedNotController ?? 0) >= droppedTarget
+      ? { hostControl: ic }
+      : null;
+  });
+  const replayAfterDebug = await fetchDebugRetry(3, 8000, 'controlAfterReplay');
+  const hcAfterReplay = debugInputControl(replayAfterDebug);
+  const probeAfterReplay = debugInputProbe(replayAfterDebug).state || {};
+  const hcTake = debugInputControl(takeHostWait.debug);
+  result.phases.multiControl.take = {
+    page1: takeP1.control,
+    page2: takeP2.control,
+    host: hcTake,
+    gestureActiveBefore: inflightWait.hit.remote.gestureActive,
+    gestureActiveAfter: canceledWait.hit.remote.gestureActive,
+    epochBefore: Number(hcBeforeTake.epoch),
+    epochAfter: Number(hcTake.epoch),
+    takeoversBefore: Number(hcBeforeTake.counters?.controlTakeovers ?? 0),
+    takeoversAfter: Number(hcTake.counters?.controlTakeovers ?? 0),
+    probeBeforeTake,
+    probeAfterTake: canceledWait.hit.state,
+    probeAfterReplay,
+    replay: {
+      available: replayResult.ok === true && capturedTapFrames.length >= 1,
+      frames: capturedTapFrames,
+      droppedBefore: Number(hcBeforeReplay.counters?.inputDroppedNotController ?? 0),
+      droppedAfter: Number(hcAfterReplay.counters?.inputDroppedNotController ?? 0),
+      probeTapBefore: Number(probeBeforeReplay.tapCount ?? 0),
+      probeTapAfter: Number(probeAfterReplay.tapCount ?? 0),
+      probeDragBefore: Number(probeBeforeReplay.dragProgress ?? 0),
+      probeDragAfter: Number(probeAfterReplay.dragProgress ?? 0),
+      channel: replayResult,
+    },
+  };
+  log(`P1_PHASE multi_control_take epoch=${hcTake.epoch} takeovers=${hcTake.counters?.controlTakeovers} dropped=${hcBeforeReplay.counters?.inputDroppedNotController}->${hcAfterReplay.counters?.inputDroppedNotController} frames=${capturedTapFrames.length} tap=${probeBeforeReplay.tapCount}->${probeAfterReplay.tapCount} drag=${probeBeforeReplay.dragProgress}->${probeAfterReplay.dragProgress}`);
+
+  log('P1_PHASE multi_control_new_holder_tap');
+  const geometry2 = await screenGeometryOf(page2);
+  const tapPoint2 = targetPointFrom(geometry2, inputTargets.tap);
+  if (!tapPoint2) throw new Error('page2 tap target geometry missing: ' + JSON.stringify(geometry2));
+  const hit2 = await evalValue(page2, `(() => {
+    const e = document.elementFromPoint(${Number(tapPoint2.x)}, ${Number(tapPoint2.y)});
+    return e ? { id: e.id || '', tag: e.tagName || '' } : null;
+  })()`);
+  if (!hit2 || hit2.id !== 'stage') {
+    throw new Error('page2 tap point does not hit the stage: ' + JSON.stringify({ tapPoint2, hit2, geometry2 }));
+  }
+  const preTapDebug = await fetchDebugRetry(3, 8000, 'controlBeforeNewHolderTap');
+  const preTapProbe = debugInputProbe(preTapDebug).state || {};
+  await pointerMove(page2, tapPoint2);
+  await pointerButton(page2, 'mousePressed', tapPoint2, 1);
+  await sleep(70);
+  await pointerButton(page2, 'mouseReleased', tapPoint2, 0);
+  const newTapWait = await inputStateWait('new holder tap', 20000, (state, probe, remote) =>
+    Number(state.tapCount ?? 0) >= Number(preTapProbe.tapCount ?? 0) + 1 && remote.gestureActive === false);
+  const afterNewTapDebug = await fetchDebugRetry(3, 8000, 'controlAfterNewHolderTap');
+  const tapControl = debugInputControl(afterNewTapDebug);
+  const stillHolderP2 = await waitPageControl(page2, 'page2 still holder', 10000, (c) => controlIsHolder(c));
+  result.phases.multiControl.newHolderTap = {
+    beforeTapCount: Number(preTapProbe.tapCount ?? 0),
+    afterTapCount: Number(newTapWait.hit.state.tapCount ?? 0),
+    host: tapControl,
+    page2: stillHolderP2.control,
+    geometry: geometry2,
+    target: inputTargets.tap,
+    hit: hit2,
+  };
+  log(`P1_PHASE multi_control_new_holder_tap_done tap=${preTapProbe.tapCount}->${newTapWait.hit.state.tapCount} epoch=${tapControl.epoch}`);
+
+  const releaseBeforeDebug = await fetchDebugRetry(3, 8000, 'controlBeforeRelease');
+  const hcReleaseBefore = debugInputControl(releaseBeforeDebug);
+  await sleep(400);
+  await clickControlAction(page2, 'release');
+  const releaseHostWait = await waitForControlDebug('release no holder', 30000, (d, ic) => {
+    const c = ic.counters || {};
+    return ic.controller === null &&
+      Number(ic.epoch) === Number(hcReleaseBefore.epoch) + 1 &&
+      Number(c.controlReleases ?? 0) === Number(hcReleaseBefore.counters?.controlReleases ?? 0) + 1
+      ? { hostControl: ic }
+      : null;
+  });
+  const relP1 = await waitPageControl(cdp, 'page1 no controller after release', 20000, (c) => controlIsNone(c));
+  const relP2 = await waitPageControl(page2, 'page2 no controller after release', 20000, (c) => controlIsNone(c));
+  const hcRelease = debugInputControl(releaseHostWait.debug);
+  result.phases.multiControl.release = {
+    page1: relP1.control,
+    page2: relP2.control,
+    host: hcRelease,
+    controller: hcRelease.controller === undefined ? null : hcRelease.controller,
+    epochBefore: Number(hcReleaseBefore.epoch),
+    epochAfter: Number(hcRelease.epoch),
+    releasesBefore: Number(hcReleaseBefore.counters?.controlReleases ?? 0),
+    releasesAfter: Number(hcRelease.counters?.controlReleases ?? 0),
+  };
+  log(`P1_PHASE multi_control_release epoch=${hcRelease.epoch} releases=${hcRelease.counters?.controlReleases} controller=${JSON.stringify(hcRelease.controller)}`);
+
+  await sleep(400);
+  const retakeBeforeDebug = await fetchDebugRetry(3, 8000, 'controlBeforeRetake');
+  const hcRetakeBefore = debugInputControl(retakeBeforeDebug);
+  await clickControlAction(page2, 'take');
+  const retakeHostWait = await waitForControlDebug('retake holder', 30000, (d, ic) => {
+    const c = ic.counters || {};
+    return !!ic.controller &&
+      Number(ic.epoch) === Number(hcRetakeBefore.epoch) + 1 &&
+      Number(c.controlTakeovers ?? 0) === Number(hcRetakeBefore.counters?.controlTakeovers ?? 0) + 1
+      ? { hostControl: ic }
+      : null;
+  });
+  const retakeP1 = await waitPageControl(cdp, 'page1 watch after retake', 20000, (c) => controlIsWatcher(c));
+  const retakeP2 = await waitPageControl(page2, 'page2 holder after retake', 20000, (c) => controlIsHolder(c));
+  const hcRetake = debugInputControl(retakeHostWait.debug);
+  result.phases.multiControl.retake = {
+    page1: retakeP1.control,
+    page2: retakeP2.control,
+    host: hcRetake,
+    epochBefore: Number(hcRetakeBefore.epoch),
+    epochAfter: Number(hcRetake.epoch),
+    takeoversBefore: Number(hcRetakeBefore.counters?.controlTakeovers ?? 0),
+    takeoversAfter: Number(hcRetake.counters?.controlTakeovers ?? 0),
+  };
+  log(`P1_PHASE multi_control_retake epoch=${hcRetake.epoch} takeovers=${hcRetake.counters?.controlTakeovers} page2=${JSON.stringify(retakeP2.control)}`);
+
   // Wait until the instrumentation is ready for the global Back, then capture the
-  // probe frame and press Escape (viewer wire code for Android Back).
+  // probe frame and press Escape from page2, which now holds control; this proves the new
+  // holder's real keyboard path reaches the host while page1 remains watch-only.
   const backReadyWait = await waitForInputDebug('back ready', 20000, (d) => {
     const probe = debugInputProbe(d);
     return probe.backReady === true && probe.resumed === true && probe.done === false ? { probe } : null;
   });
   const inputProbeShot = await screenshot(cdp, 'viewer-input-probe.png');
-  await keyStroke(cdp, { key: 'Escape', code: 'Escape', vk: 27 });
+  await keyStroke(page2, { key: 'Escape', code: 'Escape', vk: 27 });
   const backWait = await waitForInputDebug('back', 30000, (d) => {
     const probe = debugInputProbe(d);
     const state = probe.state || {};
@@ -963,6 +1401,7 @@ try {
     targets: inputProbe.targets,
     hitTests: inputHits,
     checks: inputChecks,
+    tapRetry: firstTapRetry,
     states: {
       tap: tapWait.hit.state,
       longPress: longWait.hit.state,
@@ -1136,6 +1575,8 @@ try {
 
   // ---- Phase 5: close the second page, wait for host revoke, reload -> approval -> Deny ----
   if (page2Id) {
+    const preCloseDebug = await fetchDebugRetry(3, 8000, 'controlBeforePage2Close');
+    const hcPreClose = debugInputControl(preCloseDebug);
     const closed = await closePage(page2Id);
     log(`P1_PHASE page2_closed closed=${closed}`);
     try {
@@ -1143,6 +1584,31 @@ try {
     } catch {}
     page2 = null;
     page2Id = null;
+    // The closed page was the holder: the lease clears with an epoch step and page1 is still
+    // connected and watch-only (no automatic handover). P1Instrumentation waits for this
+    // host-side disconnect before it opens the Devices UI to revoke, so the page1 check
+    // happens before the device revoke ends the remaining session.
+    const disconnectWait = await waitForControlDebug('page2 disconnect no holder', 30000, (d, ic) =>
+      ic.controller === null && Number(ic.epoch) === Number(hcPreClose.epoch) + 1
+        ? { hostControl: ic }
+        : null);
+    const discP1 = await waitPageControl(cdp, 'page1 no auto-handover after page2 close', 20000, (c) => controlIsNone(c));
+    const discAfterDebug = await fetchDebugRetry(3, 8000, 'controlAfterPage2Close');
+    const hcDiscAfter = debugInputControl(discAfterDebug);
+    result.phases.multiControl.disconnect = {
+      page1: discP1.control,
+      host: hcDiscAfter,
+      controller: hcDiscAfter.controller === undefined ? null : hcDiscAfter.controller,
+      epochBefore: Number(hcPreClose.epoch),
+      epochAfter: Number(hcDiscAfter.epoch),
+      liveSessions: debugLiveSessions(discAfterDebug).length,
+      connectedSessions: debugConnectedSessions(discAfterDebug),
+      sessions: debugLiveSessions(discAfterDebug).map((s) => ({
+        id: typeof s.id === 'string' ? s.id.slice(0, 8) : s.id,
+        connected: s.connected === true,
+      })),
+    };
+    log(`P1_PHASE multi_control_disconnect epoch=${hcPreClose.epoch}->${hcDiscAfter.epoch} controller=${JSON.stringify(hcDiscAfter.controller)} live=${debugLiveSessions(discAfterDebug).length} connected=${debugConnectedSessions(discAfterDebug)} page1=${JSON.stringify(discP1.control)}`);
   }
   if (browserContextId) {
     await disposeBrowserContext(browserCdp, browserContextId);

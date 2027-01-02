@@ -390,26 +390,68 @@ static bool unlock_session(tr_host_t *host) {
 }
 #endif
 
-void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                           bool pre_session) {
     char password[513] = {0};
+    if (pre_session) tr_control_unlock_audit_attempt(host);
     bool valid = extract_password(req, password, sizeof(password));
     int status = 400;
     const char *message = "Enter your password.", *code = "unlock-password";
     if (!valid) goto done;
     pthread_mutex_lock(&host->mu);
     uint64_t now = tr_host_now_ms();
-    if (now - host->unlock_window_ms >= 60000) {
+    if (host->unlock_window_ms == 0 || now - host->unlock_window_ms >= 60000) {
         host->unlock_window_ms = now;
         host->unlock_failures = 0;
     }
+    const char *grant_key = (req && req->auth_id[0]) ? req->auth_id : "local";
+    unlock_fail_entry_t *entry = NULL;
+    unlock_fail_entry_t *oldest = NULL;
+    for (int i = 0; i < TR_MAX_UNLOCK_TRACK; ++i) {
+        unlock_fail_entry_t *e = &host->unlock_fails[i];
+        if (!e->active) {
+            if (!entry) entry = e;
+            continue;
+        }
+        if (strcmp(e->grant, grant_key) == 0) {
+            entry = e;
+            break;
+        }
+        if (!oldest || e->window_ms < oldest->window_ms) oldest = e;
+    }
+    if (!entry) entry = oldest;
+    if (!entry) entry = &host->unlock_fails[0];
+    if (!entry->active || strcmp(entry->grant, grant_key) != 0 ||
+        now - entry->window_ms >= 60000) {
+        entry->active = true;
+        snprintf(entry->grant, sizeof(entry->grant), "%s", grant_key);
+        entry->failures = 0;
+        entry->window_ms = now;
+    }
     bool available = host->can_unlock && !host->stopping;
-    bool limited = host->unlock_failures >= 5 || host->unlock_busy;
+    bool limited = entry->failures >= 5 || host->unlock_failures >= 20 || host->unlock_busy;
     if (available && !limited) host->unlock_busy = true;
     pthread_mutex_unlock(&host->mu);
     if (!available) {
         status = 409; message = "Unlock this desktop on the host."; code = "unlock-unavailable";
     } else if (limited) {
         status = 429; message = "Too many attempts. Try again in a minute."; code = "unlock-limited";
+    } else if (host->unlock_verify && host->unlock_apply) {
+        int result = host->unlock_verify(password, sizeof(password));
+        bool unlocked = result == PAM_SUCCESS && host->unlock_apply(host);
+        status = unlocked ? 200 : result == PAM_SUCCESS ? 503 : 401;
+        message = result == PAM_SUCCESS ? "Could not unlock. Try again." : "Incorrect password. Try again.";
+        code = result == PAM_SUCCESS ? "unlock-failed" : "unlock-incorrect";
+        pthread_mutex_lock(&host->mu);
+        if (result != PAM_SUCCESS) {
+            host->unlock_failures++;
+            entry->failures++;
+        } else {
+            host->unlock_failures = 0;
+            entry->failures = 0;
+        }
+        host->unlock_busy = false;
+        pthread_mutex_unlock(&host->mu);
     } else {
 #ifdef TAILREMOTE_HAS_SDBUS
         int result = verify_password(password, sizeof(password));
@@ -418,8 +460,13 @@ void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhtt
         message = result == PAM_SUCCESS ? "Could not unlock. Try again." : "Incorrect password. Try again.";
         code = result == PAM_SUCCESS ? "unlock-failed" : "unlock-incorrect";
         pthread_mutex_lock(&host->mu);
-        if (result != PAM_SUCCESS) host->unlock_failures++;
-        else host->unlock_failures = 0;
+        if (result != PAM_SUCCESS) {
+            host->unlock_failures++;
+            entry->failures++;
+        } else {
+            host->unlock_failures = 0;
+            entry->failures = 0;
+        }
         host->unlock_busy = false;
         pthread_mutex_unlock(&host->mu);
 #else
@@ -428,6 +475,7 @@ void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhtt
     }
 done:
     wipe(password, sizeof(password));
-    if (status == 200) tailhttp_send_json(conn, 200, "{}", 2, "Cache-Control: no-store\r\n");
+    if (pre_session) tr_control_unlock_audit_result(host, status);
+    if (status == 200) tailhttp_send_json(conn, 200, "{}", 2, NULL);
     else tailhttp_send_error(conn, status, message, code, false);
 }

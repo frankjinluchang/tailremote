@@ -48,10 +48,12 @@ struct TlsListener {
         if (worker.joinable()) worker.join();
     }
     HttpReply send(const std::string& method, const std::string& path, const std::string& body = {},
-                   const std::string& cookie = {}, bool origin = true) {
+                   const std::string& cookie = {}, bool origin = true,
+                   const std::vector<std::pair<std::string, std::string>>& extra = {}) {
         std::vector<std::pair<std::string, std::string>> headers;
         if (origin) addHeader(headers, "Origin", "https://" + host);
         if (!cookie.empty()) addHeader(headers, "Cookie", cookie);
+        for (const auto& [name, value] : extra) addHeader(headers, name, value);
         return tlsRequest(port, method, path, host, headers, body);
     }
 };
@@ -223,6 +225,10 @@ int main() {
     serveState.local = [](const Req& r) { return r.channel == http::Channel::AdminSocket; };
     registerAuthRoutes(serve.server, serveState, AuthTransport::Serve);
     registerSessionRoutes(serve.server, false, serveState);
+    serve.server.Get("/api/probe", [](const Req&, Res& res) {
+        res.set_content("probe-ok", "text/plain");
+        res.set_header("Cache-Control", "no-store");
+    });
     AdminServerFixture serveAdminFixture(L"serveauth", [&](http::Server& srv) {
         registerAccessRoutes(srv, serveState);
     });
@@ -248,11 +254,13 @@ int main() {
     };
     auto serveSend = [&](const std::string& method, const std::string& path,
                          const std::string& body = {}, const std::string& cookie = {},
-                         bool origin = true) {
+                         bool origin = true,
+                         const std::vector<std::pair<std::string, std::string>>& extra = {}) {
         std::vector<std::pair<std::string, std::string>> headers;
         addHeader(headers, "X-Forwarded-For", "100.64.0.11");
         if (origin) addHeader(headers, "Origin", "https://" + serveState.net.authority);
         if (!cookie.empty()) addHeader(headers, "Cookie", cookie);
+        for (const auto& [name, value] : extra) addHeader(headers, name, value);
         if (!body.empty()) addHeader(headers, "Content-Type", "application/json");
         return rawRequest(serve.port, method, path, serveState.net.authority, headers, body);
     };
@@ -265,6 +273,12 @@ int main() {
             {"Content-Type", "application/json"},
         };
         return serveAdminFixture.request(method, path, headers, body);
+    };
+    auto withSession = [](const std::string& sid, const std::string& token) {
+        std::vector<std::pair<std::string, std::string>> headers;
+        if (!sid.empty()) headers.emplace_back("X-TailRemote-Session", sid);
+        if (!token.empty()) headers.emplace_back("X-TailRemote-Session-Token", token);
+        return headers;
     };
 
     // 1. Direct is HTTPS-only, advertises approval + credential (never code), and pins hostKey.
@@ -336,14 +350,17 @@ int main() {
     CHECK(persistValue != credential);
 
     // 3. Unauthenticated API calls are rejected with the approval gate, old links are gone, code login is gone.
-    auto unauth = lan.send("GET", "/api/control-state");
+    auto unauth = lan.send("GET", "/api/probe");
     CHECK(unauth.status == 401);
     auto unauthDoc = JsonDoc::parse(unauth.body);
     CHECK(unauthDoc && unauthDoc.root().boolean("authRequired", false));
     CHECK(unauthDoc.root().boolean("approvalRequired", false));
     CHECK(headerValue(unauth, "Cache-Control") == "no-store");
-    auto authed = lan.send("GET", "/api/control-state", {}, cookiePersist);
+    auto authed = lan.send("GET", "/api/probe", {}, cookiePersist);
     CHECK(authed.status == 200);
+    // /api/control-state is retired: Windows remote is 401 unauthenticated, 404 authenticated.
+    CHECK(lan.send("GET", "/api/control-state").status == 401);
+    CHECK(lan.send("GET", "/api/control-state", {}, cookiePersist).status == 404);
     auto probe = lan.send("GET", "/api/probe", {}, cookiePersist);
     CHECK(probe.status == 200 && probe.body == "probe-ok");
     CHECK(lan.send("GET", "/api/probe").status == 401);
@@ -361,7 +378,7 @@ int main() {
     CHECK(credentialCookie.rfind("tr_sess=", 0) == 0);
     CHECK(credentialCookie != cookiePersist);
     CHECK(headerValue(credentialLogin, "Set-Cookie").find("; Secure") != std::string::npos);
-    CHECK(lan.send("GET", "/api/control-state", {}, credentialCookie).status == 200);
+    CHECK(lan.send("GET", "/api/probe", {}, credentialCookie).status == 200);
 
     // 4. Approval bodies are empty objects only; legacy scope fields and empty,
     // non-object or unknown-field bodies are rejected without changing pending.
@@ -418,9 +435,9 @@ int main() {
     const std::string pair2SetCookie = headerValue(pair2Result, "Set-Cookie");
     CHECK(pair2SetCookie.find("; Max-Age=31536000") != std::string::npos);
     const std::string pair2Cookie = sessionCookie(pair2Result);
-    CHECK(lan.send("GET", "/api/control-state", {}, pair2Cookie).status == 200);
+    CHECK(lan.send("GET", "/api/probe", {}, pair2Cookie).status == 200);
     CHECK(localAdmin("POST", "/api/access/devices/" + pair2DeviceId + "/revoke", "{}").status == 200);
-    CHECK(lan.send("GET", "/api/control-state", {}, pair2Cookie).status == 401);
+    CHECK(lan.send("GET", "/api/probe", {}, pair2Cookie).status == 401);
 
     // 5. Persistent grants are not bound to one session: repeated offers and
     // session teardown keep the grant usable while session ownership isolates grants.
@@ -429,42 +446,86 @@ int main() {
         const auto body = offer();
         auto firstOffer = lan.send("POST", "/api/offer", body, cookiePersist);
         CHECK(firstOffer.status == 200);
+        CHECK(headerValue(firstOffer, "Cache-Control") == "no-store");
         auto firstOfferDoc = JsonDoc::parse(firstOffer.body);
         CHECK(firstOfferDoc);
-        const std::string firstSession = "/api/sessions/" + firstOfferDoc.root().str("sessionID");
+        const std::string firstSid = firstOfferDoc.root().str("sessionID");
+        const std::string firstToken = firstOfferDoc.root().str("sessionToken");
+        CHECK(isHex64(firstToken));
+        CHECK(firstToken != firstSid);
+        const std::string firstSession = "/api/sessions/" + firstSid;
 
         auto repeatOffer = lan.send("POST", "/api/offer", body, cookiePersist);
         CHECK(repeatOffer.status == 200);
         auto repeatOfferDoc = JsonDoc::parse(repeatOffer.body);
         CHECK(repeatOfferDoc);
-        const std::string repeatSession = "/api/sessions/" + repeatOfferDoc.root().str("sessionID");
+        const std::string repeatSid = repeatOfferDoc.root().str("sessionID");
+        const std::string repeatToken = repeatOfferDoc.root().str("sessionToken");
+        CHECK(isHex64(repeatToken) && repeatToken != firstToken);
+        const std::string repeatSession = "/api/sessions/" + repeatSid;
         CHECK(repeatSession != firstSession);
 
         auto credentialOffer = lan.send("POST", "/api/offer", body, credentialCookie);
         CHECK(credentialOffer.status == 200);
         auto credentialOfferDoc = JsonDoc::parse(credentialOffer.body);
         CHECK(credentialOfferDoc);
+        const std::string credentialSid = credentialOfferDoc.root().str("sessionID");
+        const std::string credentialToken = credentialOfferDoc.root().str("sessionToken");
+        CHECK(isHex64(credentialToken) && credentialToken != firstToken && credentialToken != repeatToken);
         const std::string credentialSession =
-            "/api/sessions/" + credentialOfferDoc.root().str("sessionID");
+            "/api/sessions/" + credentialSid;
 
-        // A grant cannot delete or inspect another grant's session.
-        CHECK(lan.send("DELETE", credentialSession, {}, cookiePersist).status == 404);
-        CHECK(lan.send("GET", credentialSession + "/stats", {}, cookiePersist).status == 404);
-        CHECK(lan.send("GET", firstSession + "/stats", {}, credentialCookie).status == 404);
-        CHECK(lan.send("GET", credentialSession + "/stats", {}, credentialCookie).status == 200);
-        CHECK(lan.send("GET", firstSession + "/stats", {}, cookiePersist).status == 200);
+        // Old viewers (missing/partial token headers) must reload.
+        auto oldStats = lan.send("GET", firstSession + "/stats", {}, cookiePersist);
+        CHECK(oldStats.status == 403);
+        auto oldStatsDoc = JsonDoc::parse(oldStats.body);
+        CHECK(oldStatsDoc && oldStatsDoc.root().str("code") == "viewer-reload-required");
+        auto partialStats = lan.send("GET", firstSession + "/stats", {}, cookiePersist, true,
+                                     withSession(firstSid, {}));
+        CHECK(partialStats.status == 403);
+        // A grant cannot delete or inspect another grant's session, even with a valid token.
+        auto crossDelete = lan.send("DELETE", credentialSession, {}, cookiePersist, true,
+                                    withSession(credentialSid, credentialToken));
+        CHECK(crossDelete.status == 403);
+        auto crossDeleteDoc = JsonDoc::parse(crossDelete.body);
+        CHECK(crossDeleteDoc && crossDeleteDoc.root().str("code") == "viewer-reload-required");
+        auto crossStats = lan.send("GET", firstSession + "/stats", {}, credentialCookie, true,
+                                   withSession(firstSid, firstToken));
+        CHECK(crossStats.status == 403);
+        // The session header id must match the path id and the session token.
+        auto mismatchedPath = lan.send("GET", credentialSession + "/stats", {}, cookiePersist, true,
+                                       withSession(firstSid, firstToken));
+        CHECK(mismatchedPath.status == 403);
+        auto mismatchedToken = lan.send("GET", firstSession + "/stats", {}, cookiePersist, true,
+                                        withSession(firstSid, repeatToken));
+        CHECK(mismatchedToken.status == 403);
+        auto mismatchedTokenDoc = JsonDoc::parse(mismatchedToken.body);
+        CHECK(mismatchedTokenDoc && mismatchedTokenDoc.root().str("code") == "viewer-reload-required");
+        CHECK(lan.send("GET", credentialSession + "/stats", {}, credentialCookie, true,
+                       withSession(credentialSid, credentialToken)).status == 200);
+        CHECK(lan.send("GET", firstSession + "/stats", {}, cookiePersist, true,
+                       withSession(firstSid, firstToken)).status == 200);
 
         // Closing a session does not end its persistent grant.
-        CHECK(lan.send("DELETE", credentialSession, {}, credentialCookie).status == 200);
-        CHECK(lan.send("GET", "/api/control-state", {}, credentialCookie).status == 200);
+        CHECK(lan.send("DELETE", credentialSession, {}, credentialCookie, true,
+                       withSession(credentialSid, credentialToken)).status == 200);
+        auto staleToken = lan.send("GET", credentialSession + "/stats", {}, credentialCookie, true,
+                                   withSession(credentialSid, credentialToken));
+        CHECK(staleToken.status == 403);
+        CHECK(lan.send("GET", "/api/probe", {}, credentialCookie).status == 200);
         auto reoffer = lan.send("POST", "/api/offer", body, credentialCookie);
         CHECK(reoffer.status == 200);
         auto reofferDoc = JsonDoc::parse(reoffer.body);
         CHECK(reofferDoc);
-        const std::string reofferSession = "/api/sessions/" + reofferDoc.root().str("sessionID");
-        CHECK(lan.send("DELETE", reofferSession, {}, credentialCookie).status == 200);
-        CHECK(lan.send("DELETE", repeatSession, {}, cookiePersist).status == 200);
-        CHECK(lan.send("GET", "/api/control-state", {}, cookiePersist).status == 200);
+        const std::string reofferSid = reofferDoc.root().str("sessionID");
+        const std::string reofferToken = reofferDoc.root().str("sessionToken");
+        CHECK(isHex64(reofferToken) && reofferToken != credentialToken);
+        const std::string reofferSession = "/api/sessions/" + reofferSid;
+        CHECK(lan.send("DELETE", reofferSession, {}, credentialCookie, true,
+                       withSession(reofferSid, reofferToken)).status == 200);
+        CHECK(lan.send("DELETE", repeatSession, {}, cookiePersist, true,
+                       withSession(repeatSid, repeatToken)).status == 200);
+        CHECK(lan.send("GET", "/api/probe", {}, cookiePersist).status == 200);
     } else {
         std::fprintf(stderr, "SKIP: no non-loopback interface for Direct offer checks\n");
     }
@@ -489,8 +550,8 @@ int main() {
     CHECK(deniedDoc && deniedDoc.root().boolean("denied", false));
     auto deniedAgain = startPair(lan, "Blocked", "web");
     CHECK(deniedAgain.reply.status == 403);
-    CHECK(lan.send("GET", "/api/control-state", {}, cookiePersist).status == 200);
-    auto deniedApi = lan.send("GET", "/api/control-state");
+    CHECK(lan.send("GET", "/api/probe", {}, cookiePersist).status == 200);
+    auto deniedApi = lan.send("GET", "/api/probe");
     CHECK(deniedApi.status == 403);
     auto deniedApiDoc = JsonDoc::parse(deniedApi.body);
     CHECK(deniedApiDoc && deniedApiDoc.root().boolean("denied", false));
@@ -518,7 +579,7 @@ int main() {
     CHECK(addedDoc.root()["credential"].str("id") == autoId);
     CHECK(addedDoc.root()["credential"].str("secret") == autoToken);
     auto autoCookie = "tr_sess=" + autoToken;
-    CHECK(lan.send("GET", "/api/control-state", {}, autoCookie).status == 200);
+    CHECK(lan.send("GET", "/api/probe", {}, autoCookie).status == 200);
     CHECK(lan.send("POST", "/api/auth",
                    "{\"method\":\"credential\",\"id\":\"" + autoId + "\",\"credential\":\"" + autoToken + "\"}")
               .status == 200);
@@ -541,12 +602,12 @@ int main() {
         "POST", "/api/access/denied/remove",
         "{\"ip\":\"" + deniedDirectIp + "\",\"transport\":\"direct\"}");
     CHECK(clearedDirectDenied.status == 200);
-    CHECK(lan.send("GET", "/api/control-state").status == 401);
+    CHECK(lan.send("GET", "/api/probe").status == 401);
 
     // 8. Revocation removes the device, invalidates its cookie, and closes its sessions.
     auto revokePersist = localAdmin("POST", "/api/access/devices/" + deviceId + "/revoke", "{}");
     CHECK(revokePersist.status == 200);
-    auto revoked = lan.send("GET", "/api/control-state", {}, cookiePersist);
+    auto revoked = lan.send("GET", "/api/probe", {}, cookiePersist);
     CHECK(revoked.status == 401);
     auto revokedDoc = JsonDoc::parse(revoked.body);
     CHECK(revokedDoc && revokedDoc.root().boolean("authRequired", false));
@@ -554,21 +615,22 @@ int main() {
     CHECK(clearCookie.find("tr_sess=;") == 0);
     CHECK(clearCookie.find("Max-Age=0") != std::string::npos);
     CHECK(clearCookie.find("; Secure") != std::string::npos);
-    CHECK(lan.send("GET", "/api/control-state", {}, credentialCookie).status == 401);
+    CHECK(lan.send("GET", "/api/probe", {}, credentialCookie).status == 401);
     CHECK(lan.send("POST", "/api/auth",
                    "{\"method\":\"credential\",\"id\":\"" + deviceId + "\",\"credential\":\"" + credential + "\"}")
               .status == 401);
     auto revokeAuto = localAdmin("DELETE", "/api/direct/credentials/" + autoId);
     CHECK(revokeAuto.status == 200);
-    CHECK(lan.send("GET", "/api/control-state", {}, autoCookie).status == 401);
+    CHECK(lan.send("GET", "/api/probe", {}, autoCookie).status == 401);
     auto devices = localAdmin("GET", "/api/access");
     CHECK(devices.status == 200);
     auto devicesDoc = JsonDoc::parse(devices.body);
     CHECK(devicesDoc && devicesDoc.root()["devices"].size() == 0);
 
     // 9. Serve (Tailscale) shares the approval gate and cookie format; code/link bypasses are gone.
-    auto serveUnauth = serveSend("GET", "/api/control-state");
+    auto serveUnauth = serveSend("GET", "/api/probe");
     CHECK(serveUnauth.status == 401);
+    CHECK(serveSend("GET", "/api/control-state").status == 401);
     auto serveUnauthDoc = JsonDoc::parse(serveUnauth.body);
     CHECK(serveUnauthDoc && serveUnauthDoc.root().boolean("authRequired", false) &&
           serveUnauthDoc.root().boolean("approvalRequired", false));
@@ -588,7 +650,8 @@ int main() {
     const std::string serveSetCookie = headerValue(serveResult, "Set-Cookie");
     CHECK(serveSetCookie.find("; Secure") != std::string::npos);
     CHECK(serveSetCookie.find("; Max-Age=31536000") != std::string::npos);
-    CHECK(serveSend("GET", "/api/control-state", {}, serveCookie).status == 200);
+    CHECK(serveSend("GET", "/api/probe", {}, serveCookie).status == 200);
+    CHECK(serveSend("GET", "/api/control-state", {}, serveCookie).status == 404);
     CHECK(serveSend("GET", "/T/abc", {}, serveCookie).status == 404);
     auto serveCodeLogin = serveSend("POST", "/api/auth", "{\"method\":\"code\",\"code\":\"ABCDEF\"}");
     CHECK(serveCodeLogin.status == 400);
@@ -603,6 +666,7 @@ int main() {
         }
         auto response = serveSend("POST", "/api/offer", offer(), serveCookie);
         CHECK(response.status == 200);
+        CHECK(headerValue(response, "Cache-Control") == "no-store");
         auto doc = JsonDoc::parse(response.body);
         CHECK(doc);
         auto sdp = doc.root().str("sdp");
@@ -610,6 +674,8 @@ int main() {
         if (!candidate.empty())
             CHECK((sdp.find(candidate) != std::string::npos) == enabled);
         const std::string session = doc.root().str("sessionID");
+        const std::string token = doc.root().str("sessionToken");
+        CHECK(isHex64(token) && token != session);
         {
             std::lock_guard lock(serveState.mutex);
             auto it = serveState.sessions.find(session);
@@ -618,8 +684,12 @@ int main() {
             CHECK(it->second.peerIp == "100.64.0.11");
             CHECK(it->second.owner != serveCookie.substr(8));
             CHECK(!it->second.direct);
+            CHECK(it->second.sessionToken == token);
         }
-        CHECK(serveSend("DELETE", "/api/sessions/" + session, {}, serveCookie).status == 200);
+        CHECK(serveSend("DELETE", "/api/sessions/" + session, {}, serveCookie, true,
+                        withSession(session, token)).status == 200);
+        CHECK(serveSend("GET", "/api/sessions/" + session + "/stats", {}, serveCookie, true,
+                        withSession(session, token)).status == 403);
     }
     {
         std::lock_guard lock(serveState.mutex);

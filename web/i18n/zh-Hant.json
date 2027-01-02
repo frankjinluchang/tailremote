@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "請先登入 Linux 桌面，再開始串流。",
   "conn.desktopRoot": "請登入 Linux 桌面，然後改用一般使用者帳號取代 root 帳號執行 TailRemote。",
   "conn.noWebRTC": "此瀏覽器無法顯示遠端桌面。請嘗試其他瀏覽器。",
-  "conn.activeOtherTab": "此顯示器已在另一個分頁中開啟。",
   "conn.directionSwitched": "控制權已切換至對方桌面。",
   "conn.lost": "連線已中斷。",
   "unlock.title": "解鎖桌面",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "正在將主機更新至 v{version}…",
   "update.reconnectingSub": "主機重新啟動完成後將自動重新連線。",
   "update.completedToast": "主機已更新至 v{version}",
-  "update.failed": "主機更新失敗。"
+  "update.failed": "主機更新失敗。",
+  "control.connecting": "正在連線…",
+  "control.youControl": "你擁有控制權",
+  "control.watchOnly": "僅觀看：{label} 正在控制",
+  "control.noController": "無人控制",
+  "control.take": "接管",
+  "control.release": "釋放",
+  "control.anotherViewer": "另一位觀看者",
+  "control.denied": "你沒有控制權。",
+  "control.takenToast": "你已取得控制權。",
+  "control.releasedToast": "你已釋放控制權。",
+  "control.lostToast": "你已失去控制權。",
+  "control.takeControlToUnlock": "接管以解鎖",
+  "control.reloadRequired": "請重新整理檢視器以使用此操作。"
 }

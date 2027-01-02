@@ -23,6 +23,7 @@ import dev.tailremote.host.auth.DeviceStores
 import dev.tailremote.host.auth.DeviceView
 import dev.tailremote.host.auth.FileDeviceStore
 import dev.tailremote.host.auth.PendingView
+import dev.tailremote.host.control.HostControl
 import dev.tailremote.host.input.RemoteInputAccessibilityService
 import dev.tailremote.host.input.RemoteInputController
 import org.json.JSONArray
@@ -155,6 +156,13 @@ class P1Instrumentation : Instrumentation() {
 
     private fun rotationScenariosDone(): Boolean = try {
         Settings.Global.getInt(targetContext.contentResolver, ROTATION_SCENARIOS_DONE, 0) == 1
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** True while any session holds the host input-control lease. */
+    private fun controlHasHolder(): Boolean = try {
+        !HostControl.arbiter.statusJson().isNull("controller")
     } catch (_: Throwable) {
         false
     }
@@ -806,6 +814,7 @@ class P1Instrumentation : Instrumentation() {
 
         var sawEditFocused = false
         var allActions = false
+        var sawDragDone = false
         var lastSnapshot = JSONObject()
         val actionsDeadline = System.currentTimeMillis() + 120000
         while (System.currentTimeMillis() < actionsDeadline) {
@@ -822,6 +831,7 @@ class P1Instrumentation : Instrumentation() {
             val longPressDone = state.optInt("longPressCount", 0) >= 1
             val dragDone = state.optBoolean("dragFromUser", false) &&
                 state.optInt("dragProgress", 0) >= 60
+            if (dragDone) sawDragDone = true
             val scrollDone = state.optInt("scrollY", 0) > 0
             val textDone = state.optString("text", "") == "h"
             lastSnapshot = snapshot
@@ -845,7 +855,9 @@ class P1Instrumentation : Instrumentation() {
         )
 
         var backSeen = false
-        val backDeadline = System.currentTimeMillis() + 30000
+        // The viewer's multi-client control phase (Take/Release/Retake) runs after all probe
+        // actions and before it presses Back; keep the back-ready wait well above that.
+        val backDeadline = System.currentTimeMillis() + 90000
         while (System.currentTimeMillis() < backDeadline) {
             publishInputProbe(backReady = true, done = false)
             if (HostRuntime.activityResumed && !InputProbeActivity.resumed) {
@@ -878,7 +890,8 @@ class P1Instrumentation : Instrumentation() {
             .put("inputPostHoldTap", state.optInt("tapCount", 0) >= 2)
             .put(
                 "inputDrag",
-                state.optBoolean("dragFromUser", false) && state.optInt("dragProgress", 0) >= 60
+                sawDragDone && state.optBoolean("dragFromUser", false) &&
+                    state.optInt("dragProgress", 0) >= 60
             )
             .put("inputScroll", state.optInt("scrollY", 0) > 0)
             .put("inputText", state.optString("text", "") == "h")
@@ -1281,6 +1294,13 @@ class P1Instrumentation : Instrumentation() {
                 .put("projectionStops", HostStats.projectionStops)
             evidence.put("rotation", JSONObject().put("captureWidthBefore", capturePerRotation.optInt("captureWidthBefore", 0)).put("captureHeightBefore", capturePerRotation.optInt("captureHeightBefore", 0)).put("details", rotation))
             Log.i(TAG, "STAGE p1_rotation done $rotation")
+
+            // The viewer closes the second (controller) page after rotation_done. Wait for
+            // the host-side lease to clear while page1 is still connected, so the viewer can
+            // assert the no-auto-handover state before this phase revokes the device.
+            if (!waitUntil(20000) { !controlHasHolder() }) {
+                Log.w(TAG, "STAGE p1_control_disconnect_timeout ${HostControl.arbiter.statusJson()}")
+            }
 
             // ---- Phase 5: trusted devices UI + revoke ----
             if (!openDevicesUi(automation)) throw IllegalStateException("DevicesActivity did not open")

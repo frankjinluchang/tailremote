@@ -391,7 +391,7 @@ final class HostController {
         } catch is ReverseControlActive {
             return .error("Another device is already controlling this host.", status: 409, code: "reverse-control")
         } catch let error as PlatformError {
-            return .error(error.localizedDescription, status: error.status)
+            return .error(error.localizedDescription, status: error.status, code: error.code)
         } catch {
             return .error(error.localizedDescription, status: 500)
         }

@@ -268,6 +268,8 @@ std::vector<TailnetPeer> availableDesktops(const std::vector<TailnetPeer>& peers
     return mergeOffline(sweepDesktops(peers), peers);
 }
 bool reverseActive(const std::string& dns,bool switchDirection) {
+    // /api/control-state is retired (remote replies 401/404 now); request()
+    // discards non-200 responses, so the probe fails open as "not reverse-controlling".
     auto result=request(dns,L"/api/control-state",switchDirection);
     return result.isObject() && result.root().boolean("viewing",false);
 }

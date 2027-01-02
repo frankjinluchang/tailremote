@@ -836,7 +836,12 @@ void registerAuthRoutes(http::Server& srv, HostState& state, AuthTransport trans
                 replyError(res, "Local access required.", 403);
                 return Handled;
             }
-            if (r.method != "GET" && r.method != "HEAD") {
+            if (r.method == "GET" && r.path == "/api/drop-target") {
+                if (!isSameOriginRequest(r, true)) {
+                    replyError(res, "Open this action from TailRemote.", 403);
+                    return Handled;
+                }
+            } else if (r.method != "GET" && r.method != "HEAD") {
                 if (!originMatches(r.get_header_value("Origin"), "https://" + host)) {
                     replyError(res, "Open this action from TailRemote.", 403);
                     return Handled;

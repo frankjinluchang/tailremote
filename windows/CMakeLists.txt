@@ -88,6 +88,7 @@ add_library(rtc STATIC
   host/json/Json.cpp
   host/input/Stylus.cpp
   host/rtc/Input.cpp
+  host/rtc/ControlArbiter.cpp
   host/rtc/RtcMedia.cpp
   host/rtc/Session.cpp
   host/rtc/Loopback.cpp
@@ -136,6 +137,7 @@ add_library(host STATIC
   host/transfer/DropTargetProbe.cpp
   host/Host.cpp
   host/HostAuth.cpp
+  host/HostGates.cpp
   host/direct/DirectTls.cpp
   host/direct/DirectAuth.cpp
   host/HostRoutes.cpp
@@ -146,6 +148,7 @@ add_library(host STATIC
   host/HttpClient.cpp
   host/Preferences.cpp
   host/Peer.cpp
+  host/SessionToken.cpp
   host/Service.cpp
   host/cli/Cli.cpp
   host/cli/CliStatus.cpp
@@ -237,6 +240,15 @@ if(TAILREMOTE_BUILD_TESTS)
   add_executable(test_json tests/test_json.cpp host/json/Json.cpp)
   target_include_directories(test_json PRIVATE host host/json)
   add_test(NAME test_json COMMAND test_json)
+
+  add_executable(test_control_arbiter tests/test_control_arbiter.cpp host/rtc/ControlArbiter.cpp)
+  target_include_directories(test_control_arbiter PRIVATE host)
+  add_test(NAME test_control_arbiter COMMAND test_control_arbiter)
+
+  add_executable(test_session_token tests/test_session_token.cpp)
+  target_include_directories(test_session_token PRIVATE host)
+  target_link_libraries(test_session_token PRIVATE host)
+  add_test(NAME test_session_token COMMAND test_session_token)
 
   add_executable(test_capture_fit tests/test_capture_fit.cpp)
   target_include_directories(test_capture_fit PRIVATE host)
@@ -393,7 +405,7 @@ if(TAILREMOTE_BUILD_TESTS)
   add_test(NAME test_desktop_rotation COMMAND test_desktop_rotation)
 
   if(MSVC)
-    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_hevc_vui test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_tar_unpack test_wake_on_lan test_direct_network test_updater_version test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_firewall_sync test_direct_auth test_peers_auth test_host_access test_cli_access test_admin_socket test_afunix_http test_peer_discovery test_wgc_seh test_wgc_bridge test_desktop_rotation)
+    foreach(_tv_test test_json test_control_arbiter test_session_token test_capture_fit test_software_pipeline test_hevc_vui test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_tar_unpack test_wake_on_lan test_direct_network test_updater_version test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_firewall_sync test_direct_auth test_peers_auth test_host_access test_cli_access test_admin_socket test_afunix_http test_peer_discovery test_wgc_seh test_wgc_bridge test_desktop_rotation)
       target_compile_options(${_tv_test} PRIVATE /utf-8)
     endforeach()
   endif()

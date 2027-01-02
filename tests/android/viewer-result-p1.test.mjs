@@ -5,10 +5,14 @@ import {
   approvalVisible,
   buildContextCookieParams,
   buildViewerAssertionsP1,
+  controlIsHolder,
+  controlIsNone,
+  controlIsWatcher,
   coverageAtLeast,
   coverageWithin,
   debugAuthPending,
   debugConnectedSessions,
+  debugInputControl,
   debugInputProbe,
   debugLiveSessions,
   debugRemoteInput,
@@ -166,6 +170,28 @@ test('debug payload helpers accept flat and wrapped shapes', () => {
   assert.equal(debugConnectedSessions({}), 0);
 });
 
+test('debugInputControl reads host-global inputControl from flat and wrapped payloads', () => {
+  const ic = { epoch: 3, controller: null, counters: { controlTakeovers: 1 } };
+  assert.deepEqual(debugInputControl({ inputControl: ic }), ic);
+  assert.deepEqual(debugInputControl({ stats: { inputControl: ic } }), ic);
+  assert.deepEqual(debugInputControl({ inputControl: 'bad' }), {});
+  assert.deepEqual(debugInputControl(null), {});
+});
+
+test('control status helpers require the canonical holder/watcher/none labels and actions', () => {
+  const holder = { hidden: false, mode: 'protocol', text: 'You have control', action: { hidden: false, action: 'release', text: 'Release' } };
+  const watcher = { hidden: false, mode: 'protocol', text: 'Watch-only: Chrome on Linux is controlling', action: { hidden: false, action: 'take', text: 'Take' } };
+  const none = { hidden: false, mode: 'protocol', text: 'No one is controlling', action: { hidden: false, action: 'take', text: 'Take' } };
+  assert.equal(controlIsHolder(holder), true);
+  assert.equal(controlIsWatcher(watcher), true);
+  assert.equal(controlIsNone(none), true);
+  assert.equal(controlIsHolder({ ...holder, hidden: true }), false);
+  assert.equal(controlIsWatcher({ ...watcher, text: 'Watch-only: is controlling' }), false);
+  assert.equal(controlIsNone({ ...none, action: { hidden: false, action: 'release', text: 'Release' } }), false);
+  assert.equal(controlIsHolder({ ...holder, mode: 'pending' }), false);
+  assert.equal(controlIsHolder(null), false);
+});
+
 test('spsProfileLevelId maps SPS triple to 6-hex profile-level-id', () => {
   assert.equal(spsProfileLevelId({ spsProfileIdc: 77, spsConstraint: 64, spsLevelIdc: 50 }), '4d4032');
   assert.equal(spsProfileLevelId({ spsProfileIdc: 77, spsConstraint: 0, spsLevelIdc: 31 }), '4d001f');
@@ -221,10 +247,79 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
     video: { width: w, height: h, currentTime: t, readyState: 4 },
     frame: { mean: 41, variance: 1386, coverage: 0.3 },
   });
+  const holderCtl = { hidden: false, mode: 'protocol', text: 'You have control', action: { hidden: false, action: 'release', text: 'Release' } };
+  const watcherCtl = { hidden: false, mode: 'protocol', text: 'Watch-only: Chrome on Linux is controlling', action: { hidden: false, action: 'take', text: 'Take' } };
+  const noneCtl = { hidden: false, mode: 'protocol', text: 'No one is controlling', action: { hidden: false, action: 'take', text: 'Take' } };
+  const hostControl = (epoch, controller, counters = {}) => ({ epoch, controller, counters });
   const phases = {
     approve: { approval, video },
     persistentReload: { approvalSeen: false, video, debug: { ...debug, authDevices: 1 } },
     multiSession: { page1Video: video, page2Video: video, debug },
+    multiControl: {
+      baseline: {
+        page1: holderCtl,
+        page2: watcherCtl,
+        host: hostControl(3, { label: 'Chrome on Linux', sinceMs: 1000 }, { controlTakeovers: 0, controlReleases: 0 }),
+        label: 'Chrome on Linux',
+        controllerLabelMatches: true,
+        sessions: [{ id: 'aaaaaaaa', connected: true }, { id: 'bbbbbbbb', connected: true }],
+      },
+      take: {
+        page1: watcherCtl,
+        page2: holderCtl,
+        host: hostControl(4, { label: 'Chrome on Linux', sinceMs: 2000 }, { controlTakeovers: 1, controlReleases: 0 }),
+        gestureActiveBefore: true,
+        gestureActiveAfter: false,
+        epochBefore: 3,
+        epochAfter: 4,
+        takeoversBefore: 0,
+        takeoversAfter: 1,
+        replay: {
+          available: true,
+          frames: [[2, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7], [3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]],
+          droppedBefore: 0,
+          droppedAfter: 2,
+          probeTapBefore: 2,
+          probeTapAfter: 2,
+          probeDragBefore: 81,
+          probeDragAfter: 81,
+        },
+      },
+      newHolderTap: {
+        beforeTapCount: 2,
+        afterTapCount: 3,
+        host: hostControl(4, { label: 'Chrome on Linux', sinceMs: 2000 }, { controlTakeovers: 1, controlReleases: 0 }),
+        page2: holderCtl,
+      },
+      release: {
+        page1: noneCtl,
+        page2: noneCtl,
+        host: hostControl(5, null, { controlTakeovers: 1, controlReleases: 1 }),
+        controller: null,
+        epochBefore: 4,
+        epochAfter: 5,
+        releasesBefore: 0,
+        releasesAfter: 1,
+      },
+      retake: {
+        page1: watcherCtl,
+        page2: holderCtl,
+        host: hostControl(6, { label: 'Chrome on Linux', sinceMs: 3000 }, { controlTakeovers: 2, controlReleases: 1 }),
+        epochBefore: 5,
+        epochAfter: 6,
+        takeoversBefore: 1,
+        takeoversAfter: 2,
+      },
+      disconnect: {
+        page1: noneCtl,
+        host: hostControl(7, null, { controlTakeovers: 2, controlReleases: 1 }),
+        controller: null,
+        epochBefore: 6,
+        epochAfter: 7,
+        liveSessions: 1,
+        connectedSessions: 1,
+      },
+    },
     rotationLandscape: {
       page1Video: settingsSnap(1280, 576, 5),
       page2Video: settingsSnap(1280, 576, 5),
@@ -332,6 +427,29 @@ test('buildViewerAssertionsP1 requires all evidence for a pass', () => {
   assert.equal(noInput.inputScroll, false);
   assert.equal(noInput.inputText, false);
   assert.equal(noInput.inputBack, false);
+  const noMulti = buildViewerAssertionsP1({ codecs: { h264: true }, phases: { ...phases, multiControl: undefined }, finalDebug: debug });
+  assert.equal(noMulti.multiControlInitialRoles, false);
+  assert.equal(noMulti.multiControlTakeSwapsHolderAndCancelsGesture, false);
+  assert.equal(noMulti.multiControlWatcherReplayDropped, false);
+  assert.equal(noMulti.multiControlNewHolderInput, false);
+  assert.equal(noMulti.multiControlReleaseClearsHolder, false);
+  assert.equal(noMulti.multiControlRetakeAcquiresAgain, false);
+  assert.equal(noMulti.multiControlDisconnectClearsNoAutoHandover, false);
+  const leakReplay = buildViewerAssertionsP1({
+    codecs: { h264: true },
+    phases: {
+      ...phases,
+      multiControl: {
+        ...phases.multiControl,
+        take: {
+          ...phases.multiControl.take,
+          replay: { ...phases.multiControl.take.replay, droppedAfter: 1, probeTapAfter: 3 },
+        },
+      },
+    },
+    finalDebug: debug,
+  });
+  assert.equal(leakReplay.multiControlWatcherReplayDropped, false);
   const noBack = buildViewerAssertionsP1({
     codecs: { h264: true },
     phases: { ...phases, inputControl: { ...phases.inputControl, checks: { ...phases.inputControl.checks, back: false } } },

@@ -598,6 +598,7 @@ test('only host-relative fetch/XHR/api targets are used (Updates state comes fro
     ['api.js', new Set(['path'])],
     ['panels.js', new Set(['path'])],
     ['session.js', new Set(['path'])],
+    ['transfer.js', new Set(['path'])],
     ['i18n.js', new Set(['url'])],
   ]);
   const apiAllowedIdentifiers = new Set(['route', 'path', 'displayBase']);
@@ -645,14 +646,14 @@ test('only host-relative fetch/XHR/api targets are used (Updates state comes fro
     'display-mode displayBase must stay an /api/ path');
 
   // The only update state is host-provided; no update feed/check URL exists in
-  // client code. The only update endpoint is the host's install action.
+  // client code, and remote web never installs updates.
   const allWebText = readClientTextFiles(WEB_DIR).map((f) => f.text).join('\n');
   for (const marker of ['latest.json', 'frankjinluchang.github.io', 'updates.tailremote.com', 'dl.tailremote.com']) {
     assert.equal(allWebText.includes(marker), false, `client code must not reference ${marker}`);
   }
   assert.equal(allWebText.includes('releaseUrl'), true, 'notify-only release link must remain in panels.js');
   assert.match(allWebText, /'\/api\/status'/, 'update state must be read from the host /api/status');
-  assert.match(allWebText, /'\/api\/update\/install'/, 'manual update action must be a host endpoint');
+  assert.equal(allWebText.includes("'/api/update/install'"), false, 'remote web must never target the install endpoint');
 });
 
 test('the fork release page opens only from an explicit click after local validation', () => {

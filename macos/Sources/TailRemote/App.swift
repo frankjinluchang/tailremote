@@ -119,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
+            uploadGate: { [host] in await host.authorizeUpload($0) },
             denied: host.directDenyList,
             onDeny: { [host] in host.media.endDirectViewers(from: $0) },
             onRevoke: { [host] in host.media.endDeviceSessions(deviceID: $0) },

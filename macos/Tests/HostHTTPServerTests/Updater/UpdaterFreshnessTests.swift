@@ -163,6 +163,38 @@ extension UpdaterMenuTests {
         }
     }
 
+    func testManualCheckFailureKeepsCachedAvailableRelease() async throws {
+        try await withAdvancingManifest { updater, manifest, clock, _ in
+            try Data("invalid manifest".utf8).write(to: manifest)
+            clock.value = clock.value.addingTimeInterval(61)
+            let error = await updater.checkForUpdates(manual: true, showAlerts: false)
+            XCTAssertNotNil(error)
+            XCTAssertEqual(updater.availableRelease?.version, "2.3.1")
+            XCTAssertEqual(updater.lastAvailableRelease?.version, "2.3.1")
+            if case .available(let release) = updater.state {
+                XCTAssertEqual(release.version, "2.3.1")
+            } else {
+                XCTFail("Expected cached .available after failed manual check, got \(updater.state)")
+            }
+        }
+    }
+
+    func testBackgroundCheckFailureKeepsCachedAvailableRelease() async throws {
+        try await withAdvancingManifest { updater, manifest, clock, _ in
+            try Data("invalid manifest".utf8).write(to: manifest)
+            clock.value = clock.value.addingTimeInterval(301)
+            let error = await updater.checkForUpdates(manual: false, showAlerts: false)
+            XCTAssertNotNil(error)
+            XCTAssertEqual(updater.availableRelease?.version, "2.3.1")
+            XCTAssertEqual(updater.lastAvailableRelease?.version, "2.3.1")
+            if case .available(let release) = updater.state {
+                XCTAssertEqual(release.version, "2.3.1")
+            } else {
+                XCTFail("Expected cached .available after failed background check, got \(updater.state)")
+            }
+        }
+    }
+
     func testRemoteInstallUsesCachedReleaseAfterManifestFailure() async throws {
         try await withAdvancingManifest { updater, manifest, clock, downloads in
             try Data("invalid manifest".utf8).write(to: manifest)

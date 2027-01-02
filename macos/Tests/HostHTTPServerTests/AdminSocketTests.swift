@@ -476,6 +476,8 @@ final class AdminSocketTests: XCTestCase {
             ("POST", "/api/auth"),
             ("POST", "/api/files/upload"),
             ("POST", "/api/clipboard"),
+            ("GET", "/api/control-state"),
+            ("POST", "/api/control-state"),
             ("POST", "/api/sessions"),
             ("GET", "/api/files/download?token=known")
         ]
@@ -489,8 +491,10 @@ final class AdminSocketTests: XCTestCase {
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/direct"))
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/direct/credentials"))
         XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/update/check"))
+        XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/update/install"))
+        XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/control-state"))
+        XCTAssertTrue(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/control-state"))
         XCTAssertFalse(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/status"))
-        XCTAssertFalse(AdminRoutePolicy.isAdminOnly(method: "POST", path: "/api/update/install"))
         XCTAssertFalse(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/accessibility"))
         XCTAssertFalse(AdminRoutePolicy.isAdminOnly(method: "GET", path: "/api/director"))
     }

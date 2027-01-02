@@ -53,51 +53,6 @@ static void set_budget(tr_session_t *s, tr_video_budget_t budget) {
         tr_encoder_set_bitrate(s->enc, s->target_bitrate_bps);
 }
 
-void tr_host_handle_control_state(tr_host_t *host, tailhttp_conn_t *conn,
-                                  const tailhttp_req_t *req, bool is_direct_req) {
-    char caller[64];
-    tr_host_get_owner(host, req, is_direct_req, caller, sizeof(caller));
-    bool active = false;
-    bool need_wake = false;
-    tr_session_t *to_close[TR_MAX_SESSIONS];
-    int close_count = 0;
-    pthread_mutex_lock(&host->mu);
-    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
-        tr_session_t *s = host->sessions[i];
-        if (s && strcmp(s->owner, caller) == 0) {
-            if (strcmp(req->method, "POST") == 0) {
-                if (s->rtc) tailrtc_send_datachannel(s->rtc, "direction-switched", 18);
-                tr_host_detach_session_locked(host, s);
-                to_close[close_count++] = s;
-            } else {
-                active = true;
-            }
-        }
-        pending_offer_t *po = &host->pending_offers_list[i];
-        if (po->active && !po->invalidated && strcmp(po->owner, caller) == 0) {
-            if (strcmp(req->method, "POST") == 0) {
-                po->invalidated = true;
-            } else {
-                active = true;
-            }
-        }
-    }
-    if (close_count > 0) {
-        tr_host_refresh_idle_inhibit_locked(host);
-        need_wake = tr_host_update_idle_state_locked(host);
-    }
-    pthread_mutex_unlock(&host->mu);
-    if (close_count > 0) {
-        tr_host_sync_sleep_inhibit(host);
-    }
-    for (int i = 0; i < close_count; ++i) {
-        tr_host_teardown_session_resources(to_close[i]);
-    }
-    if (need_wake) tr_host_wake_reaper(host);
-    tailhttp_send_json(conn, 200, active ? "{\"viewing\":true}" : "{\"viewing\":false}",
-                      active ? 16 : 17, NULL);
-}
-
 static tr_session_t *find_session_locked(tr_host_t *host, const char *sid, const char *owner) {
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         tr_session_t *s = host->sessions[i];
@@ -141,18 +96,29 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
     const char *rest = req->path + strlen("/api/sessions/");
     const char *slash = strchr(rest, '/');
     char sid[64];
+    bool bad_sid = false;
     const char *sub = "";
     if (slash) {
         size_t slen = (size_t)(slash - rest);
         if (slen == 0 || slen >= sizeof(sid)) {
-            tailhttp_send_error(conn, 404, "Session closed", NULL, false);
-            return;
+            bad_sid = true;
+        } else {
+            memcpy(sid, rest, slen);
+            sid[slen] = '\0';
         }
-        memcpy(sid, rest, slen);
-        sid[slen] = '\0';
         sub = slash;
     } else {
-        snprintf(sid, sizeof(sid), "%s", rest);
+        if (!rest[0] || strlen(rest) >= sizeof(sid)) bad_sid = true;
+        else snprintf(sid, sizeof(sid), "%s", rest);
+    }
+
+    if (!tr_host_control_gate(host, conn, req, is_direct_req, false, bad_sid ? "\x01" : sid,
+                              TR_CONTROL_ACTION_UNLOCK, false)) {
+        return;
+    }
+    if (bad_sid) {
+        tailhttp_send_error(conn, 404, "Session closed", NULL, false);
+        return;
     }
 
     char owner[64];
@@ -686,28 +652,39 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
             return;
         }
         if (slash && strcmp(slash, "/mode") == 0 && strcmp(req->method, "POST") == 0) {
+            tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
+            if (!tr_host_control_display_session_ok(host, conn, req, is_direct_req, body)) {
+                tr_json_free(body);
+                return;
+            }
             char disp_id[64] = {0};
             size_t id_len = (size_t)(slash - rest);
             if (id_len >= sizeof(disp_id)) id_len = sizeof(disp_id) - 1;
             memcpy(disp_id, rest, id_len);
             disp_id[id_len] = '\0';
             if (!is_virtual_display_id(host, disp_id)) {
+                tr_json_free(body);
                 tailhttp_send_error(conn, 422, "Display mode changes are only supported on virtual displays.", NULL, false);
                 return;
             }
             if (tr_capture_detect_backend() == TR_CAPTURE_BACKEND_PORTAL &&
                 !tr_portal_detect_vdisp_caps().display_modes) {
+                tr_json_free(body);
                 tailhttp_send_error(conn, 422, "Display mode changes are not supported on this desktop.", NULL, false);
                 return;
             }
 
-            tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
             int w = (int)tr_jv_i64(tr_jv_get(body, "width"), 1920);
             int h = (int)tr_jv_i64(tr_jv_get(body, "height"), 1080);
             bool hidpi = tr_jv_bool(tr_jv_get(body, "hiDPI"), false);
             int refresh = virtual_refresh_rate(body);
-            const char *sid = tr_jv_str(tr_jv_get(body, "sessionID"), NULL);
-            char owner[64];
+            const char *sid = NULL;
+            char owner[64] = {0};
+            if (tr_host_is_local_request(host, req, is_direct_req)) {
+                sid = tr_jv_str(tr_jv_get(body, "sessionID"), NULL);
+            } else {
+                sid = tailhttp_header(req, "X-TailRemote-Session");
+            }
             if (sid) tr_host_get_owner(host, req, is_direct_req, owner, sizeof(owner));
 
             if (w < 640 || w > (hidpi ? 4096 : 8192) || h < 480 || h > (hidpi ? 4096 : 8192)) {

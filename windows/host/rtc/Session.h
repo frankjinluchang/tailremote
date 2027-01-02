@@ -1,12 +1,15 @@
 #pragma once
 #include "media/CapturePolicy.h"
 #include "Input.h"
+#include "ControlArbiter.h"
 #include "focus/TextFocusProbe.h"
 #include "Loopback.h"
 #include "RtcMedia.h"
 #include <tailrtc.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -48,12 +51,13 @@ struct SessionDiag {
     uint64_t connectedAtMs = 0;
 };
 
-class Session {
+class Session : public ControlRecipient {
 public:
     Session(Rtc&, Display, int fps, int maxBitrate, bool showCursor = false,
             Input::InputSink inputSink = nullptr, void* inputSinkCtx = nullptr);
     ~Session();
     bool valid() const { return transport_ != nullptr; }
+    void setControlSession(std::weak_ptr<ControlArbiter> arbiter, std::string sessionId);
 
     bool updateStream(std::optional<int> fps, std::optional<int> maxBitrate,
                       std::optional<bool> showCursor = std::nullopt, std::string* err = nullptr,
@@ -78,6 +82,11 @@ public:
     void sendBinary(const uint8_t* data, size_t len);
     void sendBinary(const std::vector<uint8_t>& data);
 
+    // ControlRecipient: enqueue after the arbiter lock is released; cancel runs
+    // under the arbiter lock before a state broadcast (arbiter -> Input).
+    void enqueueControlState(uint64_t epoch, std::string json) override;
+    void cancelControlInput() override;
+
 private:
     friend struct SessionBitrateTestAccess;
     static void onConnectedCb(void* ud);
@@ -88,6 +97,9 @@ private:
     static void onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len);
 
     void closeSession();
+    void startSendLoop();
+    void stopSendLoop();
+    void sendLoop();
     void configureStream(int fps, int maxBitrate, bool dataSaver, std::optional<PixelSize> pixels = std::nullopt);
     void updateLimitLocked(PixelSize pixels);
     void startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy, bool hdr = false);
@@ -116,7 +128,6 @@ private:
     std::atomic_bool dcOpen_{false};
     std::atomic<uint64_t> connectedAtMs_{0};
     std::atomic<uint64_t> lastKeyframeReqMs_{0};
-    std::atomic<uint64_t> lastSasReqMs_{0};
     std::atomic<uint64_t> peerEventCount_{0};
     bool timerPeriodActive_ = false;
     int maxBitrateLimit_ = 25000000;
@@ -128,5 +139,23 @@ private:
     mutable std::mutex livenessMutex_;
     mutable ActiveStreamLivenessState liveness_;
     std::string displayId_;
+
+    std::weak_ptr<ControlArbiter> controlArbiter_;
+    std::string controlSessionId_;
+
+    enum class SendKind : uint8_t { Text, Binary, ControlState };
+    struct SendItem {
+        SendKind kind = SendKind::Text;
+        uint64_t epoch = 0;
+        std::string text;
+        std::vector<uint8_t> binary;
+    };
+    std::mutex sendMutex_;
+    std::condition_variable sendCv_;
+    std::deque<SendItem> sendQueue_;
+    bool sendStop_ = false;
+    bool hasLastStateEpoch_ = false;
+    uint64_t lastStateEpoch_ = 0;
+    std::thread sendThread_;
 };
 } // namespace tv

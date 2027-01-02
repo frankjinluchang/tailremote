@@ -560,5 +560,10 @@ private extension NSScreen {
 struct PlatformError: LocalizedError {
     var errorDescription: String?
     var status: Int
-    init(_ message: String, status: Int = 500) { errorDescription = message; self.status = status }
+    var code: String?
+    init(_ message: String, status: Int = 500, code: String? = nil) {
+        errorDescription = message
+        self.status = status
+        self.code = code
+    }
 }

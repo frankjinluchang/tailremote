@@ -155,6 +155,15 @@ install/update compatibility only (see `docs/DEVELOPMENT.md`). The phased design
     is active, an admitted session is live, no privileged admin screen is foreground, the
     keyguard is unlocked and the screen is interactive. P1 proves setup, tap, long press,
     drag, wheel, text and Back with a debug fixture. See "Remote control (fork.11)" below.
+12. **Multi-client control (fork.13)**: up to four approved viewers stream concurrently;
+    the first/only connected viewer is auto-granted control, later viewers are watch-only
+    until **Take**, and only the holder can **Release**. The lease is host-process memory,
+    keyed by RTC session id, and clears with no automatic handover when the holder
+    disconnects or its session ends. Android has no host control UI, no gated clipboard,
+    file, display, unlock, wake or SAS actions, and token-binds every `/api/sessions/{id}`
+    route. P1 proves the two-client roles, Take with in-flight gesture cancellation,
+    non-holder input dropping, new-holder input, Release/Retake and disconnect with no
+    auto-handover. See "Multi-client control (fork.13)" below.
 
 ## System playback audio (fork.10)
 
@@ -321,6 +330,79 @@ change or JNI change.
   `HostStats` fields and the service manifest declaration. The P1 fixture
   `InputProbeActivity` is debug-only and not exported; it reads no product data.
 
+## Multi-client control (fork.13)
+
+Android keeps its existing four-session limit (a fifth offer returns 409), approval and
+ownership checks, and per-session relay slots. Multiple approved viewers can stream at
+once; each RTC session is a separate control principal. There is no `clientId` parsing
+and no BroadcastChannel tab handoff, and the host never tears down another session when a
+viewer connects.
+
+- **Lease and epoch:** the process-global `ControlArbiter` holds an in-memory lease
+  `{sessionId, ownerGrantId, label, sinceMs}` plus a monotonic host epoch and counters. The
+  first/only RTC-connected viewer is auto-granted control; a viewer connecting while
+  another is connected joins watch-only. Any live connected session may **Take**
+  immediately, which atomically replaces the holder, cancels the old active gesture and
+  increments epoch; an idempotent holder Take does nothing. Only the holder may
+  **Release**. Holder disconnect or session end (DELETE, reap, revoke, Stop sharing)
+  clears the lease and increments epoch with **no** automatic handover; a non-holder end
+  leaves the lease unchanged. Android's default-off remote-control switch turning off,
+  accessibility service loss, Stop sharing and revoke are standing clears. Admin-screen,
+  keyguard and screen-off suppressions keep their existing input-only behavior without
+  releasing the lease. The lease and counters are not persisted: they live in the host
+  process and start at 0 on process restart. There is no host control UI; Take/Release
+  are viewer-only.
+- **Wire protocol:** on the existing reliable `input` data channel the viewer sends the
+  exact 32-byte text frames `input-control-hello`, `input-control-take` and
+  `input-control-release`. The host answers with JSON `input-control-state`
+  `{protocol:1, epoch, youControl, controller: null|{label, sinceMs}}` tailored per
+  recipient and `input-control-denied` for a non-holder Release (1/s/session). Hello is
+  limited to one per 500 ms and take/release share one per 250 ms per session; excess and
+  invalid frames are counted with no response. State sends are queued FIFO on the single
+  input worker; the worker runs any gesture cancel before the state broadcast. The label
+  is the approval device name passed through the strict sanitizer (control characters
+  other than TAB, BiDi/format characters, and U+2028/U+2029 rejected; spaces and TAB
+  collapsed; trailing whitespace trimmed; 64 scalars / 128 UTF-8 bytes cap; empty →
+  "Another viewer"). The Android JNI callback carries no data-channel label or
+  text/binary flag, so all non-input-opcode payloads are fed to control classification
+  before the legacy `request-keyframe` path; unknown or oversized text from any channel
+  can increment `invalidControlFrames`, while non-control text of 32 bytes or fewer is
+  ignored without counting. Old viewers
+  ignore the host JSON and keep their current behavior; a new viewer on an old host sees
+  no state by its input-open timeout and stays in legacy mode.
+- **Input gate and ordering:** binary input frames 0x01–0x09 are checked against the
+  arbiter before decode/mapping injection. Non-holder frames are counted in
+  `inputDroppedNotController` and discarded without a response; watch-only viewers keep
+  video, audio and their own session routes. The holder check and synchronous injection
+  run under the arbiter lock, serialized against lease changes. Delivery to the input
+  worker is non-blocking from inside the arbiter. Control-text sends snapshot live
+  recipients under the session map lock, release that lock, and send under a separate
+  handle-lifetime guard that native destroy also takes, so sends never hold the map lock
+  and cannot overlap or follow handle free.
+- **Gated surface:** Android exposes no clipboard, file upload/drop-target, display-mode,
+  unlock, wake or SAS HTTP action, so the gated surface is RTC input plus the session
+  routes. `POST /api/offer` returns an independent per-session 64-hex `sessionToken` with
+  `Cache-Control: no-store`. Every `/api/sessions/{id}` request (`/stream`, `/audio`,
+  `/stats`, DELETE) must carry `X-TailRemote-Session` and
+  `X-TailRemote-Session-Token`; both must be non-empty, whitespace-free and exactly name
+  the live session owned by the authenticated grant (constant-time token compare).
+  Missing, malformed, mismatched, unknown, not-owned or closed-session credentials return
+  403 `{"error":"Reload the viewer to use this action.","code":"viewer-reload-required"}`
+  before method or action handling. An old cached viewer has only the `tr_sess` cookie,
+  so all session routes return that 403 until reload; its session still reaps after RTC
+  disconnect even though DELETE fails, and video keeps playing (old `/stream` 403s
+  reconnect via a new offer). Remote `/api/status` omits session IDs and adds top-level
+  `inputControl`; `/p0/debug` is debug-only. There is no local HTTP admin channel or CLI.
+- **P1 coverage:** two isolated Chrome contexts both stream. Page 1 is auto-granted and
+  page 2 is watch-only with the holder label and **Take**. The viewer captures page 1's
+  real binary input frames, starts an in-flight drag, then page 2 takes over; evidence
+  requires the epoch and takeover counters to advance by one, page 1's gesture to cancel,
+  raw replay of the old holder's captured frames to be dropped with no probe change, and
+  page 2's real tap to increment the probe. Release returns both pages to "No one is
+  controlling", Retake grants page 2 again, and closing the controller page clears the
+  lease with page 1 still connected (no auto-handover) before the existing revoke/Deny
+  flow. Original drag/scroll/text/Back evidence is retained.
+
 ## Layout
 
 | Path | Purpose |
@@ -368,7 +450,7 @@ node --test tests/android/viewer-result.test.mjs tests/android/viewer-result-p1.
 bash -n tests/android/run-emulator-tests.sh tests/android/run-emulator-tests-p1.sh
 ```
 
-The JVM unit tests (198) cover the approval/auth state machine, HTTP parser
+The JVM unit tests (234) cover the approval/auth state machine, HTTP parser
 (hardening + deadline), router/auth routes, TLS identity + persistent store, capture
 geometry, H.264 SDP alignment, relay slots, settings clamping, log redaction and the
 device-auth policy (debug-only bypass, no-lock direct path, secure-lock requirement, and
@@ -388,6 +470,13 @@ editing including hint-only editable fields, the password read-back guard, the c
 busy gate with the real mapper (dropped releases, completion resets and rapid taps), gate
 precedence and the normalized pointer/gesture state machine, the input `HostStats`
 fields, and the `BIND_ACCESSIBILITY_SERVICE` service declaration.
+Fork.13 adds `ControlLabelsTest`, `ControlProtocolTest`, `SessionTokensTest`,
+`ControlArbiterTest`, `SessionManagerControlTest`, session-token binding coverage in
+`RouterTest`/`DirectServerTest`, and a `SessionManagerHandleLockingTest` case for
+control-delivery/destroy serialization: strict label sanitization, exact control frames
+and state/denied JSON, CSPRNG token issuance and constant-time compare, the
+auto-grant/Take/Release/disconnect/cancel/rate-limit arbiter state machine, token-bound
+session routes, and control-text sends outside the session map lock.
 `ManifestPermissionsTest` also pins `USE_BIOMETRIC` and the absence of a microphone
 foreground service.
 No private release signing material is committed:

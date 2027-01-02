@@ -12,9 +12,45 @@ extension HostController {
 
     func authorizeSessionAccess(_ req: HostRequest, sessionID: String) throws {
         if req.local { return }
-        let callerIP = Self.normalizeClientIP(req.clientIP)
-        if media.sessionAccess(sessionID: sessionID, callerIP: callerIP, direct: req.direct, authorization: req.authorization) == .forbidden {
-            throw PlatformError("Session access denied.", status: 403)
+        let headerSession = req.headers["x-tailremote-session"]
+        let token = req.headers["x-tailremote-session-token"]
+        let reloadError = PlatformError("Reload the viewer to use this action.", status: 403, code: "viewer-reload-required")
+        guard headerSession == sessionID, let token, !token.isEmpty,
+              let authorization = req.authorization, authorization.active,
+              media.sessionAccess(sessionID: sessionID, token: token, authorization: authorization) == .allowed else {
+            media.recordReloadRequiredDenial()
+            throw reloadError
+        }
+    }
+
+    /// Host-action endpoints are token-bound and controller-only on remote
+    /// channels. Local/admin requests bypass both checks; channel predicates
+    /// are the only source of `req.local` (never headers or forwarded IPs).
+    @discardableResult
+    func requireControlSession(_ req: HostRequest, action: String) throws -> String? {
+        if req.local { return nil }
+        guard let sessionID = req.headers["x-tailremote-session"], !sessionID.isEmpty,
+              let token = req.headers["x-tailremote-session-token"], !token.isEmpty,
+              let authorization = req.authorization, authorization.active,
+              media.sessionAccess(sessionID: sessionID, token: token, authorization: authorization) == .allowed else {
+            media.recordReloadRequiredDenial()
+            throw PlatformError("Reload the viewer to use this action.", status: 403, code: "viewer-reload-required")
+        }
+        guard media.isControlHolder(sessionID: sessionID) else {
+            media.recordControlRequired(action: action)
+            throw PlatformError("You do not have control.", status: 403, code: "control-required")
+        }
+        return sessionID
+    }
+
+    func authorizeUpload(_ req: HostRequest) -> HostResponse? {
+        do {
+            _ = try requireControlSession(req, action: "upload")
+            return nil
+        } catch let error as PlatformError {
+            return .error(error.localizedDescription, status: error.status, code: error.code)
+        } catch {
+            return .error(error.localizedDescription, status: 500)
         }
     }
 
@@ -35,12 +71,10 @@ extension HostController {
                 devicePayload["lan"] = WakeOnLAN.activeLANInterfaces().map(\.dictionary)
             }
             return devicePayload
-        case ("GET", "/api/control-state"):
-            return ["viewing": media.hasViewer(address: req.clientIP)]
-        case ("POST", "/api/control-state"):
-            media.endViewers(address: req.clientIP)
-            return ["viewing": false]
         case ("POST", "/api/update/install"):
+            guard req.local else {
+                throw PlatformError("Not found.", status: 404)
+            }
             switch AppUpdater.shared.remoteInstallDecision() {
             case .start:
                 return ["update": AppUpdater.shared.remoteStatusPayload()]
@@ -77,6 +111,7 @@ extension HostController {
             "stylus": true,
             "launchAtLogin": system.launchAtLogin,
             "connections": media.sessionCount, "sessions": sessions,
+            "inputControl": media.controlStatusPayload(),
             "displays": displays.list(),
             "codecs": media.supportedCodecs, "localSettings": req.local,
             "update": AppUpdater.shared.remoteStatusPayload(),
@@ -98,6 +133,12 @@ extension HostController {
     @inline(never)
     func handleWake(_ req: HostRequest) async throws -> Any {
         guard !req.direct else { throw PlatformError("Tailnet access required.", status: 403) }
+        if !req.local {
+            let sessionID = try requireControlSession(req, action: "wake")
+            guard let sessionID, media.allowWake(sessionID: sessionID) else {
+                throw PlatformError("Too many wake requests.", status: 429, code: "rate-limited")
+            }
+        }
         let body = try JSONObject.decode(req.body)
         let localName = deviceName
         if req.local, let peerQuery = try JSONObject.optString(body, "peer"), !peerQuery.isEmpty {
@@ -251,6 +292,8 @@ extension HostController {
                 hostIPs = link.hostIPs + (directConfig.enabled ? DirectNetwork.interfaces().map(\.address) : [])
                 viewer = link.viewer
             }
+            let controlLabel = await server?.approvalDeviceLabel(for: req.authorization)
+                ?? ControlLabel.defaultLabel
             let result = try await media.answer(
                 sdp: parsed.sdp, displayID: parsed.display, fps: parsed.fps,
                 dataSaver: parsed.dataSaver, maxBitrateMbps: parsed.maxBitrateMbps, showCursor: parsed.showCursor,
@@ -259,9 +302,10 @@ extension HostController {
                 hostIPs: hostIPs, viewer: viewer, direct: req.direct,
                 ownerClientIP: clientIP, authorization: req.authorization,
                 allowLAN: directConfig.enabled,
-                switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
+                switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace,
+                controlLabel: controlLabel
             )
-            return ["sessionID": result.sessionID, "sdp": result.sdp]
+            return ["sessionID": result.sessionID, "sdp": result.sdp, "sessionToken": result.sessionToken]
         } catch {
             media.lastSessionError = error.localizedDescription
             throw error
@@ -274,10 +318,10 @@ extension HostController {
         guard parts.count == 4 else { throw PlatformError("Unknown endpoint.", status: 404) }
         let sessionID = String(parts[2])
         let action = parts[3]
+        try authorizeSessionAccess(req, sessionID: sessionID)
         guard action == "audio" || action == "stream" || action == "display" else {
             throw PlatformError("Unknown endpoint.", status: 404)
         }
-        try authorizeSessionAccess(req, sessionID: sessionID)
         let body = try JSONObject.decode(req.body)
         if action == "audio" {
             guard let sdp = body["sdp"] as? String else {
@@ -335,6 +379,16 @@ extension HostController {
 
     @inline(never)
     func handleDropTarget(_ req: HostRequest) async throws -> Any {
+        if !req.local {
+            let expectedOrigin = req.hostHeader.map { "https://" + $0.lowercased() }
+            let originMatches = expectedOrigin != nil
+                && req.headers["origin"]?.lowercased() == expectedOrigin
+            let secFetchSameOrigin = req.headers["sec-fetch-site"]?.lowercased() == "same-origin"
+            guard originMatches || (req.method == "GET" && secFetchSameOrigin) else {
+                throw PlatformError("Open this action from TailRemote.", status: 403)
+            }
+        }
+        _ = try requireControlSession(req, action: "dropTarget")
         let x: Double?, y: Double?, displayParam: String?
         if req.method == "POST" {
             let payload = try JSONObject.decode(req.body)
@@ -359,6 +413,7 @@ extension HostController {
 
     @inline(never)
     func handleClipboardPost(_ req: HostRequest) async throws -> Any {
+        _ = try requireControlSession(req, action: "clipboard")
         let payload = try JSONObject.decode(req.body)
         let html = payload["html"] as? String
         let text = payload["text"] as? String
@@ -407,6 +462,7 @@ extension HostController {
 
     @inline(never)
     func handleDisplaysPost(_ req: HostRequest) async throws -> Any {
+        _ = try requireControlSession(req, action: "display")
         let v = try JSONObject.decode(req.body)
         guard let width = JSONObject.int(v, "width"),
               let height = JSONObject.int(v, "height"),
@@ -430,6 +486,7 @@ extension HostController {
 
     @inline(never)
     func handleDisplayDelete(_ req: HostRequest) async throws -> Any {
+        _ = try requireControlSession(req, action: "display")
         let id = String(req.path.dropFirst("/api/displays/".count))
         guard displays.list().contains(where: { $0["isVirtual"] as? Bool == true && $0["id"] as? String == id }) else {
             throw PlatformError("Virtual display not found.", status: 404)
@@ -442,13 +499,26 @@ extension HostController {
 
     @inline(never)
     func handleDisplayModePost(_ req: HostRequest) async throws -> Any {
+        _ = try requireControlSession(req, action: "display")
         let path = req.path.split(separator: "/")
         guard path.count == 4, let id = displays.resolve(String(path[2])) else {
             throw PlatformError("This display is unavailable.", status: 404)
         }
         let mode = try JSONObject.decode(req.body)
-        let sessionID = try JSONObject.optString(mode, "sessionID")
-        if let sessionID { try authorizeSessionAccess(req, sessionID: sessionID) }
+        let modeSessionID: String?
+        if req.local {
+            modeSessionID = try JSONObject.optString(mode, "sessionID")
+        } else {
+            if let raw = mode["sessionID"], !(raw is NSNull) {
+                let headerSession = req.headers["x-tailremote-session"]
+                guard let bodySession = raw as? String, let headerSession,
+                      bodySession == headerSession else {
+                    media.recordReloadRequiredDenial()
+                    throw PlatformError("Reload the viewer to use this action.", status: 403, code: "viewer-reload-required")
+                }
+            }
+            modeSessionID = req.headers["x-tailremote-session"]
+        }
         let isRestore = try JSONObject.optBool(mode, "restore") == true
         let refreshRate = try JSONObject.optDouble(mode, "refreshRate")
         if let refreshRate, refreshRate <= 0 {
@@ -472,7 +542,7 @@ extension HostController {
         }
         var previousPixels: Int?
         try await runDisplayMutation {
-            if sessionID != nil, let previous = CGDisplayCopyDisplayMode(id) {
+            if modeSessionID != nil, let previous = CGDisplayCopyDisplayMode(id) {
                 previousPixels = previous.pixelWidth * previous.pixelHeight
             }
             if let target {
@@ -489,7 +559,7 @@ extension HostController {
         }
         await media.refreshDisplayGeometry(displayID: id)
         guard var row = displays.row(id) else { throw PlatformError("This display is unavailable.", status: 404) }
-        if let sessionID, let previousPixels, let w = row["pixelWidth"] as? Int, let h = row["pixelHeight"] as? Int,
+        if let sessionID = modeSessionID, let previousPixels, let w = row["pixelWidth"] as? Int, let h = row["pixelHeight"] as? Int,
            w * h > previousPixels, media.modeNeedsReconnect(sessionID: sessionID, displayID: id, width: w, height: h) {
             row["reconnectRequired"] = true
         }

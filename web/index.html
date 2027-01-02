@@ -170,6 +170,7 @@
           <form id="unlockForm" class="authForm" hidden>
             <input id="unlockInput" type="password" data-i18n-placeholder="unlock.password" data-i18n-aria="unlock.password" placeholder="Password" aria-label="Password" aria-describedby="unlockError" autocomplete="current-password" required />
             <button id="unlockSubmit" type="submit" data-i18n="unlock.submit">Unlock</button>
+            <p id="unlockHint" class="authHint" role="status" aria-live="polite" hidden></p>
             <p id="unlockError" class="authError" role="alert" hidden></p>
           </form>
           <div class="connectionActions">
@@ -228,6 +229,10 @@
           </svg>
           <span class="btnLabel" data-i18n="toolbar.sound">Sound</span>
         </button>
+        <div id="controlStatus" class="controlStatus" hidden>
+          <span id="controlStatusText" class="controlStatusText" role="status" aria-live="polite"></span>
+          <button id="controlAction" class="controlAction" type="button" hidden></button>
+        </div>
         <button id="mouseButton" class="touch-only" aria-pressed="false" aria-label="Toggle mouse buttons" data-i18n-aria="toolbar.mouseAria">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4" y="2" width="8" height="12" rx="4" />
@@ -239,6 +244,10 @@
           <svg class="icon update-idle" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="8" cy="8" r="6" />
             <path d="M8 10.5V5.5M5.75 7.75 8 5.5l2.25 2.25" />
+          </svg>
+          <svg class="icon update-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 8a5 5 0 1 1-1.46-3.54" />
+            <path d="M13 3.25V6.5H9.75" />
           </svg>
           <svg class="icon update-progress" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle class="ring-track" cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6" />

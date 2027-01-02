@@ -200,6 +200,97 @@ public static class WinGuiHarness {
         return found;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOOLINFO {
+        public uint cbSize;
+        public uint uFlags;
+        public IntPtr hwnd;
+        public IntPtr uId;
+        public RECT rect;
+        public IntPtr hinst;
+        public IntPtr lpszText;
+        public IntPtr lParam;
+        public IntPtr lpReserved;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessageTooltipW(IntPtr hWnd, uint msg, IntPtr wParam, ref TOOLINFO lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("gdi32.dll")]
+    private static extern uint GetPixel(IntPtr hdc, int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    public static void SetTopmost(IntPtr hWnd, bool topmost) {
+        SetWindowPos(hWnd, topmost ? new IntPtr(-1) : new IntPtr(-2), 0, 0, 0, 0, 0x0013);
+    }
+
+    public static void ParkCursor() {
+        SetCursorPos(5, 5);
+    }
+
+    public static int GetScreenPixel(int x, int y) {
+        IntPtr dc = GetDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return -1;
+        try {
+            uint c = GetPixel(dc, x, y);
+            if (c == 0xFFFFFFFFu) return -1;
+            return unchecked((int)c);
+        } finally {
+            ReleaseDC(IntPtr.Zero, dc);
+        }
+    }
+
+    public static int[] GetScreenPixels(int x, int y, int width, int height) {
+        if (width <= 0 || height <= 0) return new int[0];
+        int[] pixels = new int[width * height];
+        IntPtr dc = GetDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return null;
+        try {
+            for (int row = 0; row < height; row++) {
+                for (int col = 0; col < width; col++) {
+                    uint c = GetPixel(dc, x + col, y + row);
+                    pixels[row * width + col] = (c == 0xFFFFFFFFu) ? -1 : unchecked((int)c);
+                }
+            }
+        } finally {
+            ReleaseDC(IntPtr.Zero, dc);
+        }
+        return pixels;
+    }
+
+    private static string ReadTooltip(IntPtr tooltipHwnd, IntPtr panelHwnd, int toolId) {
+        IntPtr buffer = Marshal.AllocHGlobal(2048);
+        try {
+            for (int i = 0; i < 2048; i += 8) Marshal.WriteInt64(buffer, i, 0);
+            TOOLINFO ti = new TOOLINFO();
+            ti.cbSize = (uint)Marshal.SizeOf(typeof(TOOLINFO));
+            ti.hwnd = panelHwnd;
+            ti.uId = new IntPtr(toolId);
+            ti.lpszText = buffer;
+            SendMessageTooltipW(tooltipHwnd, 0x0438, IntPtr.Zero, ref ti);
+            return Marshal.PtrToStringUni(buffer) ?? string.Empty;
+        } finally {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    public static string ReadFooterTooltip(int pid, IntPtr panelHwnd, int toolId) {
+        IntPtr tip = FindWindowForPid(pid, "tooltips_class32");
+        if (tip == IntPtr.Zero) return null;
+        return ReadTooltip(tip, panelHwnd, toolId);
+    }
+
     public static bool IsPerMonitorV2(IntPtr hWnd) {
         IntPtr ctx = GetWindowDpiAwarenessContext(hWnd);
         return AreDpiAwarenessContextsEqual(ctx, new IntPtr(-4));
@@ -490,6 +581,9 @@ public sealed class MockHostServer : IDisposable {
     public bool Online { get; set; }
     public bool FailPeers { get; set; }
     public int PeerCount { get; set; }
+    public string UpdateState { get; set; }
+    public string UpdateAvailable { get; set; }
+    public bool UpdateAutoInstall { get; set; }
 
     public MockHostServer(string socketDir) {
         LaunchAtLogin = false;
@@ -498,6 +592,9 @@ public sealed class MockHostServer : IDisposable {
         Online = true;
         FailPeers = false;
         PeerCount = 2;
+        UpdateState = "idle";
+        UpdateAvailable = "";
+        UpdateAutoInstall = false;
 
         // The panel reaches the host only through the private AF_UNIX admin
         // socket. The mock binds one and exposes its path so the panel inherits
@@ -618,7 +715,9 @@ public sealed class MockHostServer : IDisposable {
                             "\"virtualDisplayDriverInstalled\":true," +
                             "\"direct\":{\"enabled\":" + (DirectEnabled ? "true" : "false") + ",\"port\":" + DirectPort +
                             ",\"error\":\"\",\"addresses\":" + addrs + "}," +
-                            "\"update\":{\"current\":\"1.2.1\",\"state\":\"idle\",\"available\":\"\",\"progress\":0}}";
+                            "\"update\":{\"current\":\"1.2.1\",\"state\":\"" + UpdateState + "\",\"available\":\"" +
+                            UpdateAvailable + "\",\"autoInstall\":" + (UpdateAutoInstall ? "true" : "false") +
+                            ",\"progress\":0}}";
                     } else if (method == "GET" && path.StartsWith("/api/peers", StringComparison.Ordinal)) {
                         extraHeaders = "X-Discovery-Complete: 1\r\n";
                         if (FailPeers) {
@@ -660,7 +759,9 @@ public sealed class MockHostServer : IDisposable {
                             }
                             json = "{}";
                         } else if (path == "/api/update/check") {
-                            json = "{\"ok\":true,\"updateAvailable\":false,\"currentVersion\":\"1.2.1\"}";
+                            // Keep background/silent checks from clobbering the
+                            // footer fixtures below while the panel is running.
+                            json = "{\"ok\":false,\"error\":\"Update check disabled in smoke\"}";
                         } else if (path == "/api/wake") {
                             json = "{\"ok\":true,\"via\":\"This PC\"}";
                         } else {
@@ -729,6 +830,111 @@ function Wait-Until {
         Start-Sleep -Milliseconds 15
     }
     throw "Timed out waiting for: $Label"
+}
+
+function Get-RgbComponents {
+    param([int]$Color)
+    if ($Color -lt 0) { throw "Screen pixel capture failed" }
+    return @{
+        R = ($Color -band 0xFF)
+        G = (($Color -shr 8) -band 0xFF)
+        B = (($Color -shr 16) -band 0xFF)
+    }
+}
+
+function Get-ColorDistance {
+    param($A, $B)
+    $dr = [Math]::Abs([int]$A.R - [int]$B.R)
+    $dg = [Math]::Abs([int]$A.G - [int]$B.G)
+    $db = [Math]::Abs([int]$A.B - [int]$B.B)
+    return [Math]::Max($dr, [Math]::Max($dg, $db))
+}
+
+function Get-ColorSpread {
+    param($Color)
+    $max = [Math]::Max([int]$Color.R, [Math]::Max([int]$Color.G, [int]$Color.B))
+    $min = [Math]::Min([int]$Color.R, [Math]::Min([int]$Color.G, [int]$Color.B))
+    return $max - $min
+}
+
+function Get-FooterState {
+    param($Session, $Uia)
+    $s = $Uia.Snapshot($Session.Hwnd)
+    if (-not $s.ContainsKey('FooterVersion')) { return $null }
+    # PanelInternal.h FooterVersion = 30; the tooltip is registered with that id.
+    $tip = [WinGuiHarness]::ReadFooterTooltip($Session.Proc.Id, $Session.Hwnd, 30)
+    if ($null -eq $tip) { throw "FooterVersion tooltip window not found" }
+    $name = [string]$s['FooterVersion'].Name
+    $rect = $s['FooterVersion'].Rect
+    $tipText = [string]$tip
+    return @{
+        Name = $name
+        Rect = $rect
+        Tip = $tipText
+    }
+}
+
+function Get-RefreshedFooterState {
+    param($Session, $Uia)
+    [void][WinGuiHarness]::PostMessageW($Session.Hwnd, [WinGuiHarness]::WM_TIMER, [IntPtr]1, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 40
+    return Get-FooterState -Session $Session -Uia $Uia
+}
+
+function Get-FooterScale {
+    param($Rect)
+    return (($Rect.Bottom - $Rect.Top) / 24.0)
+}
+
+function Get-FooterWidthDip {
+    param($Rect)
+    $scale = Get-FooterScale $Rect
+    return (($Rect.Right - $Rect.Left) / $scale)
+}
+
+function Get-FooterIconSample {
+    param($Info, [bool]$ErrorIcon)
+    $rect = $Info.Rect
+    $scale = Get-FooterScale $rect
+    $widthDip = ($rect.Right - $rect.Left) / $scale
+    $centerDip = if ($ErrorIcon) { 9.0 } else { $widthDip / 2.0 }
+    $centerY = [int][Math]::Round(($rect.Top + $rect.Bottom) / 2.0)
+    # 7 DIP from the icon center stays inside the 8 DIP circle and outside the
+    # up-arrow/refresh glyph, so this samples the circle fill itself.
+    $iconX = [int][Math]::Round($rect.Left + ($centerDip + 7.0) * $scale)
+    $bgX = [int][Math]::Round($rect.Left - 6.0 * $scale)
+    $icon = Get-RgbComponents ([WinGuiHarness]::GetScreenPixel($iconX, $centerY))
+    $bg = Get-RgbComponents ([WinGuiHarness]::GetScreenPixel($bgX, $centerY))
+    return @{
+        WidthDip = $widthDip
+        Icon = $icon
+        Background = $bg
+    }
+}
+
+function Measure-FooterTextPixels {
+    param($Info, [double]$StartDip = 21.0)
+    $rect = $Info.Rect
+    $scale = Get-FooterScale $rect
+    $centerY = [int][Math]::Round(($rect.Top + $rect.Bottom) / 2.0)
+    $bg = Get-RgbComponents ([WinGuiHarness]::GetScreenPixel([int][Math]::Round($rect.Left - 6.0 * $scale), $centerY))
+    $left = [int][Math]::Round($rect.Left + $StartDip * $scale)
+    $right = [int][Math]::Round($rect.Right - 4.0 * $scale)
+    $top = [int][Math]::Round($rect.Top + 3.0 * $scale)
+    $bottom = [int][Math]::Round($rect.Bottom - 3.0 * $scale)
+    $pixels = [WinGuiHarness]::GetScreenPixels($left, $top, ($right - $left), ($bottom - $top))
+    if ($null -eq $pixels) { throw "Screen pixel capture failed for footer text" }
+    $count = 0
+    for ($i = 0; $i -lt $pixels.Length; $i++) {
+        $c = $pixels[$i]
+        if ($c -lt 0) { throw "Screen pixel capture failed for footer text" }
+        $r = $c -band 0xFF
+        $g = ($c -shr 8) -band 0xFF
+        $b = ($c -shr 16) -band 0xFF
+        $diff = [Math]::Max([Math]::Abs($r - $bg.R), [Math]::Max([Math]::Abs($g - $bg.G), [Math]::Abs($b - $bg.B)))
+        if ($diff -gt 18) { $count++ }
+    }
+    return $count
 }
 
 function Start-IsolatedPanel {
@@ -883,6 +1089,110 @@ try {
     } | Out-Null
 
     [void][WinGuiHarness]::MoveWindow($hwnd, 80, 80, 520, 460, $true)
+
+    # Footer update control states (fork.13): idle version text; available
+    # accent up-arrow only; error keeps the cached accent up-arrow plus version
+    # text; error without a cached newer release switches to a neutral refresh
+    # circle plus version text and a failure tooltip.
+    [WinGuiHarness]::ParkCursor()
+    Start-Sleep -Milliseconds 80
+    $footerIdle = Wait-Until -Label 'footer idle state' -TimeoutMs 4000 -Condition {
+        $info = Get-RefreshedFooterState -Session $activeSession -Uia $uia
+        if ($info -and $info.Tip -and ($info.Tip -notmatch '9\.9\.9')) { return $info }
+        return $null
+    }
+    if (-not $footerIdle.Name.StartsWith('v')) {
+        throw "FooterVersion Name should expose the current version, got '$($footerIdle.Name)'"
+    }
+    $footerIdleWidth = Get-FooterWidthDip $footerIdle.Rect
+    if ($footerIdleWidth -le 46.0) {
+        throw "Idle footer should show the version text (width $footerIdleWidth DIP)"
+    }
+    [void][WinGuiHarness]::SetTopmost($hwnd, $true)
+    try {
+        Start-Sleep -Milliseconds 80
+        $idleTextPixels = Measure-FooterTextPixels $footerIdle 6.0
+        if ($idleTextPixels -lt 8) {
+            throw "Idle footer version text is not visible (screen pixels=$idleTextPixels)"
+        }
+
+        $server.UpdateState = 'available'
+        $server.UpdateAvailable = '9.9.9'
+        $server.UpdateAutoInstall = $false
+        $footerAvailable = Wait-Until -Label 'footer available state' -TimeoutMs 5000 -Condition {
+            $info = Get-RefreshedFooterState -Session $activeSession -Uia $uia
+            if ($info -and ($info.Tip -match '9\.9\.9') -and ($info.Name -eq $footerIdle.Name)) { return $info }
+            return $null
+        }
+        $availableWidth = Get-FooterWidthDip $footerAvailable.Rect
+        if ([Math]::Abs($availableWidth - 26.0) -gt 1.5) {
+            throw "Available footer should be icon-only (26 DIP), got $availableWidth DIP"
+        }
+        $availableTip = $footerAvailable.Tip
+        Start-Sleep -Milliseconds 60
+        $availableSample = Get-FooterIconSample $footerAvailable $false
+        if ((Get-ColorDistance $availableSample.Icon $availableSample.Background) -le 20) {
+            throw "Available footer accent up-arrow is not visible"
+        }
+
+        $server.UpdateState = 'error'
+        $server.UpdateAvailable = '9.9.9'
+        $footerCached = Wait-Until -Label 'footer error with cached update' -TimeoutMs 5000 -Condition {
+            $info = Get-RefreshedFooterState -Session $activeSession -Uia $uia
+            if ($info -and ($info.Tip -eq $availableTip) -and ($info.Name -eq $footerIdle.Name) -and
+                ((Get-FooterWidthDip $info.Rect) -gt 46.0)) { return $info }
+            return $null
+        }
+        Start-Sleep -Milliseconds 60
+        $cachedSample = Get-FooterIconSample $footerCached $true
+        if ((Get-ColorDistance $cachedSample.Icon $cachedSample.Background) -le 20) {
+            throw "Error footer with a cached update is missing its icon"
+        }
+        if ((Get-ColorDistance $cachedSample.Icon $availableSample.Icon) -gt 35) {
+            throw "Error footer with a cached update should keep the accent up-arrow"
+        }
+        $cachedTextPixels = Measure-FooterTextPixels $footerCached
+        if ($cachedTextPixels -lt 8) {
+            throw "Error footer with a cached update should show the version text (screen pixels=$cachedTextPixels)"
+        }
+
+        $server.UpdateState = 'error'
+        $server.UpdateAvailable = ''
+        $footerUncached = Wait-Until -Label 'footer error without cached update' -TimeoutMs 5000 -Condition {
+            $info = Get-RefreshedFooterState -Session $activeSession -Uia $uia
+            if ($info -and $info.Tip -and ($info.Tip -ne $availableTip) -and ($info.Tip -notmatch '9\.9\.9') -and
+                ($info.Tip -ne $footerIdle.Tip) -and ($info.Name -eq $footerIdle.Name) -and
+                ((Get-FooterWidthDip $info.Rect) -gt 46.0)) { return $info }
+            return $null
+        }
+        Start-Sleep -Milliseconds 60
+        $uncachedSample = Get-FooterIconSample $footerUncached $true
+        if ((Get-ColorDistance $uncachedSample.Icon $uncachedSample.Background) -le 20) {
+            throw "Error footer without a cached update is missing its icon"
+        }
+        if ((Get-ColorDistance $uncachedSample.Icon $availableSample.Icon) -le 35) {
+            throw "Error footer without a cached update should not keep the accent up-arrow"
+        }
+        if ((Get-ColorSpread $uncachedSample.Icon) -gt 30) {
+            throw "Error footer without a cached update should use a neutral refresh circle"
+        }
+        $uncachedTextPixels = Measure-FooterTextPixels $footerUncached
+        if ($uncachedTextPixels -lt 8) {
+            throw "Error footer without a cached update should still show the version text (screen pixels=$uncachedTextPixels)"
+        }
+    } finally {
+        $server.UpdateState = 'idle'
+        $server.UpdateAvailable = ''
+        $server.UpdateAutoInstall = $false
+        [void][WinGuiHarness]::SetTopmost($hwnd, $false)
+    }
+    $footerRestored = Wait-Until -Label 'footer restored to idle' -TimeoutMs 5000 -Condition {
+        $info = Get-RefreshedFooterState -Session $activeSession -Uia $uia
+        if ($info -and ($info.Tip -eq $footerIdle.Tip) -and ($info.Name -eq $footerIdle.Name) -and
+            ((Get-FooterWidthDip $info.Rect) -gt 46.0)) { return $info }
+        return $null
+    }
+
     [void][WinGuiHarness]::MoveWindow($hwnd, 80, 80, 520, 360, $true)
     if (-not [WinGuiHarness]::SendDpiChanged($hwnd, 144, 3000)) { throw "WM_DPICHANGED(144) failed" }
     if (-not [WinGuiHarness]::SendDpiChanged($hwnd, 96, 3000)) { throw "WM_DPICHANGED(96) failed" }

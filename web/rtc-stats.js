@@ -128,7 +128,6 @@ function qualitySummary(row, viewer) {
 }
 
 export async function readQualitySummary(current, recent, video) {
-  const statusRequest = api('/api/status').catch(() => null);
   let previous = recent?.previous ?? recent?.report;
   if (!previous) {
     previous = await current.pc.getStats().catch(() => null);
@@ -136,6 +135,8 @@ export async function readQualitySummary(current, recent, video) {
   }
   const report = await current.pc.getStats().catch(() => null);
   const viewer = viewerQualityFields(report, previous, video, window.devicePixelRatio);
-  const row = (await statusRequest)?.sessions?.find(s => s.id === current.id);
+  const row = current?.id
+    ? await api('/api/sessions/' + encodeURIComponent(current.id) + '/stats').catch(() => null)
+    : null;
   return qualitySummary(row, viewer);
 }

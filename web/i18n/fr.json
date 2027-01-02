@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "Connectez-vous à votre bureau Linux pour démarrer la diffusion.",
   "conn.desktopRoot": "Connectez-vous à votre bureau Linux et lancez TailRemote avec votre compte habituel plutôt qu’en tant que root.",
   "conn.noWebRTC": "Ce navigateur ne peut pas afficher le bureau distant. Essayez un autre navigateur.",
-  "conn.activeOtherTab": "Cet écran est actif dans un autre onglet.",
   "conn.directionSwitched": "Le contrôle a été transféré à l’autre bureau.",
   "conn.lost": "Connexion perdue.",
   "unlock.title": "Déverrouillez votre bureau",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "Mise à jour de l’hôte vers v{version}…",
   "update.reconnectingSub": "Reconnexion automatique dès le redémarrage de l’hôte.",
   "update.completedToast": "Hôte mis à jour vers v{version}",
-  "update.failed": "Échec de la mise à jour de l’hôte."
+  "update.failed": "Échec de la mise à jour de l’hôte.",
+  "control.connecting": "Connexion…",
+  "control.youControl": "Vous avez le contrôle",
+  "control.watchOnly": "Lecture seule : {label} contrôle",
+  "control.noController": "Personne ne contrôle",
+  "control.take": "Prendre",
+  "control.release": "Relâcher",
+  "control.anotherViewer": "Un autre spectateur",
+  "control.denied": "Vous n’avez pas le contrôle.",
+  "control.takenToast": "Vous avez le contrôle.",
+  "control.releasedToast": "Vous avez relâché le contrôle.",
+  "control.lostToast": "Vous n’avez plus le contrôle.",
+  "control.takeControlToUnlock": "Prenez le contrôle pour déverrouiller",
+  "control.reloadRequired": "Rechargez la visionneuse pour utiliser cette action."
 }

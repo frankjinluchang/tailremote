@@ -1,11 +1,16 @@
 #include "tr_host_internal.h"
 #include "util/tr_curl.h"
 
+#include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
+/* Legacy reverse-control probe. New hosts retire /api/control-state and answer
+ * 404; that is treated as "not reverse-controlling" (fail-open), so only the
+ * legacy reverse-control affordance disappears while session/display setup is
+ * never blocked. An old peer that still answers 200 keeps working. */
 static bool check_peer_reverse_control(const char *peer_dns, uint16_t https_port, bool switch_direction) {
     if (!peer_dns || !peer_dns[0]) return false;
     const tr_curl_api_t *curl = tr_curl_get();
@@ -210,16 +215,11 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     if (!is_stopping && !direct_revoked) {
         int sess_slot = -1;
         int pend_slot = -1;
-        bool replaceable = false;
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
             if (!host->sessions[i] && sess_slot < 0) sess_slot = i;
-            if (client_id[0] && host->sessions[i] &&
-                strcmp(host->sessions[i]->client_id, client_id) != 0) {
-                replaceable = true;
-            }
             if (!host->pending_offers_list[i].active && pend_slot < 0) pend_slot = i;
         }
-        if ((sess_slot >= 0 || replaceable) && pend_slot >= 0) {
+        if (sess_slot >= 0 && pend_slot >= 0) {
             has_slot = true;
             offer_id = ++host->next_pending_offer_id;
             host->pending_offers_list[pend_slot].active = true;
@@ -323,6 +323,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         ip_storage, TR_HOST_MAX_CANDIDATES);
     for (size_t i = 0; i < ip_count; ++i) host_ips[i] = ip_storage[i];
 
+    char token_copy[TR_CONTROL_TOKEN_HEX_LEN + 1] = {0};
     tr_session_t *s = (tr_session_t *)calloc(1, sizeof(*s));
     if (!s) {
         release_pending_offer(host, offer_id);
@@ -332,6 +333,14 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
     s->in_use = true;
     if (!tr_host_generate_random_hex(s->id, 16)) {
+        free(s);
+        release_pending_offer(host, offer_id);
+        tr_json_free(body);
+        tailhttp_send_error(conn, 500, "Failed to initialize session", NULL, false);
+        return;
+    }
+    if (!tr_control_generate_token(token_copy)) {
+        OPENSSL_cleanse(token_copy, sizeof(token_copy));
         free(s);
         release_pending_offer(host, offer_id);
         tr_json_free(body);
@@ -370,11 +379,23 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     atomic_init(&s->connected, false);
     atomic_init(&s->pacer_active, false);
     atomic_init(&s->tearing_down, false);
+    atomic_init(&s->refs, 1);
+    atomic_init(&s->ctrl_closing, false);
+    tr_control_channel_init(&s->ctrl_out);
     atomic_init(&s->codec_mismatch, false);
     atomic_init(&s->pending_bitrate_bps, 0u);
     atomic_init(&s->pending_bitrate_dirty, false);
     atomic_init(&s->frames_encoded, 0);
     atomic_init(&s->disconnected_ms, 0);
+    snprintf(s->token, sizeof(s->token), "%s", token_copy);
+    {
+        char raw_label[129] = {0};
+        pthread_mutex_lock(&host->mu);
+        if (req->auth_id[0])
+            (void)tr_auth_grant_label_locked(host, req->auth_id, raw_label, sizeof(raw_label));
+        pthread_mutex_unlock(&host->mu);
+        tr_control_sanitize_label(raw_label, s->control_label);
+    }
     s->input = tr_input_create_for_display(s->display_id);
     tr_stylus_uinput_init(&s->stylus);
     tr_stylus_uinput_set_display(&s->stylus, s->display_id);
@@ -434,8 +455,6 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     bool offer_replaced = false;
     direct_revoked = false;
     bool need_wake = false;
-    tr_session_t *displaced[TR_MAX_SESSIONS];
-    int displaced_count = 0;
     pthread_mutex_lock(&host->mu);
     stopping_now = host->stopping;
     session_locked = host->session_locked;
@@ -451,19 +470,6 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         direct_revoked = true;
     }
     if (!stopping_now && !session_locked && !direct_revoked && !offer_invalidated && !offer_replaced) {
-        if (s->client_id[0]) {
-            for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
-                tr_session_t *existing = host->sessions[i];
-                if (existing && strcmp(existing->client_id, s->client_id) != 0) {
-                    tr_host_detach_session_locked(host, existing);
-                    displaced[displaced_count++] = existing;
-                }
-                pending_offer_t *po = &host->pending_offers_list[i];
-                if (po->active && strcmp(po->client_id, s->client_id) != 0) {
-                    po->replaced = true;
-                }
-            }
-        }
         for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
             if (!host->sessions[i]) {
                 s->created_ms = tr_host_now_ms();
@@ -486,13 +492,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         need_wake = tr_host_update_idle_state_locked(host);
     }
     pthread_mutex_unlock(&host->mu);
-    if (published || displaced_count > 0) tr_host_sync_sleep_inhibit(host);
-    for (int i = 0; i < displaced_count; ++i) {
-        if (displaced[i]->rtc) {
-            tailrtc_send_datachannel(displaced[i]->rtc, "session-replaced", 16);
-        }
-        tr_host_teardown_session_resources(displaced[i]);
-    }
+    if (published) tr_host_sync_sleep_inhibit(host);
     if (need_wake) tr_host_wake_reaper(host);
 
     if (!published) {
@@ -522,9 +522,11 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     tr_jb_obj_begin(&jb);
     tr_jb_kv_str(&jb, "sessionID", sid_copy);
     tr_jb_kv_str(&jb, "sdp", answer_sdp);
+    tr_jb_kv_str(&jb, "sessionToken", token_copy);
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
     char *json = tr_jb_take(&jb, &jlen);
     tailhttp_send_json(conn, 200, json, jlen, NULL);
     free(json);
+    OPENSSL_cleanse(token_copy, sizeof(token_copy));
 }

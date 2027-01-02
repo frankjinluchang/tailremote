@@ -168,6 +168,7 @@ set(TR_LINUX_SOURCES
   src/mdns/tr_mdns.c
   src/host/tr_host.c
   src/host/tr_host_lock.c
+  src/host/tr_host_control.c
   src/host/tr_host_tailscale.c
   src/host/tr_host_http.c
   src/host/tr_admin_socket.c
@@ -672,6 +673,7 @@ if(BUILD_TESTING)
     ${TR_DIRECT_SOURCES}
     src/host/tr_host_addrs.c
     src/host/tr_host_http.c
+    src/host/tr_host_control.c
     src/host/tr_admin_socket.c
     src/host/tr_host_peers.c
     src/host/tr_host_status.c
@@ -719,9 +721,11 @@ if(BUILD_TESTING)
   add_executable(test_host_media_wire
     tests/test_host_media_wire.c
     src/host/focus/tr_host_focus.c
+    src/host/tr_host_control.c
     src/host/tr_host_media.c
     src/input/tr_stylus_uinput.c
     src/capture/tr_cursor_hash.c
+    src/tr_json.c
   )
   target_include_directories(test_host_media_wire PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -734,15 +738,36 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_host_media_wire PRIVATE tailvision pthread m)
+  target_link_libraries(test_host_media_wire PRIVATE tailhttp tailvision pthread m)
   add_test(NAME test_host_media_wire COMMAND test_host_media_wire)
+
+  add_executable(test_host_control
+    tests/test_host_control.c
+    src/host/tr_host_control.c
+    src/tr_json.c
+  )
+  target_include_directories(test_host_control PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+  )
+  target_compile_definitions(test_host_control PRIVATE _GNU_SOURCE)
+  target_compile_options(test_host_control PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_host_control PRIVATE tailhttp pthread m)
+  add_test(NAME test_host_control COMMAND test_host_control)
 
   add_executable(test_stylus_wire
     tests/contracts/test_stylus_wire.c
     src/host/focus/tr_host_focus.c
+    src/host/tr_host_control.c
     src/host/tr_host_media.c
     src/input/tr_stylus_uinput.c
     src/capture/tr_cursor_hash.c
+    src/tr_json.c
   )
   target_include_directories(test_stylus_wire PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -755,7 +780,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_stylus_wire PRIVATE tailvision pthread m)
+  target_link_libraries(test_stylus_wire PRIVATE tailhttp tailvision pthread m)
   add_test(NAME test_stylus_wire COMMAND test_stylus_wire)
 
   add_executable(test_encoder_color

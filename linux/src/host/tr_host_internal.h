@@ -31,6 +31,29 @@
 #define TR_MAX_SESSIONS              8
 #define TR_MAX_DISPLAYS              16
 #define TR_MAX_AUTH_TRACK            64
+#define TR_CONTROL_TOKEN_HEX_LEN     64
+#define TR_CONTROL_STATE_MAX         1024
+#define TR_CONTROL_DENIED_MAX        256
+#define TR_MAX_UNLOCK_TRACK          16
+
+/* Per-session control-text outbox. State messages coalesce to the newest
+ * epoch; one control send may be in flight at a time (send_mu). */
+typedef struct {
+    pthread_mutex_t out_mu;
+    pthread_mutex_t send_mu;
+    char pending_state[TR_CONTROL_STATE_MAX];
+    size_t pending_state_len;
+    uint64_t pending_state_epoch;
+    uint64_t pending_state_seq;
+    char pending_denied[TR_CONTROL_DENIED_MAX];
+    size_t pending_denied_len;
+    uint64_t pending_denied_seq;
+    uint64_t next_seq;
+    uint64_t last_state_epoch;
+    bool has_pending_state;
+    bool has_pending_denied;
+    bool closed;
+} tr_control_channel_t;
 
 typedef struct {
     bool active;
@@ -116,7 +139,53 @@ typedef struct tr_session {
     char last_error[128];
     bool codec_renegotiate_sent;
     tr_stylus_uinput_t stylus;
+
+    /* Control arbitration / token binding (tr_host_control.c). */
+    char token[TR_CONTROL_TOKEN_HEX_LEN + 1];
+    char control_label[129];
+    atomic_int refs;
+    atomic_bool ctrl_closing;
+    tr_control_channel_t ctrl_out;
+    bool ctrl_hello_seen;
+    uint64_t ctrl_last_hello_ms;
+    bool ctrl_switch_seen;
+    uint64_t ctrl_last_switch_ms;
+    bool ctrl_denied_seen;
+    uint64_t ctrl_last_denied_ms;
+    bool ctrl_wake_seen;
+    uint64_t ctrl_last_wake_ms;
 } tr_session_t;
+
+typedef struct {
+    pthread_mutex_t mu;
+    uint64_t epoch;
+    tr_session_t *holder;
+    char holder_id[40];
+    char holder_owner[64];
+    char holder_label[129];
+    uint64_t holder_since_ms;
+    tr_session_t *live[TR_MAX_SESSIONS];
+    size_t live_count;
+    bool broadcast_pending;
+    uint64_t input_dropped_not_controller;
+    uint64_t control_takeovers;
+    uint64_t control_releases;
+    uint64_t gated_denials[6];
+    uint64_t reload_required_denials;
+    uint64_t invalid_control_frames;
+    uint64_t rate_limited;
+    uint64_t unlock_pre_session_attempts;
+    uint64_t unlock_pre_session_successes;
+    uint64_t unlock_pre_session_denials;
+    uint64_t unlock_pre_session_limited;
+} tr_control_arbiter_t;
+
+typedef struct {
+    bool active;
+    char grant[33];
+    unsigned failures;
+    uint64_t window_ms;
+} unlock_fail_entry_t;
 
 static inline void tr_host_set_capture_locked(tr_session_t *s, tr_capture_t *cap) {
     pthread_mutex_lock(&s->capture_mu);
@@ -127,7 +196,8 @@ static inline void tr_host_set_capture_locked(tr_session_t *s, tr_capture_t *cap
 struct tr_host_lock;
 void tr_host_lock_start(tr_host_t *host);
 void tr_host_lock_stop(tr_host_t *host);
-void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req);
+void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                           bool pre_session);
 
 struct tr_host {
     struct tr_host_lock *lock_watch;
@@ -136,6 +206,10 @@ struct tr_host {
     unsigned unlock_failures;
     uint64_t unlock_window_ms;
     bool unlock_busy;
+    unlock_fail_entry_t unlock_fails[TR_MAX_UNLOCK_TRACK];
+    /* Test harness overrides for PAM/logind unlock; NULL uses the real path. */
+    int (*unlock_verify)(char *password, size_t len);
+    bool (*unlock_apply)(tr_host_t *host);
     tr_host_config_t cfg;
     bool tailvision;
     char web_dir[PATH_MAX];
@@ -194,6 +268,7 @@ struct tr_host {
     pending_offer_t pending_offers_list[TR_MAX_SESSIONS];
     tr_session_t *sessions[TR_MAX_SESSIONS];
     auth_fail_entry_t auth_fails[TR_MAX_AUTH_TRACK];
+    tr_control_arbiter_t control;
     char last_session_error[256];
 
     pthread_t reaper_thread;
@@ -268,8 +343,6 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 bool tr_host_parse_valid_fps(const tr_jv_t *v, int *out);
 bool tr_host_parse_budget(const tr_jv_t *body, bool enabled, tr_video_budget_t *budget);
 void tr_host_update_limit(tr_session_t *s, uint32_t width, uint32_t height);
-void tr_host_handle_control_state(tr_host_t *host, tailhttp_conn_t *conn,
-                                  const tailhttp_req_t *req, bool is_direct_req);
 void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
                                    const tailhttp_req_t *req, bool is_direct_req);
 void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req, bool is_direct_req);
@@ -285,3 +358,46 @@ void tr_host_focus_start(tr_session_t *s);
 void tr_host_focus_request(tr_session_t *s);
 void tr_host_focus_stop(tr_session_t *s);
 void tr_host_focus_destroy(tr_session_t *s);
+
+/* tr_host_control.c: per-host input-control arbiter, tokens, gates, labels. */
+typedef enum {
+    TR_CONTROL_ACTION_UNLOCK = 0,
+    TR_CONTROL_ACTION_WAKE,
+    TR_CONTROL_ACTION_CLIPBOARD,
+    TR_CONTROL_ACTION_UPLOAD,
+    TR_CONTROL_ACTION_DROP_TARGET,
+    TR_CONTROL_ACTION_DISPLAY,
+    TR_CONTROL_ACTION_COUNT
+} tr_control_action_t;
+
+void tr_control_arbiter_init(tr_control_arbiter_t *a);
+void tr_control_arbiter_reset(tr_control_arbiter_t *a);
+void tr_control_arbiter_destroy(tr_control_arbiter_t *a);
+void tr_control_channel_init(tr_control_channel_t *c);
+void tr_control_channel_close(tr_control_channel_t *c);
+void tr_control_channel_destroy(tr_control_channel_t *c);
+bool tr_control_generate_token(char out[TR_CONTROL_TOKEN_HEX_LEN + 1]);
+void tr_control_sanitize_label(const char *raw, char out[129]);
+
+void tr_control_session_detached_locked(tr_host_t *host, tr_session_t *s);
+void tr_control_session_begin_teardown(tr_session_t *s);
+void tr_control_on_connected(tr_session_t *s);
+void tr_control_on_disconnected(tr_session_t *s);
+tr_session_t *tr_session_ref(tr_session_t *s);
+void tr_session_unref(tr_session_t *s);
+
+bool tr_control_input_begin(tr_session_t *s);
+void tr_control_input_end(tr_session_t *s);
+bool tr_control_handle_control_text(tr_session_t *s, const uint8_t *data, size_t len);
+
+bool tr_host_control_unlock_pre_session(tr_host_t *host);
+void tr_control_unlock_audit_attempt(tr_host_t *host);
+void tr_control_unlock_audit_result(tr_host_t *host, int status);
+void tr_host_write_unlock_audit_json(tr_jb_t *jb, tr_host_t *host);
+bool tr_host_control_display_session_ok(tr_host_t *host, tailhttp_conn_t *conn,
+                                        const tailhttp_req_t *req, bool is_direct_req,
+                                        const tr_jv_t *body);
+bool tr_host_control_gate(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                          bool is_direct_req, bool require_holder, const char *path_sid,
+                          tr_control_action_t action, bool wake_rate_limit);
+void tr_host_write_input_control_json(tr_jb_t *jb, tr_host_t *host);

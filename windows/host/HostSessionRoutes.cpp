@@ -100,7 +100,228 @@ RECT resolveDisplayBounds(const std::string& displayId) {
     if (!list.empty()) return list.front().bounds;
     return RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
 }
+
+void replyDropTarget(Transfer& transfer, double normX, double normY, const std::string& displayId,
+                     Res& res) {
+    if (!std::isfinite(normX) || !std::isfinite(normY)) {
+        return replyError(res, "Supply finite x and y coordinates.", 400);
+    }
+    const RECT bounds = resolveDisplayBounds(displayId);
+    auto probed = probeDropTarget(normX, normY, bounds);
+    if (probed.kind == "folder" && !probed.path.empty()) {
+        transfer.registerProbedFolder(probed.path);
+    }
+    auto doc = MutJsonDoc::object();
+    doc.root().set("kind", probed.kind)
+              .set("label", probed.label)
+              .set("pasteShortcut", "Ctrl+V");
+    if (!probed.path.empty()) doc.root().set("path", probed.path);
+    reply(res, doc);
+}
+
+void handleClipboardPost(HostState& state, const Req& r, Res& res) {
+    auto& transfer = state.transfer;
+    auto bodyDoc = parseBody(r.body);
+    if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
+    auto body = bodyDoc.root();
+    if (!body.isObject())
+        return replyError(res, "Expected clipboard payload", 400);
+    std::string cbErr;
+    bool ok = false;
+    if (body["html"].isString()) {
+        ok = transfer.setClipboardHtml(body.str("html"), body["text"].isString() ? body.str("text") : "", &cbErr);
+        if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
+        replyEmpty(res);
+        return;
+    }
+    if (body["text"].isString()) {
+        ok = transfer.setClipboardText(body.str("text"), &cbErr);
+        if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
+        replyEmpty(res);
+        return;
+    }
+    if (body["files"].isArray()) {
+        std::vector<std::string> files;
+        body["files"].forEachArray([&](JsonVal item) {
+            if (item.isString()) files.push_back(item.str());
+        });
+        ok = transfer.setClipboardFiles(files, &cbErr);
+        if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
+        if (body.boolean("paste", false) && body["x"].isNum() && body["y"].isNum()) {
+            const double normX = body.num("x");
+            const double normY = body.num("y");
+            const std::string displayId = body["display"].isString() ? body.str("display") : "";
+            bool pasted = false;
+            if (std::isfinite(normX) && std::isfinite(normY)) {
+                pasted = pasteAtDropPoint(normX, normY, resolveDisplayBounds(displayId));
+            }
+            auto doc = MutJsonDoc::object();
+            doc.root().set("pasted", pasted);
+            reply(res, doc);
+            return;
+        }
+        replyEmpty(res);
+        return;
+    }
+    return replyError(res, "Expected clipboard text, html, or files", 400);
+}
+
+void handleUpload(HostState& state, const Req& r, Res& res, const http::ContentReader& reader) {
+    auto& transfer = state.transfer;
+    std::string filename = r.get_header_value("X-Filename");
+    if (filename.empty()) filename = "file";
+    std::string relativePath = r.get_header_value("X-Relative-Path");
+    std::string transferId = r.get_header_value("X-Transfer-Id");
+    std::string entryType = r.get_header_value("X-Entry-Type");
+    for (auto& c : entryType) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string destination = r.get_header_value("X-Destination");
+    for (auto& c : destination) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (destination != "desktop" && destination != "clipboard" && destination != "folder") destination = "downloads";
+    std::string destinationPath = r.get_header_value("X-Destination-Path");
+    Transfer::UploadFile upload;
+    std::string uploadErr;
+    int uploadStatus = 500;
+    if (entryType == "directory") {
+        reader([](const char*, size_t) { return true; });
+        if (!transfer.createUploadDirectory(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
+            replyError(res, uploadErr.empty() ? "Could not create destination directory" : uploadErr, uploadStatus);
+            return;
+        }
+        const std::string utf8Name = i18n::toUtf8(fs::filename(upload.path));
+        auto doc = MutJsonDoc::object();
+        doc.root().set("name", utf8Name)
+                  .set("path", upload.relativePath.empty() ? utf8Name : upload.relativePath)
+                  .set("destination", destination)
+                  .set("size", uint64_t{0});
+        reply(res, doc);
+        return;
+    }
+    if (!transfer.createUploadFile(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
+        replyError(res, uploadErr.empty() ? "Could not create destination file" : uploadErr, uploadStatus);
+        return;
+    }
+    struct FolderLeaseGuard {
+        const Transfer* t;
+        std::wstring key;
+        ~FolderLeaseGuard() { if (t && !key.empty()) t->releaseProbedFolderLease(key); }
+    } folderLeaseGuard{&transfer, upload.folderLeaseKey};
+    uint64_t bytes = 0;
+    bool writeOk = true;
+    bool ok = reader([&](const char* data, size_t len) {
+        http::globalTransferPacer().pace(len, res.stopFlag);
+        if (res.stopFlag && res.stopFlag->load(std::memory_order_relaxed)) {
+            writeOk = false;
+            return false;
+        }
+        size_t offset = 0;
+        while (offset < len) {
+            DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 1u << 20));
+            DWORD written = 0;
+            if (!WriteFile(upload.handle, data + offset, chunk, &written, nullptr) || written == 0) {
+                writeOk = false;
+                return false;
+            }
+            offset += written;
+            bytes += written;
+        }
+        return true;
+    });
+    if (!ok || !writeOk) {
+        // Delete via the open file handle before closing.
+        FILE_DISPOSITION_INFO disp{TRUE};
+        SetFileInformationByHandle(upload.handle, FileDispositionInfo, &disp, sizeof(disp));
+        CloseHandle(upload.handle);
+        replyError(res, "File upload failed", 500);
+        return;
+    }
+    CloseHandle(upload.handle);
+    const std::string utf8Name = i18n::toUtf8(fs::filename(upload.path));
+    auto doc = MutJsonDoc::object();
+    doc.root().set("name", utf8Name)
+              .set("path", upload.relativePath.empty() ? utf8Name : upload.relativePath)
+              .set("destination", destination)
+              .set("size", bytes);
+    reply(res, doc);
+}
+
+void handleDownload(HostState& state, const Req& r, Res& res) {
+    auto& transfer = state.transfer;
+    auto token = r.get_param_value("token");
+    auto opened = token.empty() ? std::nullopt : transfer.openDownload(token);
+    if (!opened) return replyError(res, "File is no longer available.", 404);
+    if (!res.file(opened->handle, "application/octet-stream"))
+        return replyError(res, "File is no longer available.", 404);
+    std::string ascii, encoded;
+    for (unsigned char c : opened->name) {
+        ascii.push_back((c >= 32 && c < 127 && c != '"' && c != '\\') ? static_cast<char>(c) : '_');
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            encoded.push_back(static_cast<char>(c));
+        } else {
+            char hex[4];
+            std::snprintf(hex, sizeof(hex), "%%%02X", c);
+            encoded.append(hex);
+        }
+    }
+    res.set_header("X-Frame-Options", "DENY");
+    res.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded);
+}
 } // namespace
+
+void registerTransferRoutes(http::Server& srv, bool isDirect, HostState& state, bool admin) {
+    HostState* st = &state;
+    auto handleDropTarget = [st](double normX, double normY, const std::string& displayId, Res& res) {
+        replyDropTarget(st->transfer, normX, normY, displayId, res);
+    };
+
+    if (!admin) {
+        srv.Get("/api/clipboard", [st](const Req&, Res& res) {
+            auto doc = MutJsonDoc::object();
+            doc.root().set("text", st->transfer.clipboardText());
+            reply(res, doc);
+        });
+    }
+    srv.Post("/api/clipboard", [st](const Req& r, Res& res) {
+        if (gateControlAction(*st, r, res, GatedAction::Clipboard) == ControlGateResult::Responded) return;
+        handleClipboardPost(*st, r, res);
+    });
+    srv.Post("/api/files/upload", [st](const Req& r, Res& res, const http::ContentReader& reader) {
+        if (gateControlAction(*st, r, res, GatedAction::Upload) == ControlGateResult::Responded) return;
+        handleUpload(*st, r, res, reader);
+    });
+    srv.Get("/api/drop-target", [st, isDirect, handleDropTarget](const Req& r, Res& res) {
+        const auto gate = gateControlAction(*st, r, res, GatedAction::DropTarget);
+        if (gate == ControlGateResult::Responded) return;
+        if (gate != ControlGateResult::Local && !isSameOriginRequest(r, true)) {
+            return replyError(res, isDirect ? "Open this action from TailRemote."
+                                            : "Private same-origin connection required", 403);
+        }
+        double normX = 0.0, normY = 0.0;
+        if (!parseFiniteDouble(r.get_param_value("x"), normX) ||
+            !parseFiniteDouble(r.get_param_value("y"), normY)) {
+            return replyError(res, "Supply finite x and y coordinates.", 400);
+        }
+        handleDropTarget(normX, normY, r.get_param_value("display"), res);
+    });
+    srv.Post("/api/drop-target", [st, handleDropTarget](const Req& r, Res& res) {
+        // POST keeps the existing Origin guard enforced by the listener
+        // pre-routing handler; local/admin channels bypass it.
+        if (gateControlAction(*st, r, res, GatedAction::DropTarget) == ControlGateResult::Responded) return;
+        auto bodyDoc = parseBody(r.body);
+        if (!bodyDoc || !bodyDoc.root().isObject()) return replyError(res, "Invalid JSON body", 400);
+        auto body = bodyDoc.root();
+        if (!body["x"].isNum() || !body["y"].isNum()) {
+            return replyError(res, "Supply finite x and y coordinates.", 400);
+        }
+        const std::string displayId = body["display"].isString() ? body.str("display") : "";
+        handleDropTarget(body.num("x"), body.num("y"), displayId, res);
+    });
+    if (!admin) {
+        srv.Get("/api/files/download", [st](const Req& r, Res& res) {
+            handleDownload(*st, r, res);
+        });
+    }
+}
 
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& test = state.test;
@@ -109,7 +330,6 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto& mutex = state.mutex;
     auto& net = state.net;
     auto& rtc = state.rtc;
-    auto& transfer = state.transfer;
     auto& sessions = state.sessions;
     auto& directCfg = state.directCfg;
     auto& lastSessionError = state.lastSessionError;
@@ -118,35 +338,6 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
     auto ownerOf = [](const Req& r) {
         return !r.authorizationId.empty() ? r.authorizationId : peerIP(r);
     };
-    auto control = [&, ownerOf](const Req& r, Res& res){
-        std::vector<std::shared_ptr<Session>> kicked;
-        bool active = false;
-        auto owner = ownerOf(r);
-        {
-            std::lock_guard lock(mutex);
-            if (r.method == "POST") {
-                for (auto it = sessions.begin(); it != sessions.end(); ) {
-                    if (it->second.owner == owner) {
-                        kicked.push_back(std::move(it->second.session));
-                        it = state.endSession(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            active = std::any_of(sessions.begin(),sessions.end(),[&](auto& i){return i.second.owner == owner;});
-        }
-        if (!kicked.empty()) {
-            const std::string msg = "direction-switched";
-            for (const auto& s : kicked) s->sendMessage(msg);
-            Sleep(40);
-        }
-        auto doc = MutJsonDoc::object();
-        doc.root().set("viewing", active);
-        reply(res, doc);
-    };
-    srv.Get("/api/control-state", control);
-    srv.Post("/api/control-state", control);
     srv.Post("/api/offer", [&, isDirect, ownerOf](const Req& r, Res& res){
         if (!test) state.updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
         if (!isDirect && !test && local(r)) return replyError(res, "Open TailRemote from another tailnet device", 403);
@@ -165,6 +356,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::string dns, key, idErr;
         std::vector<std::string> hostIPs;
         if (!generateId(key, &idErr)) return replyError(res, idErr, 400);
+        std::string sessionToken = generateControlSessionToken();
+        if (sessionToken.empty()) return replyError(res, "Could not create a session token", 500);
+        struct TokenWipeGuard {
+            std::string& token;
+            ~TokenWipeGuard() { wipeControlSessionToken(token); }
+        } tokenWipeGuard{sessionToken};
         auto owner = ownerOf(r);
         const auto clientIp = isDirect ? directPeerIP(r) : peerIP(r);
         const bool hostLocal = !isDirect && local(r);
@@ -185,19 +382,12 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         testTrace(test, "offer: begin sid=%s client=%s direct=%d", key.c_str(), clientId.c_str(),
                   isDirect ? 1 : 0);
-        auto survivingSessions = [&]() -> size_t {
-            if (clientId.empty()) return sessions.size();
-            size_t count = 0;
-            for (const auto& [sid, active] : sessions) {
-                if (active.clientId == clientId) ++count;
-            }
-            return count;
-        };
         Display targetDisplay{};
+        std::string label;
         bool allowLan = isDirect;
         {
             std::lock_guard lock(mutex);
-            if (survivingSessions() >= 8) return replyError(res, "Host session limit reached", 429);
+            if (sessions.size() >= 8) return replyError(res, "Host session limit reached", 429);
             if (isDirect) {
                 if (!authorizedLocked(state, r)) {
                     return replyError(res, "Authentication required.", 401);
@@ -220,6 +410,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                         if (address == clientIp) dns = peer.dns;
                 }
             }
+            label = controlLabelForRequestLocked(state, r);
             auto outputs=available();
             auto d=std::find_if(outputs.begin(),outputs.end(),[&](const auto& display){return display.id==displayID;});
             if(d==outputs.end()) return replyError(res, "Display unavailable", 404);
@@ -234,14 +425,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         const char* rejectMsg = nullptr;
         {
             std::lock_guard lock(mutex);
-            if (survivingSessions() >= 8) {
+            if (sessions.size() >= 8) {
                 rejectStatus = 429;
                 rejectMsg = "Host session limit reached";
             } else if (!hostLocal && !authorizedLocked(state, r)) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
             } else {
-                sessions.emplace(key, Active{owner, clientId, hostIPs, isDirect, session, clientIp, clientIp});
+                sessions.emplace(key, Active{owner, clientId, hostIPs, isDirect, session, clientIp, clientIp, sessionToken});
                 idleSince.reset();
             }
         }
@@ -270,6 +461,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             std::lock_guard lock(mutex);
             if (!sessions.contains(key)) return replyError(res, "Session closed", 404);
         }
+        session->setControlSession(state.control, key);
+        state.control->registerSession(key, owner, label, session);
         if (!offer["sdp"].isString()) return failOffer("Missing sdp");
         std::string codec = offer.str("codec");
         std::string preferred = offer.str("preferredCodec");
@@ -296,7 +489,6 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
         testTrace(test, "offer: answered sid=%s", key.c_str());
-        std::vector<std::shared_ptr<Session>> displaced;
         {
             std::lock_guard lock(mutex);
             if (!hostLocal && !authorizedLocked(state, r)) {
@@ -306,27 +498,13 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (sessions.find(key) == sessions.end()) {
                 return replyError(res, "Session closed", 404);
             }
-            if (!clientId.empty()) {
-                for (auto it = sessions.begin(); it != sessions.end(); ) {
-                    if (it->first != key && it->second.clientId != clientId) {
-                        displaced.push_back(std::move(it->second.session));
-                        it = state.endSession(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
         }
-        testTrace(test, "offer: displaced=%zu sid=%s", displaced.size(), key.c_str());
-        if (!displaced.empty()) {
-            const std::string msg = "session-replaced";
-            for (const auto& s : displaced) s->sendMessage(msg);
-            displaced.clear();
-        }
-        testTrace(test, "offer: displaced torn down sid=%s", key.c_str());
+        // Multi-client coexistence: sessions are never displaced by clientId.
         auto doc = MutJsonDoc::object();
         doc.root().set("sessionID", key)
-                  .set("sdp", sdp);
+                  .set("sdp", sdp)
+                  .set("sessionToken", sessionToken);
+        res.set_header("Cache-Control", "no-store");
         reply(res, doc);
         testTrace(test, "offer: reply sid=%s", key.c_str());
     });
@@ -342,6 +520,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::string networkPath;
         bool sessDirect = false;
         const bool hostLocal = !isDirect && local(r);
+        bool reloadRequired = false;
+        bool sessionMissing = false;
         testTrace(test, "session: %s %s direct=%d", r.method.c_str(), r.path.c_str(), isDirect ? 1 : 0);
         {
             std::lock_guard lock(mutex);
@@ -351,26 +531,50 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 testTrace(test, "session: auth required path=%s", r.path.c_str());
                 return replyError(res, "Authentication required.", 401);
             }
-            auto i = sessions.find(r.segment);
-            if (i == sessions.end() || i->second.owner != ownerOf(r)) {
-                testTrace(test, "session: closed or not owner path=%s", r.path.c_str());
-                return replyError(res, "Session closed", 404);
+            std::string sid = r.segment;
+            if (!hostLocal) {
+                std::string bound;
+                if (bindControlSessionLocked(state, r, r.segment, bound) != ControlBindResult::Ok) {
+                    reloadRequired = true;
+                } else {
+                    sid = std::move(bound);
+                }
             }
-            session = i->second.session;
-            sessDirect = i->second.direct;
-            if (!i->second.hostIPs.empty()) {
-                hostIPs = i->second.hostIPs;
-            } else if (!sessDirect) {
-                hostIPs = net.candidateIps();
+            if (!reloadRequired) {
+                auto i = sessions.find(sid);
+                if (i == sessions.end() || i->second.owner != ownerOf(r)) {
+                    if (hostLocal) {
+                        sessionMissing = true;
+                    } else {
+                        state.control->noteReloadRequiredDenial();
+                        reloadRequired = true;
+                    }
+                } else {
+                    session = i->second.session;
+                    sessDirect = i->second.direct;
+                    if (!i->second.hostIPs.empty()) {
+                        hostIPs = i->second.hostIPs;
+                    } else if (!sessDirect) {
+                        hostIPs = net.candidateIps();
+                    }
+                    if (!sessDirect) {
+                        networkPath = lookupPeerNetworkInfo(net.peers, i->second.clientIp).networkPath;
+                    }
+                    if (r.method == "DELETE") {
+                        recordSessionDiagLocked(state, session->diagnostics());
+                        state.endSession(i);
+                        testTrace(test, "session: deleted %s", sid.c_str());
+                    }
+                }
             }
-            if (!sessDirect) {
-                networkPath = lookupPeerNetworkInfo(net.peers, i->second.clientIp).networkPath;
-            }
-            if (r.method == "DELETE") {
-                recordSessionDiagLocked(state, session->diagnostics());
-                state.endSession(i);
-                testTrace(test, "session: deleted %s", r.segment.c_str());
-            }
+        }
+        if (reloadRequired) {
+            replyControlError(res, "Reload the viewer to use this action.", "viewer-reload-required", 403);
+            return;
+        }
+        if (sessionMissing) {
+            testTrace(test, "session: closed or not owner path=%s", r.path.c_str());
+            return replyError(res, "Session closed", 404);
         }
         if (r.method == "DELETE") return replyEmpty(res);
         if (r.method == "POST" && r.path.ends_with("/stream")) {
@@ -439,191 +643,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         reply(res, doc);
         testTrace(test, "session: stats reply %s", r.segment.c_str());
     };
-    auto handleDropTarget = [&transfer](double normX, double normY, const std::string& displayId, Res& res) {
-        if (!std::isfinite(normX) || !std::isfinite(normY)) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        const RECT bounds = resolveDisplayBounds(displayId);
-        auto probed = probeDropTarget(normX, normY, bounds);
-        if (probed.kind == "folder" && !probed.path.empty()) {
-            transfer.registerProbedFolder(probed.path);
-        }
-        auto doc = MutJsonDoc::object();
-        doc.root().set("kind", probed.kind)
-                  .set("label", probed.label)
-                  .set("pasteShortcut", "Ctrl+V");
-        if (!probed.path.empty()) doc.root().set("path", probed.path);
-        reply(res, doc);
-    };
-    srv.Get("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
-        double normX = 0.0, normY = 0.0;
-        if (!parseFiniteDouble(r.get_param_value("x"), normX) ||
-            !parseFiniteDouble(r.get_param_value("y"), normY)) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        handleDropTarget(normX, normY, r.get_param_value("display"), res);
-    });
-    srv.Post("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
-        auto bodyDoc = parseBody(r.body);
-        if (!bodyDoc || !bodyDoc.root().isObject()) return replyError(res, "Invalid JSON body", 400);
-        auto body = bodyDoc.root();
-        if (!body["x"].isNum() || !body["y"].isNum()) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        const std::string displayId = body["display"].isString() ? body.str("display") : "";
-        handleDropTarget(body.num("x"), body.num("y"), displayId, res);
-    });
-    srv.Get("/api/clipboard", [&](const Req&, Res& res){
-        auto doc = MutJsonDoc::object();
-        doc.root().set("text", transfer.clipboardText());
-        reply(res, doc);
-    });
-    srv.Post("/api/clipboard", [&](const Req& r, Res& res){
-        auto bodyDoc = parseBody(r.body);
-        if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
-        auto body = bodyDoc.root();
-        if (!body.isObject())
-            return replyError(res, "Expected clipboard payload", 400);
-        std::string cbErr;
-        bool ok = false;
-        if (body["html"].isString()) {
-            ok = transfer.setClipboardHtml(body.str("html"), body["text"].isString() ? body.str("text") : "", &cbErr);
-            if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
-            replyEmpty(res);
-            return;
-        }
-        if (body["text"].isString()) {
-            ok = transfer.setClipboardText(body.str("text"), &cbErr);
-            if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
-            replyEmpty(res);
-            return;
-        }
-        if (body["files"].isArray()) {
-            std::vector<std::string> files;
-            body["files"].forEachArray([&](JsonVal item) {
-                if (item.isString()) files.push_back(item.str());
-            });
-            ok = transfer.setClipboardFiles(files, &cbErr);
-            if (!ok) return replyError(res, cbErr.empty() ? "Clipboard write failed." : cbErr, 400);
-            if (body.boolean("paste", false) && body["x"].isNum() && body["y"].isNum()) {
-                const double normX = body.num("x");
-                const double normY = body.num("y");
-                const std::string displayId = body["display"].isString() ? body.str("display") : "";
-                bool pasted = false;
-                if (std::isfinite(normX) && std::isfinite(normY)) {
-                    pasted = pasteAtDropPoint(normX, normY, resolveDisplayBounds(displayId));
-                }
-                auto doc = MutJsonDoc::object();
-                doc.root().set("pasted", pasted);
-                reply(res, doc);
-                return;
-            }
-            replyEmpty(res);
-            return;
-        }
-        return replyError(res, "Expected clipboard text, html, or files", 400);
-    });
-    srv.Post("/api/files/upload", [&](const Req& r, Res& res, const http::ContentReader& reader){
-        std::string filename = r.get_header_value("X-Filename");
-        if (filename.empty()) filename = "file";
-        std::string relativePath = r.get_header_value("X-Relative-Path");
-        std::string transferId = r.get_header_value("X-Transfer-Id");
-        std::string entryType = r.get_header_value("X-Entry-Type");
-        for (auto& c : entryType) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        std::string destination = r.get_header_value("X-Destination");
-        for (auto& c : destination) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (destination != "desktop" && destination != "clipboard" && destination != "folder") destination = "downloads";
-        std::string destinationPath = r.get_header_value("X-Destination-Path");
-        Transfer::UploadFile upload;
-        std::string uploadErr;
-        int uploadStatus = 500;
-        if (entryType == "directory") {
-            reader([](const char*, size_t) { return true; });
-            if (!transfer.createUploadDirectory(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
-                replyError(res, uploadErr.empty() ? "Could not create destination directory" : uploadErr, uploadStatus);
-                return;
-            }
-            const std::string utf8Name = i18n::toUtf8(fs::filename(upload.path));
-            auto doc = MutJsonDoc::object();
-            doc.root().set("name", utf8Name)
-                      .set("path", upload.relativePath.empty() ? utf8Name : upload.relativePath)
-                      .set("destination", destination)
-                      .set("size", uint64_t{0});
-            reply(res, doc);
-            return;
-        }
-        if (!transfer.createUploadFile(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
-            replyError(res, uploadErr.empty() ? "Could not create destination file" : uploadErr, uploadStatus);
-            return;
-        }
-        struct FolderLeaseGuard {
-            const Transfer* t;
-            std::wstring key;
-            ~FolderLeaseGuard() { if (t && !key.empty()) t->releaseProbedFolderLease(key); }
-        } folderLeaseGuard{&transfer, upload.folderLeaseKey};
-        uint64_t bytes = 0;
-        bool writeOk = true;
-        bool ok = reader([&](const char* data, size_t len) {
-            http::globalTransferPacer().pace(len, res.stopFlag);
-            if (res.stopFlag && res.stopFlag->load(std::memory_order_relaxed)) {
-                writeOk = false;
-                return false;
-            }
-            size_t offset = 0;
-            while (offset < len) {
-                DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 1u << 20));
-                DWORD written = 0;
-                if (!WriteFile(upload.handle, data + offset, chunk, &written, nullptr) || written == 0) {
-                    writeOk = false;
-                    return false;
-                }
-                offset += written;
-                bytes += written;
-            }
-            return true;
-        });
-        if (!ok || !writeOk) {
-            // Delete via the open file handle before closing.
-            FILE_DISPOSITION_INFO disp{TRUE};
-            SetFileInformationByHandle(upload.handle, FileDispositionInfo, &disp, sizeof(disp));
-            CloseHandle(upload.handle);
-            replyError(res, "File upload failed", 500);
-            return;
-        }
-        CloseHandle(upload.handle);
-        const std::string utf8Name = i18n::toUtf8(fs::filename(upload.path));
-        auto doc = MutJsonDoc::object();
-        doc.root().set("name", utf8Name)
-                  .set("path", upload.relativePath.empty() ? utf8Name : upload.relativePath)
-                  .set("destination", destination)
-                  .set("size", bytes);
-        reply(res, doc);
-    });
-    srv.Get("/api/files/download", [&](const Req& r, Res& res){
-        auto token = r.get_param_value("token");
-        auto opened = token.empty() ? std::nullopt : transfer.openDownload(token);
-        if (!opened) return replyError(res, "File is no longer available.", 404);
-        if (!res.file(opened->handle, "application/octet-stream"))
-            return replyError(res, "File is no longer available.", 404);
-        std::string ascii, encoded;
-        for (unsigned char c : opened->name) {
-            ascii.push_back((c >= 32 && c < 127 && c != '"' && c != '\\') ? static_cast<char>(c) : '_');
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                c == '-' || c == '_' || c == '.' || c == '~') {
-                encoded.push_back(static_cast<char>(c));
-            } else {
-                char hex[4];
-                std::snprintf(hex, sizeof(hex), "%%%02X", c);
-                encoded.append(hex);
-            }
-        }
-        res.set_header("X-Frame-Options", "DENY");
-        res.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded);
-    });
     srv.Get("/api/sessions/{session}/stats", sessionRoute);
     srv.Post("/api/sessions/{session}/audio", sessionRoute);
     srv.Post("/api/sessions/{session}/stream", sessionRoute);
     srv.Post("/api/sessions/{session}/display", sessionRoute);
     srv.Delete("/api/sessions/{session}", sessionRoute);
+    registerTransferRoutes(srv, isDirect, state, false);
 }
 } // namespace tv::host_detail

@@ -80,7 +80,7 @@ def run_match_screen_checks(
             ),
         }
 
-    def load_display_and_open_panel(disp_id: str) -> None:
+    def load_display_and_open_panel(disp_id: str, expect_enabled: bool = False) -> None:
         expected_name = next(
             (d["name"] for d in status_state.get("displays") or [] if d.get("id") == disp_id),
             "",
@@ -101,6 +101,16 @@ def run_match_screen_checks(
             ),
             lambda: f"Timed out opening Display panel for {disp_id}: {match_diag()!r}",
         )
+        if expect_enabled:
+            # Control-dependent display actions are disabled until the viewer
+            # has an active session with a pending or protocol control state.
+            wait_until(
+                lambda: cdp.evaluate(
+                    "document.querySelector('#panel [data-match]')?.disabled === false",
+                    session_id,
+                ),
+                lambda: f"Timed out waiting for {disp_id} Match Screen control: {match_diag()!r}",
+            )
 
     cdp.evaluate(
         """(() => {
@@ -140,7 +150,7 @@ def run_match_screen_checks(
         }
     ]
     mode_requests.clear()
-    load_display_and_open_panel("mac-1")
+    load_display_and_open_panel("mac-1", expect_enabled=True)
     mac_before = read_match_state()
     if mac_before != {"label": "Match my screen (1280 × 800)", "disabled": False, "dotHidden": False}:
         raise RuntimeError(f"Notched macOS fullscreen pre-match mismatch: {mac_before!r}")
@@ -216,7 +226,7 @@ def run_match_screen_checks(
         }
     ]
     mode_requests.clear()
-    load_display_and_open_panel("win-1")
+    load_display_and_open_panel("win-1", expect_enabled=True)
     win_before = read_match_state()
     if win_before != {"label": "Match my screen (2560 × 1600)", "disabled": False, "dotHidden": False}:
         raise RuntimeError(f"Notched Windows fullscreen pre-match mismatch: {win_before!r}")
@@ -284,7 +294,7 @@ def run_match_screen_checks(
         }
     ]
     mode_requests.clear()
-    load_display_and_open_panel("mac-race")
+    load_display_and_open_panel("mac-race", expect_enabled=True)
     post_gate = threading.Event()
     post_seen = threading.Event()
     stale_gate = threading.Event()

@@ -363,11 +363,15 @@ void layout() {
     int gap = 16;
     int loginX = width - 20 - loginW;
     int unlockX = loginX - gap - unlockW;
-    const bool footerIconMode = dialogs.updateApplyBusy || model.updateState != "idle";
-    int verW = footerIconMode
-        ? 26
-        : std::clamp(int(std::ceil(measureTextWidth(controls[FooterVersion].text, fmtMono ? fmtMono.Get() : fmtSmall.Get()) / scaleF)) + 16,
-                     48, std::max(48, unlockX - 32));
+    int verW = 26;
+    if (updateFooterTextVisible()) {
+        const int textW = int(std::ceil(
+            measureTextWidth(controls[FooterVersion].text, fmtMono ? fmtMono.Get() : fmtSmall.Get()) / scaleF));
+        if (updateFooterIconAndText())
+            verW = std::clamp(textW + 30, 64, std::max(64, unlockX - 32));
+        else
+            verW = std::clamp(textW + 16, 48, std::max(48, unlockX - 32));
+    }
     put(FooterVersion, 20, height - 35, verW, 24);
     put(RemoteUnlock, unlockX, height - 35, unlockW, 24);
     put(Login, loginX, height - 35, loginW, 24);
@@ -407,6 +411,8 @@ struct RenderCache {
     bool tsNotInstalled = false;
     bool tsUnexpected = false;
     bool footerIcon = false;
+    bool footerText = false;
+    bool footerCachedNewer = false;
     std::string updateState;
     double updateProgress = 0.0;
     std::wstring footerTooltip;
@@ -641,15 +647,27 @@ void render(bool forceLayout) {
 
     set(FooterVersion, L"v" + tv::i18n::toWide(tv::updater::currentVersion()));
     const bool nextFooterIcon = dialogs.updateApplyBusy || model.updateState != "idle";
-    if (!c.initialized || nextFooterIcon != c.footerIcon) {
+    const bool nextFooterText = updateFooterTextVisible();
+    const bool nextFooterCachedNewer = updateHasCachedNewer();
+    if (!c.initialized || nextFooterIcon != c.footerIcon || nextFooterText != c.footerText) {
         c.footerIcon = nextFooterIcon;
+        c.footerText = nextFooterText;
+        c.footerCachedNewer = nextFooterCachedNewer;
         c.updateState = model.updateState;
         c.updateProgress = model.updateProgress;
         needLayout = true;
-    } else if (model.updateState != c.updateState || std::fabs(model.updateProgress - c.updateProgress) >= 0.005) {
-        c.updateState = model.updateState;
-        c.updateProgress = model.updateProgress;
-        invalidateControl(FooterVersion);
+    } else {
+        bool footerChanged = false;
+        if (model.updateState != c.updateState || std::fabs(model.updateProgress - c.updateProgress) >= 0.005) {
+            c.updateState = model.updateState;
+            c.updateProgress = model.updateProgress;
+            footerChanged = true;
+        }
+        if (nextFooterCachedNewer != c.footerCachedNewer) {
+            c.footerCachedNewer = nextFooterCachedNewer;
+            footerChanged = true;
+        }
+        if (footerChanged) invalidateControl(FooterVersion);
     }
 
     if (model.updateState == "verifying" || model.updateState == "installing") {
@@ -659,12 +677,15 @@ void render(bool forceLayout) {
     }
 
     std::wstring footerTip;
-    if (model.updateState == "available" || model.updateState == "error") {
+    if (model.updateState == "available" ||
+        (model.updateState == "error" && updateHasCachedNewer())) {
         std::wstring ver = tv::i18n::toWide(model.updateAvailable.empty() && dialogs.activeUpdateInfo
                                                 ? dialogs.activeUpdateInfo->version
                                                 : model.updateAvailable);
         footerTip = T(tv::i18n::Key::UpdateAvailableTitle);
         if (!ver.empty()) footerTip += L" (v" + ver + L")";
+    } else if (model.updateState == "error") {
+        footerTip = T(tv::i18n::Key::UpdateCheckFailedTitle);
     } else if (model.updateState == "downloading") {
         footerTip = T(tv::i18n::Key::UpdateDownloading);
     } else if (model.updateState == "verifying") {

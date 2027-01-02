@@ -88,8 +88,13 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out) {
     if (out) memset(out, 0, sizeof(*out));
 }
 const char *tr_update_platform_key(void) { return NULL; }
-void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+static int g_unlock_calls;
+static bool g_unlock_pre_session;
+void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                           bool pre_session) {
     (void)host; (void)req;
+    g_unlock_calls++;
+    g_unlock_pre_session = pre_session;
     tailhttp_send_json(conn, 200, "{}", 2, NULL);
 }
 
@@ -97,10 +102,14 @@ void tr_host_handle_offer(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t
     (void)h; (void)r; (void)d; (void)g;
     tailhttp_send_error(c, 400, "stub", NULL, false);
 }
-void tr_host_handle_control_state(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r, bool d) {
-    (void)h; (void)r; (void)d;
-    tailhttp_send_json(c, 200, "{}", 2, NULL);
+int tailrtc_send_datachannel(tailrtc_t *rtc, const char *utf8, size_t len) {
+    (void)rtc; (void)utf8; (void)len;
+    return 0;
 }
+void tr_stylus_uinput_release(tr_stylus_uinput_t *st, tr_input_t *fallback_in) {
+    (void)st; (void)fallback_in;
+}
+void tr_input_release_all(tr_input_t *in) { (void)in; }
 void tr_host_handle_session_routes(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r, bool d) {
     (void)h; (void)r; (void)d;
     tailhttp_send_error(c, 404, "stub", NULL, false);
@@ -378,6 +387,7 @@ int main(void) {
     tr_host_t *host = (tr_host_t *)calloc(1, sizeof(*host));
     assert(host != NULL);
     pthread_mutex_init(&host->mu, NULL);
+    tr_control_arbiter_init(&host->control);
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
     pthread_mutex_init(&host->reaper_mu, NULL);
     pthread_cond_init(&host->reaper_cv, NULL);
@@ -702,7 +712,7 @@ int main(void) {
 
     /* A remaining state-changing dual-use TCP route still enforces Origin. */
     snprintf(req, sizeof(req),
-             "POST /api/update/install HTTP/1.1\r\n"
+             "POST /api/wake HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
              "X-Forwarded-For: 100.64.0.99\r\n"
              "Origin: http://evil.example\r\n"
@@ -712,15 +722,110 @@ int main(void) {
     assert(r.status == 403);
     assert(strstr(r.body, "Open this action from TailRemote.") != NULL);
 
+    /* Update install and control-state are not registered on remote listeners,
+     * even with an approved cookie; they are rejected before Origin/auth. */
     snprintf(req, sizeof(req),
              "POST /api/update/install HTTP/1.1\r\n"
              "Host: linux.ts.net:7443\r\n"
              "X-Forwarded-For: 100.64.0.99\r\n"
-             "Origin: https://linux.ts.net:7443\r\n"
+             "Origin: http://evil.example\r\n"
              "Cookie: tr_sess=%s\r\n"
              "Content-Length: 0\r\nConnection: close\r\n\r\n", serve_cookie);
     r = send_http(main_port, req);
-    assert(r.status == 409);
+    assert(r.status == 404);
+
+    snprintf(req, sizeof(req),
+             "GET /api/control-state HTTP/1.1\r\n"
+             "Host: linux.ts.net:7443\r\n"
+             "X-Forwarded-For: 100.64.0.99\r\n"
+             "Cookie: tr_sess=%s\r\n"
+             "Connection: close\r\n\r\n", serve_cookie);
+    r = send_http(main_port, req);
+    assert(r.status == 404);
+
+    /* /api/unlock pre-session selection: locked + can_unlock + no live
+     * connected session reaches the handler without token headers; unlocked
+     * or a live connected session requires the normal token+holder binding. */
+    {
+        int before = g_unlock_calls;
+        pthread_mutex_lock(&host->mu);
+        host->session_locked = true;
+        host->can_unlock = true;
+        pthread_mutex_unlock(&host->mu);
+        snprintf(req, sizeof(req),
+                 "POST /api/unlock HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Origin: https://linux.ts.net:7443\r\n"
+                 "Cookie: tr_sess=%s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: 16\r\nConnection: close\r\n\r\n"
+                 "{\"password\":\"x\"}", serve_cookie);
+        r = send_http(main_port, req);
+        assert(r.status == 200);
+        assert(g_unlock_calls == before + 1);
+        assert(g_unlock_pre_session);
+        pthread_mutex_lock(&host->mu);
+        for (int i = 0; i < TR_MAX_SESSIONS; ++i) assert(host->sessions[i] == NULL);
+        pthread_mutex_unlock(&host->mu);
+
+        snprintf(req, sizeof(req),
+                 "POST /api/unlock HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Origin: http://evil.example\r\n"
+                 "Cookie: tr_sess=%s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: 16\r\nConnection: close\r\n\r\n"
+                 "{\"password\":\"x\"}", serve_cookie);
+        r = send_http(main_port, req);
+        assert(r.status == 403);
+        assert(g_unlock_calls == before + 1);
+
+        pthread_mutex_lock(&host->mu);
+        host->session_locked = false;
+        pthread_mutex_unlock(&host->mu);
+        snprintf(req, sizeof(req),
+                 "POST /api/unlock HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Origin: https://linux.ts.net:7443\r\n"
+                 "Cookie: tr_sess=%s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: 16\r\nConnection: close\r\n\r\n"
+                 "{\"password\":\"x\"}", serve_cookie);
+        r = send_http(main_port, req);
+        assert(r.status == 403);
+        assert(strstr(r.body, "viewer-reload-required") != NULL);
+        assert(g_unlock_calls == before + 1);
+
+        tr_session_t fake;
+        memset(&fake, 0, sizeof(fake));
+        atomic_init(&fake.connected, true);
+        atomic_init(&fake.tearing_down, false);
+        pthread_mutex_lock(&host->mu);
+        host->session_locked = true;
+        host->sessions[0] = &fake;
+        pthread_mutex_unlock(&host->mu);
+        snprintf(req, sizeof(req),
+                 "POST /api/unlock HTTP/1.1\r\n"
+                 "Host: linux.ts.net:7443\r\n"
+                 "X-Forwarded-For: 100.64.0.99\r\n"
+                 "Origin: https://linux.ts.net:7443\r\n"
+                 "Cookie: tr_sess=%s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Content-Length: 16\r\nConnection: close\r\n\r\n"
+                 "{\"password\":\"x\"}", serve_cookie);
+        r = send_http(main_port, req);
+        assert(r.status == 403);
+        assert(strstr(r.body, "viewer-reload-required") != NULL);
+        assert(g_unlock_calls == before + 1);
+        pthread_mutex_lock(&host->mu);
+        host->sessions[0] = NULL;
+        host->session_locked = false;
+        host->can_unlock = false;
+        pthread_mutex_unlock(&host->mu);
+    }
 
     /* 3. Direct listener is TLS-only; plaintext gets EOF before any HTTP. */
     snprintf(req, sizeof(req),
@@ -788,6 +893,7 @@ int main(void) {
         tr_host_t *dh = (tr_host_t *)calloc(1, sizeof(*dh));
         assert(dh != NULL);
         pthread_mutex_init(&dh->mu, NULL);
+        tr_control_arbiter_init(&dh->control);
         pthread_mutex_init(&dh->direct_ctrl_mu, NULL);
         pthread_mutex_init(&dh->reaper_mu, NULL);
         pthread_cond_init(&dh->reaper_cv, NULL);
@@ -921,6 +1027,7 @@ int main(void) {
         pthread_mutex_destroy(&dh->direct_ctrl_mu);
         pthread_mutex_destroy(&dh->mu);
         tr_direct_destroy(dh);
+        tr_control_arbiter_destroy(&dh->control);
         free(dh);
     }
 
@@ -964,6 +1071,7 @@ int main(void) {
     pthread_mutex_destroy(&host->reaper_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);
     pthread_mutex_destroy(&host->mu);
+    tr_control_arbiter_destroy(&host->control);
     tr_ts_status_free(&host->ts);
     tr_direct_destroy(host);
     free(host);

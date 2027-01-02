@@ -1,4 +1,4 @@
-import { api } from './api.js';
+import { api, sessionAuthHeaders } from './api.js';
 import { localizeError, t } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -63,6 +63,8 @@ function sendUploadXhr({ file, isDir = false, name = '', relPath, destination, d
     const onAbort = () => xhr.abort();
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     xhr.open('POST', '/api/files/upload');
+    const authHeaders = sessionAuthHeaders('/api/files/upload', 'POST');
+    for (const [name, value] of Object.entries(authHeaders)) xhr.setRequestHeader(name, value);
     const leafName = isDir ? (name || 'folder') : (file?.name || name || 'file');
     xhr.setRequestHeader('X-Filename', encodeURIComponent(leafName));
     if (isDir) xhr.setRequestHeader('X-Entry-Type', 'directory');
@@ -110,11 +112,12 @@ function sendUploadXhr({ file, isDir = false, name = '', relPath, destination, d
   });
 }
 
-export async function uploadPastedFiles(files, { signal, timeoutMs = 10000, keepAlive } = {}) {
+export async function uploadPastedFiles(files, { signal, timeoutMs = 10000, keepAlive, canControl } = {}) {
   const transferId = makeTransferId();
   const uploadedPaths = [];
   for (const file of files) {
     if (signal?.aborted) throw Object.assign(new Error(t('transfer.cancelled')), { aborted: true });
+    if (canControl && !canControl()) throw new Error(t('control.denied'));
     keepAlive?.();
     const res = await sendUploadXhr({
       file,
@@ -131,6 +134,7 @@ export async function uploadPastedFiles(files, { signal, timeoutMs = 10000, keep
   }
   if (uploadedPaths.length > 0) {
     if (signal?.aborted) throw Object.assign(new Error(t('transfer.cancelled')), { aborted: true });
+    if (canControl && !canControl()) throw new Error(t('control.denied'));
     const commitCtrl = new AbortController();
     let timedOut = false;
     const onParentAbort = () => commitCtrl.abort();
@@ -148,7 +152,7 @@ export async function uploadPastedFiles(files, { signal, timeoutMs = 10000, keep
   }
 }
 
-export function createTransferQueue(showTransferToast, commitDroppedFiles) {
+export function createTransferQueue(showTransferToast, commitDroppedFiles, canControl = () => true) {
   const jobs = [];
   const rowNodes = new Map();
   let nextJobId = 0;
@@ -480,6 +484,7 @@ export function createTransferQueue(showTransferToast, commitDroppedFiles) {
   }
 
   function pumpScheduler() {
+    if (!canControl()) return;
     while (activeUploads < MAX_CONCURRENT_UPLOADS) {
       const next = pickNextPendingItem();
       if (!next) break;
@@ -586,5 +591,6 @@ export function createTransferQueue(showTransferToast, commitDroppedFiles) {
     pumpScheduler();
   }
 
+  enqueueDropJob.pump = pumpScheduler;
   return enqueueDropJob;
 }

@@ -100,6 +100,7 @@ void tr_auth_reap_locked(tr_host_t *host);
 void tr_auth_load_denied(tr_host_t *host);
 bool tr_auth_valid_locked(tr_host_t *host, const char *id, tr_auth_transport_t transport,
                           const char *ip);
+bool tr_auth_grant_label_locked(tr_host_t *host, const char *id, char *out, size_t cap);
 void tr_auth_reset_transport_locked(tr_host_t *host, tr_auth_transport_t transport);
 
 /* Local admin helper used by tr_host_http.c. Handles /api/access* and the

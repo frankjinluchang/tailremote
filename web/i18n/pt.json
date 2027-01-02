@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "Entre na área de trabalho do Linux para iniciar a transmissão.",
   "conn.desktopRoot": "Entre na área de trabalho do Linux e execute o TailRemote com sua conta habitual em vez de root.",
   "conn.noWebRTC": "Este navegador não consegue mostrar a área de trabalho remota. Tente outro navegador.",
-  "conn.activeOtherTab": "Esta tela está ativa em outra aba.",
   "conn.directionSwitched": "Controle alternado para o outro computador.",
   "conn.lost": "Conexão perdida.",
   "unlock.title": "Desbloqueie seu desktop",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "Atualizando host para v{version}…",
   "update.reconnectingSub": "Reconectando automaticamente assim que o host reiniciar.",
   "update.completedToast": "Host atualizado para v{version}",
-  "update.failed": "Falha ao atualizar o host."
+  "update.failed": "Falha ao atualizar o host.",
+  "control.connecting": "Conectando…",
+  "control.youControl": "Você tem o controle",
+  "control.watchOnly": "Somente leitura: {label} está controlando",
+  "control.noController": "Ninguém está controlando",
+  "control.take": "Assumir",
+  "control.release": "Liberar",
+  "control.anotherViewer": "Outro visualizador",
+  "control.denied": "Você não tem o controle.",
+  "control.takenToast": "Você tem o controle.",
+  "control.releasedToast": "Você liberou o controle.",
+  "control.lostToast": "Você não tem mais o controle.",
+  "control.takeControlToUnlock": "Assuma o controle para desbloquear",
+  "control.reloadRequired": "Recarregue o visualizador para usar esta ação."
 }

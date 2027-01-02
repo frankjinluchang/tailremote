@@ -853,10 +853,10 @@ static void test_http_update_contract(const char *host_bin) {
     }
     CHECK(ready);
 
-    /* Unauthenticated loopback TCP requests are not local admin and cannot run
-     * state-changing update calls. */
+    /* Update install is local/admin-only: remote listeners reject it before
+     * Origin/auth checks; other TCP routes still require Serve/Direct auth. */
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, NULL, NULL,
-                   resp, sizeof(resp), &body) == 403);
+                   resp, sizeof(resp), &body) == 404);
     CHECK(http_req(host_port, "GET", "/api/device", NULL, NULL, NULL,
                    resp, sizeof(resp), &body) == 403);
 

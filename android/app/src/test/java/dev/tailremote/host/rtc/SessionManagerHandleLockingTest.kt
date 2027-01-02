@@ -1,6 +1,8 @@
 package dev.tailremote.host.rtc
 
 import dev.tailremote.host.capture.EncodedFrame
+import dev.tailremote.host.control.ControlDelivery
+import dev.tailremote.host.control.ControlSend
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,15 +12,17 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Regression coverage for the SessionManager handle-lifetime invariant (P1b verifier
- * finding): nativeDestroy frees the p0_rtc_t, so nativeStats/nativeSendVideoFrame must
- * never run concurrently with (or after) it. The JVM cannot load the native library, so
- * [FakeRtc] stands in for the JNI handle operations and records overlaps. These tests
- * fail on the pre-fix code where statsFor/currentStats queried the handle outside `lock`
- * and destroySession freed it outside `lock`.
+ * finding): nativeDestroy frees the p0_rtc_t, so nativeStats/nativeSendVideoFrame/
+ * nativeSendDataChannel must never run concurrently with (or after) it. The JVM cannot
+ * load the native library, so [FakeRtc] stands in for the JNI handle operations and records
+ * overlaps. These tests fail on the pre-fix code where statsFor/currentStats queried the
+ * handle outside `lock` and destroySession freed it outside `lock`. Control-text delivery
+ * also must not hold `lock` while sending, but still must not overlap destroy.
  */
 class SessionManagerHandleLockingTest {
     private companion object {
@@ -40,6 +44,7 @@ class SessionManagerHandleLockingTest {
         private val destroyed = HashSet<Long>()
         private var statsInFlight = 0
         private var framesInFlight = 0
+        private var controlInFlight = 0
 
         @Volatile var lastCreated: Long = 0L
         @Volatile var createCalls = 0
@@ -48,10 +53,14 @@ class SessionManagerHandleLockingTest {
         @Volatile var useAfterDestroy = 0
         @Volatile var destroyWhileStatsInFlight = false
         @Volatile var destroyWhileFrameInFlight = false
+        @Volatile var destroyWhileControlInFlight = false
+        @Volatile var controlAfterDestroy = false
         @Volatile var statsEntered: CountDownLatch? = null
         @Volatile var statsGate: CountDownLatch? = null
         @Volatile var frameEntered: CountDownLatch? = null
         @Volatile var frameGate: CountDownLatch? = null
+        @Volatile var controlEntered: CountDownLatch? = null
+        @Volatile var controlGate: CountDownLatch? = null
 
         fun listenerFor(handle: Long): RtcListener = synchronized(mu) {
             listeners[handle] ?: throw AssertionError("no listener for handle $handle")
@@ -137,10 +146,25 @@ class SessionManagerHandleLockingTest {
                 1
             }
 
+        override fun sendDataChannelText(handle: Long, text: String): Int {
+            val entered = controlEntered
+            val gate = controlGate
+            synchronized(mu) {
+                if (handle in destroyed) controlAfterDestroy = true
+                noteUse(handle, destroyed)
+                controlInFlight++
+            }
+            entered?.countDown()
+            gate?.await(5, TimeUnit.SECONDS)
+            synchronized(mu) { controlInFlight-- }
+            return 1
+        }
+
         override fun destroy(handle: Long) {
             synchronized(mu) {
                 if (statsInFlight > 0) destroyWhileStatsInFlight = true
                 if (framesInFlight > 0) destroyWhileFrameInFlight = true
+                if (controlInFlight > 0) destroyWhileControlInFlight = true
                 destroyed.add(handle)
                 destroyCount++
             }
@@ -304,6 +328,77 @@ class SessionManagerHandleLockingTest {
         assertEquals(0, manager.activeCount())
         assertEquals("", manager.currentStats())
         assertEquals(0, rtc.destroyCount)
+    }
+
+    @Test
+    fun controlDeliverySendsOutsideSessionLockButNotAcrossDestroy() {
+        val rtc = FakeRtc()
+        val manager = newManager(rtc)
+        val sid = createSession(manager)
+        val entered = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        rtc.controlEntered = entered
+        rtc.controlGate = gate
+
+        val sendError = AtomicReference<Throwable?>()
+        val tSend = Thread {
+            try {
+                manager.deliverControl(
+                    ControlDelivery(
+                        cancelReason = null,
+                        sends = listOf(ControlSend(sid, "control-state", requireConnected = false))
+                    )
+                )
+            } catch (t: Throwable) {
+                sendError.set(t)
+            }
+        }
+        tSend.start()
+        assertTrue("control send did not enter nativeSendDataChannel", entered.await(5, TimeUnit.SECONDS))
+
+        // The session map lock must be free while the native send is in flight, so a
+        // concurrent status lookup (and any other session operation) can proceed.
+        val countError = AtomicReference<Throwable?>()
+        val count = AtomicInteger(-1)
+        val tCount = Thread {
+            try {
+                count.set(manager.activeCount())
+            } catch (t: Throwable) {
+                countError.set(t)
+            }
+        }
+        tCount.start()
+        tCount.join(2000)
+        assertFalse("control send held the session map lock", tCount.isAlive)
+        assertNull("activeCount threw", countError.get())
+        assertEquals("session must still be counted while send is in flight", 1, count.get())
+
+        val deleted = AtomicBoolean(false)
+        val deleteError = AtomicReference<Throwable?>()
+        val tDelete = Thread {
+            try {
+                deleted.set(manager.deleteSession(sid, GRANT))
+            } catch (t: Throwable) {
+                deleteError.set(t)
+            }
+        }
+        tDelete.start()
+        Thread.sleep(300)
+        assertEquals("destroy ran while control send was in flight", 0, rtc.destroyCount)
+        assertTrue("deleteSession finished while control send was in flight", tDelete.isAlive)
+
+        gate.countDown()
+        tSend.join(5000)
+        tDelete.join(5000)
+        assertFalse("send thread did not finish", tSend.isAlive)
+        assertFalse("delete thread did not finish", tDelete.isAlive)
+        assertNull("deliverControl threw", sendError.get())
+        assertNull("deleteSession threw", deleteError.get())
+        assertTrue("deleteSession returned false", deleted.get())
+        assertEquals(1, rtc.destroyCount)
+        assertFalse("destroy overlapped control send", rtc.destroyWhileControlInFlight)
+        assertFalse("control send ran after destroy", rtc.controlAfterDestroy)
+        assertEquals("no native use after destroy", 0, rtc.useAfterDestroy)
     }
 
     @Test

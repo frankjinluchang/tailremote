@@ -418,7 +418,10 @@ class SmokeHTTPHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(self.win_modes)
             return
         if path.startswith("/api/sessions/") and path.endswith("/stats"):
-            self._send_json({})
+            sid = urllib.parse.unquote(path[len("/api/sessions/"):-len("/stats")])
+            rows = self.status_state.get("sessions") or []
+            row = next((r for r in rows if isinstance(r, dict) and r.get("id") == sid), {})
+            self._send_json(row if isinstance(row, dict) else {})
             return
         if path == "/presentation-watchdog.js":
             src = Path(__file__).resolve().parents[3] / "web" / "presentation-watchdog.js"
@@ -797,4 +800,3 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
         or not res.get("boundedReconnect")
     ):
         raise RuntimeError(f"Real-browser presentation watchdog check failed: {res!r}")
-

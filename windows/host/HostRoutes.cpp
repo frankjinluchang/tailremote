@@ -326,8 +326,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         for (const auto& row : sessionRows) {
             const auto& d = row.diag;
             auto item = sessArr.pushObj();
-            item.set("id", row.id)
-                .set("direct", row.direct)
+            if (hostLocal) item.set("id", row.id);
+            item.set("direct", row.direct)
                 .set("connectionState", d.connectionState)
                 .set("iceState", d.iceState)
                 .set("width", d.width)
@@ -419,6 +419,31 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         if (hostLocal) {
             payload.set("skippedUpdateVersion", skippedVer);
         }
+        const auto controlStatus = state.control ? state.control->status() : ControlStatus{};
+        auto inputControl = payload.addObj("inputControl");
+        inputControl.set("epoch", controlStatus.epoch);
+        if (controlStatus.hasController) {
+            auto controller = inputControl.addObj("controller");
+            controller.set("label", controlStatus.controllerLabel)
+                      .set("sinceMs", controlStatus.controllerSinceMs);
+        } else {
+            inputControl.setNull("controller");
+        }
+        auto counts = inputControl.addObj("counters");
+        counts.set("inputDroppedNotController", controlStatus.counters.inputDroppedNotController)
+              .set("controlTakeovers", controlStatus.counters.controlTakeovers)
+              .set("controlReleases", controlStatus.counters.controlReleases);
+        const auto& denials = controlStatus.counters.gatedDenials;
+        auto gated = counts.addObj("gatedDenials");
+        gated.set("unlock", denials[static_cast<size_t>(GatedAction::Unlock)])
+             .set("wake", denials[static_cast<size_t>(GatedAction::Wake)])
+             .set("clipboard", denials[static_cast<size_t>(GatedAction::Clipboard)])
+             .set("upload", denials[static_cast<size_t>(GatedAction::Upload)])
+             .set("dropTarget", denials[static_cast<size_t>(GatedAction::DropTarget)])
+             .set("display", denials[static_cast<size_t>(GatedAction::Display)]);
+        counts.set("reloadRequiredDenials", controlStatus.counters.reloadRequiredDenials)
+              .set("invalidControlFrames", controlStatus.counters.invalidControlFrames)
+              .set("rateLimited", controlStatus.counters.rateLimited);
         testTrace(test, "status: built");
         return doc;
     };
@@ -428,6 +453,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
     });
     srv.Post("/api/wake", [&, isDirect](const Req& r, Res& res) {
         if (isDirect) return replyError(res, "Tailnet access required.", 403);
+        if (gateControlAction(state, r, res, GatedAction::Wake, true) == ControlGateResult::Responded) return;
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc || !bodyDoc.root().isObject()) {
             return replyError(res, "Invalid JSON body.", 400);
@@ -508,8 +534,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
             writeUpdateStatus(doc.root().addObj("update"), updaterMgr.snapshot());
             reply(res, doc);
         });
-    }
-    srv.Post("/api/update/install", [&, isDirect](const Req& r, Res& res) {
+        srv.Post("/api/update/install", [&, isDirect](const Req& r, Res& res) {
+        if (!local(r)) return replyError(res, "Local access required.", 403);
         const auto before = updaterMgr.snapshot();
         if (!before.autoInstall && !before.available.empty()) {
             std::string msg = "Automatic installation is disabled for this update.";
@@ -541,9 +567,17 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         auto doc = MutJsonDoc::object();
         writeUpdateStatus(doc.root().addObj("update"), updaterMgr.snapshot());
         reply(res, doc);
-    });
+        });
+    }
     auto displayModeRoute = [&, ownerOf](const Req& r, Res& res) {
-        if (!physicalModes) return replyError(res, "Physical display modes unavailable", 404);
+        const bool mutation = r.method == "POST";
+        bool localChannel = false;
+        std::string boundSession;
+        if (mutation) {
+            const auto gate = gateControlBinding(state, r, res, {}, &boundSession);
+            if (gate == ControlGateResult::Responded) return;
+            localChannel = gate == ControlGateResult::Local;
+        }
         const std::string reqId = r.segment;
         auto findDisplay = [&](std::vector<Display>& list) {
             if (reqId == "virtual")
@@ -551,6 +585,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
             return std::find_if(list.begin(), list.end(), [&](const auto& d){ return d.id == reqId; });
         };
         if (r.method == "GET" || r.method == "HEAD") {
+            if (!physicalModes) return replyError(res, "Physical display modes unavailable", 404);
             auto list = available();
             auto d = findDisplay(list);
             if (d == list.end()) return replyError(res, "Display unavailable", 404);
@@ -561,10 +596,22 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
             }
             return reply(res, doc);
         }
+        if (localChannel && !physicalModes) return replyError(res, "Physical display modes unavailable", 404);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
         auto body = bodyDoc.root();
         if (!body.isObject()) return replyError(res, "Expected a mode request", 400);
+        if (!localChannel) {
+            if (body.contains("sessionID")) {
+                if (!body["sessionID"].isString() || body.str("sessionID") != boundSession) {
+                    state.control->noteReloadRequiredDenial();
+                    replyControlError(res, "Reload the viewer to use this action.", "viewer-reload-required", 403);
+                    return;
+                }
+            }
+            if (!enforceControlHolder(state, boundSession, res, GatedAction::Display)) return;
+        }
+        if (!physicalModes) return replyError(res, "Physical display modes unavailable", 404);
 
         std::unique_lock modeLock(state.displayModeMutex);
         auto list = available();
@@ -616,7 +663,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
             }
             return replyError(res, "Display disconnected", 404);
         }
-        const auto initiator = body.str("sessionID");
+        const auto initiator = localChannel ? body.str("sessionID") : boundSession;
         const auto reqOwner = ownerOf(r);
         std::vector<std::shared_ptr<Session>> toNotify;
         std::shared_ptr<Session> initiatorToSwitch;
@@ -658,6 +705,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         reply(res, responseDoc);
     };
     srv.Post("/api/displays", [&](const Req& r, Res& res) {
+        if (gateControlAction(state, r, res, GatedAction::Display) == ControlGateResult::Responded) return;
         if (!physicalModes) return replyError(res, "Virtual displays unavailable", 404);
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);
@@ -721,6 +769,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         reply(res, outDoc);
     });
     srv.Delete("/api/displays/{id}", [&](const Req& r, Res& res) {
+        if (gateControlAction(state, r, res, GatedAction::Display) == ControlGateResult::Responded) return;
         if (!physicalModes) return replyError(res, "Virtual displays unavailable", 404);
         const std::string reqId = r.segment;
         std::vector<std::shared_ptr<Session>> ended;
@@ -782,6 +831,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state, Ro
         srv.Get("/index.html", serveIndexHtml);
         srv.Get("/display/{id}", serveIndexHtml);
         srv.mount(web);
+    } else {
+        registerTransferRoutes(srv, isDirect, state, true);
     }
 }
 
@@ -796,7 +847,9 @@ bool isAdminRouteAllowed(const Req& r) {
         exact("POST", "/api/update/install") || exact("POST", "/api/settings") ||
         exact("POST", "/api/direct") || exact("POST", "/api/access/devices") ||
         exact("POST", "/api/access/denied/remove") ||
-        exact("POST", "/api/pair-prompt") || exact("POST", "/api/displays")) {
+        exact("POST", "/api/pair-prompt") || exact("POST", "/api/displays") ||
+        exact("POST", "/api/clipboard") || exact("GET", "/api/drop-target") ||
+        exact("POST", "/api/drop-target") || exact("POST", "/api/files/upload")) {
         return true;
     }
     // Single-segment patterns: the placeholder must be exactly one non-empty

@@ -308,6 +308,17 @@ class AuthState(
         grants.any { it.id == grantId }
     }
 
+    /**
+     * Raw stored label of the device behind a live grant, used by the router when creating a
+     * session. Callers apply the strict control-label sanitizer; revoking the device removes
+     * its grants so this returns null once revoked.
+     */
+    fun grantLabel(grantId: String): String? = synchronized(lock) {
+        val g = grants.firstOrNull { it.id == grantId } ?: return null
+        val did = g.deviceId ?: return null
+        devices.firstOrNull { it.id == did }?.name
+    }
+
     // ------------------------------------------------------------------ in-app decisions
 
     fun pendingViews(): List<PendingView> = synchronized(lock) {

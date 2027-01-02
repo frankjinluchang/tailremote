@@ -55,7 +55,6 @@
   "conn.desktopUnavailable": "配信を開始するには、Linux デスクトップにログインしてください。",
   "conn.desktopRoot": "Linux デスクトップにログインし、root ではなく通常のユーザーとして TailRemote を起動してください。",
   "conn.noWebRTC": "このブラウザではリモートデスクトップを表示できません。別のブラウザをお試しください。",
-  "conn.activeOtherTab": "このディスプレイは別のタブで表示中です。",
   "conn.directionSwitched": "操作対象が相手のデスクトップに切り替わりました。",
   "conn.lost": "接続が切断されました。",
   "unlock.title": "デスクトップのロック解除",
@@ -167,5 +166,18 @@
   "update.reconnectingTitle": "ホストを v{version} に更新中…",
   "update.reconnectingSub": "ホストの再起動後、自動的に再接続します。",
   "update.completedToast": "ホストを v{version} に更新しました",
-  "update.failed": "ホストの更新に失敗しました。"
+  "update.failed": "ホストの更新に失敗しました。",
+  "control.connecting": "接続中…",
+  "control.youControl": "操作権があります",
+  "control.watchOnly": "閲覧のみ: {label} が操作中です",
+  "control.noController": "誰も操作していません",
+  "control.take": "引き継ぐ",
+  "control.release": "手放す",
+  "control.anotherViewer": "別のビューア",
+  "control.denied": "操作権がありません。",
+  "control.takenToast": "操作権を取得しました。",
+  "control.releasedToast": "操作権を手放しました。",
+  "control.lostToast": "操作権がなくなりました。",
+  "control.takeControlToUnlock": "操作を引き継いでロック解除",
+  "control.reloadRequired": "この操作を利用するにはビューアを再読み込みしてください。"
 }

@@ -463,6 +463,12 @@ void drawUpdateArrowCircle(float cx, float cy, float r, COLORREF circleColor, CO
     theme.drawingTarget()->DrawLine(D2D1::Point2F(cx + wing, cy - halfH + wing), D2D1::Point2F(cx, cy - halfH), abr.Get(), sw, st.Get());
 }
 
+void drawUpdateRefreshCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF glyphColor) {
+    auto cbr = makeBrush(circleColor);
+    theme.drawingTarget()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cbr.Get());
+    drawRotateIcon(cx, cy, glyphColor);
+}
+
 void drawUpdateProgressRing(float cx, float cy, float r, bool determinate, float progress, float spinDeg,
                             COLORREF trackColor, COLORREF arcColor) {
     float sw = std::max(1.8f, pxf(2.0f));

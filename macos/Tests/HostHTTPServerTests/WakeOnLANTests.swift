@@ -205,7 +205,7 @@ final class WakeOnLANTests: XCTestCase {
         let badBcastResp = await host.handle(badBcastReq)
         XCTAssertEqual(badBcastResp.status, 400)
 
-        // Arbitrary public/unicast IP must be rejected with 400 (no arbitrary UDP send)
+        // Remote wake without a session token fails binding before body parsing.
         let publicIPReq = HostRequest(
             method: "POST",
             path: "/api/wake",
@@ -216,7 +216,26 @@ final class WakeOnLANTests: XCTestCase {
             hostHeader: "host.ts.net:7443"
         )
         let publicIPResp = await host.handle(publicIPReq)
-        XCTAssertEqual(publicIPResp.status, 400)
+        XCTAssertEqual(publicIPResp.status, 403)
+        guard let errorObj = try? JSONSerialization.jsonObject(with: publicIPResp.body),
+              let errorJSON = errorObj as? [String: Any] else {
+            XCTFail("Expected JSON error body")
+            return
+        }
+        XCTAssertEqual(errorJSON["code"] as? String, "viewer-reload-required")
+
+        // Arbitrary public/unicast IP must be rejected with 400 (no arbitrary UDP send).
+        let localPublicIPReq = HostRequest(
+            method: "POST",
+            path: "/api/wake",
+            body: Data("{\"mac\":\"AA:BB:CC:DD:EE:01\",\"broadcast\":\"8.8.8.8\"}".utf8),
+            local: true,
+            direct: false,
+            clientIP: nil,
+            hostHeader: "127.0.0.1:17581"
+        )
+        let localPublicIPResp = await host.handle(localPublicIPReq)
+        XCTAssertEqual(localPublicIPResp.status, 400)
     }
 
     func testAllowedLocalBroadcastRejectsUnicastAndForeignBroadcasts() {

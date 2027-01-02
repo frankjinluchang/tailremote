@@ -100,6 +100,7 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s) {
             host->sessions[i] = NULL;
             atomic_store(&s->tearing_down, true);
             atomic_store(&s->connected, false);
+            tr_control_session_detached_locked(host, s);
             return true;
         }
     }
@@ -365,6 +366,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
 
     pthread_mutex_init(&host->mu, NULL);
     tr_auth_load_denied(host);
+    tr_control_arbiter_init(&host->control);
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
     pthread_mutex_init(&host->vdisp_mu, NULL);
     pthread_mutex_init(&host->sleep_inhibit_mu, NULL);
@@ -386,7 +388,12 @@ int tr_host_start(tr_host_t *host) {
 
     pthread_mutex_lock(&host->mu);
     host->stopping = false;
+    host->unlock_failures = 0;
+    host->unlock_window_ms = 0;
+    host->unlock_busy = false;
+    memset(host->unlock_fails, 0, sizeof(host->unlock_fails));
     pthread_mutex_unlock(&host->mu);
+    tr_control_arbiter_reset(&host->control);
 
     if (host->cfg.headless) {
         tr_display_t d[4];
@@ -564,6 +571,7 @@ void tr_host_destroy(tr_host_t *host) {
     if (!host) return;
     tr_host_stop(host);
     tr_direct_destroy(host);
+    tr_control_arbiter_destroy(&host->control);
     if (host->input) tr_input_destroy(host->input);
     if (host->transfer) tr_transfer_destroy(host->transfer);
     pthread_cond_destroy(&host->reaper_cv);

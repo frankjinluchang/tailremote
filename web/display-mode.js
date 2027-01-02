@@ -137,7 +137,7 @@ export function sameOfferMaxSize(a, b) {
   return a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight;
 }
 
-export function displayModeControls(content, id, onChange, initialHost, sessionID = () => undefined) {
+export function displayModeControls(content, id, onChange, initialHost, sessionID = () => undefined, canControl = () => true) {
   const box = document.getElementById('displayMode').content.firstElementChild.cloneNode(true);
   applyDomI18n(box);
   content.append(box);
@@ -173,6 +173,7 @@ export function displayModeControls(content, id, onChange, initialHost, sessionI
       button.setAttribute('aria-pressed', String(isActive));
       button.disabled =
         !display ||
+        !canControl() ||
         (checkScale && !isActive && !supportsMode(display.width, display.height, button.dataset.scale === '2'));
     }
   };
@@ -197,7 +198,7 @@ export function displayModeControls(content, id, onChange, initialHost, sessionI
       virtual.hidden = true;
     } else {
       match.hidden = false;
-      match.disabled = matched;
+      match.disabled = matched || !canControl();
       match.textContent = matched
         ? t('mode.matchedSize', { size: size(width, height) })
         : t('mode.matchSize', { size: size(width, height) });
@@ -207,6 +208,8 @@ export function displayModeControls(content, id, onChange, initialHost, sessionI
       virtual.hidden = display.isVirtual || !fallbackVirtual;
     }
     restore.hidden = !display.canRestore;
+    restore.disabled = !canControl();
+    virtual.disabled = !canControl();
     if (modeActions) modeActions.hidden = match.hidden && restore.hidden;
   }
 
@@ -232,7 +235,7 @@ export function displayModeControls(content, id, onChange, initialHost, sessionI
     }
   }
   async function apply(action, nextScale) {
-    if (!active() || busy) return;
+    if (!active() || busy || !canControl()) return;
     bumpDisplayModeVersion();
     busy = box.disabled = true;
     fallbackVirtual = false;
@@ -241,7 +244,9 @@ export function displayModeControls(content, id, onChange, initialHost, sessionI
     try {
       if (action === 'virtual') {
         const route = hasVirtual ? '/api/displays/virtual/mode' : '/api/displays';
-        const next = await api(route, 'POST', target(matchScale() === '2', true));
+        const payload = target(matchScale() === '2', true);
+        if (hasVirtual) payload.sessionID = sessionID();
+        const next = await api(route, 'POST', payload);
         if (!active()) return;
         location.assign('/display/' + encodeURIComponent(next.id));
         return;
@@ -291,9 +296,13 @@ export function displayModeControls(content, id, onChange, initialHost, sessionI
   window.addEventListener('resize', render, { signal });
   screen?.orientation?.addEventListener?.('change', render, { signal });
   document.addEventListener('fullscreenchange', render, { signal });
-  return () => controller.abort();
+  const dispose = () => controller.abort();
+  dispose.refresh = () => {
+    if (active()) render();
+  };
+  return dispose;
 }
-export function windowsDisplayModes(content, display, onChange, sessionID) {
+export function windowsDisplayModes(content, display, onChange, sessionID, canControl = () => true) {
   const box = document.getElementById('displayMode').content.firstElementChild.cloneNode(true);
   applyDomI18n(box);
   const field = box.querySelector('.field');
@@ -332,13 +341,15 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
       ? t('mode.matchedSize', { size: sizeKey(w, h) })
       : t('mode.matchSize', { size: sizeKey(w, h) });
     match.title = display.isVirtual ? t('mode.matchVirtualTitle') : '';
-    match.disabled = matched;
+    match.disabled = matched || !canControl();
     restore.hidden = !display.canRestore;
+    restore.disabled = !canControl();
+    select.disabled = !canControl();
     if (modeActions) modeActions.hidden = match.hidden && restore.hidden;
     select.value = sizeKey(display.pixelWidth,display.pixelHeight);
   }
   async function apply(body) {
-    if (!active() || busy) return;
+    if (!active() || busy || !canControl()) return;
     bumpDisplayModeVersion();
     busy = box.disabled = true;
     message.hidden = true;
@@ -417,5 +428,9 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   window.addEventListener('resize', render, {signal:controller.signal});
   screen?.orientation?.addEventListener?.('change', render, {signal:controller.signal});
   document.addEventListener('fullscreenchange', render, {signal:controller.signal});
-  return () => controller.abort();
+  const dispose = () => controller.abort();
+  dispose.refresh = () => {
+    if (active()) render();
+  };
+  return dispose;
 }

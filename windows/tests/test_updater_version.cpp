@@ -274,6 +274,19 @@ int main() {
         CHECK(ve.available == "2.6.1-fork.3");
         CHECK(ve.releaseUrl == goodRelease);
         CHECK(!ve.hasProgress);
+
+        // A failed check with no cached newer release keeps the error state but
+        // omits stale availability metadata (used by the neutral footer icon).
+        ds.available.clear();
+        ds.notes.clear();
+        ds.releaseUrl.clear();
+        auto uncached = updater::describeUpdateStatus(ds);
+        CHECK(uncached.state == "error");
+        CHECK(uncached.error == "boom");
+        CHECK(uncached.available.empty());
+        CHECK(uncached.notes.empty());
+        CHECK(uncached.releaseUrl.empty());
+        CHECK(!uncached.hasProgress);
     }
 
     std::puts("test_updater_version: ALL PASSED");

@@ -57,6 +57,42 @@ export function debugInputProbe(debug) {
   return {};
 }
 
+/** Host-global input-control lease/epoch/counters from /p0/debug or /api/status. */
+export function debugInputControl(debug) {
+  const roots = [debug, debug && debug.stats];
+  for (const root of roots) {
+    if (root && typeof root === 'object' && root.inputControl && typeof root.inputControl === 'object') {
+      return root.inputControl;
+    }
+  }
+  return {};
+}
+
+/** DOM control-status snapshot for the viewer's holder state. */
+export function controlIsHolder(control) {
+  const c = control && typeof control === 'object' ? control : {};
+  const a = c.action && typeof c.action === 'object' ? c.action : {};
+  return c.hidden === false && c.mode === 'protocol' && c.text === 'You have control' &&
+    a.hidden === false && a.action === 'release' && a.text === 'Release';
+}
+
+/** DOM control-status snapshot for a watch-only viewer (another session holds control). */
+export function controlIsWatcher(control) {
+  const c = control && typeof control === 'object' ? control : {};
+  const a = c.action && typeof c.action === 'object' ? c.action : {};
+  return c.hidden === false && c.mode === 'protocol' &&
+    /^Watch-only: .+ is controlling$/.test(String(c.text || '')) &&
+    a.hidden === false && a.action === 'take' && a.text === 'Take';
+}
+
+/** DOM control-status snapshot when no session holds the lease. */
+export function controlIsNone(control) {
+  const c = control && typeof control === 'object' ? control : {};
+  const a = c.action && typeof c.action === 'object' ? c.action : {};
+  return c.hidden === false && c.mode === 'protocol' && c.text === 'No one is controlling' &&
+    a.hidden === false && a.action === 'take' && a.text === 'Take';
+}
+
 export function isSixLetterCode(code) {
   return typeof code === 'string' && /^[A-Z]{6}$/.test(code);
 }
@@ -289,6 +325,53 @@ export function buildViewerAssertionsP1({ codecs, phases, finalDebug }) {
     finalKeyframesSent: (final.keyframesSent ?? 0) > 0,
     finalCaptureActive: final.captureActive === true,
     ...inputControlAssertions(p.inputControl),
+    ...multiControlAssertions(p.multiControl),
+  };
+}
+
+function multiControlAssertions(multiControl) {
+  const mc = multiControl && typeof multiControl === 'object' ? multiControl : {};
+  const base = mc.baseline && typeof mc.baseline === 'object' ? mc.baseline : {};
+  const take = mc.take && typeof mc.take === 'object' ? mc.take : {};
+  const replay = take.replay && typeof take.replay === 'object' ? take.replay : {};
+  const tap = mc.newHolderTap && typeof mc.newHolderTap === 'object' ? mc.newHolderTap : {};
+  const rel = mc.release && typeof mc.release === 'object' ? mc.release : {};
+  const retake = mc.retake && typeof mc.retake === 'object' ? mc.retake : {};
+  const disc = mc.disconnect && typeof mc.disconnect === 'object' ? mc.disconnect : {};
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : NaN);
+  return {
+    multiControlInitialRoles:
+      controlIsHolder(base.page1) && controlIsWatcher(base.page2) &&
+      base.controllerLabelMatches === true &&
+      !!(base.host && base.host.controller && typeof base.host.controller.label === 'string'),
+    multiControlTakeSwapsHolderAndCancelsGesture:
+      controlIsHolder(take.page2) && controlIsWatcher(take.page1) &&
+      take.gestureActiveBefore === true && take.gestureActiveAfter === false &&
+      num(take.epochAfter) === num(take.epochBefore) + 1 &&
+      num(take.takeoversAfter) === num(take.takeoversBefore) + 1,
+    multiControlWatcherReplayDropped:
+      replay.available === true && Array.isArray(replay.frames) && replay.frames.length >= 1 &&
+      num(replay.droppedAfter) >= num(replay.droppedBefore) + replay.frames.length &&
+      replay.probeTapBefore === replay.probeTapAfter &&
+      replay.probeDragBefore === replay.probeDragAfter,
+    multiControlNewHolderInput:
+      num(tap.afterTapCount) >= num(tap.beforeTapCount) + 1 &&
+      !!(tap.host && tap.host.controller) &&
+      num(tap.host.epoch) === num(take.epochAfter),
+    multiControlReleaseClearsHolder:
+      controlIsNone(rel.page1) && controlIsNone(rel.page2) &&
+      rel.controller === null &&
+      num(rel.epochAfter) === num(rel.epochBefore) + 1 &&
+      num(rel.releasesAfter) === num(rel.releasesBefore) + 1,
+    multiControlRetakeAcquiresAgain:
+      controlIsHolder(retake.page2) && controlIsWatcher(retake.page1) &&
+      num(retake.epochAfter) === num(retake.epochBefore) + 1 &&
+      num(retake.takeoversAfter) === num(retake.takeoversBefore) + 1,
+    multiControlDisconnectClearsNoAutoHandover:
+      disc.controller === null &&
+      num(disc.epochAfter) === num(disc.epochBefore) + 1 &&
+      controlIsNone(disc.page1) &&
+      num(disc.liveSessions) >= 1 && num(disc.connectedSessions) >= 1,
   };
 }
 

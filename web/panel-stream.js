@@ -60,8 +60,10 @@ export function renderStreamPanel({
   copyQuality,
   getLatestRtcStats,
   closePanel,
+  canControl = () => true,
 }) {
   const prefs = getPrefs();
+  let cadBtn = null;
   const modeRow = segmentedField(
     content,
     t('panel.streamMode'),
@@ -95,14 +97,22 @@ export function renderStreamPanel({
     },
   );
   if (getHost()?.platform === 'windows') {
-    const cadBtn = el('button', t('panel.sendCad'), 'panelActionBtn');
+    cadBtn = el('button', t('panel.sendCad'), 'panelActionBtn');
     cadBtn.type = 'button';
     cadBtn.onclick = () => {
+      if (!canControl()) return;
       input?.sendSas?.();
       closePanel();
     };
     content.append(cadBtn);
   }
+  const refreshControl = () => {
+    if (!cadBtn) return;
+    cadBtn.disabled = !canControl();
+    if (cadBtn.disabled) cadBtn.title = t('control.denied');
+    else cadBtn.removeAttribute('title');
+  };
+  refreshControl();
   const details = el('details');
   const summary = el('summary', t('panel.advanced'));
   details.append(summary);
@@ -277,6 +287,7 @@ export function renderStreamPanel({
 
   return {
     syncDataSaverUi,
+    refreshControl,
     dispose() {
       stopStats?.();
       stopStats = null;

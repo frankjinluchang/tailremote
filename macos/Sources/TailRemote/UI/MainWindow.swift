@@ -55,9 +55,11 @@ final class HubViewController: NSViewController {
     private let footerBar = ThemedView(style: .footerBar)
     private let footerUpdateBox = NSView()
     private(set) var currentFooterUpdateView: NSView?
+    private(set) var currentFooterUpdateSymbol: String?
     private var lastFooterUpdaterState: AppUpdater.State?
     private var lastFooterLanguageCode: String?
     private var lastFooterAppVersion: String?
+    private var lastFooterHadCachedRelease = false
     private let displayErrorLabel = HubTheme.makeLabel("", size: 12, color: .systemRed)
     let remoteUnlockCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     let launchAtLoginCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -455,6 +457,7 @@ final class HubViewController: NSViewController {
         if lastFooterUpdaterState == state.updaterState,
            lastFooterLanguageCode == state.languageCode,
            lastFooterAppVersion == state.appVersion,
+           lastFooterHadCachedRelease == (model.updater.lastAvailableRelease != nil),
            currentFooterUpdateView != nil {
             return
         }
@@ -477,23 +480,41 @@ final class HubViewController: NSViewController {
         switch state.updaterState {
         case .available(let release):
             let text = lang.t("menu.updateAvailable", ["version": release.version])
+            currentFooterUpdateSymbol = "arrow.up.circle.fill"
             next = makeFooterIconButton(symbol: "arrow.up.circle.fill", size: 16, tint: .controlAccentColor, tooltip: text, a11y: text) {
                 updater.presentAvailableUpdate(release)
             }
         case .downloading(let version, let progress):
+            currentFooterUpdateSymbol = nil
             let ring = CustomDrawView(width: 23, height: 15, content: .progressRing(progress))
             ring.toolTip = lang.t("update.downloading", ["version": version, "pct": "\(Int(progress * 100))"])
             next = ring
         case .verifying:
+            currentFooterUpdateSymbol = nil
             next = makeFooterSpinnerBox(tooltip: lang.t("update.verifying"))
         case .installing:
+            currentFooterUpdateSymbol = nil
             next = makeFooterSpinnerBox(tooltip: lang.t("update.installing"))
         case .error(let message):
+            let cached = updater.lastAvailableRelease != nil
+            let symbol = cached ? "arrow.up.circle.fill" : "arrow.clockwise"
+            let tint: NSColor = cached ? .controlAccentColor : .secondaryLabelColor
+            currentFooterUpdateSymbol = symbol
+            let btn = makeFooterHoverControl(hoverTint: tint, hoverAlpha: 0.1)
+            let versionLabel = HubTheme.makeLabel("v\(state.appVersion)", size: 12, weight: .medium, monospaced: true, color: .secondaryLabelColor)
+            versionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let icon = HubTheme.makeSymbolView(symbol, size: cached ? 16 : 13, weight: .semibold, tint: tint)
+            let stack = HubTheme.makeStack([versionLabel, icon], orientation: .horizontal, alignment: .centerY, spacing: 5)
+            btn.addSubview(stack)
+            stack.pinEdges(to: btn, horizontal: 6, vertical: 2)
             let a11y = message.isEmpty ? lang.t("menu.checkUpdates") : message
-            next = makeFooterIconButton(symbol: "exclamationmark.circle.fill", size: 15, tint: .systemOrange, tooltip: message, a11y: a11y) {
-                updater.retryInstall()
-            }
+            btn.hoverLabel = versionLabel
+            btn.toolTip = message
+            btn.customAccessibilityLabel = a11y
+            btn.onClick = { updater.retryInstall() }
+            next = btn
         case .idle, .checking:
+            currentFooterUpdateSymbol = nil
             let btn = makeFooterHoverControl(hoverTint: .labelColor, hoverAlpha: 0.06)
             let versionLabel = HubTheme.makeLabel("v\(state.appVersion)", size: 12, weight: .medium, monospaced: true, color: .secondaryLabelColor)
             versionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -524,6 +545,7 @@ final class HubViewController: NSViewController {
         lastFooterUpdaterState = state.updaterState
         lastFooterLanguageCode = state.languageCode
         lastFooterAppVersion = state.appVersion
+        lastFooterHadCachedRelease = model.updater.lastAvailableRelease != nil
     }
 
     private func removeAllPeerStackSubviews() {

@@ -17,6 +17,7 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
     res: dict[str, Any] = cdp.evaluate(
         """(async () => {
           const s = window.__smoke;
+          const authHeaders = () => (s && typeof s.authHeaders === 'function' ? s.authHeaders() : {});
           const statusResp = await fetch('/api/status', { cache: 'no-store' });
           if (!statusResp.ok) {
             return { ok: false, reason: 'GET /api/status failed: HTTP ' + statusResp.status };
@@ -61,7 +62,7 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
           } else {
             const createResp = await fetch('/api/displays', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
               body: JSON.stringify({ width: 1280, height: 720, hiDPI: platform === 'macos' }),
             });
             if (!createResp.ok) {
@@ -129,7 +130,7 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
 
             const modeResp = await fetch('/api/displays/' + encodeURIComponent(vdispId) + '/mode', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: { 'Content-Type': 'application/json', ...authHeaders() },
               body: JSON.stringify(reqBody),
             });
             if (!modeResp.ok) {
@@ -164,7 +165,7 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
                     '/api/sessions/' + encodeURIComponent(activeSessionId) + '/display',
                     {
                       method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
+                      headers: { 'Content-Type': 'application/json', ...authHeaders() },
                       body: JSON.stringify({ displayId: vdispId }),
                     },
                   );
@@ -279,7 +280,7 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
                   '/api/sessions/' + encodeURIComponent(activeSessionId) + '/display',
                   {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', ...authHeaders() },
                     body: JSON.stringify({ displayId: origDisplayId }),
                   },
                 );
@@ -309,7 +310,10 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
             }
             if (created && vdispId) {
               try {
-                const delResp = await fetch('/api/displays/' + encodeURIComponent(vdispId), { method: 'DELETE' });
+                const delResp = await fetch('/api/displays/' + encodeURIComponent(vdispId), {
+                  method: 'DELETE',
+                  headers: authHeaders(),
+                });
                 if (!delResp.ok) {
                   cleanupErrors.push('DELETE /api/displays failed: HTTP ' + delResp.status);
                 } else {
@@ -339,7 +343,7 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
               try {
                 const restResp = await fetch('/api/displays/' + encodeURIComponent(vdispId) + '/mode', {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: { 'Content-Type': 'application/json', ...authHeaders() },
                   body: JSON.stringify(origSpec),
                 });
                 if (!restResp.ok) {
@@ -447,7 +451,8 @@ def run_mode_upgrade_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
     def request(path: str, method: str, body=None):
         args = [path, method] if body is None else [path, method, body]
         return evaluate("""(async (path, method, body) => {
-          const response = await fetch(path, {method, headers: {'Content-Type': 'application/json'},
+          const auth = window.__smoke?.authHeaders?.() || {};
+          const response = await fetch(path, {method, headers: {'Content-Type': 'application/json', ...auth},
             body: JSON.stringify(body)});
           if (!response.ok) throw Error(await response.text());
           return response.json();

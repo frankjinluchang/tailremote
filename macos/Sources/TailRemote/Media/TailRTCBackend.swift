@@ -69,6 +69,11 @@ final class TailRTCSession: @unchecked Sendable {
         set { stateLock.withLock { $0.inputSession = newValue } }
     }
 
+    var controlInputRoute: ControlInputRoute? {
+        get { stateLock.withLock { $0.controlInputRoute } }
+        set { stateLock.withLock { $0.controlInputRoute = newValue } }
+    }
+
     var rtc: OpaquePointer?
     private var callbackBox: TailRTCCallbackBox?
     private var callbackBoxPtr: Unmanaged<TailRTCCallbackBox>?
@@ -112,6 +117,7 @@ final class TailRTCSession: @unchecked Sendable {
     struct SessionState: @unchecked Sendable {
         var lastInputActivityNs: UInt64 = 0
         var inputSession: PlatformInputSession?
+        var controlInputRoute: ControlInputRoute?
         var onFrameDropped: (() -> Void)?
         var onKeyframeRequest: (() -> Void)?
         var lastKeyframeRequestCallbackNs: UInt64 = 0
@@ -232,8 +238,8 @@ final class TailRTCSession: @unchecked Sendable {
             let box = Unmanaged<TailRTCCallbackBox>.fromOpaque(userData).takeUnretainedValue()
             guard let session = box.session else { return }
             if let dataPtr, len > 0, dataPtr.pointee >= 0x01, dataPtr.pointee <= 0x09 {
-                if let input = session.inputSession {
-                    input.handle(UnsafeRawBufferPointer(start: dataPtr, count: len))
+                if let route = session.stateLock.withLock({ $0.controlInputRoute }) {
+                    route.receiveInput(UnsafeRawBufferPointer(start: dataPtr, count: len))
                 }
                 session.stateLock.withLock { $0.lastInputActivityNs = DispatchTime.now().uptimeNanoseconds }
                 return
@@ -760,6 +766,7 @@ final class TailRTCSession: @unchecked Sendable {
         closed = true
         inputSession?.stop()
         inputSession = nil
+        controlInputRoute = nil
         livenessTask?.cancel()
         livenessTask = nil
         endPacerSessionIfNeeded()

@@ -38,6 +38,7 @@ export function installClipboard({
   hideTransferToast,
   showClipboardSurface,
   restoreStageFocus,
+  canControl = () => true,
 }) {
   let lastLocalSig = null;
   let remoteOwnsClipboard = false;
@@ -270,6 +271,7 @@ export function installClipboard({
   }
 
   async function commitDroppedFiles(files, autoPaste, stageInteractionSeq) {
+    if (!canControl()) throw new Error(t('control.denied'));
     const payload = { files };
     const commitSess = activeSessionKey();
     const sameSession = Boolean(
@@ -293,6 +295,7 @@ export function installClipboard({
         payload.interacted = interacted;
       }
     }
+    if (!canControl()) throw new Error(t('control.denied'));
     const commitVersion = ++remoteClipboardVersion;
     cancelPendingClipboardWrite();
     pendingRemoteAfterPost = false;
@@ -307,6 +310,10 @@ export function installClipboard({
   }
 
   async function syncClipboardBeforePaste(pastedPayload, { force = false, signal, keepAlive } = {}) {
+    if (!canControl()) {
+      showTransferToast(t('control.denied'), { autoHideMs: 3000 });
+      return false;
+    }
     const sessKey = activeSessionKey();
     if (!sessKey || signal?.aborted) return false;
     if (typeof pastedPayload?.then === 'function') {
@@ -389,6 +396,10 @@ export function installClipboard({
 
     const runPost = async () => {
       if (signal?.aborted || activeSessionKey() !== sessKey) return false;
+      if (!canControl()) {
+        showTransferToast(t('control.denied'), { autoHideMs: 3000 });
+        return false;
+      }
       await localSnapshot;
       if (clipboardWriteInFlight) {
         try { await clipboardWriteInFlight; } catch {}
@@ -396,6 +407,10 @@ export function installClipboard({
       if (signal?.aborted || activeSessionKey() !== sessKey) return false;
       if (!force && remoteOwnsClipboard && !leftSinceRemoteOwnership) return true;
       if (!force && lastLocalSig !== null && local.sig === lastLocalSig) return true;
+      if (!canControl()) {
+        showTransferToast(t('control.denied'), { autoHideMs: 3000 });
+        return false;
+      }
 
       const postVersion = ++remoteClipboardVersion;
       cancelPendingClipboardWrite();
@@ -411,7 +426,12 @@ export function installClipboard({
       clipboardPostInFlight++;
       try {
         if (local.kind === 'files') {
-          await uploadPastedFiles(local.files, { signal: postCtrl.signal, timeoutMs: PASTE_UPLOAD_STALL_TIMEOUT_MS, keepAlive });
+          await uploadPastedFiles(local.files, {
+            signal: postCtrl.signal,
+            timeoutMs: PASTE_UPLOAD_STALL_TIMEOUT_MS,
+            keepAlive,
+            canControl,
+          });
         } else if (local.kind === 'html') {
           await fetchClipboardJson('POST', { html: local.html, text: local.text }, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
         } else if (local.kind === 'text') {
@@ -693,7 +713,7 @@ export function installClipboard({
   }
 
   function noteRemoteClipboardAction() {
-    if (!activeSessionKey()) return;
+    if (!canControl() || !activeSessionKey()) return;
     claimRemoteOwnership();
   }
 

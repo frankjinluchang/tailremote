@@ -487,6 +487,11 @@ else
           "${ADB[@]}" shell am start -W -n dev.tailremote.host/.MainActivity >/dev/null 2>&1 || true
           sleep 2
           say "rotation: restored host-app foreground=$(top_activity)"
+          # The viewer closes the controller page immediately after rotation_done and then
+          # asserts host lease clear + no-auto-handover while page1 is still connected. Keep
+          # the host instrumentation behind the rotation gate until that evidence is logged,
+          # otherwise opening Devices UI and revoking could race the connected-session check.
+          wait_viewer_marker 'P1_PHASE multi_control_disconnect' 90 "controller disconnect evidence" || true
           say "rotation: all scenarios complete"
           return 0
         }
@@ -699,7 +704,7 @@ check('viewer.no_errors', not viewer_errors, json.dumps(viewer_errors)[:700] if 
 for k, v in vassert.items():
     check(f'viewer.{k}', v is True)
 expected_viewer_phases = [
-    'approve', 'persistentReload', 'multiSession', 'inputControl', 'rotationLandscape', 'rotationPortrait',
+    'approve', 'persistentReload', 'multiSession', 'multiControl', 'inputControl', 'rotationLandscape', 'rotationPortrait',
     'rotationHostAppLandscape', 'rotationHostAppPortrait', 'rotationRapid',
     'revokeApproval', 'denied',
 ]
@@ -708,6 +713,30 @@ missing_viewer = [p for p in expected_viewer_phases if p not in vphases]
 check('viewer.flow_phases_complete', len(missing_viewer) == 0,
       ('missing=' + ','.join(missing_viewer)) if missing_viewer else '')
 lines.append(f'  viewer.completed_phases={",".join(completed_viewer)}')
+mc = vphases.get('multiControl') if isinstance(vphases.get('multiControl'), dict) else {}
+if mc:
+    bb = mc.get('baseline') if isinstance(mc.get('baseline'), dict) else {}
+    tt = mc.get('take') if isinstance(mc.get('take'), dict) else {}
+    rr = tt.get('replay') if isinstance(tt.get('replay'), dict) else {}
+    rel = mc.get('release') if isinstance(mc.get('release'), dict) else {}
+    rt = mc.get('retake') if isinstance(mc.get('retake'), dict) else {}
+    dc = mc.get('disconnect') if isinstance(mc.get('disconnect'), dict) else {}
+    lines.append('  viewer.multiControl=' + json.dumps({
+        'baselineEpoch': (bb.get('host') or {}).get('epoch'),
+        'label': bb.get('label'),
+        'takeEpoch': tt.get('epochAfter'),
+        'takeGestureBeforeAfter': [tt.get('gestureActiveBefore'), tt.get('gestureActiveAfter')],
+        'replayFrames': len(rr.get('frames') or []),
+        'droppedBeforeAfter': [rr.get('droppedBefore'), rr.get('droppedAfter')],
+        'replayTapBeforeAfter': [rr.get('probeTapBefore'), rr.get('probeTapAfter')],
+        'replayDragBeforeAfter': [rr.get('probeDragBefore'), rr.get('probeDragAfter')],
+        'newHolderTaps': [((mc.get('newHolderTap') if isinstance(mc.get('newHolderTap'), dict) else {}) or {}).get('beforeTapCount'),
+                          ((mc.get('newHolderTap') if isinstance(mc.get('newHolderTap'), dict) else {}) or {}).get('afterTapCount')],
+        'releaseEpoch': rel.get('epochAfter'),
+        'retakeEpoch': rt.get('epochAfter'),
+        'disconnectEpoch': dc.get('epochAfter'),
+        'connectSessionsAfterClose': dc.get('connectedSessions'),
+    }, separators=(',', ':')))
 if missing_viewer or viewer_errors:
     lines.append(f'  viewer.aborted: missing={",".join(missing_viewer)} errors={json.dumps(viewer_errors)[:700]}')
 for name in ['viewer-approval-approve.png', 'viewer-approved.png', 'viewer-persistent.png',

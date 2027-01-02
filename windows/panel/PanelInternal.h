@@ -166,6 +166,22 @@ extern HWND hotButton;
 RECT controlScreenRect(int id);
 extern ShareTab shareTab;
 
+// The footer update control keeps the upgrade arrow only while an actual newer
+// release is known. Error with no cached release uses a neutral refresh circle.
+inline bool updateHasCachedNewer() {
+    return !model.updateAvailable.empty() ||
+           (dialogs.activeUpdateInfo && !dialogs.activeUpdateInfo->version.empty());
+}
+
+inline bool updateFooterTextVisible() {
+    return !dialogs.updateApplyBusy &&
+           (model.updateState == "idle" || model.updateState == "error");
+}
+
+inline bool updateFooterIconAndText() {
+    return !dialogs.updateApplyBusy && model.updateState == "error";
+}
+
 // Shared helpers implemented in Panel.cpp
 std::wstring T(tv::i18n::Key k);
 std::wstring getText(HWND h);
@@ -202,6 +218,7 @@ void drawArrowUpRight(float cx, float cy, COLORREF color);
 void drawCheckbox(float x, float y, float size, bool checked, bool hot, bool enabled);
 void drawRotateIcon(float cx, float cy, COLORREF color);
 void drawUpdateArrowCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF arrowColor);
+void drawUpdateRefreshCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF glyphColor);
 void drawUpdateProgressRing(float cx, float cy, float r, bool determinate, float progress, float spinDeg,
                             COLORREF trackColor, COLORREF arcColor);
 void drawToggleSwitch(float x, float y, float w, float h, float t, bool hot, bool enabled);

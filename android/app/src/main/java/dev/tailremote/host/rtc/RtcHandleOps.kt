@@ -30,6 +30,8 @@ internal interface RtcHandleOps {
     ): Int
     /** Returns 1 when the packet was queued, 0 when not ready, or a negative error code. */
     fun sendAudioPacket(handle: Long, opus: ByteArray, rtpTs: Int): Int
+    /** Send one reliable SCTP **text** message on the data channel; returns the native rc. */
+    fun sendDataChannelText(handle: Long, text: String): Int
     fun stats(handle: Long): String
     fun destroy(handle: Long)
 }
@@ -65,6 +67,9 @@ internal object JniRtcHandleOps : RtcHandleOps {
 
     override fun sendAudioPacket(handle: Long, opus: ByteArray, rtpTs: Int): Int =
         RtcNative.nativeSendAudioPacket(handle, opus, rtpTs)
+
+    override fun sendDataChannelText(handle: Long, text: String): Int =
+        RtcNative.nativeSendDataChannel(handle, text)
 
     override fun stats(handle: Long): String = RtcNative.nativeStats(handle)
 

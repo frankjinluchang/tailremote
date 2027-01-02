@@ -14,6 +14,7 @@ struct HostRequest: Sendable {
     let clientIP: String?
     let hostHeader: String?
     let query: [String: String]
+    let headers: [String: String]
 
     init(
         method: String,
@@ -25,7 +26,8 @@ struct HostRequest: Sendable {
         isTLS: Bool = false,
         clientIP: String?,
         hostHeader: String?,
-        query: [String: String] = [:]
+        query: [String: String] = [:],
+        headers: [String: String] = [:]
     ) {
         self.method = method
         self.path = path
@@ -37,6 +39,7 @@ struct HostRequest: Sendable {
         self.clientIP = clientIP
         self.hostHeader = hostHeader
         self.query = query
+        self.headers = headers
     }
 }
 
@@ -98,6 +101,7 @@ actor HostHTTPServer {
     typealias UploadCreator = @Sendable (String, String, String?, String?, Bool, String?) async throws -> (url: URL, handle: FileHandle?, relativePath: String, releaseLease: (@Sendable () -> Void)?)
     typealias DownloadLookup = @Sendable (String) async -> (url: URL, name: String)?
     typealias TailscaleProxyVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
+    typealias UploadGate = @Sendable (HostRequest) async -> HostResponse?
 
     private let listener: TailHTTPServer
     private let pacer: HTTPTransferPacer
@@ -120,6 +124,7 @@ actor HostHTTPServer {
     private let handler: Handler
     private let createUpload: UploadCreator
     private let downloadLookup: DownloadLookup
+    private let uploadGate: UploadGate?
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
     private let adminSocketOverride: URL?
@@ -172,6 +177,7 @@ actor HostHTTPServer {
         handler: @escaping Handler,
         createUpload: @escaping UploadCreator,
         downloadLookup: @escaping DownloadLookup,
+        uploadGate: UploadGate? = nil,
         appleTouchIconProvider: (@Sendable () -> Data?)? = nil,
         pacer: HTTPTransferPacer = .shared,
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
@@ -198,6 +204,7 @@ actor HostHTTPServer {
         self.handler = handler
         self.createUpload = createUpload
         self.downloadLookup = downloadLookup
+        self.uploadGate = uploadGate
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
         self.adminSocketOverride = adminSocketURL
@@ -210,6 +217,11 @@ actor HostHTTPServer {
         case .failure(let error):
             throw PlatformError(error.message, status: error.status)
         }
+    }
+
+    func approvalDeviceLabel(for authorization: DirectAuthorization?) -> String? {
+        guard let credentialID = authorization?.credentialID else { return nil }
+        return credentials.device(id: credentialID)?.name
     }
 
     func setRemoteURL(_ url: URL?) {
@@ -652,6 +664,24 @@ actor HostHTTPServer {
             guard originMatches(request.headers["origin"], expected: origin) else {
                 return .error("Open this action from TailRemote.", status: 403)
             }
+            if let uploadGate {
+                let gateRequest = HostRequest(
+                    method: request.method,
+                    path: request.path,
+                    body: Data(),
+                    local: local,
+                    direct: direct,
+                    authorization: authorization,
+                    isTLS: request.isTLS,
+                    clientIP: clientIP,
+                    hostHeader: hostHeader,
+                    query: request.query,
+                    headers: request.headers
+                )
+                if let denied = await uploadGate(gateRequest) {
+                    return denied
+                }
+            }
             return await handleFileUpload(request)
         }
         if request.path == "/api/files/download" && request.method == "GET" {
@@ -694,7 +724,8 @@ actor HostHTTPServer {
                     authorization: authorization, isTLS: request.isTLS,
                     clientIP: clientIP,
                     hostHeader: hostHeader,
-                    query: request.query
+                    query: request.query,
+                    headers: request.headers
                 )
                 return try await handler(input)
             } catch HTTPBodyError.payloadTooLarge {
@@ -725,7 +756,8 @@ actor HostHTTPServer {
                    direct: direct,
                    authorization: authorization, isTLS: request.isTLS,
                    clientIP: clientIP,
-                   hostHeader: hostHeader
+                   hostHeader: hostHeader,
+                   headers: request.headers
                )),
                statusResp.status == 200,
                let inlined = Self.inlineStatusHTML(body, statusJSON: statusResp.body) {

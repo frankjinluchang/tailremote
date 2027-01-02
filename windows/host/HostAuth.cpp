@@ -162,9 +162,13 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
                 }
             }
         }
-        if (!allowed || r.has_header("Tailscale-Funnel-Request") ||
-            (r.method != "GET" && r.method != "HEAD" &&
-             r.get_header_value("Origin") != "https://" + host)) {
+        bool sameOriginOk = true;
+        if (r.method == "GET" && r.path == "/api/drop-target") {
+            sameOriginOk = isSameOriginRequest(r, true);
+        } else if (r.method != "GET" && r.method != "HEAD") {
+            sameOriginOk = r.get_header_value("Origin") == "https://" + host;
+        }
+        if (!allowed || r.has_header("Tailscale-Funnel-Request") || !sameOriginOk) {
             replyError(res, "Private same-origin connection required", 403);
             return http::Server::HandlerResponse::Handled;
         }

@@ -9,8 +9,17 @@ export { canSwapCtrlCmd };
 const buttonBits = [1, 4, 2, 8, 16];
 const clamp = (n) => Math.max(0, Math.min(1, n));
 
-export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 10000 }) {
+export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 10000, canInput = () => true, onControlBlocked }) {
   const rawTransmit = send;
+  const inputAllowed = () => canInput() !== false;
+  const gatedBeforePaste = onBeforePaste
+    ? (payload, opts) => (inputAllowed() ? onBeforePaste(payload, opts) : Promise.resolve(false))
+    : undefined;
+  const gatedRemoteClipboardAction = onRemoteClipboardAction
+    ? () => {
+        if (inputAllowed()) onRemoteClipboardAction();
+      }
+    : undefined;
   let wireButtons = 0;
   let flushPendingTapRef = null;
   function transmit(event) {
@@ -81,6 +90,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   };
   const activePasteControllers = new Set();
   function paste(command, payloadPromise, onCancel) {
+    if (!inputAllowed()) {
+      onControlBlocked?.();
+      return;
+    }
     flushPendingTapRef?.();
     const generation = inputGeneration;
     const prev = pendingInput;
@@ -505,6 +518,11 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       }
     }
     const clipAction = down && !event.repeat ? isClipboardShortcut(code, rawMods) : null;
+    if (clipAction && !inputAllowed()) {
+      event.preventDefault();
+      if (clipAction === 'paste') onControlBlocked?.();
+      return;
+    }
     if (clipAction === 'paste' && onBeforePaste) {
       const isNativePaste = isMacClient
         ? (event.metaKey && !event.ctrlKey && !event.shiftKey)
@@ -638,8 +656,8 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     clearLatched,
     consumeLatched,
     releaseLatchedCodes,
-    onBeforePaste,
-    onRemoteClipboardAction,
+    onBeforePaste: gatedBeforePaste,
+    onRemoteClipboardAction: gatedRemoteClipboardAction,
     onHardwareKey: hardwareKey,
     onProxyBlur: () => releaseAll(),
     isCapturingPaste: () => capturingPaste,
@@ -683,6 +701,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     cancelGesture();
   }
   function sendSas() {
+    if (!inputAllowed()) {
+      onControlBlocked?.();
+      return false;
+    }
     releaseAll();
     return transmit({ type: 'sas' });
   }
@@ -719,6 +741,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       keyTap(code, shift);
     },
     keyCombo(modCode, keyCode) {
+      if (!inputAllowed()) {
+        if (onBeforePaste && keyCode === 'KeyV') onControlBlocked?.();
+        return;
+      }
       resetSoftKeyboardBuffer();
       const bit = modifierBits[modCode] || 0;
       const consumed = consumeLatched();

@@ -75,6 +75,9 @@ enum PeerDiscovery {
         os == "macOS" || os == "windows" || os == "linux"
     }
 
+    /// Legacy reverse-control probe. Current hosts retire `/api/control-state`
+    /// and answer 404, so the probe fails open instead of blocking the offer or
+    /// stopping the older peer's viewer.
     static func checkControlDirection(
         _ viewer: TSAccess.Node,
         switchDirection: Bool,

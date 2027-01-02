@@ -3,6 +3,8 @@ package dev.tailremote.host.net
 import dev.tailremote.host.auth.ApiOutcome
 import dev.tailremote.host.auth.AuthCheck
 import dev.tailremote.host.auth.AuthState
+import dev.tailremote.host.control.ControlLabels
+import dev.tailremote.host.control.SessionTokens
 import dev.tailremote.host.rtc.SessionApi
 import dev.tailremote.host.rtc.SessionBusyException
 import dev.tailremote.host.rtc.AudioUnavailableException
@@ -20,7 +22,8 @@ class Router(
     private val sessions: SessionApi,
     private val statusProvider: () -> JSONObject,
     private val debugProvider: (() -> JSONObject)? = null,
-    private val debugEnabled: Boolean = false
+    private val debugEnabled: Boolean = false,
+    private val onViewerReloadRequired: () -> Unit = {}
 ) {
     fun handle(req: HttpRequest): HttpResponse {
         val path = req.path
@@ -115,7 +118,8 @@ class Router(
             // Every approval grants persistent trust: offers simply open another session up
             // to the host policy limit. The offer has already been authenticated above.
             return try {
-                val answer = sessions.createSession(sdp, grant.grantId, audio == true)
+                val label = ControlLabels.sanitize(auth.grantLabel(grant.grantId))
+                val answer = sessions.createSession(sdp, grant.grantId, audio == true, label)
                 val sessionId = answer.optString("sessionID", "")
                 if (!auth.isGrantActive(grant.grantId)) {
                     // The device was revoked while this offer was being negotiated. Do not
@@ -140,7 +144,21 @@ class Router(
         if (match != null) {
             val sid = match.groupValues[1]
             val sub = match.groupValues[2]
-            if (!sessions.ownsSession(sid, grant.grantId)) return json(404, err("Unknown session."))
+            // Token binding goes before method/sub handling: every /api/sessions/{id} request
+            // must carry both headers naming this live session and its per-session token.
+            if (!sessionBindingValid(req, sid, grant.grantId)) {
+                return json(
+                    403,
+                    JSONObject()
+                        .put("error", "Reload the viewer to use this action.")
+                        .put("code", "viewer-reload-required")
+                ).also {
+                    try {
+                        onViewerReloadRequired()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             if (sub.isEmpty()) {
                 if (method != "DELETE") return methodNotAllowed("DELETE")
                 sessions.deleteSession(sid, grant.grantId)
@@ -185,6 +203,24 @@ class Router(
             }
         }
         return notFound()
+    }
+
+    private fun sessionBindingValid(req: HttpRequest, pathSessionId: String, ownerGrantId: String): Boolean {
+        val sessionHeader = header(req, SESSION_HEADER)
+        val tokenHeader = header(req, TOKEN_HEADER)
+        if (sessionHeader.isNullOrEmpty() || tokenHeader.isNullOrEmpty()) return false
+        if (sessionHeader.any { it.isWhitespace() } || tokenHeader.any { it.isWhitespace() }) return false
+        if (sessionHeader != pathSessionId) return false
+        if (!SessionTokens.isWellFormed(tokenHeader)) return false
+        return sessions.verifySessionToken(pathSessionId, ownerGrantId, tokenHeader)
+    }
+
+    private fun header(req: HttpRequest, name: String): String? {
+        req.headers[name]?.let { return it }
+        for ((k, v) in req.headers) {
+            if (k.equals(name, ignoreCase = true)) return v
+        }
+        return null
     }
 
     private fun originMatches(origin: String, host: String?): Boolean {
@@ -246,6 +282,8 @@ class Router(
         const val OFFER_BODY_MAX = 256 * 1024
         const val MAX_SDP_CHARS = 65536
         private const val CLEAR_COOKIE = "tr_sess=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+        private const val SESSION_HEADER = "x-tailremote-session"
+        private const val TOKEN_HEADER = "x-tailremote-session-token"
         private val SESSION_ROUTE = Regex("^/api/sessions/([A-Za-z0-9_-]+)(?:/([a-z]+))?$")
     }
 }

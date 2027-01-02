@@ -38,6 +38,18 @@ final class SessionOwnershipTests: XCTestCase {
         return try XCTUnwrap(obj as? [String: Any])
     }
 
+    private struct CreatedSession {
+        let id: String
+        let token: String
+
+        var headers: [String: String] {
+            [
+                "x-tailremote-session": id,
+                "x-tailremote-session-token": token
+            ]
+        }
+    }
+
     @MainActor
     private func createSession(
         host: HostController,
@@ -45,7 +57,7 @@ final class SessionOwnershipTests: XCTestCase {
         clientIP: String,
         clientID: String? = "device-a-11111111",
         authorization: DirectAuthorization?
-    ) async throws -> String {
+    ) async throws -> CreatedSession {
         var payload: [String: Any] = [
             "sdp": Self.sampleSDP,
             "displayID": displayID,
@@ -62,7 +74,12 @@ final class SessionOwnershipTests: XCTestCase {
             clientIP: clientIP, hostHeader: isDirect ? "192.168.1.10:7444" : "mac.ts.net:7443"
         ))
         XCTAssertEqual(resp.status, 200)
-        return try XCTUnwrap(try parseJSON(resp.body)["sessionID"] as? String)
+        XCTAssertEqual(resp.headers["cache-control"], "no-store")
+        let json = try parseJSON(resp.body)
+        let id = try XCTUnwrap(json["sessionID"] as? String)
+        let token = try XCTUnwrap(json["sessionToken"] as? String)
+        XCTAssertNotNil(token.range(of: "^[0-9a-f]{64}$", options: .regularExpression))
+        return CreatedSession(id: id, token: token)
     }
 
     @MainActor
@@ -135,13 +152,13 @@ final class SessionOwnershipTests: XCTestCase {
     }
 
     @MainActor
-    func testViewerTakeoverAcrossDirectGrants() async throws {
-        try await checkTakeover(grant, DirectAuthorization(), direct: true)
+    func testViewerCoexistenceAcrossDirectGrants() async throws {
+        try await checkCoexistence(grant, DirectAuthorization(), direct: true)
     }
 
     @MainActor
-    func testViewerTakeoverAcrossTailnetPeers() async throws {
-        try await checkTakeover(
+    func testViewerCoexistenceAcrossTailnetPeers() async throws {
+        try await checkCoexistence(
             DirectAuthorization(transport: .serve),
             DirectAuthorization(transport: .serve),
             direct: false
@@ -149,7 +166,7 @@ final class SessionOwnershipTests: XCTestCase {
     }
 
     @MainActor
-    private func checkTakeover(_ a: DirectAuthorization?, _ b: DirectAuthorization?, direct: Bool) async throws {
+    private func checkCoexistence(_ a: DirectAuthorization?, _ b: DirectAuthorization?, direct: Bool) async throws {
         let host = HostController()
         let ipA = direct ? "203.0.113.5" : "100.64.0.2"
         let ipB = direct ? "203.0.113.5" : "100.64.0.3"
@@ -174,25 +191,50 @@ final class SessionOwnershipTests: XCTestCase {
             return try rows.map { try XCTUnwrap($0["id"] as? String) }
         }
         let first = try await createSession(host: host, displayID: display, clientIP: ipA, clientID: "viewer-a", authorization: a)
-        defer { host.media.close(sessionID: first) }
+        defer { host.media.close(sessionID: first.id) }
         let initial = try await sessions()
-        XCTAssertEqual(initial, [first])
+        XCTAssertEqual(initial, [first.id])
         let second = try await createSession(host: host, displayID: display, clientIP: ipB, clientID: "viewer-b", authorization: b)
-        defer { host.media.close(sessionID: second) }
+        defer { host.media.close(sessionID: second.id) }
         let active = try await sessions()
-        XCTAssertEqual(active, [second])
-        for (method, suffix) in [("GET", "/stats"), ("DELETE", "")] {
+        XCTAssertEqual(active.sorted(), [first.id, second.id].sorted())
+
+        // A grant cannot reuse its own token to reach another tab's session, and
+        // a session header/token pair from one grant cannot be borrowed by another.
+        let ownStats = await host.handle(HostRequest(
+            method: "GET", path: "/api/sessions/\(first.id)/stats", body: Data(),
+            local: false, direct: direct, authorization: a, clientIP: ipA,
+            hostHeader: direct ? "192.168.1.10:7444" : "mac.ts.net:7443",
+            headers: first.headers
+        ))
+        XCTAssertEqual(ownStats.status, 200)
+        let ownSecondStats = await host.handle(HostRequest(
+            method: "GET", path: "/api/sessions/\(second.id)/stats", body: Data(),
+            local: false, direct: direct, authorization: b, clientIP: ipB,
+            hostHeader: direct ? "192.168.1.10:7444" : "mac.ts.net:7443",
+            headers: second.headers
+        ))
+        XCTAssertEqual(ownSecondStats.status, 200)
+
+        for (method, suffix, headers) in [
+            ("GET", "/stats", first.headers),
+            ("GET", "/stats", second.headers),
+            ("POST", "/stream", second.headers),
+            ("DELETE", "", second.headers)
+        ] {
             let response = await host.handle(HostRequest(
-                method: method, path: "/api/sessions/\(second)\(suffix)", body: Data(),
+                method: method, path: "/api/sessions/\(second.id)\(suffix)", body: Data(),
                 local: false, direct: direct, authorization: a, clientIP: ipA,
-                hostHeader: direct ? "192.168.1.10:7444" : "mac.ts.net:7443"
+                hostHeader: direct ? "192.168.1.10:7444" : "mac.ts.net:7443",
+                headers: headers
             ))
             XCTAssertEqual(response.status, 403)
+            XCTAssertEqual(try parseJSON(response.body)["code"] as? String, "viewer-reload-required")
         }
         let window = try await createSession(host: host, displayID: display, clientIP: ipB, clientID: "viewer-b", authorization: b)
-        defer { host.media.close(sessionID: window) }
+        defer { host.media.close(sessionID: window.id) }
         let windows = try await sessions()
-        XCTAssertEqual(windows.sorted(), [second, window].sorted())
+        XCTAssertEqual(windows.sorted(), [first.id, second.id, window.id].sorted())
     }
 
     @MainActor
@@ -207,7 +249,8 @@ final class SessionOwnershipTests: XCTestCase {
 
         let peerA = "203.0.113.5"
         let peerB = "203.0.113.9"
-        let sessionID = try await createSession(host: host, displayID: displayID, clientIP: peerA, authorization: grant)
+        let session = try await createSession(host: host, displayID: displayID, clientIP: peerA, authorization: grant)
+        let sessionID = session.id
         XCTAssertEqual(host.media.sessionCount, 1)
 
         let peerBStats = await host.handle(HostRequest(
@@ -216,6 +259,7 @@ final class SessionOwnershipTests: XCTestCase {
             clientIP: peerB, hostHeader: "192.168.1.10:7444"
         ))
         XCTAssertEqual(peerBStats.status, 403)
+        XCTAssertEqual(try parseJSON(peerBStats.body)["code"] as? String, "viewer-reload-required")
 
         let peerBStream = await host.handle(HostRequest(
             method: "POST", path: "/api/sessions/\(sessionID)/stream", body: Data("{\"maxBitrateMbps\":8,\"updateBitrate\":true}".utf8),
@@ -259,26 +303,58 @@ final class SessionOwnershipTests: XCTestCase {
         ))
         XCTAssertEqual(crossTransportStats.status, 403)
 
+        // Another grant cannot borrow the owner's valid session headers.
+        let borrowedHeadersStats = await host.handle(HostRequest(
+            method: "GET", path: "/api/sessions/\(sessionID)/stats", body: Data(),
+            local: false, direct: true, authorization: DirectAuthorization(),
+            clientIP: peerB, hostHeader: "192.168.1.10:7444",
+            headers: session.headers
+        ))
+        XCTAssertEqual(borrowedHeadersStats.status, 403)
+
+        // Wrong path/header pairing and a malformed token are binding failures.
+        var mismatchedHeaders = session.headers
+        mismatchedHeaders["x-tailremote-session"] = UUID().uuidString
+        let mismatchedStats = await host.handle(HostRequest(
+            method: "GET", path: "/api/sessions/\(sessionID)/stats", body: Data(),
+            local: false, direct: true, authorization: grant,
+            clientIP: peerA, hostHeader: "192.168.1.10:7444",
+            headers: mismatchedHeaders
+        ))
+        XCTAssertEqual(mismatchedStats.status, 403)
+        var wrongTokenHeaders = session.headers
+        wrongTokenHeaders["x-tailremote-session-token"] = String(repeating: "0", count: 64)
+        let wrongTokenStats = await host.handle(HostRequest(
+            method: "GET", path: "/api/sessions/\(sessionID)/stats", body: Data(),
+            local: false, direct: true, authorization: grant,
+            clientIP: peerA, hostHeader: "192.168.1.10:7444",
+            headers: wrongTokenHeaders
+        ))
+        XCTAssertEqual(wrongTokenStats.status, 403)
+
         XCTAssertEqual(host.media.sessionCount, 1)
 
         let peerAStats = await host.handle(HostRequest(
             method: "GET", path: "/api/sessions/\(sessionID)/stats", body: Data(),
             local: false, direct: true, authorization: grant,
-            clientIP: peerA, hostHeader: "192.168.1.10:7444"
+            clientIP: peerA, hostHeader: "192.168.1.10:7444",
+            headers: session.headers
         ))
         XCTAssertEqual(peerAStats.status, 200)
 
         let peerAMappedStream = await host.handle(HostRequest(
             method: "POST", path: "/api/sessions/\(sessionID)/stream", body: Data("{\"maxBitrateMbps\":8,\"updateBitrate\":true}".utf8),
             local: false, direct: true, authorization: grant,
-            clientIP: "::ffff:\(peerA)", hostHeader: "192.168.1.10:7444"
+            clientIP: "::ffff:\(peerA)", hostHeader: "192.168.1.10:7444",
+            headers: session.headers
         ))
         XCTAssertEqual(peerAMappedStream.status, 200)
 
         let peerADelete = await host.handle(HostRequest(
             method: "DELETE", path: "/api/sessions/\(sessionID)", body: Data(),
             local: false, direct: true, authorization: grant,
-            clientIP: peerA, hostHeader: "192.168.1.10:7444"
+            clientIP: peerA, hostHeader: "192.168.1.10:7444",
+            headers: session.headers
         ))
         XCTAssertEqual(peerADelete.status, 200)
         XCTAssertEqual(host.media.sessionCount, 0)
@@ -286,9 +362,11 @@ final class SessionOwnershipTests: XCTestCase {
         let missingStats = await host.handle(HostRequest(
             method: "GET", path: "/api/sessions/\(sessionID)/stats", body: Data(),
             local: false, direct: true, authorization: grant,
-            clientIP: peerB, hostHeader: "192.168.1.10:7444"
+            clientIP: peerB, hostHeader: "192.168.1.10:7444",
+            headers: session.headers
         ))
-        XCTAssertEqual(missingStats.status, 404)
+        XCTAssertEqual(missingStats.status, 403)
+        XCTAssertEqual(try parseJSON(missingStats.body)["code"] as? String, "viewer-reload-required")
     }
 
     @MainActor
@@ -302,16 +380,28 @@ final class SessionOwnershipTests: XCTestCase {
         }
 
         let peerA = "203.0.113.5"
-        let firstID = try await createSession(host: host, displayID: displayID, clientIP: peerA, authorization: grant)
-        let secondID = try await createSession(host: host, displayID: displayID, clientIP: "::ffff:\(peerA)", authorization: grant)
+        let first = try await createSession(host: host, displayID: displayID, clientIP: peerA, authorization: grant)
+        let second = try await createSession(host: host, displayID: displayID, clientIP: "::ffff:\(peerA)", authorization: grant)
+        let firstID = first.id
+        let secondID = second.id
         XCTAssertEqual(host.media.sessionCount, 2)
 
         let secondStatsFromIPv4 = await host.handle(HostRequest(
             method: "GET", path: "/api/sessions/\(secondID)/stats", body: Data(),
             local: false, direct: true, authorization: grant,
-            clientIP: peerA, hostHeader: "192.168.1.10:7444"
+            clientIP: peerA, hostHeader: "192.168.1.10:7444",
+            headers: second.headers
         ))
         XCTAssertEqual(secondStatsFromIPv4.status, 200)
+
+        // Even the same grant cannot use one tab's token for another tab.
+        let firstTokenOnSecond = await host.handle(HostRequest(
+            method: "GET", path: "/api/sessions/\(secondID)/stats", body: Data(),
+            local: false, direct: true, authorization: grant,
+            clientIP: peerA, hostHeader: "192.168.1.10:7444",
+            headers: first.headers
+        ))
+        XCTAssertEqual(firstTokenOnSecond.status, 403)
 
         let localStats = await host.handle(HostRequest(
             method: "GET", path: "/api/sessions/\(firstID)/stats", body: Data(),

@@ -43,6 +43,11 @@ bool tr_host_auth_client_ip(const tr_host_t *host, const tailhttp_req_t *req,
     (void)host; (void)req; (void)is_direct_req; (void)out; (void)cap;
     return false;
 }
+bool tr_host_is_local_request(const tr_host_t *host, const tailhttp_req_t *req,
+                              bool is_direct_req) {
+    (void)host; (void)req; (void)is_direct_req;
+    return false;
+}
 
 bool tr_capture_is_active(const tr_capture_t *cap) { (void)cap; return false; }
 int tr_capture_list_displays(tr_display_t *out, int max_out) { (void)out; (void)max_out; return 0; }
@@ -77,6 +82,14 @@ tailhttp_server_t *tr_host_start_direct_listener(tr_host_t *host, uint16_t port)
 }
 bool tr_host_refresh_tailscale_state(tr_host_t *host, bool force) { (void)host; (void)force; return false; }
 void tr_host_teardown_session_resources(tr_session_t *s) { (void)s; }
+int tailrtc_send_datachannel(tailrtc_t *rtc, const char *utf8, size_t len) {
+    (void)rtc; (void)utf8; (void)len;
+    return 0;
+}
+void tr_stylus_uinput_release(tr_stylus_uinput_t *st, tr_input_t *fallback_in) {
+    (void)st; (void)fallback_in;
+}
+void tr_input_release_all(tr_input_t *in) { (void)in; }
 void tr_host_peers_cancel(tr_host_t *host) { (void)host; }
 void tr_host_peers_stop(tr_host_t *host) { (void)host; }
 

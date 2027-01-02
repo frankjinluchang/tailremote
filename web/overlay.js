@@ -198,6 +198,7 @@ export function initOverlay({
   clearConnectOverlay = () => session?.clearConnectOverlay?.(),
   reveal,
   load,
+  getControlState = () => null,
 } = {}) {
   let hostUpdating = false;
   let terminalUpdate = false;
@@ -593,6 +594,12 @@ export function initOverlay({
     $('connectionTitle').textContent = title;
     $('unlockForm').reset();
     $('unlockForm').hidden = true;
+    $('unlockInput').disabled = false;
+    const unlockHint = $('unlockHint');
+    if (unlockHint) {
+      unlockHint.hidden = true;
+      unlockHint.textContent = '';
+    }
     hideAuth();
     $('switchDirection').hidden = true;
     $('keepDirection').hidden = true;
@@ -735,7 +742,13 @@ export function initOverlay({
     }, 4000);
   };
 
-  const { showAuth, hideAuth, showLocked } = initConnectionAuth({ showConnection, getHost, load });
+  const { showAuth, hideAuth, showLocked, refreshUnlockControl } = initConnectionAuth({
+    showConnection,
+    getHost,
+    load,
+    getCurrent,
+    getControlState,
+  });
 
   $('connection').addEventListener('click', (e) => {
     if (!onPlaybackResume || e.target.closest('button:not(#resumeVideo), a, input, form')) return;
@@ -793,6 +806,7 @@ export function initOverlay({
     startSlowConnectDiag,
     showAuth,
     showLocked,
+    refreshUnlockControl,
     subscribeRtcStats,
     getLatestRtcStats,
   };

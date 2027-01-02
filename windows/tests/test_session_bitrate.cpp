@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -113,17 +114,22 @@ int main() {
             }
         } sink;
         {
-            tv::Session s(rtc, makeTestDisplay(), 60, 25000000, false, &Sink::cb, &sink);
-            CHECK(s.valid());
+            auto control = std::make_shared<tv::ControlArbiter>();
+            auto s = std::make_shared<tv::Session>(rtc, makeTestDisplay(), 60, 25000000, false,
+                                                   &Sink::cb, &sink);
+            CHECK(s->valid());
+            control->registerSession("session", "owner", "Test viewer", s);
+            s->setControlSession(control, "session");
+            control->setConnected("session", true);
             const uint8_t keyDown[] = {0x05u, 0u, 0u, 4u, 'K', 'e', 'y', 'A'};
             const uint8_t btnDown[] = {0x02u, 0u, 0u, 0x00u, 0x80u, 0x00u, 0x80u, 0u, 0u, 0u, 0u};
-            tv::SessionBitrateTestAccess::onDataChannelMessage(s, keyDown, sizeof(keyDown));
-            tv::SessionBitrateTestAccess::onDataChannelMessage(s, btnDown, sizeof(btnDown));
+            tv::SessionBitrateTestAccess::onDataChannelMessage(*s, keyDown, sizeof(keyDown));
+            tv::SessionBitrateTestAccess::onDataChannelMessage(*s, btnDown, sizeof(btnDown));
             {
                 std::lock_guard lock(sink.m);
                 sink.events.clear();
             }
-            tv::SessionBitrateTestAccess::onDisconnected(s);
+            tv::SessionBitrateTestAccess::onDisconnected(*s);
             bool sawKeyUp = false, sawBtnUp = false;
             {
                 std::lock_guard lock(sink.m);
@@ -134,7 +140,7 @@ int main() {
                 sink.events.clear();
             }
             CHECK(sawKeyUp && sawBtnUp);
-            tv::SessionBitrateTestAccess::onDataChannelMessage(s, keyDown, sizeof(keyDown));
+            tv::SessionBitrateTestAccess::onDataChannelMessage(*s, keyDown, sizeof(keyDown));
             {
                 std::lock_guard lock(sink.m);
                 CHECK(sink.events.empty());

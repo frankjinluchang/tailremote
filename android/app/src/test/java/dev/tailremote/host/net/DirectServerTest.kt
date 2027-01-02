@@ -39,19 +39,36 @@ class DirectServerTest {
 
     private class Sessions : SessionApi {
         val map = LinkedHashMap<String, String>()
-        override fun createSession(offerSdp: String, ownerGrantId: String, audio: Boolean): JSONObject {
-            val id = "s".padEnd(32, '0')
+        val tokens = LinkedHashMap<String, String>()
+        override fun createSession(
+            offerSdp: String,
+            ownerGrantId: String,
+            audio: Boolean,
+            label: String
+        ): JSONObject {
+            val id = "5".repeat(32)
+            val token = id + id
             map[id] = ownerGrantId
-            return JSONObject().put("sessionID", id).put("sdp", "v=0\r\n")
+            tokens[id] = token
+            return JSONObject().put("sessionID", id).put("sdp", "v=0\r\n").put("sessionToken", token)
         }
         override fun renegotiateAudio(sessionId: String, ownerGrantId: String, offerSdp: String): String? =
             if (map[sessionId] == ownerGrantId) "v=0\r\n" else null
         override fun deleteSession(sessionId: String, ownerGrantId: String): Boolean =
-            if (map[sessionId] == ownerGrantId) { map.remove(sessionId); true } else false
+            if (map[sessionId] == ownerGrantId) {
+                map.remove(sessionId)
+                tokens.remove(sessionId)
+                true
+            } else {
+                false
+            }
         override fun ownsSession(sessionId: String, ownerGrantId: String): Boolean = map[sessionId] == ownerGrantId
+        override fun verifySessionToken(sessionId: String, ownerGrantId: String, token: String): Boolean =
+            map[sessionId] == ownerGrantId && tokens[sessionId] == token
         override fun endSessionsForOwner(ownerGrantId: String): Int {
             val n = map.count { it.value == ownerGrantId }
             map.entries.removeAll { it.value == ownerGrantId }
+            tokens.keys.removeAll { it !in map }
             return n
         }
         override fun statsFor(sessionId: String): String? = if (map.containsKey(sessionId)) "connected=1" else null
@@ -199,15 +216,23 @@ class DirectServerTest {
                     "Content-Length: ${offerBody.length}\r\n\r\n$offerBody"
             )
             assertEquals(200, status(offer))
-            val sid = JSONObject(body(offer)).getString("sessionID")
+            val offerJson = JSONObject(body(offer))
+            val sid = offerJson.getString("sessionID")
+            val sessionToken = offerJson.getString("sessionToken")
+            assertEquals(64, sessionToken.length)
+            assertTrue(sessionToken.matches(Regex("^[0-9a-f]{64}$")))
+            assertEquals("no-store", header(offer, "Cache-Control"))
+            val bindHeaders = "X-TailRemote-Session: $sid\r\nX-TailRemote-Session-Token: $sessionToken\r\n"
             val stream = exchange(
                 port,
-                "POST /api/sessions/$sid/stream HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nCookie: $cookie\r\nContent-Length: 2\r\n\r\n{}"
+                "POST /api/sessions/$sid/stream HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nCookie: $cookie\r\n" +
+                    bindHeaders + "Content-Length: 2\r\n\r\n{}"
             )
             assertEquals(200, status(stream))
             val del = exchange(
                 port,
-                "DELETE /api/sessions/$sid HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nCookie: $cookie\r\n\r\n"
+                "DELETE /api/sessions/$sid HTTP/1.1\r\nHost: $host\r\nOrigin: $origin\r\nCookie: $cookie\r\n" +
+                    bindHeaders + "\r\n"
             )
             assertEquals(200, status(del))
             // Persistent trust survives session deletion: the same cookie can reconnect.

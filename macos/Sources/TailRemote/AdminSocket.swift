@@ -112,6 +112,8 @@ enum AdminRoutePolicy {
         if path == "/api/access" || path.hasPrefix("/api/access/") { return true }
         if path == "/api/direct" || path.hasPrefix("/api/direct/") { return true }
         if path == "/api/update/check" { return true }
+        if method.uppercased() == "POST", path == "/api/update/install" { return true }
+        if path == "/api/control-state" || path.hasPrefix("/api/control-state/") { return true }
         return false
     }
 
