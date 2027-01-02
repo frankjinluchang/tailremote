@@ -1,62 +1,62 @@
 {
-  "version": "2.6.1-fork.8",
-  "pubDate": "2027-01-01",
-  "releaseUrl": "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.8",
-  "notes": "TailRemote fork release v2.6.1-fork.8 (unsigned). See the release page and verify the SHA-256 checksums before installing.",
+  "version": "2.6.1-fork.9",
+  "pubDate": "2027-01-02",
+  "releaseUrl": "https://github.com/frankjinluchang/tailremote/releases/tag/v2.6.1-fork.9",
+  "notes": "TailRemote fork release v2.6.1-fork.9 (unsigned). See the release page and verify the SHA-256 checksums before installing.",
   "autoInstall": false,
   "platforms": {
     "macos-arm64": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/TailRemote-2.6.1-fork.8-arm64.zip"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/TailRemote-2.6.1-fork.9-arm64.zip"
       ],
-      "sha256": "afc529bec9ee28a5790dcd130216f08f69e4f3b029581d31d0a538e352a76c63",
-      "xzArm64Url": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/TailRemote-2.6.1-fork.8-arm64.tar.xz",
-      "xzArm64Sha256": "fc69ae7c0b3f17ed4df8d3701465de45ff77f92382fe0602fd8b2ad9d2ff522c"
+      "sha256": "7a9b88175f811129e49823983a09778f14c085b13b1f23ce7a96dbfbe1d11e21",
+      "xzArm64Url": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/TailRemote-2.6.1-fork.9-arm64.tar.xz",
+      "xzArm64Sha256": "2da524a084366aaf003ee4cc7bcdff078d5a6f9718d2fdc7e6b7ae6c85dc9752"
     },
     "macos-x86_64": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/TailRemote-2.6.1-fork.8-x86_64.zip"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/TailRemote-2.6.1-fork.9-x86_64.zip"
       ],
-      "sha256": "5cddb65410e02e0964ced4ae23d1404cd668df6738fb3a877a577f15b19afad0",
-      "xzUrl": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/TailRemote-2.6.1-fork.8-x86_64.tar.xz",
-      "xzSha256": "0ab6c2ad0477af68b80ffa052ac091dc5229f965a396a2002f660c94120847f5"
+      "sha256": "513758b895442bc62e9677f7ddf40363c01f5a851d171ae2af0fcadfd4acf019",
+      "xzUrl": "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/TailRemote-2.6.1-fork.9-x86_64.tar.xz",
+      "xzSha256": "c5500e14d167fec788173ff1e307ff28c5e29ded2b7297f7f31e9438901a2a8f"
     },
     "windows-x64-setup": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/TailRemote-2.6.1-fork.8-windows-x64-setup.exe"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/TailRemote-2.6.1-fork.9-windows-x64-setup.exe"
       ],
-      "sha256": "078b2d84c5a1b5ece4662e8282ae419ca0f4ab9b20268948625c41ba83abc037"
+      "sha256": "8928a1d388e7add8fa653087cc587621f3edd2bee4013542ad336f39c8b7e907"
     },
     "windows-x64": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/TailRemote-2.6.1-fork.8-windows-x64.zip"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/TailRemote-2.6.1-fork.9-windows-x64.zip"
       ],
-      "sha256": "d58e9dd55700db239d5f4850013bcde449011b0243f57fb674bc89bf09f2fb62"
+      "sha256": "81d250cc417cdf597d09b5d891f9b881cc88f23ef5af19581b0e7d381e3017ac"
     },
     "linux-arch-x86_64": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/tailremote-2.6.1_fork.8-1-x86_64.pkg.tar.zst"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/tailremote-2.6.1_fork.9-1-x86_64.pkg.tar.zst"
       ],
-      "sha256": "437353d6e43d66976b56cf5fd931b0671a8899afe2277bea2eeb55f45b80dba5"
+      "sha256": "bf394483abba1e2285e884d74c8371c5375777df7ffd197d4f69e22e1d10d74c"
     },
     "linux-deb-amd64": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/tailremote_2.6.1-fork.8_amd64.deb"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/tailremote_2.6.1-fork.9_amd64.deb"
       ],
-      "sha256": "88d9aefb7e980363a6a75b1c42c64c75fc59cc7cac91cbc26c4f94d9a344ea0f"
+      "sha256": "279ed8f62eaf08c5ff16bb3f752f982c3802521aa1529eca7401d2c70e3778d4"
     },
     "linux-deb-arm64": {
-      "version": "2.6.1-fork.8",
+      "version": "2.6.1-fork.9",
       "urls": [
-        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.8/tailremote_2.6.1-fork.8_arm64.deb"
+        "https://github.com/frankjinluchang/tailremote/releases/download/v2.6.1-fork.9/tailremote_2.6.1-fork.9_arm64.deb"
       ],
-      "sha256": "c4b5dfbde458a6bdb701a5c7260233404a31fb733e26ac07b202f293ead62ff8"
+      "sha256": "c20270c92d3d957264457dadb6e5ed17990af6da758288729d596ad6d6191da6"
     }
   }
 }
